@@ -1,7 +1,8 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { credentialOwner } from "./api";
 import {
-  applyDraftReceipt, draftManager, feedItemChars, getFeedState, loadFeed, mergeInto,
+  applyDraftReceipt, applyFeedBranchRewind, draftManager, extendFeedBranchRewindTranscript,
+  feedItemChars, getFeedState, loadFeed, mergeInto,
   receiveFeedItems, retainFeedConversation, setFeedClearFloor, type FeedItem,
 } from "./feed";
 
@@ -135,4 +136,20 @@ it("admits a same-ID replacement when an aligned clear fence drops the buffered 
   expect(list(c)[0]).toBe(next);
   receiveFeedItems([buffered]);
   expect(list(c)[0]).toBe(next);
+});
+
+it("keeps active cards when an unknown rewind anchor arrives in the same or a later batch", () => {
+  const conversation = "rewind-batch";
+  applyFeedBranchRewind(conversation, { toTurn: 1, visibleItemIds: new Set(["visible"]) });
+  const previous = { ...message(conversation, "a"), after_item_id: "visible" };
+  const active = { ...message(conversation, "b", "current", 1), after_item_id: "visible" };
+  const late = { ...message(conversation, "c", "later", 2), after_item_id: "late" };
+  const stale = (id: string) => ({ ...message(conversation, id, "stale"), after_item_id: "late" });
+  receiveFeedItems([previous]);
+  receiveFeedItems([active, stale("b"), stale("a"), late]);
+  expect(list(conversation)).toEqual([previous, active]);
+
+  extendFeedBranchRewindTranscript(conversation, [{ id: "late", seq: 1 }], false);
+  expect(list(conversation)).toEqual([previous, active, late]);
+  expect(list(conversation)[1]).toBe(active);
 });

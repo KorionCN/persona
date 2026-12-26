@@ -1466,7 +1466,7 @@ function received(items: FeedItem[], plans?: Record<string, TaskPlan>, beforeCle
           continue;
         }
         if (verdict === "defer") {
-          const active = Boolean(byConversation.get(it.conversation)?.has(it.id))
+          const active = Boolean(byConversation.get(it.conversation)?.incoming.has(it.id))
             || Boolean(st.feeds[it.conversation]?.some((old) => old.id === it.id));
           if (!active) deferRewindCard(it.conversation, it);
           continue;
