@@ -170,7 +170,7 @@ func TestHistoryFreshExtractAndModeTransitionReplayPrompt(t *testing.T) {
 		kb.addDay(items[0].Chat, items[0].Day, []string{"09:00 Me: I have a degree in Synthetic Studies and graduated in 1904."}, "")
 
 		caller := &fakeCaller{answer: synthEduAnswer}
-		cfg := DefaultExecConfig()
+		cfg := testExecConfig()
 		cfg.Mode = ModeShadow
 		cfg.Now = fixedClock()
 		cfg.Model = caller
@@ -250,7 +250,7 @@ func TestHistoryFreshExtractAndModeTransitionReplayPrompt(t *testing.T) {
 			// Replay in pilot mode with failIfCalled=true: zero model calls, mode transitions shadow -> pilot.
 			caller := &fakeCaller{failIfCalled: true}
 			sink := &memorySink{}
-			cfg := DefaultExecConfig()
+			cfg := testExecConfig()
 			cfg.Mode = ModePilot
 			cfg.Now = fixedClock()
 			cfg.Model = caller
@@ -504,67 +504,9 @@ func TestHistoryInputProvenanceMatchesArchiveRow(t *testing.T) {
 	if !reflect.DeepEqual(prov, wantProv) {
 		t.Fatalf("shared provenance = %+v, want %+v", prov, wantProv)
 	}
-	in := BuildDailyInput(item, day, "dm", "en", prov)
-	if in.Provenance != prov {
-		t.Fatal("BuildDailyInput must attach the exact shared provenance pointer")
-	}
-	if in.Source != "synth-mail" {
-		t.Fatalf("top-level Source = %q, want synth-mail (legacy field unchanged)", in.Source)
-	}
 	row := RawEntry{Key: "archive-key", Chat: item.Chat, Day: item.Day, Step: "daily",
 		Prompt: schema.DailyPrompt, Text: `{"observations":[]}`, Provenance: prov}
-	if !reflect.DeepEqual(in.Provenance, row.Provenance) {
-		t.Fatalf("input provenance %+v != archive row provenance %+v", in.Provenance, row.Provenance)
-	}
-	req, err := RenderContractRequest(item, in)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var wireIn struct {
-		Source     string             `json:"source"`
-		Provenance *schema.Provenance `json:"provenance"`
-	}
-	if err := json.Unmarshal([]byte(req.UserJSON), &wireIn); err != nil {
-		t.Fatalf("decode request user JSON: %v", err)
-	}
-	if wireIn.Source != "synth-mail" {
-		t.Fatalf("request wire source = %q, want synth-mail", wireIn.Source)
-	}
-	if !reflect.DeepEqual(wireIn.Provenance, wantProv) {
-		t.Fatalf("request provenance = %+v, want %+v", wireIn.Provenance, wantProv)
-	}
-	for _, frag := range []string{`"source":"synth-mail"`, `"provenance":{`, `"system":"S8"`, `"space":"synth-space"`,
-		`"workspace":"synth-ws"`, `"session_class":"direct_human"`} {
-		if !strings.Contains(req.UserJSON, frag) {
-			t.Errorf("history request JSON missing %s: %s", frag, req.UserJSON)
-		}
-	}
-}
-
-// TestHistoryBuildDailyInputLegacyJSONWithoutProvenance pins the byte-identical
-// legacy request shape when no provenance block is supplied.
-func TestHistoryBuildDailyInputLegacyJSONWithoutProvenance(t *testing.T) {
-	item := QueueItem{Chat: "synth-chat-001", Day: "2026-06-01"}
-	day := KBDay{Day: "2026-06-01", Messages: []KBMessage{
-		{N: 1, Text: "09:00 SynthPol: Synthetic line"},
-	}}
-	in := BuildDailyInput(item, day, "dm", "en", nil)
-	if in.Provenance != nil {
-		t.Fatalf("nil provenance must stay unset, got %+v", in.Provenance)
-	}
-	raw, err := json.Marshal(in)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var decoded map[string]any
-	if err := json.Unmarshal([]byte(raw), &decoded); err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := decoded["provenance"]; ok {
-		t.Fatalf("legacy history input must omit provenance: %s", raw)
-	}
-	want := `{"day":"2026-06-01","chat":"synth-chat-001","chat_name":"synth-chat-001","kind":"dm","owner_names":null,"lines":[{"n":1,"time":"09:00","speaker":"SynthPol","text":"Synthetic line"}],"known_entities":null,"node_types":null,"predicates":null,"language":"en","graph":false,"user_word":"the user"}`
-	if string(raw) != want {
-		t.Fatalf("legacy BuildDailyInput JSON changed:\n got %s\nwant %s", raw, want)
+	if !reflect.DeepEqual(prov, row.Provenance) {
+		t.Fatalf("provenance %+v != archive row provenance %+v", prov, row.Provenance)
 	}
 }

@@ -37,12 +37,15 @@ func writeH2Fixture(t *testing.T) string {
 			}
 		}
 	}
+	if err := os.WriteFile(filepath.Join(root, "owner.json"), []byte(`{"name":"SynthPol"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	mkChat("h2-open-dm", "openwechat", "2025-06-15T10:00:00Z", map[string]string{
-		"2025-06-14": "- 09:00 SynthPol: Older imported message\n",
-		"2025-06-15": "- 09:00 SynthPol: Newer imported message\n- 09:01 Rho: Reply\n",
+		"2025-06-14": "- 09:00 SynthPol: Older imported message covering greenhouse bench checks, seed tray labels, and morning watering schedule details.\n",
+		"2025-06-15": "- 09:00 SynthPol: Newer imported message: water the seed trays only from the blue can because the green can holds outdoor fertilizer.\n- 09:01 Rho: Reply confirming we always water the indoor seed trays from the blue can and label every bench tray before dusk.\n",
 	})
 	mkChat("h2-lark-dm", "lark", "2025-06-10T09:00:00Z", map[string]string{
-		"2025-06-10": "- 10:00 Comet: Out-of-scope source day\n",
+		"2025-06-10": "- 10:00 Comet: Out-of-scope source day discussion covering long synthetic planning notes and logistics across the fixture.\n",
 	})
 	return root
 }

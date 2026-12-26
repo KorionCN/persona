@@ -111,6 +111,9 @@ func TestNoDirectLazyEvidenceAccess(t *testing.T) {
 			"forgetEntriesWithDropped":       "mutates hydrated entries during forget pass",
 			"Merge":                          "merges two hydrated entries under store write lock",
 		},
+		"internal/curate/history_bridge.go": {
+			"stampHistoryEntry": "stamps EraHistory and original per-day bounds onto freshly constructed history Entry before Observe",
+		},
 		"internal/curate/migrate.go": {
 			"legacyMemory": "offline legacy migration constructs new Entry evidence",
 		},
@@ -153,6 +156,9 @@ func TestNoDirectLazyEvidenceAccess(t *testing.T) {
 			"readEntryClaimsRaw":    "fallback when ClaimsContext.EntryEvidence is nil and synthetic copy assignment",
 		},
 		// History offline projection/purge operates on freshly synthesized entries or eager CLI stores.
+		"internal/history/executor.go": {
+			"filterEntriesForDays": "filters freshly projected in-memory history entries before store insertion",
+		},
 		"internal/history/project.go": {
 			"historyEntryToRecordWithValue": "projects freshly synthesized history Entry before persistence",
 		},

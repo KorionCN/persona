@@ -26,6 +26,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/history"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/kbsrc"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
 
@@ -420,9 +421,10 @@ type historyReplayReport struct {
 func historyReplayCmd(args []string) error {
 	fs := flag.NewFlagSet("history-replay", flag.ContinueOnError)
 	stateDir := fs.String("state", "", "extension data directory containing the history/ sidecar")
+	kbDir := fs.String("kb", "", "KB data directory for daily citation verification (optional; defaults to <state>/kb if present)")
 	month := fs.String("month", "", "archive month to replay, YYYY-MM")
 	asOf := fs.String("as-of", "", "deterministic settlement day YYYY-MM-DD (default: the engine epoch default)")
-	dryRun := fs.Bool("dry-run", false, "accepted for consistency; replay is always read-only")
+	dryRun := fs.Bool("dry-run", false, "accepted for consistency; replay is dry-run by default")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -440,7 +442,7 @@ func historyReplayCmd(args []string) error {
 			return fmt.Errorf("-as-of must be YYYY-MM-DD: %w", err)
 		}
 	}
-	rep, err := runHistoryReplay(dir, m, asOfDay, *dryRun)
+	rep, err := runHistoryReplayWithKB(dir, strings.TrimSpace(*kbDir), m, asOfDay, *dryRun)
 	if err != nil {
 		return err
 	}
@@ -448,6 +450,10 @@ func historyReplayCmd(args []string) error {
 }
 
 func runHistoryReplay(stateDir, month, asOf string, dryRun bool) (*historyReplayReport, error) {
+	return runHistoryReplayWithKB(stateDir, "", month, asOf, dryRun)
+}
+
+func runHistoryReplayWithKB(stateDir, kbDir, month, asOf string, dryRun bool) (*historyReplayReport, error) {
 	dir := strings.TrimSpace(stateDir)
 	hs, err := history.Open(dir)
 	if err != nil {
@@ -457,8 +463,29 @@ func runHistoryReplay(stateDir, month, asOf string, dryRun bool) (*historyReplay
 	if err != nil {
 		return nil, fmt.Errorf("open state for slot population: %w", err)
 	}
+	var src kbsrc.Source
+	var kbReader history.KBReader
+	effectiveKB := strings.TrimSpace(kbDir)
+	if effectiveKB == "" {
+		candidate := filepath.Join(dir, "kb")
+		if info, serr := os.Stat(candidate); serr == nil && info.IsDir() {
+			effectiveKB = candidate
+		}
+	}
+	if effectiveKB != "" {
+		fx, ferr := kbsrc.LoadFixture(effectiveKB)
+		if ferr != nil {
+			return nil, fmt.Errorf("load kb dir %s: %w", effectiveKB, ferr)
+		}
+		src = fx
+		kbReader = history.NewKBSourceAdapter(fx)
+	}
+	cur := &curate.Curator{St: st, Src: src, Lang: "en"}
 	rep, err := history.ReplayArchiveMonth(context.Background(), hs, month, history.ReplayOptions{
 		AsOf:       asOf,
+		Language:   "en",
+		KB:         kbReader,
+		Processor:  curate.NewHistoryBridge(cur),
 		Population: historySlotPopulation{st: st},
 	})
 	if err != nil {

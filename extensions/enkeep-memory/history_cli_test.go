@@ -22,16 +22,17 @@ import (
 
 const cliSynthAnswer = `{
   "summary": [],
-  "observations": [
+  "facts": [
     {
-      "facet": "world",
-      "type": "fact",
-      "text": "Synthetic archived history fact for the CLI replay test.",
-      "kind": "state",
-      "ctx": "real",
-      "evidence": [{"n": 1, "quote": "A synthetic older message.", "speaker": "Me"}]
+      "kind": "fact",
+      "claim": "The greenhouse shifted its watering schedule to 06:30 in June 2025.",
+      "about": "greenhouse",
+      "when": "2025-06-15",
+      "impact": "Follow the 06:30 morning watering schedule when planning greenhouse tasks.",
+      "evidence": [{"n": 1, "quote": "We moved the greenhouse watering schedule to 06:30 starting today.", "speaker": "Me"}]
     }
-  ]
+  ],
+  "observations": []
 }`
 
 // buildHistoryCLIFixture creates a data dir with: two queue items (one acked, one
@@ -82,6 +83,19 @@ func buildHistoryCLIFixture(t *testing.T) string {
 		Key: "ak-cli-1", Chat: acked.Chat, Day: acked.Day,
 		At: "2026-12-01T01:00:00Z", Step: "daily", Text: cliSynthAnswer,
 	}); err != nil {
+		t.Fatal(err)
+	}
+	// Synthetic KB backing the archived answer so daily citation verification runs during CLI replay.
+	kbChatDir := filepath.Join(dir, "kb", "chats", acked.Chat, "messages")
+	if err := os.MkdirAll(kbChatDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "kb", "chats", acked.Chat, "meta.json"),
+		[]byte(`{"source":"synth-im","kind":"dm","name":"CLI Replay Chat","messages":1,"last_at":"2025-06-15T09:00:00Z"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(kbChatDir, "2025-06-15.md"),
+		[]byte("- 09:00 Me: We moved the greenhouse watering schedule to 06:30 starting today so the trays stay cool before noon.\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 

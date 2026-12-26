@@ -42,7 +42,8 @@ func TestReplayArchiveMonthZeroModel(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rep, err := ReplayArchiveMonth(context.Background(), hs, "2008-07", ReplayOptions{AsOf: "2026-12-05"})
+	proc := newTestBatchProcessor()
+	rep, err := ReplayArchiveMonth(context.Background(), hs, "2008-07", ReplayOptions{AsOf: "2026-12-05", Processor: proc})
 	if err != nil {
 		t.Fatalf("ReplayArchiveMonth: %v", err)
 	}
@@ -74,6 +75,7 @@ func TestReplayArchiveMonthZeroModel(t *testing.T) {
 	}}
 	rep2, err := ReplayArchiveMonth(context.Background(), hs, "2008-07", ReplayOptions{
 		AsOf:        "2026-12-05",
+		Processor:   proc,
 		Corrections: corr,
 	})
 	if err != nil {
@@ -87,7 +89,7 @@ func TestReplayArchiveMonthZeroModel(t *testing.T) {
 	}
 
 	// A missing month is an empty success.
-	rep3, err := ReplayArchiveMonth(context.Background(), hs, "1999-01", ReplayOptions{AsOf: "2026-12-05"})
+	rep3, err := ReplayArchiveMonth(context.Background(), hs, "1999-01", ReplayOptions{AsOf: "2026-12-05", Processor: proc})
 	if err != nil || rep3.RawEntries != 0 {
 		t.Fatalf("missing month replay err=%v rep=%+v", err, rep3)
 	}
@@ -98,8 +100,10 @@ func TestReplayArchiveMonthZeroModel(t *testing.T) {
 // answer changes the output while making zero model calls; repeated identical
 // replay is byte-stable.
 func TestReplayRuleChangeAliasZeroModel(t *testing.T) {
+	proc := newTestBatchProcessor()
 	item := QueueItem{Chat: "synth-chat", Day: "2008-07-01", Fingerprint: "fp"}
-	pA, err := ReplaySettlementAt(item, synthHometownAnswer, "2026-12-05", nil, nil)
+	day := KBDay{Chat: "synth-chat", Day: "2008-07-01", Messages: []KBMessage{{N: 1, Text: "09:00 Me: My hometown is Synth Old Town."}}}
+	pA, err := ReplaySettlementAt(context.Background(), proc, item, day, synthHometownAnswer, "2026-12-05", nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +115,7 @@ func TestReplayRuleChangeAliasZeroModel(t *testing.T) {
 	// Policy B applies a deterministic alias normalization to the full value.
 	aliasKey := strings.ToLower(settle.NormalizeValue(curA, nil))
 	aliases := map[string]string{aliasKey: "Canonical Synth Hometown"}
-	pB, err := ReplaySettlementAt(item, synthHometownAnswer, "2026-12-05", nil, aliases)
+	pB, err := ReplaySettlementAt(context.Background(), proc, item, day, synthHometownAnswer, "2026-12-05", nil, aliases)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,7 +125,7 @@ func TestReplayRuleChangeAliasZeroModel(t *testing.T) {
 	}
 
 	// Policy A repeated is identical (deterministic replay).
-	pA2, err := ReplaySettlementAt(item, synthHometownAnswer, "2026-12-05", nil, nil)
+	pA2, err := ReplaySettlementAt(context.Background(), proc, item, day, synthHometownAnswer, "2026-12-05", nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +143,7 @@ func TestReplayArchiveMonthEntryIDsAlignWithExecute(t *testing.T) {
 	kb.addDay("synth-chat-1", "2010-01-01", []string{"09:00 Me: I have a degree in Synthetic Studies and graduated in 1904."}, "")
 	caller := &fakeCaller{answer: synthEduAnswer}
 	sink := &memorySink{}
-	cfg := DefaultExecConfig()
+	cfg := testExecConfig()
 	cfg.Mode = ModePilot
 	cfg.Now = fixedClock()
 	cfg.Model = caller
@@ -158,7 +162,7 @@ func TestReplayArchiveMonthEntryIDsAlignWithExecute(t *testing.T) {
 		t.Fatalf("expected 1 executed entry, got %d", len(execIDs))
 	}
 
-	rep, err := ReplayArchiveMonth(context.Background(), hs, "2010-01", ReplayOptions{AsOf: "2026-12-05"})
+	rep, err := ReplayArchiveMonth(context.Background(), hs, "2010-01", ReplayOptions{AsOf: "2026-12-05", Processor: newTestBatchProcessor()})
 	if err != nil {
 		t.Fatalf("ReplayArchiveMonth: %v", err)
 	}
@@ -283,7 +287,7 @@ func TestReplayArchiveMonthDeduplicatesByKeyLastWins(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rep, err := ReplayArchiveMonth(context.Background(), hs, "2001-01", ReplayOptions{AsOf: "2001-06-01"})
+	rep, err := ReplayArchiveMonth(context.Background(), hs, "2001-01", ReplayOptions{AsOf: "2001-06-01", Processor: newTestBatchProcessor()})
 	if err != nil {
 		t.Fatalf("ReplayArchiveMonth must succeed with last-valid-for-key: %v", err)
 	}
@@ -314,7 +318,7 @@ func TestReplayArchiveMonthDeduplicatesByKeyLastWins(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ReplayArchiveMonth(context.Background(), hs, "2001-02", ReplayOptions{AsOf: "2001-06-01"}); err == nil {
+	if _, err := ReplayArchiveMonth(context.Background(), hs, "2001-02", ReplayOptions{AsOf: "2001-06-01", Processor: newTestBatchProcessor()}); err == nil {
 		t.Fatal("expected error when a key has no valid archived record")
 	}
 }

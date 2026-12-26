@@ -24,7 +24,7 @@ func TestHistoryExecutorRefusalPermanentlySkipsAndAcksQueue(t *testing.T) {
 			caller := &refusingContractCaller{}
 			sink := &memorySink{}
 
-			cfg := DefaultExecConfig()
+			cfg := testExecConfig()
 			cfg.Mode = mode
 			cfg.Now = fixedClock()
 			cfg.Model = caller

@@ -41,7 +41,7 @@ func shadowConfig() ExecConfig {
 	// A manual clock with an instant-advancing fake sleep keeps RPM-window
 	// waits deterministic when a round exceeds MaxRPM (e.g. 50/10 units).
 	clk := newManualClock()
-	cfg := DefaultExecConfig()
+	cfg := testExecConfig()
 	cfg.Mode = ModeShadow
 	cfg.Now = clk.now
 	cfg.Sleep = fakeSleep(clk)
@@ -110,7 +110,7 @@ func TestShadowRoundsCoverBacklogWithoutDuplicates(t *testing.T) {
 	// commit through the sink and Ack until the queue drains.
 	sink := &memorySink{}
 	activeCaller := &fakeCaller{failIfCalled: true}
-	cfgA := DefaultExecConfig()
+	cfgA := testExecConfig()
 	cfgA.Mode = ModeActive
 	cfgA.Now = fixedClock()
 	cfgA.MemorySample = func() int64 { return 100 }

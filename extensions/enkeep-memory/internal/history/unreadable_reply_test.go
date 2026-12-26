@@ -54,7 +54,7 @@ func TestHistoryExecutorUnreadableReplyMarksErrorAndSkipsRawArchive(t *testing.T
 			}
 
 			sink := &memorySink{}
-			cfg := DefaultExecConfig()
+			cfg := testExecConfig()
 			cfg.Mode = ModePilot
 			cfg.Now = fixedClock()
 			cfg.Model = &ModelContractCaller{Model: hub, LaneModel: "synth-lane"}
@@ -66,8 +66,14 @@ func TestHistoryExecutorUnreadableReplyMarksErrorAndSkipsRawArchive(t *testing.T
 			if err != nil {
 				t.Fatalf("RunExecute returned fatal error: %v", err)
 			}
-			if len(rep.Outcomes) != 1 || rep.Outcomes[0].Status != "error" {
-				t.Fatalf("outcomes = %+v, want 1 unit with status=error", rep.Outcomes)
+			if len(rep.Outcomes) != 1 || rep.Outcomes[0].Status != "skipped" || rep.Outcomes[0].Reason != SkipReasonUnreadableExhausted {
+				t.Fatalf("outcomes = %+v, want 1 unit with status=skipped reason=%q", rep.Outcomes, SkipReasonUnreadableExhausted)
+			}
+			if rep.SkippedUnreadable != 1 {
+				t.Fatalf("rep.SkippedUnreadable = %d, want 1", rep.SkippedUnreadable)
+			}
+			if pending, _ := q.Pending(); len(pending) != 0 {
+				t.Fatalf("pending queue = %d, want 0 (unreadable exhausted must skip instead of retrying infinitely)", len(pending))
 			}
 			if rep.Archived != 0 {
 				t.Fatalf("rep.Archived = %d, want 0 (bad reply must not be archived)", rep.Archived)

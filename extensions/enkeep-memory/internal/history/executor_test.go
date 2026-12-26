@@ -154,6 +154,13 @@ func fixedClock() func() time.Time {
 	return func() time.Time { return fixed }
 }
 
+func testExecConfig() ExecConfig {
+	cfg := testExecConfig()
+	cfg.Processor = newTestBatchProcessor()
+	cfg.Admission.Disabled = true
+	return cfg
+}
+
 // TestRunExecutePilotEndToEnd drives the full pilot pipeline with a fake model:
 // queue consumption, contract call, monthly archive, era stamping, shared
 // settlement (stable empty fill with history mark), done marker, sink commit
@@ -165,7 +172,7 @@ func TestRunExecutePilotEndToEnd(t *testing.T) {
 
 	caller := &fakeCaller{answer: synthEduAnswer}
 	sink := &memorySink{}
-	cfg := DefaultExecConfig()
+	cfg := testExecConfig()
 	cfg.Mode = ModePilot
 	cfg.Now = fixedClock()
 	cfg.Model = caller
@@ -254,7 +261,7 @@ func TestRunExecuteReusesArchiveZeroModel(t *testing.T) {
 	hs, kb, q, items := setupExecutorStore(t, 2)
 	caller := &fakeCaller{answer: synthEduAnswer}
 	sink1 := &memorySink{}
-	cfg := DefaultExecConfig()
+	cfg := testExecConfig()
 	cfg.Mode = ModePilot
 	cfg.Now = fixedClock()
 	cfg.Model = caller
@@ -309,7 +316,7 @@ func TestRunExecuteMemoryYieldBeforeRun(t *testing.T) {
 	hs, kb, q, _ := setupExecutorStore(t, 2)
 	caller := &fakeCaller{answer: `{"observations":[]}`}
 	sink := &memorySink{}
-	cfg := DefaultExecConfig()
+	cfg := testExecConfig()
 	cfg.Mode = ModePilot
 	cfg.Model = caller
 	cfg.Sink = sink
@@ -335,7 +342,7 @@ func TestRunExecuteMemoryYieldBeforeRun(t *testing.T) {
 func TestRunExecuteDailyYieldSignalPerUnit(t *testing.T) {
 	hs, kb, q, _ := setupExecutorStore(t, 3)
 	var yc atomic.Int32
-	cfg := DefaultExecConfig()
+	cfg := testExecConfig()
 	cfg.Mode = ModePilot
 	cfg.MaxConcurrency = 1
 	cfg.MaxUnitsPerRun = 10
@@ -367,7 +374,7 @@ func TestRunExecuteDailyYieldSignalPerUnit(t *testing.T) {
 func TestRunExecuteWindowDefer(t *testing.T) {
 	hs, kb, q, _ := setupExecutorStore(t, 2)
 	caller := &fakeCaller{answer: `{"observations":[]}`}
-	cfg := DefaultExecConfig()
+	cfg := testExecConfig()
 	cfg.Model = caller
 	cfg.MemorySample = func() int64 { return 100 }
 	cfg.InWindow = func(time.Time) bool { return false }
@@ -392,7 +399,7 @@ func TestRunExecuteConcurrencyCap(t *testing.T) {
 	hs, kb, q, _ := setupExecutorStore(t, 6)
 	block := make(chan struct{})
 	caller := &fakeCaller{answer: `{"observations":[]}`, block: block}
-	cfg := DefaultExecConfig()
+	cfg := testExecConfig()
 	cfg.Mode = ModeShadow
 	cfg.MaxConcurrency = 2
 	cfg.MaxRPM = 8
@@ -445,7 +452,7 @@ func TestRunExecuteSkipsNonHistoryQueueItems(t *testing.T) {
 		t.Fatal(err)
 	}
 	caller := &fakeCaller{answer: `{"observations":[]}`}
-	cfg := DefaultExecConfig()
+	cfg := testExecConfig()
 	cfg.Model = caller
 	cfg.MemorySample = func() int64 { return 100 }
 	rep, err := RunExecute(context.Background(), ExecDeps{Store: hs, KB: kb, Queue: q, Config: cfg})
@@ -515,7 +522,7 @@ func TestRunExecuteCheckpointSaveCountIndependentOfUnits(t *testing.T) {
 		t.Run(fmt.Sprintf("units_%d", n), func(t *testing.T) {
 			hs, kb, q, _ := setupExecutorStore(t, n)
 			sink := &memorySink{stageBytesPerCommit: 1024}
-			cfg := DefaultExecConfig()
+			cfg := testExecConfig()
 			cfg.Mode = ModePilot
 			cfg.Now = fixedClock()
 			cfg.Model = &fakeCaller{answer: synthEduAnswer}
@@ -550,7 +557,7 @@ func TestRunExecuteCheckpointSaveCountIndependentOfUnits(t *testing.T) {
 func TestRunExecuteCheckpointSaveFailureDoesNotAckAndRetryReplaysWithoutModel(t *testing.T) {
 	hs, kb, q, _ := setupExecutorStore(t, 2)
 	sink := &memorySink{stageBytesPerCommit: 1024, flushErr: errors.New("synthetic disk full")}
-	cfg := DefaultExecConfig()
+	cfg := testExecConfig()
 	cfg.Mode = ModePilot
 	cfg.Now = fixedClock()
 	cfg.Model = &fakeCaller{answer: synthEduAnswer}
@@ -603,7 +610,7 @@ func TestRunExecuteCheckpointFailureAtCapStopsTakingNewUnits(t *testing.T) {
 	hs, kb, q, _ := setupExecutorStore(t, 4)
 	sink := &memorySink{stageBytesPerCommit: HistoryMaxPendingCommitBytes, flushErr: errors.New("synthetic save failure")}
 	caller := &fakeCaller{answer: synthEduAnswer}
-	cfg := DefaultExecConfig()
+	cfg := testExecConfig()
 	cfg.Mode = ModePilot
 	cfg.Now = fixedClock()
 	cfg.Model = caller
@@ -659,7 +666,7 @@ func TestRunExecuteReplayPreservesOriginalPromptVersion(t *testing.T) {
 			}
 			sink := &memorySink{}
 			caller := &fakeCaller{failIfCalled: true}
-			cfg := DefaultExecConfig()
+			cfg := testExecConfig()
 			cfg.Mode = ModePilot
 			cfg.Now = fixedClock()
 			cfg.Model = caller
@@ -732,7 +739,7 @@ func TestRunExecutePilotReplaySkipsEarlyTruncatedRow(t *testing.T) {
 
 	caller := &fakeCaller{failIfCalled: true}
 	sink := &memorySink{}
-	cfg := DefaultExecConfig()
+	cfg := testExecConfig()
 	cfg.Mode = ModePilot
 	cfg.Model = caller
 	cfg.Sink = sink
@@ -755,7 +762,7 @@ func TestRunExecutePilotReplaySkipsEarlyTruncatedRow(t *testing.T) {
 	}
 	execID := commits[0].Entries[0].ID
 
-	cliRep, err := ReplayArchiveMonth(context.Background(), hs, month, ReplayOptions{AsOf: "2026-12-05"})
+	cliRep, err := ReplayArchiveMonth(context.Background(), hs, month, ReplayOptions{AsOf: "2026-12-05", Processor: newTestBatchProcessor()})
 	if err != nil {
 		t.Fatalf("ReplayArchiveMonth: %v", err)
 	}
@@ -796,7 +803,7 @@ func TestRunExecuteBuildsPopulationIndexOncePerRound(t *testing.T) {
 	}
 	caller := &fakeCaller{answer: synthEduAnswer}
 	sink := &memorySink{}
-	cfg := DefaultExecConfig()
+	cfg := testExecConfig()
 	cfg.Mode = ModePilot
 	cfg.Model = caller
 	cfg.Sink = sink
@@ -863,7 +870,7 @@ func TestRunExecuteSourceFilterAllModes(t *testing.T) {
 
 			caller := &fakeCaller{answer: synthEduAnswer}
 			sink := &memorySink{}
-			cfg := DefaultExecConfig()
+			cfg := testExecConfig()
 			cfg.Mode = mode
 			cfg.Sources = []string{" SRC-A "}
 			cfg.PilotMonths = []string{"2025-06"}
@@ -1020,7 +1027,7 @@ func TestRunExecuteSourcesAllowAllAndEmptySource(t *testing.T) {
 			kb := newFakeKB()
 			it := addSourceFilterItem(t, hs, kb, "synth-empty-source", "")
 			caller := &fakeCaller{answer: synthEduAnswer}
-			cfg := DefaultExecConfig()
+			cfg := testExecConfig()
 			cfg.Mode = ModeShadow
 			cfg.Sources = tc.sources
 			cfg.Now = fixedClock()

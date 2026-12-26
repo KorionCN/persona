@@ -152,3 +152,22 @@ func (c *DayFPCache) Append(rec DayFingerprint) error {
 	m.latest[DayFPKey(rec.Chat, rec.Day)] = rec
 	return nil
 }
+
+// Clear appends an empty-fingerprint sentinel for (chat, day) so a missing-day
+// skip (ErrDayNotFound) is never permanent: if the day file later appears (for
+// example after a timezone rezone, even with the same content), discovery sees
+// prev.Fingerprint == "" != fpRec.Fingerprint and re-enqueues it once.
+func (c *DayFPCache) Clear(chat, day string, now time.Time) error {
+	if len(day) < 7 {
+		return nil
+	}
+	return c.Append(DayFingerprint{
+		Chat:        chat,
+		Day:         day,
+		Lines:       0,
+		Msgs:        0,
+		Fingerprint: "",
+		Bytes:       0,
+		ComputedAt:  now.UTC().Format(time.RFC3339Nano),
+	})
+}

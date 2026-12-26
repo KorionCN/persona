@@ -36,6 +36,16 @@ type RawEntry struct {
 	// and session class. Optional and omitempty: archive rows written before E2
 	// have no block and decode with a nil pointer; replay only needs Key/Chat/Day/Text.
 	Provenance *schema.Provenance `json:"provenance,omitempty"`
+	// BatchDays lists the sorted natural calendar days packed into this single
+	// model call when multi-day packing merged more than one day. Optional and
+	// omitempty so legacy single-day archive rows decode unchanged.
+	BatchDays []string `json:"batch_days,omitempty"`
+	// Part names the dailyParts chunk suffix when a large single day was split
+	// into overlapping parts. Empty for single-part answers and legacy rows.
+	Part string `json:"part,omitempty"`
+	// InputVersion identifies the input assembly format ("curate-v1" for the
+	// shared daily pipeline; empty for legacy pre-unification rows).
+	InputVersion string `json:"input_version,omitempty"`
 }
 
 // MonthlyRawArchive appends historical raw answers to history/raw/YYYY-MM.jsonl.gz.

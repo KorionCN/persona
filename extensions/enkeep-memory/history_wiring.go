@@ -286,18 +286,34 @@ func (s *historyStateSink) CommitHistoryUnit(_ context.Context, p *history.UnitP
 		commit = append(commit, e)
 		sizes = append(sizes, int64(len(b)))
 	}
-	// Staged durably first (history/staged-entries.jsonl): a crash before the next checkpoint save does not lose
-	// the unit's entries, and the store adds them back on open.
-	if err := st.StageHistoryEntries(commit); err != nil {
-		return fmt.Errorf("stage history entries: %w", err)
-	}
+	var staged []*entry.Entry
 	for i, e := range commit {
-		st.PutNewEntry(e)
+		var observedID string
+		if s.a != nil && s.a.c != nil {
+			observedID = s.a.c.Observe(e)
+		} else {
+			st.PutNewEntry(e)
+			observedID = e.ID
+		}
+		if observedID == "" {
+			continue
+		}
+		if cur := st.S.Entries[observedID]; cur != nil {
+			staged = append(staged, cur)
+		}
 		s.pendingBytes += sizes[i]
 		if s.flushing {
 			s.lateBytes += sizes[i]
 		}
 		s.needsPublish = true
+	}
+	// Staged durably while the store lock is held (history/staged-entries.jsonl):
+	// a crash before the next checkpoint save does not lose the committed entries,
+	// and skipped/tombstoned/user-edited entries are never staged.
+	if len(staged) > 0 {
+		if err := st.StageHistoryEntries(staged); err != nil {
+			return fmt.Errorf("stage history entries: %w", err)
+		}
 	}
 	return nil
 }
@@ -552,6 +568,7 @@ func (a *app) RunHistoryExecute(ctx context.Context) (*history.ExecReport, error
 		corrections = nil
 	}
 
+	bridge := curate.NewHistoryBridge(a.c)
 	cfg := history.ExecConfig{
 		Mode:           historyExecMode(hl.Mode),
 		Now:            now,
@@ -578,11 +595,15 @@ func (a *app) RunHistoryExecute(ctx context.Context) (*history.ExecReport, error
 		PrivacyKeywords: append([]string(nil), cur.PrivateKeywords...),
 		BlockChats:      append([]string(nil), cur.BlockChats...),
 		BlockSenders:    append([]string(nil), cur.BlockSenders...),
-		Corrections:     corrections,
-		Aliases:         nil,
-		Sink:            sink,
-		Population:      population,
-		Model:           caller,
+		Admission: history.StructuralAdmissionConfig{
+			OwnerNames: bridge.OwnerNames(ctx),
+		},
+		Corrections: corrections,
+		Aliases:     nil,
+		Processor:   bridge,
+		Sink:        sink,
+		Population:  population,
+		Model:       caller,
 		Logf: func(format string, args ...any) {
 			log.Printf("enkeep-memory history: "+format, args...)
 		},

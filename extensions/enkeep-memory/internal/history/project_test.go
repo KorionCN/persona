@@ -9,66 +9,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/settle"
 )
 
-// Projection tests: era stamping, non-real filtering, slot inference guards and
-// population-aware settlement wiring.
-
-const synthMixedContextAnswer = `{
-  "observations": [
-    {
-      "facet": "persona", "type": "education",
-      "text": "The synthetic owner has a degree in Synthetic Studies from a synthetic college.",
-      "kind": "state", "vt": {"f": "1904", "p": "year", "b": "event"}, "ctx": "real",
-      "evidence": [{"n": 1, "quote": "I have a degree in Synthetic Studies.", "speaker": "Me"}]
-    },
-    {
-      "facet": "persona", "type": "education",
-      "text": "Hypothetical: if the owner had studied medicine.",
-      "ctx": "hypothetical",
-      "evidence": [{"n": 2, "quote": "if I had studied medicine", "speaker": "Me"}]
-    },
-    {
-      "facet": "interaction", "type": "guardrail",
-      "text": "A test probe instruction for the synthetic evaluation.",
-      "ctx": "test",
-      "evidence": [{"n": 3, "quote": "test probe", "speaker": "Test Harness"}]
-    }
-  ]
-}`
-
-func TestProjectUnitStampsEraAndFiltersNonReal(t *testing.T) {
-	item := QueueItem{Chat: "synth-chat", Day: "2010-09-01", Fingerprint: "fp"}
-	p, err := ProjectUnit(item, synthMixedContextAnswer, "2026-12-05T02:00:00Z")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if p.Observations != 3 {
-		t.Errorf("observations parsed = %d want 3", p.Observations)
-	}
-	if p.NonRealFiltered != 2 {
-		t.Errorf("non-real filtered = %d want 2", p.NonRealFiltered)
-	}
-	if len(p.Entries) != 1 {
-		t.Fatalf("entries = %d want 1 (real observation only)", len(p.Entries))
-	}
-	e := p.Entries[0]
-	if p.AsOf != "2026-12-05" {
-		t.Errorf("projection AsOf = %q want 2026-12-05", p.AsOf)
-	}
-	if len(e.Evidence) != 1 || e.Evidence[0].Era != entry.EraHistory {
-		t.Fatalf("every projected evidence row must be era=history: %+v", e.Evidence)
-	}
-	if e.Kind != entry.KindState || e.Vt == nil || e.Vt.F != "1904" {
-		t.Fatalf("v2 envelope not projected: kind=%q vt=%+v", e.Kind, e.Vt)
-	}
-	// Deterministic id across replays.
-	p2, err := ProjectUnit(item, synthMixedContextAnswer, "2027-01-01T00:00:00Z")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if p2.Entries[0].ID != e.ID {
-		t.Fatalf("entry id not deterministic across timestamps: %s vs %s", p2.Entries[0].ID, e.ID)
-	}
-}
+// Slot inference guards and population-aware settlement tests.
 
 func TestResolveHistorySlotGuardsAndMapping(t *testing.T) {
 	// Rule/trait envelope entries stay on the promotion channel, not slots.
@@ -130,18 +71,16 @@ func (f *fakePopulation) SlotPopulation(_ context.Context) ([]*entry.Entry, erro
 
 func TestSettleProjectionInvariantAgainstPopulation(t *testing.T) {
 	// New history claim about a VOLATILE slot while a live current exists.
-	answer := `{
-      "observations": [
-        {"facet":"world","type":"career.level",
-         "text":"My job level is synth-level-h.",
-         "kind":"state","vt":{"f":"1906","p":"year","b":"event"},"ctx":"real",
-         "evidence":[{"n":1,"quote":"I was synth-level-h in 1906.","speaker":"Me"}]}
-      ]
-    }`
-	item := QueueItem{Chat: "synth-chat", Day: "1906-06-01", Fingerprint: "fp"}
-	p, err := ProjectUnit(item, answer, "2026-12-05T00:00:00Z")
-	if err != nil {
-		t.Fatal(err)
+	p := &UnitProjection{
+		Item: QueueItem{Chat: "synth-chat", Day: "1906-06-01", Fingerprint: "fp"},
+		AsOf: "2026-12-05",
+		Entries: []*entry.Entry{{
+			ID: "hist-level", Facet: entry.World, Grain: entry.Action, Kind: entry.KindState,
+			Type: "career.level", Text: "My job level is synth-level-h.",
+			Status: entry.Candidate, Origin: entry.Behavior, Count: 0,
+			Vt:       &entry.ValidTime{F: "1906", P: "year", B: "event"},
+			Evidence: []entry.Evidence{{Source: entry.SrcChat, Ref: "chats/synth-chat", Day: "1906-06-01", N: 1, Quote: "I was synth-level-h in 1906.", Who: entry.WhoSelf, Role: "user", Era: entry.EraHistory}},
+		}},
 	}
 	live := &entry.Entry{
 		ID: "live-level", Facet: entry.World, Grain: entry.Action, Kind: entry.KindState,
@@ -164,17 +103,16 @@ func TestSettleProjectionInvariantAgainstPopulation(t *testing.T) {
 	}
 
 	// Empty STABLE slot with no population: history fills with the era mark.
-	stableAnswer := `{
-      "observations": [
-        {"facet":"persona","type":"bio.hometown",
-         "text":"My hometown is Synth Hometown.",
-         "kind":"state","vt":{"f":"2008","p":"year","b":"event"},"ctx":"real",
-         "evidence":[{"n":1,"quote":"My hometown is Synth Hometown.","speaker":"Me"}]}
-      ]
-    }`
-	p2, err := ProjectUnit(QueueItem{Chat: "synth-chat2", Day: "2008-07-01", Fingerprint: "fp2"}, stableAnswer, "2026-12-05T00:00:00Z")
-	if err != nil {
-		t.Fatal(err)
+	p2 := &UnitProjection{
+		Item: QueueItem{Chat: "synth-chat2", Day: "2008-07-01", Fingerprint: "fp2"},
+		AsOf: "2026-12-05",
+		Entries: []*entry.Entry{{
+			ID: "hist-hometown", Facet: entry.Persona, Grain: entry.Action, Kind: entry.KindState,
+			Type: "bio.hometown", Text: "My hometown is Synth Hometown.",
+			Status: entry.Candidate, Origin: entry.Behavior, Count: 0,
+			Vt:       &entry.ValidTime{F: "2008", P: "year", B: "event"},
+			Evidence: []entry.Evidence{{Source: entry.SrcChat, Ref: "chats/synth-chat2", Day: "2008-07-01", N: 1, Quote: "My hometown is Synth Hometown.", Who: entry.WhoSelf, Role: "user", Era: entry.EraHistory}},
+		}},
 	}
 	SettleUnitProjection(p2, nil, nil, "2026-12-05", nil)
 	d2 := p2.SlotResults[0].Decision
@@ -335,41 +273,5 @@ func TestSettleUnitProjectionMatchesFullPopulationOnTouchedSlots(t *testing.T) {
 		if !reflect.DeepEqual(indexed.SlotResults[i].Decision, want) {
 			t.Fatalf("indexed narrowed Decision on %s diverged from full settle:\ngot =%+v\nwant=%+v", sr.Slot, indexed.SlotResults[i].Decision, want)
 		}
-	}
-}
-
-// History answers skip the daily observation check, so projection enforces the
-// workflow structure contract itself.
-func TestProjectUnitBoundsWorkflowStructure(t *testing.T) {
-	answer := `{
-      "observations": [
-        {"facet":"workflow","text":"Move the fictional library catalog in a fixed order.",
-         "workflow_kind":"action_flow","task_type":"made_up_bucket","task_hint":" catalog move ",
-         "steps":["inventory records"," ","validate identifiers","rehearse a subset","switch the catalog","keep a rollback copy","extra step"],
-         "anti_patterns":["switching before validating","skipping the rehearsal","extra warning"],
-         "ctx":"real","evidence":[{"n":1,"quote":"inventory first, then validate","speaker":"Me"}]},
-        {"facet":"world","text":"The fictional library keeps a catalog.",
-         "workflow_kind":"action_flow","task_type":"build_and_ship","task_hint":"catalog move",
-         "steps":["inventory records","validate identifiers"],"anti_patterns":["skipping the rehearsal"],"exit_criteria":"done",
-         "ctx":"real","evidence":[{"n":2,"quote":"the library keeps a catalog","speaker":"Me"}]}
-      ]
-    }`
-	item := QueueItem{Chat: "synth-chat", Day: "1906-06-01", Fingerprint: "fp"}
-	p, err := ProjectUnit(item, answer, "2026-12-05T00:00:00Z")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(p.Entries) != 2 {
-		t.Fatalf("entries = %d, want 2", len(p.Entries))
-	}
-	flow := p.Entries[0]
-	if flow.WorkflowKind != entry.WorkflowActionFlow || flow.TaskType != "" || flow.TaskHint != "catalog move" ||
-		len(flow.Steps) != 5 || len(flow.AntiPatterns) != 2 {
-		t.Fatalf("workflow structure not bounded: %+v", flow.WorkflowPatch())
-	}
-	other := p.Entries[1]
-	if other.WorkflowKind != "" || other.TaskType != "" || other.TaskHint != "" || other.ExitCriteria != "" ||
-		other.Steps != nil || other.AntiPatterns != nil {
-		t.Fatalf("non-workflow entry carries workflow structure: %+v", other.WorkflowPatch())
 	}
 }

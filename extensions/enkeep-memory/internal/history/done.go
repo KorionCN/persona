@@ -1,11 +1,17 @@
 package history
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"sort"
 	"strings"
 	"sync"
 )
+
+// HistoryInputVersion labels archives and done markers produced by the shared
+// daily extraction pipeline. Legacy rows omit this field and decode empty.
+const HistoryInputVersion = "curate-v1"
 
 // ExtractDoneRecord is one durable "extraction complete" marker in
 // history/extract-done.jsonl. It is deliberately separate from the queue
@@ -49,6 +55,18 @@ type ExtractDoneRecord struct {
 	// answer. It contains no configured words and lets a later round distinguish
 	// a safe filtered archive from one that may include now-excluded text.
 	PrivacyGuard string `json:"privacy_guard,omitempty"`
+	// Facts counts verified facts extracted from the answer. Optional/omitempty
+	// so pre-unification markers decode with zero.
+	Facts int `json:"facts,omitempty"`
+	// BatchDays lists the sorted natural calendar days packed into the shared
+	// archive entry when multi-day packing merged more than one day.
+	BatchDays []string `json:"batch_days,omitempty"`
+	// Parts lists the archive keys of chunked parts when a large single day was
+	// split by dailyParts or bounded line-level retries. Empty for single-part rows.
+	Parts []string `json:"parts,omitempty"`
+	// InputVersion identifies the input assembly format ("curate-v1" for the
+	// shared daily pipeline; empty for legacy pre-unification rows).
+	InputVersion string `json:"input_version,omitempty"`
 }
 
 // ExtractDoneStore is the append-only extraction-done log with a folded
@@ -189,4 +207,60 @@ func ArchiveKeyFor(chat, day, fingerprint string) string {
 		fp = fp[:16]
 	}
 	return "h3/" + chat + "/" + day + "#" + fp
+}
+
+// BatchFingerprint computes a deterministic content fingerprint for one or more
+// sorted days in a packed chat batch. For a single day it returns that day's
+// own fingerprint unchanged so single-day keys stay identical to the legacy format.
+func BatchFingerprint(items []QueueItem) string {
+	if len(items) == 0 {
+		return ""
+	}
+	if len(items) == 1 {
+		return strings.TrimSpace(items[0].Fingerprint)
+	}
+	cp := make([]QueueItem, len(items))
+	copy(cp, items)
+	sort.Slice(cp, func(i, j int) bool {
+		if cp[i].Day != cp[j].Day {
+			return cp[i].Day < cp[j].Day
+		}
+		return cp[i].Fingerprint < cp[j].Fingerprint
+	})
+	h := sha256.New()
+	for _, it := range cp {
+		_, _ = h.Write([]byte(it.Day))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write([]byte(strings.TrimSpace(it.Fingerprint)))
+		_, _ = h.Write([]byte{'\n'})
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// ArchiveKeyForBatch builds the deterministic RawEntry.Key for a 1..m day batch.
+// A single-day batch returns the exact legacy ArchiveKeyFor(chat, day, fp) format.
+func ArchiveKeyForBatch(chat string, days []string, batchFP string) string {
+	if len(days) == 0 {
+		return ArchiveKeyFor(chat, "", batchFP)
+	}
+	if len(days) == 1 {
+		return ArchiveKeyFor(chat, days[0], batchFP)
+	}
+	cp := append([]string(nil), days...)
+	sort.Strings(cp)
+	fp := strings.TrimSpace(batchFP)
+	if len(fp) > 16 {
+		fp = fp[:16]
+	}
+	return "h3/" + chat + "/" + cp[0] + ".." + cp[len(cp)-1] + "#" + fp
+}
+
+// ArchivePartKey builds the deterministic RawEntry.Key for one chunk part of an
+// archive entry. An empty part returns baseKey unchanged.
+func ArchivePartKey(baseKey, part string) string {
+	p := strings.TrimSpace(part)
+	if p == "" {
+		return baseKey
+	}
+	return baseKey + "#p=" + p
 }

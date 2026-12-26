@@ -58,6 +58,7 @@ func (a *KBSourceAdapter) GetChatMeta(ctx context.Context, chatID string) (KBMet
 	return KBMeta{
 		ID:       id,
 		Name:     meta.Name,
+		Kind:     meta.Kind,
 		Source:   meta.Source,
 		Messages: counts.Messages,
 		LastAt:   meta.LastAt,

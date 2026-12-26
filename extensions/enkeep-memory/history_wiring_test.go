@@ -34,14 +34,15 @@ const wiringSynthAnswer = `{
   "summary": [],
   "observations": [
     {
-      "facet": "interaction",
-      "type": "rule",
-      "text": "Synthetic wiring rule: water the seed trays only from the blue can.",
-      "kind": "rule",
+      "facet": "persona",
+      "type": "habit",
+      "text": "Water the indoor seed trays only from the blue can.",
+      "domain": "life",
+      "kind": "trait",
       "ctx": "real",
       "chg": false,
       "unc": false,
-      "evidence": [{"n": 1, "quote": "Water the seed trays only from the blue can.", "speaker": "Me"}]
+      "evidence": [{"n": 1, "quote": "water the seed trays only from the blue can", "speaker": "SynthPol"}]
     }
   ]
 }`

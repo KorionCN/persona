@@ -54,6 +54,7 @@ type KBChat struct {
 type KBMeta struct {
 	ID       string
 	Name     string
+	Kind     string
 	Source   string
 	Messages int64
 	LastAt   time.Time
