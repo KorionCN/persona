@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"sync"
 	"time"
 )
@@ -134,9 +133,10 @@ func (g *FlightGroup[K, V]) Do(ctx context.Context, key K, timeout time.Duration
 				res V
 				err error
 			)
+			completed := false
 			defer func() {
-				if r := recover(); r != nil {
-					res, err = zero, fmt.Errorf("transcriptindex: flight panic: %v", r)
+				if !completed && err == nil {
+					res, err = zero, errors.New("transcriptindex: flight terminated abnormally")
 				}
 				g.mu.Lock()
 				ctxErr := flightCtx.Err()
@@ -155,6 +155,7 @@ func (g *FlightGroup[K, V]) Do(ctx context.Context, key K, timeout time.Duration
 				flightCancel()
 			}()
 			res, err = fn(flightCtx)
+			completed = true
 		}()
 	}
 

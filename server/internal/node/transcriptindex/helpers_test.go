@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -87,7 +88,7 @@ func TestFlightGroupInvalidateThenInvalidateCancelCancelsDetachedWorker(t *testi
 	}
 }
 
-func TestFlightGroupNilAndPanicRecovery(t *testing.T) {
+func TestFlightGroupNilAndAbnormalExit(t *testing.T) {
 	var fg FlightGroup[string, string]
 	// Nil match functions must be safe no-ops.
 	fg.Invalidate(nil)
@@ -106,21 +107,22 @@ func TestFlightGroupNilAndPanicRecovery(t *testing.T) {
 		t.Fatalf("nil FlightGroup.Do = (%q, %v), want (\"direct\", nil)", v, err)
 	}
 
-	// A panicking worker must deliver an error (not (zero, nil)) and clean up the flight.
-	v, err := fg.Do(t.Context(), "k-panic", time.Second, nil, func(_ context.Context) (string, error) {
-		panic("worker crash")
+	// A worker exiting via runtime.Goexit must deliver an error (not (zero, nil)) and clean up the flight.
+	v, err := fg.Do(t.Context(), "k-goexit", time.Second, nil, func(_ context.Context) (string, error) {
+		runtime.Goexit()
+		return "unreachable", nil
 	})
-	if err == nil || !strings.Contains(err.Error(), "worker crash") || v != "" {
-		t.Fatalf("panicking Do = (%q, %v), want panic error", v, err)
+	if err == nil || !strings.Contains(err.Error(), "terminated abnormally") || v != "" {
+		t.Fatalf("Goexit Do = (%q, %v), want abnormal-termination error", v, err)
 	}
-	if w := fg.Waiters("k-panic"); w != 0 {
-		t.Fatalf("Waiters after panic = %d, want 0", w)
+	if w := fg.Waiters("k-goexit"); w != 0 {
+		t.Fatalf("Waiters after Goexit = %d, want 0", w)
 	}
 	// Subsequent flight on the same key works normally.
-	if v, err := fg.Do(t.Context(), "k-panic", time.Second, nil, func(_ context.Context) (string, error) {
-		return "recovered", nil
-	}); err != nil || v != "recovered" {
-		t.Fatalf("Do after panic = (%q, %v), want (\"recovered\", nil)", v, err)
+	if v, err := fg.Do(t.Context(), "k-goexit", time.Second, nil, func(_ context.Context) (string, error) {
+		return "ok", nil
+	}); err != nil || v != "ok" {
+		t.Fatalf("Do after Goexit = (%q, %v), want (\"ok\", nil)", v, err)
 	}
 }
 
