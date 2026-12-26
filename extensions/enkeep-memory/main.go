@@ -357,17 +357,21 @@ func main() {
 		}
 		return
 	}
-	if len(os.Args) > 1 && (os.Args[1] == "history-status" || os.Args[1] == "history-purge" || os.Args[1] == "history-replay") {
-		cmd := map[string]func([]string) error{
-			"history-status": historyStatusCmd,
-			"history-purge":  historyPurgeCmd,
-			"history-replay": historyReplayCmd,
-		}[os.Args[1]]
-		if err := cmd(os.Args[2:]); err != nil {
-			fmt.Fprintln(os.Stderr, "enkeep-memory "+os.Args[1]+":", err)
-			os.Exit(1)
+	if len(os.Args) > 1 {
+		if cmd, ok := map[string]func([]string) error{
+			"history-status":              historyStatusCmd,
+			"history-purge":               historyPurgeCmd,
+			"history-replay":              historyReplayCmd,
+			"history-clean-queue":         historyCleanQueueCmd,
+			"history-reset-watermark":     historyResetWatermarkCmd,
+			"history-audit-misattributed": historyAuditMisattributedCmd,
+		}[os.Args[1]]; ok {
+			if err := cmd(os.Args[2:]); err != nil {
+				fmt.Fprintln(os.Stderr, "enkeep-memory "+os.Args[1]+":", err)
+				os.Exit(1)
+			}
+			return
 		}
-		return
 	}
 	if len(os.Args) > 1 && os.Args[1] == "smoke" {
 		if err := smokeCmd(os.Args[2:]); err != nil {
