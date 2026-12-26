@@ -545,7 +545,7 @@ func (c *Component) resolveFallbackLauncherBinding(ctx context.Context, purposeI
 	if p.ID == kb.PurposeMeetingRoom && machine != "" {
 		roomHere = c.roomLaunchers(ctx, machine, "", false)
 	}
-	providers := c.ModelProviders(ctx)
+	providers := c.launcherProviders(ctx)
 	accounts := c.UsageAccounts(ctx)
 	now := time.Now()
 	type evaluatedTarget struct {

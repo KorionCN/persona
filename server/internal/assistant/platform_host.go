@@ -428,7 +428,7 @@ func (s *Service) models() *models.Component {
 		PlacementHit:           s.placementHit,
 		PlacementReason:        s.placementReason,
 		ProfileChanged:         s.ProfileChanged,
-		ModelPickChanged:       func(ctx context.Context, sid string) { s.resumeSetupRelays(ctx, "", sid, true) },
+		ModelPickChanged:       func(ctx context.Context, sid string) { s.resumeSetupRelays(ctx, "", sid) },
 		SameMachine:            s.sameMachine,
 		SavedEffectiveLauncher: s.savedEffectiveLauncher,
 		SavedLauncher:          s.savedLauncher,
@@ -599,7 +599,7 @@ func (s *Service) logicalHistory() *logicalhistory.Component {
 		Tool:                      s.tool,
 		ModuleRuntime:             func() *modruntime.Runtime { return &s.moduleRuntime },
 		Models:                    s.models,
-		Schedule:                  s.schedule,
+		WakeSchedule:              func() { s.schedule().WakeSchedule() },
 		ActiveSupervisor:          s.activeSupervisor,
 		SupervisionRoleOf:         s.supervisionRoleOf,
 		SupervisionRuntimeRefusal: s.supervisionRuntimeRefusal,
@@ -612,7 +612,7 @@ func (s *Service) logicalHistory() *logicalhistory.Component {
 		MachinePhysicallyOffline:  s.machinePhysicallyOffline,
 		ReadNotedSpaces:           s.readNotedSpaces,
 		TrackStrictness: func(ctx context.Context, space string) int {
-			return s.trackPolicy(ctx, space).strictness()
+			return s.trackPolicy(ctx, space).Strictness()
 		},
 		DirectionClearFacts: func(ctx context.Context, id string) (outside, ended, loaded bool) {
 			d, _, loaded := s.directionSnapshot(ctx, id)
@@ -693,7 +693,7 @@ func (s *Service) logicalHistory() *logicalhistory.Component {
 		logicalhistory.WithOpenPlanIDs(s.openPlanIDsForSession),
 		logicalhistory.WithReplyMarks(s.mainBackgroundFolded, func(ctx context.Context) bool {
 			return s.settings(ctx).mainBackgroundToNotifications()
-		}))
+		}), logicalhistory.WithRewound(&s.supervise.digestMu, s.raiseRewound, s.tellRewound))
 	s.branches.CompareAndSwap(nil, c)
 	return s.branches.Load()
 }

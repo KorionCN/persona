@@ -61,8 +61,6 @@ func (s *Service) enterRecordingWriter(w http.ResponseWriter, r *http.Request) (
 
 func (s *Service) recordingWait(time.Duration) {}
 
-var recordingCapabilities = spacework.RecordingCapabilities
-
 func withRecording(caps []string, svc *Service) []string {
 	on := meetingbook.RecordingInBuild(moduleswitch.Set{})
 	if svc != nil {
@@ -182,8 +180,8 @@ func (s *Service) roomRefusesSend(ctx context.Context, machine, session, lang st
 	if !s.recordingModuleOn() || s.recordingOn() {
 		return nil
 	}
-	rooms := meetingbook.NewPort(s.meetingSession, s.defaultRoomTools)
-	return meetingbook.CandidateRoomSendError(ctx, rooms, s.recordingOn(), machine, session, s.appLang(ctx, lang))
+	listed := func() (proto.Session, bool) { return s.nodeSession(machine, session) } // asked only when the guest book cannot be read
+	return meetingbook.CandidateRoomSendError(ctx, meetingbook.NewPort(s.meetingSession, s.defaultRoomTools), s.recordingOn(), machine, session, s.appLang(ctx, lang), listed)
 }
 func (s *Service) roomToolCall(ctx context.Context, recording, name string, args json.RawMessage) proto.ToolResult {
 	if !s.recordingModuleOn() {

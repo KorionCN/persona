@@ -147,7 +147,7 @@ func (n *Node) stoppedOrcaShell(id, pane string, owner *orcaTerminalOwner) bool 
 		}
 	}
 	_, kept := n.keptStarts[pane]
-	return (n.panes[pane] == "" || n.panes[pane] == id) && !kept && n.codexWaiting[pane] == nil &&
+	return (n.panes.Session(pane) == "" || n.panes.Session(pane) == id) && !kept && n.codexWaiting[pane] == nil &&
 		!n.driving[id] && n.terms[id] == nil && n.terms[panePrefix+pane] == nil
 }
 
@@ -281,7 +281,7 @@ type orcaShell struct {
 }
 
 func inspectOrcaCloseShell(ctx context.Context, owner orcaTerminalOwner, agentPID int) (orcaShell, bool) {
-	inspector := orca.NewCloseInspector(hostproc.ListFunc(func(ctx context.Context) (map[int]hostproc.Proc, error) {
+	inspector := orca.NewCloseInspector(hostproc.Lister(func(ctx context.Context) (map[int]hostproc.Proc, error) {
 		procs, err := listProcs(ctx)
 		if err != nil {
 			return nil, err

@@ -344,7 +344,7 @@ session outside Claude Code. If both sources name the same task ID, it counts on
 transcript, and a gateway writes an id of its own, so the transcript alone reads as 200K, or as no window. A window the transcript records itself keeps the transcript's word,
 and so does a session answering as another model: after a refusal's fallback, or when the reply came from a Claude model that is not the one the runtime names. And its `title`
 (#8133): where the transcript records no title (a custom or an AI one), node takes a terminal session's title for its first prompt (`title_source: "prompt"`, which Persona's
-automatic naming may replace), but a runtime's title is the first prompt only when it is what Paseo makes of that prompt (`server/internal/node/runtimetitle.go`). Any other
+automatic naming may replace), but a runtime's title is the first prompt only when it is what Paseo makes of that prompt (`server/internal/node/agentexec/runtimereg/title.go`). Any other
 title (a rename in the runtime, one another agent gave) has no known provenance, and nothing replaces it.
 
 **Sessions the runtime no longer lists** (#4521). A runtime that starts Claude Code's command line itself (Paseo does; a host on the Agent SDKs does not) writes transcripts
@@ -504,16 +504,30 @@ To avoid going to the computer and clicking every time, the plugin is split into
 - **Package**: a set of files and their hash (sorted by path, one `path\0sha256 of content\n` per file, then a sha256 over the whole). Which files belong to a package is listed twice, in Go
   (`Packages` in `server/internal/runtimepkg`) and JS (`PACKAGES` in `runtime-sdk/lib/package.js`), and the two must match
   (guarded by `TestPackagesMatchTheLoader`). Before building personad, run `go generate ./internal/runtimepkg`, which packs these files from `integrations/` and embeds them in the binary
-  (compressed with zstd, a directory several packages share stored once; a package is unpacked the first time node needs it)
+  (in one zstd archive, a directory several packages share stored once; a package is unpacked the first time node needs it)
   (the Dockerfile, `deploy.sh` and `publish.sh` all run it), so node always carries the plugin from the same build as itself. A build that skipped generation carries no package and offers nothing.
-  The compressed form never leaves the program that carries it. A part is named `<directory>-<hash>.tar.gz` although it is zstd: before a released program installs a new one,
-  it looks for that name inside it (`update.CheckRuntimePackages`) and refuses a program that has none.
-- **Packed without comments** (#28442): `Generate` packs the `.js` and `.mjs` files of the runtime packages (`Packages`, not `Assets`) without their `//` and `/* */` comments
-  (`server/internal/runtimepkg/jscomments.go`). Every line break stays, so line numbers in stack traces still match the files in `integrations/`. A leading `#!` line stays, and so do
-  `/*!` comments, comments naming `@license` or `@preserve`, and HTML-like comments (`<!--`, `-->`, which are code in a module). Each file is parsed before and after with
-  `github.com/tdewolff/parse/v2/js`. If either does not parse, or the two syntax trees differ, the file is packed as it is; `TestRuntimePackagesStripCleanly` fails when a file in
+  The compressed form never leaves the program that carries it. The archive is named `packages-<hash>.tar.gz` although it is zstd: before a released program installs a new one,
+  it looks for such a name inside it (`update.CheckRuntimePackages`) and refuses a program that has none.
+- **Packed without comments and layout** (#28442, #42431): `Generate` packs the `.js` and `.mjs` files of the runtime packages (`Packages`, not `Assets`) without their `//` and `/* */` comments,
+  the spaces that no two tokens need, and the line breaks that cannot end a statement (`server/internal/runtimepkg/jscomments.go`). A leading `#!` line stays, and so do
+  `/*!`, `///`, `//#` and `//@` comments, comments naming `@license`, `@preserve`, `@ts-…`, `@jsx…` or `__PURE__`, and HTML-like comments (`<!--`, `-->`, which are code in a module). Each file is parsed before and after with
+  `github.com/tdewolff/parse/v2/js`. If either does not parse, or the two syntax trees differ, the file keeps its lines; `TestRuntimePackagesStripCleanly` fails when a file in
   `integrations/` would fall back that way. The package hash is computed over the packed files, which is what a loader hashes after unpacking. A runtime started straight from an
-  `integrations/` checkout hashes its commented files, so node offers it its own package once ("Which wins" below).
+  `integrations/` checkout hashes its own files, so node offers it its own package once ("Which wins" below).
+  The TypeScript of the Claude Code plugin (`Assets`) loses only its comments (#43046, `server/internal/runtimepkg/tscomments.go`): nothing there parses types, so its spaces and
+  line breaks stay and every other token stays on its line. A file is packed as it is when it does not lex, or when it has a `/` that only a parser could read (a division or the start of a
+  regular expression, as in `a! / b`); `TestAssetsStripCleanly` fails then. The plugin's `version` does not change for
+  this: node writes the files of the same version over the old ones.
+- **A stack trace of a packed script** names lines that `integrations/` does not have. Token for token the two files are the same, so the place can be found again. From `server/`, with the
+  package's hash (it is in the path of the file, `runtime-packages/<package>/<hash>/`, and in hello) and one or more places:
+
+  ```sh
+  go run ./internal/runtimepkg/gen -src ../integrations -find <package hash> antigravity/lib/runtime.js:12:3456
+  # integrations/antigravity/lib/runtime.js:345:12	<that line>
+  ```
+
+  It looks at the sources in the checkout first, then at the last 300 commits that touched `integrations/`, and says at which commit it found the package. When the packer itself has
+  changed since, check out the commit the program was built from.
 - **Flow**: hello carries `package: {name, hash}`; when node carries a package with the same name and a different hash, the reply includes `update: {name, hash, version}`.
   The SDK passes it to `onUpdate`; the loader fetches the files with `runtime.package`, checks paths, sizes and hashes, and writes them to `<store>/<hash>/` (written alongside and then renamed, so there's never a half-written version).
   It then **waits until the phone has no cards from this runtime** (`rt.busy()`, at most 2 hours), stops the old one, imports the new one and starts it. If the new one fails to start, it goes back to the old one
@@ -566,6 +580,13 @@ Lark tokens and gates. node drives it with calls the protocol already has:
 | `session.start {cwd, assistant: true, supervision_instructions?}` | `cwd` is the assistant directory (`~/.persona/assistant`, containing bounded `AGENTS.md` / `CLAUDE.md` entry files, generated native rules and `.agents/skills/`); no `prompt`. The runtime reports this `cwd` for the chat's whole life (`runtime.sessions`, its cards), not where a tool's `cd` left the shell: the hub places assistant and health chats by that directory exactly (#2368). `supervision_instructions` is sent only when nonempty and the runtime also declared `caps.supervision_policy` (#11173) |
 | `session.send {session_id, text, images, client_msg_id, assistant: true, context, mode, memory_dir, supervision_instructions?}` | `context`: a `<persona-context>` block given to the model (the live snapshot; the first message of a new chat also has Lark notes and, without standing memory, the memory index), not shown in the chat, and left out of a message that is only a slash command (`/compact`, one line, no picture) so the runtime can run it: the snapshot goes with the next message, and after `/compact` in full. For an Antigravity native workflow command (`/boost`, `/teamwork`, `/swarm`, `/goal`, `/plan`, `/grill-me`, `/learn`, `/schedule`, `/browser`), `text` is already trimmed to start at byte 0, and the runtime puts its text block before images and the context resource last, so agy sees the command before Persona's context body. Ordinary text also precedes the resource. Other slash-leading messages keep the resource first. `mode`: Persona's permission mode (`default` / `acceptEdits` / `auto` / `plan` / `bypassPermissions`); `memory_dir`: the memory directory; `client_msg_id`: the id the message came with (the App's, a channel's), absent when it came without one: put it on the message's item, or leave the item without one, never another (`docs/protocol/protocol.md` "Matching pending messages"); `supervision_instructions`: sent only when the runtime declared `caps.supervision_policy` (always present, including explicit `""` to clear a prior role on demotion) |
 | `session.interrupt` | Stop on the phone; closing the assistant chat = stopping the running turn, the chat stays in the runtime |
+
+A runtime with `supervisionPolicy` can also opt into `openingRecord: true` (`caps.opening_record`, #42159). Start and send
+then carry `opening: {revision, hide_skills?}` for a conversation with an opening record. A new `revision` means the
+record was replaced after a compaction: load the session again so that its MCP servers list the current tools.
+`hide_skills` are absolute paths of skill directories that `supervision_instructions` already lists, to keep out of the
+runtime's own listing. A send without `opening` changes nothing. Antigravity writes the paths as `exclude` in a
+`.agents/skills.json` of the conversation's own, attached through `additionalDirectories`.
 
 Local Assistant runtimes can opt into `standingMemory: true` (`caps.standing_memory`). The node sends `memory_dir` and
 `memory_instructions` on start and each Assistant input. The runtime reads `MEMORY.md` locally and applies both the instructions
@@ -718,7 +739,8 @@ Its translated explanation asks the owner to enable the account feature with the
 Persona-started Cursor sessions default to Cursor's stdio Agent Client Protocol (`cursor-agent acp`)
 through an in-process `RuntimeHost` bridge connected over `net.Pipe()`
 (`server/internal/node/agentexec/cursor/cursoracp_bridge.go`, `cursoracp_protocol.go`, `cursoracp_history.go`,
-`cursoracp_interactions.go`, `cursoracp_route.go`). Manually opened terminal Cursor sessions continue
+`cursoracp_interactions.go`). The node routes new sessions in `server/internal/node/cursoracp_route_wire.go`.
+Manually opened terminal Cursor sessions continue
 to use terminal panes, hooks, and the disk history reader below.
 
 - **Routing, switch, and fallback.** Ordinary new Cursor starts (`session.start`) route to `cursor-acp`
@@ -1282,6 +1304,15 @@ notice with a prompt to reconcile the conversation before retrying. The notice f
 An exported report becomes visible through the existing transcript cursor. Subsequent model work can open another
 foreground segment. Transport updates, a steer write, and background log growth leave the deadline in place.
 
+A message that joins a turn is an ACP request of its own, and agy can leave one of the requests unanswered when a model
+error ends the turn (#41373). The companion does not wait for the limit then. It ends the turn when the record shows an
+error, every message of the turn and nothing but older messages behind the error, when agy's own summary is idle with
+all steps written, and when nothing more was written or streamed for five seconds. A background command, an open card,
+a message on its way, a stop or a newer message leaves the turn as it is. The conversation shows the recorded error, as after any
+failed turn, and an answer that still arrives is dropped. The hub's automatic continue follows its usual rules
+(`docs/assistant/agent-work.md`): it covers assistant conversations and Agents with an open to-do, not a plain Agent
+conversation, which rests as `idle`.
+
 Process protection uses the complete inventory of tasks owned by the worker. The foreground decision uses the
 current input and the task it is waiting for. A silent automatically backgrounded shell can protect its process
 without retaining the foreground. The compatible queue head can continue on the same worker after the handoff.
@@ -1328,17 +1359,33 @@ fields, including a subscription reset timestamp supplied in native quota metada
 generic `Agent execution terminated due to error.`, the text is the native short error with the `ErrorInfo` reason
 (`INVALID_ARGUMENT (code 400): … (INVALID_MEDIA)`). A 4xx other than 401, 408 and 429 is a request the service refuses
 as it is (a picture in the history it cannot decode, an invalid argument): a Continue sends it again, so it is published
-as `turn_error_kind: "user"` (#11742). The one exception is the service's bare generic 400 with nothing naming a cause (no
+as `turn_error_kind: "user"` (#11742). One exception is the service's bare generic 400 with nothing naming a cause (no
 reason, no field violation, the generic provider message): it is `turn_error_kind: "transient"` with `turn_error_code:
 "upstream_invalid_argument"`, which the default tier never continues by itself and only the autonomous tier recovers within a bounded 1+1 budget (`docs/assistant/agent-work.md`, "Upstream invalid
 argument"). New input clears the session's `turn_error` while the error stays in the
 history; a rewind drops recovered errors past its cut. Rejected ACP prompts also publish their failure through the session's error state.
 agy can also stream a failed model request as the turn's only message text, `⚠ FAILED_PRECONDITION (code 400): …`, end
-the prompt normally, leave the error out of the export and leave its summary behind (#14628). When a turn with no thinking
-or tool activity streams exactly that one-line shape (`streamedErrorInfo` in `integrations/antigravity/lib/errors.js`), it
-is the turn's error, classified by its code like a native error, not a reply. It is kept as an `API Error:` notice on the
+the prompt normally, leave the error out of the export and leave its summary behind (#14628). A standalone terminal
+warning is classified like a native error even after tool activity (`streamedErrorInfo` in
+`integrations/antigravity/src/errors.ts`). It is kept as an `API Error:` notice on the
 turn's input, so it stays in history after later steps export, and that input settles the session `idle`.
 The history token includes the error format so connected clients refresh items cached before this representation.
+
+The other exception is `NOT_FOUND (code 404): Requested entity was not found.` without a specific cause (#19451).
+When agy streams just this warning and ends the prompt normally, the companion can make up to two more attempts.
+After each cancellable delay it checks the session, queued input and transcript again. It needs the original
+user input in the export before sending anything. Before work starts it can reuse the original prompt blocks.
+
+After tool work the companion can ask the same session to continue from its results only for completed local
+file reads, directory listings and searches. Each live call must match an exported call and its completed result.
+A command, write, unknown tool, permission request, ambiguous tool ID or missing result stops automatic recovery.
+This limits the effect of a model repeating a previous action. A continuation can still request another read.
+Both transcript readers hide the automatic inputs and intermediate warnings while preserving user messages,
+tool results and specific errors. Cancellation takes precedence over the warning. A missing model stays a user error.
+
+If recovery stops or exhausts its budget, the remaining warning is a `transient` error with
+`turn_error_code: "runtime_retry_stopped"`. The manager, scheduled runs and Inbox respect that decision so
+the same input does not start a second round of automatic retries. The user can still continue manually.
 
 **Gemini API key provider** (#13762). agy can run on a Gemini API key (`"modelProvider": "gemini"` in agy's `settings.json`, with
 `GEMINI_API_KEY` and, for a self-hosted gateway, `GOOGLE_GEMINI_BASE_URL`) instead of a Google sign-in. The companion is in this mode when
@@ -1613,7 +1660,7 @@ before MCP attachment. A completed model turn can also resume native OAuth recov
 
 With `assistant.sota_tool_surface` enabled, compact catalogs in the main conversation and direction chats use the budget declared to Persona
 and the proxy forwards every selected tool with Antigravity's eager-load hint. Antigravity refreshes its list after
-`notifications/tools/list_changed`. A turn that has already sent its model declarations can still call a newly opened
+`notifications/tools/list_changed`, which only a conversation without an opening record gets. A turn that has already sent its model declarations can still call a newly opened
 tool through `persona_tool_call`; subsequent turns can use the tool's original schema directly.
 
 A role-bearing task start targeting the Companion (including read-only and explicit `agy` host starts) uses `defer_mcp`
@@ -1623,7 +1670,7 @@ that first catalog already has the correct leader or worker scope (#15327, #1582
 
 Implementation: `integrations/antigravity/lib/runtime.js`, `integrations/antigravity/lib/acp.js` and `integrations/antigravity/lib/policy.js`.
 
-For assistant supervision (`caps.supervision_policy`, #11173), the companion stores each supervised session's policy in an isolated directory `<agyDir>/persona-supervision/<rawId>` outside `~/.persona/assistant` and attaches it to that session through ACP `additionalDirectories` (verified against `initialize`'s `agentCapabilities.sessionCapabilities.additionalDirectories`). `agy` loads both `AGENTS.md` and `GEMINI.md` from `additionalDirectories` directly into `<user_rules>` on every turn (24,000-byte per-file cap), so policies above 24,000 bytes split cleanly across `AGENTS.md` and `GEMINI.md` up to 48,000 bytes, while shared `~/.persona/assistant/AGENTS.md` and concurrent ordinary chats stay untouched. A directory once attached stays visible to the later sessions of the same `agy` process too (agy 1.5.14, #12883). So the isolation rests on each Assistant conversation running in its own ACP process (`acpFor`) while ordinary Agents share another, and a policy directory is never attached on the shared process. Policy updates and demotions (`""`) synchronize atomically and reload the session via `session/resume`. `agy` reads the rules again on every turn: a rewritten file applies from the next turn, and a directory removed and left out of the resume no longer applies (agy 1.5.14, #12883); busy role changes are refused with `busy`; missing ACP `additionalDirectories` support, unwritable directories or oversized policies fail closed with `assistant_supervision_runtime` before any prompt runs; and `session.close` removes the session's policy directory.
+For assistant supervision and frozen per-conversation opening instructions (`caps.supervision_policy`, #11173, #42159), the companion stores each session's policy and opening block in an isolated directory `<agyDir>/persona-supervision/<rawId>` outside `~/.persona/assistant` and attaches it to that session through ACP `additionalDirectories` (verified against `initialize`'s `agentCapabilities.sessionCapabilities.additionalDirectories`). `agy` loads both `AGENTS.md` and `GEMINI.md` from each directory in `additionalDirectories` directly into `<user_rules>` on every turn (24,000-byte per-file cap), so content above 24,000 bytes splits across `AGENTS.md` and `GEMINI.md`, and content above 48,000 bytes overflows into `p2/`, `p3/`, ... subdirectories (up to 16 part directories / 768 KB total, each file `<= 24,000` bytes, passed via `policyDirsOf`), while shared `~/.persona/assistant/AGENTS.md` stays a constant stub and concurrent chats stay isolated. A directory once attached stays visible to the later sessions of the same `agy` process too (agy 1.5.14, #12883). So the isolation rests on each Assistant conversation running in its own ACP process (`acpFor`) while ordinary Agents share another, and a policy directory is never attached on the shared process. Policy updates and demotions (`""`) synchronize atomically (removing stale overflow `pN/` parts when content shrinks) and reload the session via `session/resume`. `agy` reads the rules again on every turn: a rewritten file applies from the next turn, and a directory removed and left out of the resume no longer applies (agy 1.5.14, #12883); busy role changes are refused with `busy`; missing ACP `additionalDirectories` support, unwritable directories or oversized policies fail closed with `assistant_supervision_runtime` before any prompt runs; and `session.close` removes the session's policy directory.
 
 Live text belongs to the ACP prompt currently executing. Queued prompts acquire the stream when they start, with an
 empty boundary. A tool call ends the current text message, so the next message replaces its words in the live slot.
@@ -1679,6 +1726,26 @@ marker. If delivery is uncertain, the input stays visible for review. Its zero-b
 appears in `queued_unconfirmed`. Send Now and automatic handoff skip these inputs. Check the conversation before
 using Edit to recover one or Delete to withdraw it. A review edit can include `expected_queue` and
 `expected_unconfirmed` so a late receipt cannot shift a different input into the selected position.
+
+**When Send Now cuts a turn.** Antigravity answers `cancelled` for a message it has taken, always: of 118 messages cut right
+after they were sent (CLI 1.6.4), all 118 were in its own database, and the model got them with the next one. But 104 were
+missing from its export for good, because an input is written there only 20 to 60 ms after it was sent. The companion reads
+the export, so such a message would vanish from the conversation although it was read. Two rules keep that from happening:
+
+- Before Send Now cuts, it waits until the export shows every message of the running turn (`awaitExported` in
+  `lib/runtime.js`), at most one second for a turn, before and after its cut together. A turn that ends or is stopped
+  meanwhile is not cut, and neither is one when the message Send Now was pressed for was withdrawn. Stop never waits.
+  A message from the queue that is still being prepared is let out first in the same second, so messages go in the order of the
+  presses, also after a restart. One that takes longer than that to prepare goes behind the message pressed after it.
+- After any cut, the next requests wait until 100 ms have passed, and go out in their order (`prompt` in `src/acp.js`). A cut
+  that arrives just as the turn ends hits the request that follows within some 10 ms.
+
+A message from the queue that was cut and that the export still does not show stays in `queued_unconfirmed`: it was
+probably read, so it is not sent again, and the next ones go on. One that was sent directly is not listed there. A message
+that Send Now cut before it was written goes back to the queue, behind the one Send Now was pressed for, unless its sender
+heard that it was not sent. A message belongs to a sender that still waits for its answer, or to the
+queue (`promiseForEntry`). One in the queue stays there until it goes out, is withdrawn, or a turn's setup is refused for good.
+That drops every queued message without a channel of its own, with the error on the row (`refuseQueued`).
 
 An explicit native user input with a matching client ID clears the marker and payload. Without a client ID, a
 completed input is recognized by what it says and when (`claimSteps` in `src/queued-inputs.ts`): the same normalized

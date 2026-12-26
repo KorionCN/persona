@@ -29,7 +29,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projecttodo"
-	placementusage "github.com/nwverse/persona/server/internal/assistant/uiplacements/usage"
+	"github.com/nwverse/persona/server/internal/assistant/uiplacements/uiplacementshttp"
 	"github.com/nwverse/persona/server/internal/assistant/urgentcall"
 	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -49,7 +49,6 @@ import (
 var (
 	decodeBody      = reqbody.Decode
 	decodeLargeBody = reqbody.DecodeLarge
-	newRelayedBody  = reqbody.NewRelayed
 	writeBodyErr    = reqbody.WriteErr
 )
 
@@ -307,7 +306,7 @@ func NewBusHub(o BusOptions) *BusHub {
 	capabilities = append(capabilities, assistantwire.CapabilityIntegrationsProjection, assistantwire.CapabilityCatalogV1, assistantwire.CapabilityFeedTail,
 		assistantwire.CapabilityNavigationTabs, assistantwire.CapabilityTodoListNotes,
 		assistantwire.CapabilityTodoRelatedConversation, assistantwire.CapabilityModelRoles, assistantwire.CapabilityModelOverrideWrites,
-		assistantwire.CapabilityModelSwitchAll, devicewire.CapabilityTerminalOutput, assistantwire.CapabilityFeatureChannels, assistantwire.CapabilityAgentForks)
+		assistantwire.CapabilityModelSwitchAll, devicewire.CapabilityTerminalOutput, assistantwire.CapabilityFeatureChannels, assistantwire.CapabilityAgentForks, assistantwire.CapabilityAssistantAsideImages)
 	b.status = bus.NewManagerStatusReporter(b.client, func() ([]string, []string) {
 		svc := b.service()
 		caps := withHealth(withRecording(withPools(slices.Clone(capabilities), svc), svc), svc)
@@ -318,12 +317,7 @@ func NewBusHub(o BusOptions) *BusHub {
 			caps = append(caps, assistantwire.CapabilitySessionHandoff, assistantwire.CapabilityAgentStartResults)
 		}
 		caps = navprefshttp.WithSidebarVisibility(caps, svc.store())
-		if svc.uiPlacementsStore() != nil {
-			caps = append(caps, assistantwire.CapabilityUIPlacementsV1, assistantwire.CapabilityUIPlacementsEntryPresentationV1, assistantwire.CapabilityUIPlacementsTimelineV1, assistantwire.CapabilityUIPlacementsComposerSlotsV1)
-			if _, ok := svc.uiPlacementsStore().(placementusage.Database); ok {
-				caps = append(caps, assistantwire.CapabilityUIPlacementsUsageV1)
-			}
-		}
+		caps = uiplacementshttp.WithCapabilities(caps, svc.uiPlacementsStore(), uiPlacementsReleased())
 		return views.WithPages(caps, id, svc.viewsComp()), svc.moduleFeatures()
 	})
 	return b
@@ -630,7 +624,7 @@ func (b *BusHub) markHelloed() { b.helloOnce.Do(func() { close(b.helloed) }) }
 
 func applySourceChanges(ctx context.Context, s *Service, changes settings.SourceChanges) {
 	if changes.SetupRelays() {
-		s.resumeSetupRelays(ctx, "", "", false)
+		s.resumeSetupRelays(ctx, "", "")
 	}
 	if changes.SupervisionPin() {
 		s.rescheduleSupervision()
@@ -1342,6 +1336,7 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 						out = s.logicalHistory().OverlayBranches(ctx, d.Canonical(p.MachineID), p.Params, raw)
 					}
 				}
+				out = s.logicalHistory().PlainRewindPreview(ctx, d.Canonical(p.MachineID), p, out)
 			}
 			if err == nil && commitEffort != nil {
 				commitEffort()
@@ -1409,7 +1404,6 @@ func (b *BusHub) event(ctx context.Context, ev busEvent) error {
 		}
 		if p.ID != "" {
 			s.keptMessages().CredentialRevoked(ctx, p.ID)
-			s.healthCredentialRevoked(ctx, p.ID)
 			if b.opts.Devices != nil {
 				b.opts.Devices.Event(ev.name, ev.params)
 			}

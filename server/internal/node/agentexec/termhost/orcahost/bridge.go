@@ -820,6 +820,13 @@ func (b *Bridge) ask(ctx context.Context, key string, mine *orcaAsk, persona str
 		}
 		from := ""
 		b.mu.Lock()
+		// Another card may have taught us who takes answers since this one went up.
+		// Let prompts replace it with a card to read if Orca is still waiting.
+		if b.answers.inOrca && b.answers.runtime == b.c.RuntimeID() {
+			b.mu.Unlock()
+			again(func(a *orcaAsk) { a.failed, a.attempt, a.retryAt = "", a.attempt+1, b.now() })
+			return
+		}
 		if head := b.heads[orca]; head != nil {
 			from = orcaRowMode(head.opts)
 		}
@@ -1113,7 +1120,7 @@ func (b *Bridge) request(ctx context.Context, method string, params json.RawMess
 		return nil, orcaChatErr("session_gone", "orca_session_gone", nil, "")
 	}
 	switch method {
-	case "session.items", "session.item", "session.seen", "session.visualization":
+	case "session.items", "session.item", "session.image", "session.seen", "session.visualization":
 	default:
 		defer b.wroteTo(orca) // it shows at once where the chat is open
 	}
@@ -1126,6 +1133,8 @@ func (b *Bridge) request(ctx context.Context, method string, params json.RawMess
 		return b.items(ctx, orca, p.orcaItemsParams)
 	case "session.item": // an item of one, whose text its page cut
 		return b.item(ctx, orca, p.ItemID)
+	case "session.image": // a picture on a user row of the journal
+		return b.image(ctx, orca, p.ItemID)
 	case "session.visualization": // the page an item of one names; a transcript's is the node's to find (ReadVisual)
 		return b.visualization(ctx, orca, p.ItemID)
 	case "session.send":

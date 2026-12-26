@@ -2154,3 +2154,14 @@ A real sign-in attempt through ego lite ran into four walls in a row:
   launcher starts then. The card shows what is known and corrects itself (`unsettled`, `settle`).
 - A page that goes away ends its request at the hub only. The manager works on unless the hub sends `rpc.cancel`, and that is
   right only for a request that changes nothing (`bus.RelayContext`).
+
+## What waits longer between two tries has to be woken by every way out (2026-12-26, #42459)
+
+- A held message is tried once an hour in the end, so each action that can free it must end the wait itself. The picks and
+  the profile did. Saving the default in Model configuration, alone or in a batch of settings, a direction's pin and a
+  switch did not, and nobody noticed while the gap was 30 seconds. The test stands the clock still and uses the route
+  that the app uses.
+- "Since when" needs to know what happened in between. Counted from the first refusal alone, a conversation that worked for a
+  day between two refusals would have lost the message at the second one. A stretch of refusals ends with a long pause.
+- A mark for "the owner was told" that is kept for a computer outlives the conversation it was told about, and hides the next
+  problem. It is kept with the conversations that wait, and counts while one of them does.

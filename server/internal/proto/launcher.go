@@ -68,7 +68,7 @@ type Launcher struct {
 	PromptOptional bool `json:"prompt_optional,omitempty"`
 	// ReadonlyUnsupported reports a Codex launcher whose arguments conflict with a read-only start.
 	ReadonlyUnsupported bool `json:"readonly_unsupported,omitempty"`
-	// EnforceReadonly reports that starting this Antigravity launcher with readonly runs inside an enforced sandbox + runtime gate.
+	// EnforceReadonly reports that starting this local runtime launcher with readonly runs inside an enforced sandbox + runtime gate.
 	EnforceReadonly bool `json:"enforce_readonly,omitempty"`
 	// RunHere: a Codex launcher this node starts in a shell pane the user picked (Run Agent Here) and never closes or
 	// queues that pane for cleanup when the start fails (#5504; docs/integrations/terminal.md, section 21). Older
@@ -545,6 +545,10 @@ type ProviderModel struct {
 	// lists the id (#22753); persisting the marker with the model list makes that protection survive save and
 	// reopen. It is metadata only and never changes how the model is resolved or launched.
 	Manual bool `json:"manual,omitempty"`
+	// ReportedModel is the upstream model ID the gateway is known to echo back for this model when requests use a
+	// route alias (for example requesting "gateway/team-alpha-cc" while replies echo "model-alpha-20261118").
+	// Empty means no alias expectation is declared; reply-model comparison then checks only the requested ID itself.
+	ReportedModel string `json:"reported_model,omitempty"`
 }
 
 // BearerAuth: the launcher's key goes as Authorization: Bearer (ANTHROPIC_AUTH_TOKEN) rather than x-api-key.
