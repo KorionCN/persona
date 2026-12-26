@@ -203,7 +203,9 @@ launchctl kickstart -k gui/$(id -u)/com.persona.hub          # macOS
 
 ### Step 1: update to a build with the split
 
-Update as usual: the automatic update, **Update now** in the apps, the install command again with `--hub`, or a direct deploy. The hub's self-update swaps `personad`, `persona-hub` and `persona-manager` together (see [which programs roll back together](hub-update.md#programs-swapped-together-with-personad-2026-11-03-533)). The install command and a direct deploy install the three together too, on the computer that runs the hub. The install command also runs `hub setup` again, which keeps an existing install's mode and says how to switch. On Linux that rerun also moves the hub's service to `persona-hub run` and restarts it, and says so (on a Mac whose agents already run `personad`, they stay on it, and setup says that: Full Disk Access lists `personad`, and moving would need another program added there); the automatic update and a direct deploy leave the service on `personad` until setup runs ([server.md](../server/server.md) ("Programs")).
+Update as usual: the automatic update, **Update now** in the apps, the install command again with `--hub`, or a direct deploy. The hub's self-update swaps `personad`, `persona-hub` and `persona-manager` together (see [which programs roll back together](hub-update.md#programs-swapped-together-with-personad-2026-11-03-533)). The install command and a direct deploy install the three together too, on the computer that runs the hub. The install command also runs `hub setup` again, which keeps an existing install's mode and says how to switch.
+
+With split programs enabled, Linux setup can switch a `personad` systemd unit to `persona-hub run` and restart it when both programs report the same build (`version -v`). A unit under the former service name keeps its program. On a Mac, an existing agent running `personad` normally stays on it because Full Disk Access applies to that program. Replacing the program can still restart the service. Automatic updates and direct deploys keep the existing service target ([server.md](../server/server.md), “Programs”).
 
 **Check:**
 
