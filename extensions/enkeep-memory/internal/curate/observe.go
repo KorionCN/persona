@@ -525,11 +525,19 @@ func (c *Curator) entryEvidenceWith(u *Unit, k *known, w *verify.Window, isCorre
 	workspace := unitWorkspace(u, st)
 	out := make([]entry.Evidence, 0, len(ev))
 	for _, e := range ev {
+		evDay := strings.TrimSpace(e.Day)
+		if evDay == "" {
+			evDay = u.Day
+		}
+		evN := e.N
+		if w != nil {
+			evN = w.OrigN(e.N)
+		}
 		x := entry.Evidence{
 			Source:       src,
 			Ref:          u.Ref,
-			Day:          u.Day,
-			N:            e.N,
+			Day:          evDay,
+			N:            evN,
 			Speaker:      e.Speaker,
 			Who:          e.who,
 			Role:         e.Role,

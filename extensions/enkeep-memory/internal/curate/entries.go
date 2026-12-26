@@ -288,14 +288,16 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 		return ""
 	}
 	now := c.stamp()
-	day := ""
-	if len(e.Evidence) > 0 {
-		day = e.Evidence[0].Day
-	}
+	allHistory := s.EntryAllHistoryEvidence(e)
+	minDay, maxDay := evidenceDayBounds(e.Evidence)
+	day := maxDay
 	old := s.Entries[id]
 	if old == nil && c.St.HasColdTier() && !c.St.ColdLoaded() {
 		if coldOld, ok, err := c.St.LookupColdOnly(id); err == nil && ok && coldOld != nil {
-			if coldOld.Deleted || (!coldOld.Live() && !isExpiredRetired(coldOld)) {
+			if coldOld.Deleted || (!coldOld.Live() && (allHistory || !isExpiredRetired(coldOld))) {
+				return ""
+			}
+			if allHistory && coldOld.User != nil && strings.TrimSpace(coldOld.User.Text) != "" {
 				return ""
 			}
 			if checkLiveDelta && c.isTombstonedByLiveDelta(coldOld, id) {
@@ -308,10 +310,13 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 	}
 	if old != nil {
 		if old.Deleted || !old.Live() {
-			if isExpiredRetired(old) && (!checkLiveDelta || !c.isTombstonedByLiveDelta(old, id)) {
+			if !allHistory && isExpiredRetired(old) && (!checkLiveDelta || !c.isTombstonedByLiveDelta(old, id)) {
 				old = c.mutateEntry(id)
 				c.recordExpiredRetiredSightingWithOpts(old, e, now, run, opts)
 			}
+			return ""
+		}
+		if allHistory && old.User != nil && strings.TrimSpace(old.User.Text) != "" {
 			return ""
 		}
 		if checkLiveDelta && c.isTombstonedByLiveDelta(old, id) {
@@ -325,6 +330,9 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 		return id
 	}
 	if old := overlapTwin(s, e); old != nil {
+		if allHistory && old.User != nil && strings.TrimSpace(old.User.Text) != "" {
+			return ""
+		}
 		if checkLiveDelta && c.isTombstonedByLiveDelta(old, old.ID) {
 			return ""
 		}
@@ -337,7 +345,9 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 		return old.ID
 	}
 	e.ID = id
-	if e.Status == "" {
+	if allHistory {
+		e.Status = entry.Candidate
+	} else if e.Status == "" {
 		e.Status = entry.Candidate
 		// Only T0 user-sovereign origins (SelfReport / FromOnboarding) start Stable; S6 assistant_note starts Candidate.
 		if e.Origin == entry.SelfReport || e.Origin == entry.FromOnboarding {
@@ -345,9 +355,12 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 		}
 	}
 	if e.First == "" {
-		e.First, e.Last = day, day
+		e.First = minDay
 	}
-	if e.Count == 0 {
+	if e.Last == "" {
+		e.Last = maxDay
+	}
+	if e.Count == 0 && !allHistory {
 		e.Count = 1
 	}
 	if e.Facet == entry.World && e.Predicate != "" && e.ValidFrom == "" {
@@ -530,8 +543,38 @@ func (c *Curator) quoteHintLookup() entry.SessionHintLookup {
 	return c.St.S.QuoteHint
 }
 
+func evidenceDayBounds(evs []entry.Evidence) (minDay, maxDay string) {
+	for _, ev := range evs {
+		d := strings.TrimSpace(ev.Day)
+		if d == "" {
+			continue
+		}
+		if minDay == "" || d < minDay {
+			minDay = d
+		}
+		if maxDay == "" || d > maxDay {
+			maxDay = d
+		}
+	}
+	return minDay, maxDay
+}
+
+func allHistoryEvidenceSlice(evs []entry.Evidence) bool {
+	if len(evs) == 0 {
+		return false
+	}
+	for _, ev := range evs {
+		if ev.Era != entry.EraHistory {
+			return false
+		}
+	}
+	return true
+}
+
 // mergeSighting adds a new sighting's evidence and count (one per session and day).
 func mergeSighting(old, e *entry.Entry, day string, hints entry.SessionHintLookup) {
+	oldAllHistory := allHistoryEvidenceSlice(old.Evidence)
+	newAllHistory := allHistoryEvidenceSlice(e.Evidence)
 	seen := map[string]bool{}
 	lines := map[string]bool{}
 	for _, ev := range old.Evidence {
@@ -567,14 +610,21 @@ func mergeSighting(old, e *entry.Entry, day string, hints entry.SessionHintLooku
 	old.MergeCategories(e)              // what a sighting carries, the entry carries (0.2.0-beta.40)
 	old.MergeLeverage(e.Leverage)       // the wider reach, the longer horizon, the first principle (daily/17)
 	old.Tagged = old.Tagged || e.Tagged // the same claim read again under the tagging rules
-	if fresh {
+	if fresh && !newAllHistory {
 		old.Count++
 	}
-	if day != "" && (old.Last == "" || day > old.Last) {
-		old.Last = day
+	minDay, maxDay := evidenceDayBounds(e.Evidence)
+	if minDay == "" {
+		minDay = day
 	}
-	if day != "" && (old.First == "" || day < old.First) {
-		old.First = day
+	if maxDay == "" {
+		maxDay = day
+	}
+	if maxDay != "" && (old.Last == "" || (maxDay > old.Last && (!newAllHistory || oldAllHistory))) {
+		old.Last = maxDay
+	}
+	if minDay != "" && (old.First == "" || minDay < old.First) {
+		old.First = minDay
 	}
 	recountOwn(old)
 }

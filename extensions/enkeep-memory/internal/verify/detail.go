@@ -87,14 +87,24 @@ func (w *Window) Supply(claim string, ev []store.Evidence, known ...string) ([]s
 		return ev, ""
 	}
 	cited := map[int]bool{}
+	var citedDays []string
 	for _, e := range ev {
 		cited[e.N] = true
-	}
-	var near []int // every other shown line of the window, nearest first
-	for n := range w.Shown {
-		if !cited[n] {
-			near = append(near, n)
+		if len(w.LineDay) > 0 {
+			if d := w.DayOf(e.N); d != "" && !containsString(citedDays, d) {
+				citedDays = append(citedDays, d)
+			}
 		}
+	}
+	var near []int // every other shown line of the window (same or adjacent day in multi-day packs), nearest first
+	for n := range w.Shown {
+		if cited[n] {
+			continue
+		}
+		if len(w.LineDay) > 0 && len(citedDays) > 0 && !sameOrAdjacentDay(w.DayOf(n), citedDays) {
+			continue
+		}
+		near = append(near, n)
 	}
 	dist := func(n int) int {
 		best := -1
@@ -135,7 +145,7 @@ func (w *Window) Supply(claim string, ev []store.Evidence, known ...string) ([]s
 			if utf8.RuneCountInString(quote) > MaxQuote {
 				quote = string([]rune(quote)[:MaxQuote])
 			}
-			ev = append(ev, store.Evidence{Chat: w.Chat, Day: w.Day, N: n, Speaker: l.Speaker, Role: voice.Role(l, w.Kind), Quote: quote})
+			ev = append(ev, store.Evidence{Chat: w.Chat, Day: w.DayOf(n), N: n, Speaker: l.Speaker, Role: voice.Role(l, w.Kind), Quote: quote})
 			found = true
 			break
 		}
@@ -191,4 +201,26 @@ func around(body, d string, n int) string {
 	start := utf8.RuneCountInString(body[:max(at, 0)]) - (n-utf8.RuneCountInString(d))/2
 	start = min(max(start, 0), len(r)-n)
 	return strings.TrimSpace(string(r[start : start+n]))
+}
+
+func containsString(xs []string, s string) bool {
+	for _, x := range xs {
+		if x == s {
+			return true
+		}
+	}
+	return false
+}
+
+// sameOrAdjacentDay reports whether day is the same calendar day or within 1 day of any day in targetDays.
+func sameOrAdjacentDay(day string, targetDays []string) bool {
+	if day == "" || len(targetDays) == 0 {
+		return true
+	}
+	for _, td := range targetDays {
+		if day == td || near(day, td, 1) {
+			return true
+		}
+	}
+	return false
 }

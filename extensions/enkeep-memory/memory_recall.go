@@ -1140,6 +1140,14 @@ func recallSourceFromEntryWithLookup(st *store.State, e *entry.Entry, entityName
 			}
 		}
 	}
+	if e.Facet == entry.World && bodyText != "" && st.EntryAllHistoryEvidence(e) {
+		if day := strings.TrimSpace(firstNonEmptyStr(e.Last, e.First)); day != "" {
+			prefix := "[Historical record " + day + " (past context, not current state)] "
+			if !strings.HasPrefix(bodyText, "[Historical record ") {
+				bodyText = prefix + bodyText
+			}
+		}
+	}
 	var cats []string
 	for _, c := range e.Categories {
 		if c.Name != "" {
