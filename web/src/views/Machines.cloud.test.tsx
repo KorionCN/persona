@@ -139,6 +139,71 @@ describe("Machines with cloud hosts", () => {
     }
   });
 
+  // Every answer is held until the test gives it, so what a card shows follows from which answers are in, not from time.
+  describe("Reconnect pressed on A, B and A again while the bindings are read", () => {
+    const linked = (mid: string): CloudBinding => ({ ...binding, machine_id: cloudMachineID(mid), instance: cloudInstanceID(`i-${mid}`) });
+    const button = (name: string) => {
+      const card = [...document.querySelectorAll("[data-machine-card]")].find((c) => c.querySelector("h2")?.textContent?.includes(name));
+      return [...card!.querySelectorAll("button")].find((b) => b.textContent === t("machines.reconnect"))!;
+    };
+    const press = (...names: string[]) => act(async () => { for (const n of names) button(n).click(); });
+    const busy = () => ({ a: button("Computer A").disabled, b: button("Computer B").disabled });
+    const posts = (mid: string) => calls.filter((c) => c.method === "POST" && c.path === `/api/v1/machines/${mid}/reconnect`).length;
+    let release: (bindings: CloudBinding[]) => Promise<void>;
+    let answers: Record<string, ((r: Response) => void)[]>; // the held reconnects of each computer, oldest first
+    const answer = (mid: string, r: Response) => act(async () => answers[mid]!.shift()!(r));
+
+    beforeEach(async () => {
+      fake.machines = [{ id: "a", name: "Computer A", online: false }, { id: "b", name: "Computer B", online: false }];
+      answers = { a: [], b: [] };
+      routes["GET /api/v1/extensions/-/cloud"] = () => json({ providers: [] });
+      routes["GET /api/v1/extensions/-/cloud/bindings"] = () => new Promise<Response>((r) => { release = (bindings) => act(async () => r(json({ bindings }))); });
+      for (const mid of ["a", "b"]) routes[`POST /api/v1/machines/${mid}/reconnect`] = () => new Promise<Response>((r) => { answers[mid]!.push(r); });
+      act(() => root.render(<Machines onToggleSidebar={() => {}} />));
+      await until(() => calls.some((c) => c.path.endsWith("/cloud/bindings")));
+      await press("Computer A");
+      await press("Computer B");
+      expect.soft(busy(), "B's press leaves A busy").toEqual({ a: true, b: true });
+      await press("Computer A");
+      expect(posts("a") + posts("b"), "nothing is asked before the bindings are read").toBe(0);
+    });
+
+    it("asks once for each computer that is not linked, and each is freed by its own answer", async () => {
+      await release([]);
+      await until(() => posts("a") > 0 && posts("b") > 0);
+      expect.soft([posts("a"), posts("b")]).toEqual([1, 1]);
+      expect.soft(busy()).toEqual({ a: true, b: true });
+      await answer("b", json({ ok: true }));
+      await until(() => !busy().b);
+      expect.soft(busy().a, "B's answer does not free A").toBe(true);
+      for (const n of answers.a!.splice(0)) await act(async () => n(json({ error: "no route" }, 502)));
+      await until(() => !busy().a);
+
+      const before = posts("a");
+      await press("Computer A", "Computer A"); // both before the card is drawn again
+      await until(() => posts("a") > before);
+      expect.soft(busy(), "A failed and is tried again on its own").toEqual({ a: true, b: false });
+      for (const n of answers.a!.splice(0)) await act(async () => n(json({ ok: true })));
+      await until(() => !busy().a);
+      expect.soft([posts("a"), posts("b")]).toEqual([2, 1]);
+    });
+
+    it("asks neither when both are linked", async () => {
+      await release([linked("a"), linked("b")]);
+      await until(() => !!$("[data-testid=cloud-offline]") && !busy().a && !busy().b);
+      expect([posts("a"), posts("b")]).toEqual([0, 0]);
+    });
+
+    it("asks only the one that is not linked, which stays busy when the other is done", async () => {
+      await release([linked("a")]);
+      await until(() => posts("b") > 0 && !busy().a);
+      expect.soft(busy().b, "A's end does not free B").toBe(true);
+      await answer("b", json({ ok: true }));
+      await until(() => !busy().b);
+      expect([posts("a"), posts("b")]).toEqual([0, 1]);
+    });
+  });
+
   it("asks for the instances only when the line is opened, and links one to the computer chosen", async () => {
     routes["GET /api/v1/extensions/-/cloud"] = () => json({ providers: [PROVIDER] });
     routes["GET /api/v1/extensions/-/cloud/bindings"] = () => json({ bindings: [binding] });

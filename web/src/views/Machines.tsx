@@ -194,12 +194,20 @@ export function Machines({ onToggleSidebar }: { onToggleSidebar: () => void }) {
   }, []);
 
   // a rented computer may be powered off, where asking it to reconnect does nothing: its sheet has what brings it back
-  const [reconnecting, setReconnecting] = useState(""); // the computer whose card asked last and is not answered yet
+  // Each computer asks once at a time and is freed by its own end. The ref also stops a press before the card is drawn busy.
+  const asking = useRef(new Set<string>());
+  const [reconnecting, setReconnecting] = useState<ReadonlySet<string>>(new Set());
   const bringBack = useCallback(async (id: string) => {
-    setReconnecting(id);
-    if (await readBinding(id)) openAlert(id, "offline");
-    else await reconnect(id);
-    setReconnecting((now) => (now === id ? "" : now));
+    if (asking.current.has(id)) return;
+    asking.current.add(id);
+    setReconnecting(new Set(asking.current));
+    try {
+      if (await readBinding(id)) openAlert(id, "offline");
+      else await reconnect(id);
+    } finally {
+      asking.current.delete(id);
+      setReconnecting(new Set(asking.current));
+    }
   }, [openAlert, reconnect]);
 
   // It is mine / Not mine for a computer waiting to be confirmed; the hub's next machines push shows the result.
@@ -381,7 +389,7 @@ export function Machines({ onToggleSidebar }: { onToggleSidebar: () => void }) {
                 route={routeText(m, machines)}
                 canAdd={canAdd}
                 answering={answering === m.id}
-                reconnecting={reconnecting === m.id}
+                reconnecting={reconnecting.has(m.id)}
                 onReconnect={bringBack}
                 onAnswer={answer}
                 onAddAgain={addAgain}
