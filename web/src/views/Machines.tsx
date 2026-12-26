@@ -13,7 +13,7 @@ import { t as tr } from "../i18n";
 import { canAddComputer, isPending, machineErrorText, neverConnected } from "../lib/add-computer";
 import { api, enc, errorText } from "../lib/api";
 import { readinessChanged } from "../lib/readiness";
-import { bindingOf, stateWord, useCloudStore, vendorLabel } from "../lib/cloud-hosts";
+import { bindingOf, readBinding, stateWord, useCloudStore, vendorLabel } from "../lib/cloud-hosts";
 import type { CloudBinding } from "../lib/extension-wire";
 import "./machines/machine-views.css";
 import { ENGINE_SECTION_ID } from "./machines/engine-anchor";
@@ -194,11 +194,12 @@ export function Machines({ onToggleSidebar }: { onToggleSidebar: () => void }) {
   }, []);
 
   // a rented computer may be powered off, where asking it to reconnect does nothing: its sheet has what brings it back
-  const cloudBindings = useRef(cloud);
-  cloudBindings.current = cloud;
-  const bringBack = useCallback((id: string) => {
-    if (bindingOf(cloudBindings.current, id)) openAlert(id, "offline");
-    else void reconnect(id);
+  const [reconnecting, setReconnecting] = useState(""); // the computer whose card asked last and is not answered yet
+  const bringBack = useCallback(async (id: string) => {
+    setReconnecting(id);
+    if (await readBinding(id)) openAlert(id, "offline");
+    else await reconnect(id);
+    setReconnecting((now) => (now === id ? "" : now));
   }, [openAlert, reconnect]);
 
   // It is mine / Not mine for a computer waiting to be confirmed; the hub's next machines push shows the result.
@@ -380,6 +381,7 @@ export function Machines({ onToggleSidebar }: { onToggleSidebar: () => void }) {
                 route={routeText(m, machines)}
                 canAdd={canAdd}
                 answering={answering === m.id}
+                reconnecting={reconnecting === m.id}
                 onReconnect={bringBack}
                 onAnswer={answer}
                 onAddAgain={addAgain}
@@ -442,6 +444,7 @@ type CardProps = {
   route: string;
   canAdd: boolean;
   answering: boolean;
+  reconnecting: boolean;
   onReconnect: (id: string) => void;
   onAnswer: (m: { id: string; name: string }, what: "confirm" | "reject") => Promise<void>;
   onAddAgain: (again: PendingComputer) => void;
@@ -468,7 +471,7 @@ type AgentsKnown = "yes" | "loading" | "failed";
 // One computer's card. It is memoized and gets its own computer's agents as numbers: a change to another computer's
 // agents leaves its props as they were, so it (and its Spark, MachineDeploy) does not render again. Nor does a
 // machines push that only moved last_seen on (sameCard).
-const MachineCard = memo(function MachineCard({ m, onlyComputer, index, metrics: mm, hub, route, canAdd, answering, onReconnect, onAnswer, onAddAgain, managerOffline, hostedManagers, agents, working, needsYou, waitingSid, known, launcherIssues, onAlert, cloud }: CardProps) {
+const MachineCard = memo(function MachineCard({ m, onlyComputer, index, metrics: mm, hub, route, canAdd, answering, reconnecting, onReconnect, onAnswer, onAddAgain, managerOffline, hostedManagers, agents, working, needsYou, waitingSid, known, launcherIssues, onAlert, cloud }: CardProps) {
   const detail = { name: "machine" as const, mid: m.id };
   const waiting: Route = waitingSid ? { name: "session", mid: m.id, sid: waitingSid } : detail;
   const deployment = machineDeployment(m);
@@ -524,7 +527,7 @@ const MachineCard = memo(function MachineCard({ m, onlyComputer, index, metrics:
         </div>
         {!m.online && !expectedDisconnect && !pending && !managerOffline && (
           /* host-owned offline machine reconnect control */
-          <Button tone="secondary" icon="retry" onClick={() => onReconnect(m.id)}>
+          <Button tone="secondary" icon="retry" busy={reconnecting} onClick={() => onReconnect(m.id)}>
             {t("machines.reconnect")}
           </Button>
         )}

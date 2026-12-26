@@ -34,7 +34,7 @@ const { Machines } = await import("./Machines");
 
 type Call = { method: string; path: string; body?: unknown };
 let calls: Call[] = [];
-let routes: Record<string, (body: unknown) => Response> = {};
+let routes: Record<string, (body: unknown) => Response | Promise<Response>> = {};
 const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status, headers: { "Content-Type": "application/json" } });
 function hub(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   const url = new URL(String(input), "http://x");
@@ -113,6 +113,30 @@ describe("Machines with cloud hosts", () => {
     expect(badges[0]?.dataset.cloudState).toBe("preempted");
     expect(badges[0]?.textContent).toBe(`examplecloud${t("machines-cloud.state_preempted")}`);
     expect(calls.some((c) => c.path.endsWith("/cloud/instances")), "no provider: no instances").toBe(false);
+  });
+
+  it("waits for the first read of the bindings before a card's Reconnect chooses its way", async () => {
+    const reconnects = () => calls.filter((c) => c.path.endsWith("/reconnect")).length;
+    const button = () => [...document.querySelectorAll<HTMLButtonElement>("[data-machine-card] button")].find((b) => b.textContent === t("machines.reconnect"));
+    for (const bindings of [[binding], []]) {
+      calls = [];
+      resetCloudStore();
+      let answer = (_: Response) => {};
+      routes["GET /api/v1/extensions/-/cloud"] = () => json({ providers: [] });
+      routes["GET /api/v1/extensions/-/cloud/bindings"] = () => new Promise<Response>((r) => { answer = r; });
+      routes["POST /api/v1/machines/build/reconnect"] = () => json({ ok: true });
+      act(() => root.render(<Machines key={bindings.length} onToggleSidebar={() => {}} />));
+      await flush();
+      await click(button());
+      expect(reconnects(), "nobody knows yet whether it is rented").toBe(0);
+      expect(button()?.disabled, "the press shows").toBe(true);
+      await act(async () => answer(json({ bindings })));
+      await flush();
+      expect(reconnects()).toBe(bindings.length ? 0 : 1);
+      if (bindings.length) await until(() => !!$("[data-testid=cloud-offline]"));
+      else expect($("[data-testid=cloud-offline]")).toBeNull();
+      expect(button()?.disabled).toBe(false);
+    }
   });
 
   it("asks for the instances only when the line is opened, and links one to the computer chosen", async () => {
