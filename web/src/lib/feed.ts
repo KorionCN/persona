@@ -1514,19 +1514,17 @@ function received(items: FeedItem[], plans?: Record<string, TaskPlan>, beforeCle
     const incoming = beforeClear
       ? [...group.incoming.values()]
       : [...group.incoming.values()].filter((item) => feedCardSurvivesAlignedFence(item, activeFence));
-    if (previous.length !== previousAll.length && settledFallbacks.has(c)) {
-      const keptIds = new Set(previous.map((item) => item.id));
-      const settled = settledFallbacks.get(c);
-      for (const item of previousAll) if (!keptIds.has(item.id)) settled?.delete(item.id);
-    }
-    if (!incoming.length && previous.length === previousAll.length) continue;
+    const filtered = previous.length !== previousAll.length;
+    if (!incoming.length && !filtered) continue;
     // A row removed by the fence must not shadow a new card with the same ID.
-    const previousById = previous.length === previousAll.length ? group.byId : feedIndex(previous);
+    const previousById = filtered ? feedIndex(previous) : group.byId;
+    if (filtered && settledFallbacks.has(c)) {
+      const settled = settledFallbacks.get(c);
+      for (const item of previousAll) if (!previousById.has(item.id)) settled?.delete(item.id);
+    }
     const merged = mergeIndexed(previous, incoming, previousById);
     const charKey = `${beforeClear ? "before" : "after"}:${c}`;
-    let chars = previous.length === previousAll.length
-      ? (feedChars.get(charKey) ?? previous.reduce((sum, item) => sum + feedItemChars(item), 0))
-      : previous.reduce((sum, item) => sum + feedItemChars(item), 0);
+    let chars = (filtered ? undefined : feedChars.get(charKey)) ?? previous.reduce((sum, item) => sum + feedItemChars(item), 0);
     for (const item of incoming) {
       const old = previousById.get(item.id);
       if (old) chars -= feedItemChars(old);
