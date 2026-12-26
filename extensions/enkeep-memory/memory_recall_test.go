@@ -1751,22 +1751,19 @@ func TestReviewR2_Regressions_RemovedMemberEvidenceAndLifeOffCatalog(t *testing.
 	opts.NowDay = "2026-12-25"
 	opts.IncludesSidecars = true
 
-	// Baseline with life switch on: life entries & counts are present, health is still blocked.
+	// Baseline with life switch on: standing catalog MUST still exclude life/health
+	// buckets and counts before synthesis (life/health are on-demand only, never standing).
 	restoreOn := memsrc.SetRecallAllowLifeDomainForTest(true)
 	idxOn := BuildRecallIndexFromInputs(in, opts)
 	restoreOn()
 	catOn := idxOn.Catalog()
-	if catOn.KeyPeopleCount != 1 || catOn.VerifiedStance != 4 || catOn.PortraitDims != 2 {
-		t.Fatalf("life_on baseline unexpected catalog counts: %+v", catOn)
+	if catOn.KeyPeopleCount != 0 || catOn.VerifiedStance != 2 || catOn.PortraitDims != 1 {
+		t.Fatalf("life_on standing catalog leaked life/health counts: %+v", catOn)
 	}
-	var hasPersonalBucket bool
 	for _, b := range catOn.WorkflowBuckets {
 		if b.Name == "personal-affair" {
-			hasPersonalBucket = true
+			t.Fatalf("life_on standing catalog leaked personal-affair bucket: %+v", catOn.WorkflowBuckets)
 		}
-	}
-	if !hasPersonalBucket {
-		t.Fatalf("life_on baseline missing personal-affair bucket: %+v", catOn.WorkflowBuckets)
 	}
 
 	// Switch off: life items do not enter hot index, and life labels/counts vanish from catalog.

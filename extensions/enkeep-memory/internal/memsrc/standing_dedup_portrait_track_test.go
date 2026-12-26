@@ -719,12 +719,14 @@ func TestStandingSixFacetBalanceAndDeterministicGates(t *testing.T) {
 		entry.PortraitDimValuesBeliefs,
 		entry.PortraitDimThinkingDecision,
 		entry.PortraitDimCommunicationCognition,
-		entry.PortraitDimNonWorkInterests,
 	}
 	for _, dim := range wantDims {
 		if coveredGeneralDims[dim] == 0 {
 			t.Errorf("check 5 failed: general portrait dimension %q missing from standing [画] (got %v)", dim, coveredGeneralDims)
 		}
+	}
+	if coveredGeneralDims[entry.PortraitDimNonWorkInterests] != 0 {
+		t.Errorf("check 5 failed: non_work_interests must NEVER enter standing [画], got %v", coveredGeneralDims)
 	}
 
 	// Check 6: Confirmed hard rules 0 loss.
@@ -763,7 +765,6 @@ func TestPortraitOverviewAndGeneralDimLightweightCardSplitting(t *testing.T) {
 		entry.PortraitDimValuesBeliefs,
 		entry.PortraitDimThinkingDecision,
 		entry.PortraitDimCommunicationCognition,
-		entry.PortraitDimNonWorkInterests,
 	}
 	for _, dim := range generalDims {
 		for i := 1; i <= 10; i++ {
@@ -1019,15 +1020,21 @@ func TestDualTrackNamespaceSpaceAndPersonaTypeSubjects(t *testing.T) {
 		t.Errorf("workWorld subjects %v missing track:work or scope:project:orchard-app", s)
 	}
 
-	// Verify profile:* emits track:portrait through HubPageWith.
+	// Verify profile:* emits track:portrait through HubPageWith (using a general work/persona point
+	// so pre-synthesis life/health filtering keeps it eligible).
+	workPersona := &entry.Entry{
+		ID: "work-persona", Facet: entry.Persona, Status: entry.Stable, Domain: entry.Work,
+		Text: "Writes architecture RFCs before implementation.", Last: "2026-12-15",
+	}
+	st.Entries[workPersona.ID] = workPersona
 	profSum := &profile.Summary{
 		SourceCount: 1,
 		DataThrough: "2026-12-15",
-		Overview:    "Runs a neighborhood seed library and weekend sourdough workshop.",
+		Overview:    "Writes architecture RFCs before implementation.",
 		Sections: []profile.Section{{
 			Facet:   entry.Persona,
-			Summary: "Tends heirloom herbs and restores vintage reading room books.",
-			Points:  []profile.Point{{ID: lifeInterests.ID, Text: "Tends heirloom herbs."}},
+			Summary: "Writes architecture RFCs before implementation.",
+			Points:  []profile.Point{{ID: workPersona.ID, Text: workPersona.Text}},
 		}},
 	}
 	res, _, err := HubPageWith(st, profSum, nil, Params{Contribution: "memory", Limit: MaxLimit, AsOfDay: "2026-12-15"})

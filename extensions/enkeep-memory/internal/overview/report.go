@@ -4,6 +4,9 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
 
 // tr picks the Chinese or the English text.
@@ -62,8 +65,56 @@ func Coverage(s *State) (covered int, by map[string]map[string]int) {
 	return covered, by
 }
 
-// private says whether a pattern's words stay out of a notification: any category or restricted space.
-func private(p *Pattern) bool { return len(p.Categories) > 0 || p.OriginSpace != "" }
+// private says whether a pattern's words stay out of a notification or report:
+// routed through the single entry.ClassifyPrivacy entry point + AllowInScene(SceneLockscreenPush).
+func private(p *Pattern) bool {
+	return privateInState(nil, p)
+}
+
+func privateInState(st *store.State, p *Pattern) bool {
+	if p == nil {
+		return true
+	}
+	var spaces []string
+	if sp := strings.TrimSpace(p.OriginSpace); sp != "" {
+		spaces = []string{sp}
+	}
+	var srcs []*entry.Entry
+	if st != nil {
+		for _, eid := range p.EvidenceIDs {
+			if e := st.Entries[eid]; e != nil {
+				srcs = append(srcs, e)
+			}
+		}
+	}
+	legacyGuard := st == nil || st.DomainRelabelVersion < 1
+	tier := entry.ClassifyPrivacy(entry.PrivacyInput{
+		Categories:           p.Categories,
+		OriginSpaces:         spaces,
+		WorkMethod:           entry.IsWorkMethodFacet(entry.Facet(p.Facet)),
+		LegacyHealthFallback: legacyGuard,
+		Texts:                []string{p.Text, p.Situation, p.Choice},
+		Entities:             p.Subjects,
+		Sources:              srcs,
+	})
+	return !entry.AllowInScene(tier, entry.SceneRequest{CallerScene: entry.SceneLockscreenPush, Mode: entry.InjectOnDemand, AllowLife: true})
+}
+
+// FilterForLockscreen returns a shallow State clone with every life/health pattern
+// (checked against both p's metadata and backing st.Entries) marked private before
+// rendering Section or Summary notifications.
+func FilterForLockscreen(s *State, st *store.State) *State {
+	if s == nil {
+		return nil
+	}
+	cp := s.Clone()
+	for id, p := range cp.Patterns {
+		if privateInState(st, p) {
+			delete(cp.Patterns, id)
+		}
+	}
+	return cp
+}
 
 // changedBy are the patterns a run made or moved, of the lifecycles given, in the state's order.
 func changedBy(s *State, run *Run, lifecycles ...string) []*Pattern {

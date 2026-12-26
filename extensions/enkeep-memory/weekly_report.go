@@ -114,10 +114,16 @@ func buildWeekly(st *store.State, week string, days []string, today, lang string
 	var b strings.Builder
 	line := func(s string) { b.WriteString(s + "\n") }
 
+	legacyGuard := st == nil || st.DomainRelabelVersion < 1
+	lockReq := entry.SceneRequest{CallerScene: entry.SceneLockscreenPush, Mode: entry.InjectOnDemand, AllowLife: true}
+	allowWeeklyEntry := func(e *entry.Entry) bool {
+		return entry.AllowInScene(entry.ClassifyEntryInMap(st.Entries, e, legacyGuard), lockReq)
+	}
+
 	// 1. New in effect this week: what went into an exit for the first time.
 	var fresh []*entry.Entry
 	for _, e := range st.Entries {
-		if e.Live() && e.Effective != "" && in(e.Effective) && !e.IsSensitive() && e.Part != entry.PartUserEval && e.Part != entry.PartInferred {
+		if e.Live() && e.Effective != "" && in(e.Effective) && !e.IsSensitive() && allowWeeklyEntry(e) && e.Part != entry.PartUserEval && e.Part != entry.PartInferred {
 			fresh = append(fresh, e)
 		}
 	}
@@ -157,8 +163,19 @@ func buildWeekly(st *store.State, week string, days []string, today, lang string
 		line(t.s("在插件页「开关」里一键改回「只附建议」。", "Switch any back to \"suggest\" on the page under Switches."))
 	}
 
-	// 3. Commitments coming due and possibly overdue.
-	due, overdue := curate.CommitmentsDue(st, today)
+	// 3. Commitments coming due and possibly overdue (lockscreen_push: zero life/health).
+	rawDue, rawOverdue := curate.CommitmentsDue(st, today)
+	var due, overdue []*entry.Entry
+	for _, e := range rawDue {
+		if allowWeeklyEntry(e) {
+			due = append(due, e)
+		}
+	}
+	for _, e := range rawOverdue {
+		if allowWeeklyEntry(e) {
+			overdue = append(overdue, e)
+		}
+	}
 	rep.Counts["commitments_due"], rep.Counts["commitments_overdue"] = len(due), len(overdue)
 	if len(due)+len(overdue) > 0 {
 		line(t.s("## 承诺", "## Commitments"))
@@ -192,7 +209,7 @@ func buildWeekly(st *store.State, week string, days []string, today, lang string
 	// 5. Quiet confirmed entries, asked about once.
 	var asks []*entry.Entry
 	for _, e := range st.Entries {
-		if e.Live() && slices.Contains(e.Flags, flagAskedDormant) && !e.IsSensitive() && (led == nil || !slices.Contains(led.Asked, e.ID)) {
+		if e.Live() && slices.Contains(e.Flags, flagAskedDormant) && !e.IsSensitive() && allowWeeklyEntry(e) && (led == nil || !slices.Contains(led.Asked, e.ID)) {
 			asks = append(asks, e)
 		}
 	}
@@ -310,11 +327,11 @@ func (a *app) weeklySend(ctx context.Context, week string, now time.Time, force 
 	}
 	st, done := a.readWithLedgers(store.LedgerDomainTelemetry)
 	rep := buildWeekly(st, week, days, now.In(loc).Format("2006-01-02"), lang, loc, led)
-	done()
 	ovs := (&overview.State{}).Clone() // the overview off: its section says so, the push is still the short summary
 	if a.ov != nil {
-		ovs = a.ov.Snapshot()
+		ovs = overview.FilterForLockscreen(a.ov.Snapshot(), st)
 	}
+	done()
 	run := ovs.Weeks[week]
 	full := "# " + rep.Title + "\n\n" + overview.Section(ovs, run, lang) + "\n\n" + rep.Body + "\n"
 	if err := overview.SaveReportIn(dir, "weekly", week, full); err != nil {

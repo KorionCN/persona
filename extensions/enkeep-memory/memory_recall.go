@@ -221,10 +221,19 @@ func (a *app) memoryRecall(ctx context.Context, raw json.RawMessage) (any, error
 			filterHot = func(it memsrc.RecallItem) (memsrc.RecallItem, bool) {
 				return validateHotRecallItem(liveIn, derived, allowLife, allowHealth, it)
 			}
+			liveOpts := memsrc.DefaultRecallIndexOptions()
+			liveOpts.LegacyHealthTextGuard = legacyHealthGuardForState(liveIn.State)
+			liveIdx := bundle.live
+			if liveIdx != nil && liveIdx.legacyHealthGuard != liveOpts.LegacyHealthTextGuard {
+				liveIdx = nil
+			}
+			if bundle.hot.LegacyHealthGuard() != liveOpts.LegacyHealthTextGuard {
+				a.scheduleRecallIndexBuild()
+			}
 			if req.Trigger == memsrc.RecallTriggerToolError {
-				liveExtras = a.restoredLiveToolErrorCandidates(snap.State, liveIn, derived, allowLife, allowHealth, memsrc.DefaultRecallIndexOptions())
+				liveExtras = a.restoredLiveToolErrorCandidates(snap.State, liveIn, derived, allowLife, allowHealth, liveOpts)
 			} else {
-				liveExtras, corpusStats = queryLiveRecallCandidatesWithIndex(ctx, bundle.live, liveIn, derived, req, memsrc.DefaultRecallIndexOptions())
+				liveExtras, corpusStats = queryLiveRecallCandidatesWithIndex(ctx, liveIdx, liveIn, derived, req, liveOpts)
 			}
 		} else {
 			return nil, &ext.Error{Code: "not_ready", Message: "enkeep memory has not loaded its entries yet"}
@@ -322,15 +331,16 @@ type RecallProjectionInputs struct {
 }
 
 type recallSnapshotKey struct {
-	state          *store.State
-	overview       *overview.State
-	portrait       *portrait.Portrait
-	ledger         *ledger.State
-	stancesPtr     *entry.StanceExportView
-	stancesLen     int
-	stancesGen     uint64
-	memGen         uint64
-	tombstonesHash [32]byte
+	state             *store.State
+	overview          *overview.State
+	portrait          *portrait.Portrait
+	ledger            *ledger.State
+	stancesPtr        *entry.StanceExportView
+	stancesLen        int
+	stancesGen        uint64
+	memGen            uint64
+	legacyHealthGuard bool
+	tombstonesHash    [32]byte
 }
 
 type recallSnapshotDerived struct {
@@ -525,14 +535,15 @@ func (a *app) recentRestoredToolIDs() []string {
 
 func (a *app) recallDerivedFor(in RecallProjectionInputs, stancesGen, memGen uint64) *recallSnapshotDerived {
 	key := recallSnapshotKey{
-		state:          in.State,
-		overview:       in.Overview,
-		portrait:       in.Portrait,
-		ledger:         in.Ledger,
-		stancesLen:     len(in.Stances),
-		stancesGen:     stancesGen,
-		memGen:         memGen,
-		tombstonesHash: tombstonesDigest(in.Tombstones),
+		state:             in.State,
+		overview:          in.Overview,
+		portrait:          in.Portrait,
+		ledger:            in.Ledger,
+		stancesLen:        len(in.Stances),
+		stancesGen:        stancesGen,
+		memGen:            memGen,
+		legacyHealthGuard: legacyHealthGuardForState(in.State),
+		tombstonesHash:    tombstonesDigest(in.Tombstones),
 	}
 	if len(in.Stances) > 0 {
 		key.stancesPtr = &in.Stances[0]
@@ -651,8 +662,18 @@ func (a *app) recallIndexMatchesVersion(snapSeq, deltaGen, memGen uint64) bool {
 	a.memCacheMu.RLock()
 	defer a.memCacheMu.RUnlock()
 	cur := a.recallIndex.Load()
-	return cur != nil && cur.hot != nil && cur.live != nil && cur.hot.IncludesSidecars() &&
-		a.recallIndexSnapSeq == snapSeq &&
+	if cur == nil || cur.hot == nil || cur.live == nil || !cur.hot.IncludesSidecars() {
+		return false
+	}
+	if a.c != nil && a.c.Live != nil {
+		if snap := a.c.Live.Snapshot(); snap != nil && snap.State != nil {
+			wantGuard := legacyHealthGuardForState(snap.State)
+			if cur.hot.LegacyHealthGuard() != wantGuard || cur.live.legacyHealthGuard != wantGuard {
+				return false
+			}
+		}
+	}
+	return a.recallIndexSnapSeq == snapSeq &&
 		a.recallIndexDeltaGen == deltaGen &&
 		a.recallIndexBuildGen == memGen
 }
@@ -2165,12 +2186,14 @@ func QueryLiveRecallCandidatesFromInputsCtx(ctx context.Context, in RecallProjec
 
 func tierAllowed(cls memsrc.RecallPrivacyClass, allowLife, allowHealth bool) bool {
 	switch cls {
+	case memsrc.RecallPrivacyPublicOrWork:
+		return true
 	case memsrc.RecallPrivacyOwnerHealth:
 		return allowHealth
 	case memsrc.RecallPrivacyOwnerPrivate:
 		return allowLife
 	default:
-		return true
+		return false // PrivacyUnset fails closed
 	}
 }
 
@@ -2182,6 +2205,7 @@ func projectExplicitLiveIDs(in RecallProjectionInputs, wantIDs map[string]bool, 
 	for id := range wantIDs {
 		wantLower[strings.ToLower(id)] = true
 	}
+	opts.LegacyHealthTextGuard = legacyHealthGuardForState(in.State)
 	var out []memsrc.RecallItem
 	seen := make(map[string]bool, len(wantIDs))
 	matchedWant := make(map[string]bool, len(wantIDs))
@@ -2318,6 +2342,7 @@ func validateHotRecallItem(in RecallProjectionInputs, derived *recallSnapshotDer
 		if !tierAllowed(cls, allowLife, allowHealth) {
 			return it, false
 		}
+		it.PrivacyTier = cls
 		if curDom := derived.sidecars[si].Domain; curDom != "" && it.Domain != curDom {
 			it.Domain = curDom
 		}
@@ -2337,6 +2362,7 @@ func validateHotRecallItem(in RecallProjectionInputs, derived *recallSnapshotDer
 	if entryTombstoned(in.State, e, derived.excluded, in.Tombstones) {
 		return it, false
 	}
+	it.PrivacyTier = cls
 	if curDom := memsrc.RecallPrivacyToWireDomain(e.Domain, cls); it.Domain != curDom {
 		it.Domain = curDom
 	}
@@ -2396,6 +2422,7 @@ func (a *app) restoredLiveToolErrorCandidates(base *store.State, in RecallProjec
 	if day == "" {
 		day = time.Now().Format("2006-01-02")
 	}
+	opts.LegacyHealthTextGuard = legacyHealthGuardForState(in.State)
 	var out []memsrc.RecallItem
 	for _, id := range ids {
 		e := in.State.Entries[id]

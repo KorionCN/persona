@@ -195,27 +195,53 @@ func deriveWireLayer(st *store.State, e *entry.Entry, x Entry) string {
 	}
 }
 
-// deriveWireDomain maps a curated entry or synthetic wire Entry to the closed
-// 4-value Contract 2 domain vocabulary (work | life | health | general).
-func deriveWireDomain(e *entry.Entry, x Entry) string {
-	if e != nil {
-		switch strings.ToLower(strings.TrimSpace(e.Domain)) {
-		case entry.Work:
-			return WireDomainWork
-		case WireDomainHealth:
-			return WireDomainHealth
-		case entry.Life:
-			if hasHealthEntryCategories(e.Categories) || hasHealthCategoryOrSubject(x.Categories, x.Subjects) {
-				return WireDomainHealth
-			}
-			return WireDomainLife
-		}
-		if hasHealthEntryCategories(e.Categories) {
-			return WireDomainHealth
+func legacyHealthGuardForState(st *store.State) bool {
+	return st == nil || st.DomainRelabelVersion < 1
+}
+
+func stateEntriesMap(st *store.State) map[string]*entry.Entry {
+	if st == nil {
+		return nil
+	}
+	return st.Entries
+}
+
+func classifyPortraitClaimPrivacy(st *store.State, cl entry.PortraitExportClaim) entry.PrivacyTier {
+	var spaces []string
+	if sp := strings.TrimSpace(cl.OriginSpace); sp != "" && !cl.GuardrailExempt {
+		spaces = []string{sp}
+	}
+	return entry.ClassifyPrivacy(entry.PrivacyInput{
+		PortraitDim:          cl.Dimension,
+		Categories:           portraitClaimCategories(cl),
+		OriginSpaces:         spaces,
+		GuardrailExempt:      cl.GuardrailExempt,
+		LegacyHealthFallback: legacyHealthGuardForState(st),
+		Texts:                []string{cl.Text},
+		Entities:             cl.Subjects,
+		Sources:              lookupEvidenceEntries(st, cl.EvidenceIDs),
+	})
+}
+
+func lookupEvidenceEntries(st *store.State, ids []string) []*entry.Entry {
+	if st == nil || len(ids) == 0 {
+		return nil
+	}
+	var out []*entry.Entry
+	for _, raw := range ids {
+		if e := st.Entries[baseLineageID(raw)]; e != nil {
+			out = append(out, e)
 		}
 	}
-	if hasHealthCategoryOrSubject(x.Categories, x.Subjects) {
-		return WireDomainHealth
+	return out
+}
+
+func wireDomainHint(e *entry.Entry, x Entry) string {
+	if e != nil && strings.TrimSpace(e.Domain) != "" {
+		return e.Domain
+	}
+	if strings.TrimSpace(x.Domain) != "" {
+		return x.Domain
 	}
 	hasWork, hasLife := false, false
 	for _, s := range x.Subjects {
@@ -235,18 +261,55 @@ func deriveWireDomain(e *entry.Entry, x Entry) string {
 	return WireDomainGeneral
 }
 
-func hasHealthEntryCategories(cats []entry.Category) bool {
-	for _, c := range cats {
-		if isHealthTag(c.Name) {
-			return true
+func classifyWireEntryPrivacy(st *store.State, e *entry.Entry, x Entry) entry.PrivacyTier {
+	legacyGuard := legacyHealthGuardForState(st)
+	tier := x.PrivacyTier
+	if e != nil {
+		tier = entry.MaxPrivacyTier(tier, entry.ClassifyEntryInMap(stateEntriesMap(st), e, legacyGuard))
+	}
+	var spaces []string
+	if sp := strings.TrimSpace(x.OriginSpace); sp != "" {
+		spaces = []string{sp}
+	}
+	var texts, ents []string
+	if legacyGuard {
+		texts = []string{x.Text}
+		ents = append([]string{x.ID, x.OriginSpace, x.Layer}, x.Subjects...)
+	}
+	// Check x.Categories (and structured space/domain subjects, NOT arbitrary prose keywords
+	// like "health" from "docker container health") for structured health/life markers.
+	cats := x.Categories
+	for _, s := range x.Subjects {
+		ls := strings.ToLower(strings.TrimSpace(s))
+		if (strings.HasPrefix(ls, "space:") || strings.HasPrefix(ls, "domain:") || strings.HasPrefix(ls, "track:") || strings.HasPrefix(ls, "cat:")) && entry.IsHealthTag(ls) {
+			cats = append(slices.Clone(cats), entry.CatHealth)
+			break
 		}
 	}
-	return false
+	wireTier := entry.ClassifyPrivacy(entry.PrivacyInput{
+		Domain:               wireDomainHint(e, x),
+		Categories:           cats,
+		OriginSpaces:         spaces,
+		WorkMethod:           e != nil && entry.IsWorkMethodFacet(e.Facet),
+		GuardrailExempt:      e != nil && entry.IsGuardrailExempt(e) && entry.CanExemptGuardrail(e),
+		LegacyHealthFallback: legacyGuard,
+		Texts:                texts,
+		Entities:             ents,
+	})
+	return entry.MaxPrivacyTier(tier, wireTier)
+}
+
+// deriveWireDomain maps a curated entry or synthetic wire Entry to the closed
+// 4-value Contract 2 domain vocabulary (work | life | health | general) using
+// the single entry.ClassifyPrivacy entry point (strictest-tier-wins).
+func deriveWireDomain(e *entry.Entry, x Entry) string {
+	tier := classifyWireEntryPrivacy(nil, e, x)
+	return entry.PrivacyTierToWireDomain(wireDomainHint(e, x), tier)
 }
 
 func hasHealthCategoryOrSubject(categories, subjects []string) bool {
-	return ClassifyRecallPrivacy(RecallPrivacyInput{Categories: categories}) == RecallPrivacyBlock ||
-		ClassifyRecallPrivacy(RecallPrivacyInput{Categories: subjects}) == RecallPrivacyBlock
+	return ClassifyRecallPrivacy(RecallPrivacyInput{Categories: categories}) == RecallPrivacyOwnerHealth ||
+		ClassifyRecallPrivacy(RecallPrivacyInput{Categories: subjects}) == RecallPrivacyOwnerHealth
 }
 
 // formatSourceRef derives a compact canonical KB source reference from e's
@@ -369,13 +432,27 @@ func cleanWireTopicToken(raw string) string {
 // from its backing entry/metadata without altering any legacy field or where/who/when block.
 // SpeakerVerified remains nil by default (omitted on wire) unless explicitly
 // set by a caller or downstream stance layer.
+// stampWireEntryPrivacy unconditionally computes PrivacyTier via the single
+// entry.ClassifyPrivacy entry point, guarantees existing Hub sceneuse sensitive
+// Categories and accurate Domain on life/health entries (even on legacy unfiltered
+// full sync), and strips Standing from any non-work entry.
+func stampWireEntryPrivacy(st *store.State, x Entry, e *entry.Entry) Entry {
+	tier := classifyWireEntryPrivacy(st, e, x)
+	x.PrivacyTier = tier
+	if tier != entry.PrivacyWorkOrGeneral {
+		x.Domain = entry.PrivacyTierToWireDomain(wireDomainHint(e, x), tier)
+		x.Categories = entry.EnsureHubSensitiveCategories(x.Categories, tier)
+		x.Standing = false
+	}
+	return x
+}
+
 func enrichContract2WireEntry(st *store.State, x Entry, e *entry.Entry, last string) Entry {
+	x = stampWireEntryPrivacy(st, x, e)
 	if x.Layer == "" {
 		x.Layer = deriveWireLayer(st, e, x)
 	}
-	if x.Domain == "" {
-		x.Domain = deriveWireDomain(e, x)
-	}
+	x.Domain = entry.PrivacyTierToWireDomain(wireDomainHint(e, x), x.PrivacyTier)
 	if x.Topic == "" {
 		x.Topic = deriveWireTopic(e, x)
 	}
@@ -390,25 +467,18 @@ func enrichContract2WireEntry(st *store.State, x Entry, e *entry.Entry, last str
 
 // matchesSceneParams evaluates optional Contract 2 scene filters (space, domain,
 // layers, projects, query) against an emitted Entry. When p has no scene params,
-// every entry matches.
+// unfiltered full sync emits all entries (with accurate Domain + Hub sceneuse
+// sensitive Categories populated by enrichContract2WireEntry).
 func matchesSceneParams(x Entry, p Params) bool {
 	if !p.HasSceneParams() {
 		return true
 	}
-	var spaces []string
-	if sp := strings.TrimSpace(x.OriginSpace); sp != "" {
-		spaces = []string{sp}
-	}
-	tier := entry.ClassifyPrivacy(entry.PrivacyInput{
-		Domain:       x.Domain,
-		Categories:   x.Categories,
-		OriginSpaces: spaces,
-	})
 	mode := entry.InjectOnDemand
 	if x.Standing {
 		mode = entry.InjectStanding
 	}
-	if !entry.AllowInScene(tier, entry.SceneRequest{
+	// Mandatory computed PrivacyTier: PrivacyUnset (0) fails closed.
+	if !entry.AllowInScene(x.PrivacyTier, entry.SceneRequest{
 		CallerScene:     p.CallerScene,
 		Domain:          p.Domain,
 		AuthorizedTiers: p.AuthorizedTiers,
@@ -437,9 +507,7 @@ func matchesSceneParams(x Entry, p Params) bool {
 		}
 		switch wantDom {
 		case WireDomainGeneral:
-			if gotDom != WireDomainGeneral {
-				return false
-			}
+			// general requests accept all domains that passed the scene privacy gate above.
 		case WireDomainWork, WireDomainLife, WireDomainHealth:
 			if gotDom != wantDom && gotDom != WireDomainGeneral {
 				return false
@@ -660,11 +728,15 @@ func cheapBaseItemMayMatchScene(st *store.State, ci compactItem, p Params) bool 
 		if gotDom == "" {
 			gotDom = deriveWireDomain(e, x)
 		}
+		switch classifyWireEntryPrivacy(st, e, x) {
+		case entry.PrivacyOwnerHealth:
+			gotDom = WireDomainHealth
+		case entry.PrivacyOwnerLife:
+			gotDom = WireDomainLife
+		}
 		switch wantDom {
 		case WireDomainGeneral:
-			if gotDom != WireDomainGeneral {
-				return false
-			}
+			// general requests accept all domains; matchesSceneParams enforces scene privacy.
 		case WireDomainWork, WireDomainLife, WireDomainHealth:
 			if gotDom != wantDom && gotDom != WireDomainGeneral {
 				return false

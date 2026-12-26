@@ -135,7 +135,7 @@ func overlapTwin(s *store.State, e *entry.Entry) *entry.Entry {
 // unifySinglePrimaryDomain enforces that one (day, ref, norm.Q(quote)) event belongs to a single primary domain
 // across live entries in s so one sentence is never split into work+life twins.
 func unifySinglePrimaryDomain(s *store.State, e *entry.Entry) {
-	if s == nil || e == nil || s.EntryEvidenceCount(e) == 0 || (e.Domain != entry.Work && e.Domain != entry.Life && e.Domain != entry.Health) {
+	if s == nil || e == nil || s.EntryEvidenceCount(e) == 0 || (e.Domain != entry.Work && e.Domain != entry.Life) {
 		return
 	}
 	byUnit := map[string]map[string]bool{}
@@ -164,12 +164,8 @@ func unifySinglePrimaryDomain(s *store.State, e *entry.Entry) {
 		}
 		existing := existingPrimaryDomainsForUnit(s, day, ref)
 		for k := range keys {
-			if pd := existing[k]; pd == entry.Work || pd == entry.Life || pd == entry.Health {
-				if e.Domain == entry.Health || pd == entry.Health {
-					e.Domain = entry.Health
-				} else {
-					e.Domain = pd
-				}
+			if pd := existing[k]; pd == entry.Work || pd == entry.Life {
+				e.Domain = pd
 				return
 			}
 		}

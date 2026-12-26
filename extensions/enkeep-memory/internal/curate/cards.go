@@ -1650,9 +1650,24 @@ func (c *Curator) proposePeopleWithKnown(today string, k *known, loadKnown func(
 		c.logf("propose people skipped: applicability-corrections.jsonl unreadable under claims_read=on (skipped=%d)", run.Counts["people_writeback_skipped_log_unreadable"])
 		return
 	}
+	kbAllowEntry := func(e *entry.Entry) bool {
+		return entry.AllowInScene(
+			entry.ClassifyEntryInMap(s.Entries, e, s == nil || s.DomainRelabelVersion < 1),
+			entry.SceneRequest{CallerScene: entry.SceneOutward, Mode: entry.InjectOnDemand, AllowLife: true},
+		)
+	}
 	if loader := s.NewColdPersonLoader(); loader != nil {
 		defer loader.Close()
-		in.ColdForPerson = loader.ForPerson
+		in.ColdForPerson = func(persons []string, aliasTokens map[string]bool) []*entry.Entry {
+			raw := loader.ForPerson(persons, aliasTokens)
+			out := make([]*entry.Entry, 0, len(raw))
+			for _, e := range raw {
+				if kbAllowEntry(e) {
+					out = append(out, e)
+				}
+			}
+			return out
+		}
 	}
 	idx := people.NewCardIndex(in)
 	inferred := entry.On(s.Switches, entry.K15Inferred)
@@ -1881,12 +1896,25 @@ func (c *Curator) cardProfile(card *people.Card, inferred bool) (kbsrc.PersonPro
 		add(kbsrc.ProfileCandidate{Part: kbsrc.PartInferences, Item: kbsrc.ProfileItem{Text: l.Text, Basis: strings.Join(b, say("；", "; "))}, ReportedBy: repBy, Keep: keep},
 			lineSources(s, l.ID))
 	}
+	legacyGuard := s == nil || s.DomainRelabelVersion < 1
+	kbReq := entry.SceneRequest{CallerScene: entry.SceneOutward, Mode: entry.InjectOnDemand, AllowLife: true}
+	kbLineAllowed := func(id, fallbackText string) bool {
+		if s != nil {
+			if e := s.Entries[id]; e != nil {
+				return entry.AllowInScene(entry.ClassifyEntryInMap(s.Entries, e, legacyGuard), kbReq)
+			}
+		}
+		return entry.AllowInScene(entry.ClassifyPrivacy(entry.PrivacyInput{LegacyHealthFallback: legacyGuard, Texts: []string{fallbackText}}), kbReq)
+	}
 	for _, l := range card.Parts[people.SecFacts] {
-		if !l.Pending {
+		if !l.Pending && kbLineAllowed(l.ID, l.Text) {
 			fact(l)
 		}
 	}
 	for _, l := range card.Parts[people.SecCollab] {
+		if !kbLineAllowed(l.ID, l.Text) {
+			continue
+		}
 		switch {
 		case l.Pending:
 		case !l.Inferred:
@@ -1896,7 +1924,7 @@ func (c *Curator) cardProfile(card *people.Card, inferred bool) (kbsrc.PersonPro
 		}
 	}
 	for _, l := range card.Parts[people.SecUserEval] {
-		if l.Pending {
+		if l.Pending || !kbLineAllowed(l.ID, l.Text) {
 			continue
 		}
 		if l.UserEdited {
@@ -1927,7 +1955,7 @@ func (c *Curator) cardProfile(card *people.Card, inferred bool) (kbsrc.PersonPro
 		}
 	}
 	if inferred {
-		if card.PortraitSummaryID != "" && strings.TrimSpace(card.PortraitSummary) != "" {
+		if card.PortraitSummaryID != "" && strings.TrimSpace(card.PortraitSummary) != "" && kbLineAllowed(card.PortraitSummaryID, card.PortraitSummary) {
 			srcs := lineSources(s, card.PortraitSummaryID)
 			if len(srcs) > 0 {
 				add(kbsrc.ProfileCandidate{
@@ -1941,14 +1969,14 @@ func (c *Curator) cardProfile(card *people.Card, inferred bool) (kbsrc.PersonPro
 			}
 		}
 		for _, l := range card.Parts[people.SecInferred] {
-			if !l.Pending {
+			if !l.Pending && kbLineAllowed(l.ID, l.Text) {
 				guess(l)
 			}
 		}
 	}
 	for _, l := range card.Parts[people.SecCommitments] {
 		cm := l.Commitment
-		if cm == nil {
+		if cm == nil || !kbLineAllowed(l.ID, cm.What) {
 			continue
 		}
 		repBy := reportedSpeaker(l)

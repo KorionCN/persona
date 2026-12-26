@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/analogy"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/history"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/kbsrc"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/memguard"
@@ -167,18 +168,51 @@ func (a *app) tensionBriefRoute(cfg curate.Config) *model.Route {
 	return cfg.Route()
 }
 
+type tensionBriefRPCRequest struct {
+	analogy.TensionBriefRequest
+	CallerScene     string   `json:"caller_scene,omitempty"`
+	AuthorizedTiers []string `json:"authorized_tiers,omitempty"`
+}
+
+// gateTensionBriefRequest enforces the unified scene-privacy gate before passing req
+// to internal/analogy. Caller-supplied is_owner_private_space is NEVER trusted;
+// without an authoritative platform caller_scene that allows life memories, req is
+// forced work-only (IsOwnerPrivateSpace=false, life domain downgraded to work).
+func gateTensionBriefRequest(req *analogy.TensionBriefRequest, callerScene string, authorizedTiers []string) {
+	if req == nil {
+		return
+	}
+	allowLife := entry.AllowInScene(entry.PrivacyOwnerLife, entry.SceneRequest{
+		CallerScene:         callerScene,
+		Domain:              req.Domain,
+		IsOwnerPrivateSpace: false,
+		AuthorizedTiers:     authorizedTiers,
+		Mode:                entry.InjectOnDemand,
+		AllowLife:           true,
+	})
+	if allowLife {
+		req.IsOwnerPrivateSpace = true
+		return
+	}
+	req.IsOwnerPrivateSpace = false
+	if strings.EqualFold(strings.TrimSpace(req.Domain), analogy.DomainLife) {
+		req.Domain = analogy.DomainWork
+	}
+}
+
 func (a *app) memoryTensionBrief(ctx context.Context, raw json.RawMessage) (any, error) {
-	var p analogy.TensionBriefRequest
+	var p tensionBriefRPCRequest
 	if err := strictDecode(raw, &p); err != nil {
 		return nil, &ext.Error{Code: "invalid", Message: err.Error()}
 	}
 	if p.Contribution != memorySourceID {
 		return nil, ext.NoContribution(p.Contribution)
 	}
-	if err := analogy.ValidateAndNormalizeTensionBriefRequest(&p); err != nil {
+	if err := analogy.ValidateAndNormalizeTensionBriefRequest(&p.TensionBriefRequest); err != nil {
 		return nil, &ext.Error{Code: "invalid", Message: err.Error()}
 	}
-	res, err := a.execTensionBrief(ctx, p)
+	gateTensionBriefRequest(&p.TensionBriefRequest, p.CallerScene, p.AuthorizedTiers)
+	res, err := a.execTensionBrief(ctx, p.TensionBriefRequest)
 	if err != nil {
 		return nil, &ext.Error{Code: "invalid", Message: err.Error()}
 	}
@@ -198,6 +232,8 @@ func (a *app) tensionBriefTool(ctx context.Context, raw json.RawMessage) (string
 	if err := analogy.ValidateAndNormalizeTensionBriefRequest(&p); err != nil {
 		return "", err
 	}
+	// Agent MCP tool calls carry no authoritative platform caller_scene: force work-only.
+	gateTensionBriefRequest(&p, "", nil)
 	res, err := a.execTensionBrief(ctx, p)
 	if err != nil {
 		return "", err

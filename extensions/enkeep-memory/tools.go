@@ -111,7 +111,8 @@ var readTools = []tool{
 		InputSchema: rulebookRenderSchema()},
 	{Name: "enkeep_tension_brief", Description: "Assemble an unresolved decision tension brief (<=1536 bytes, zero summary " +
 		"fields) with active contested conflict pairs, Contract 1 evidence gaps, and at most two difference-first gated " +
-		"historical analogies with mismatch_risk and paired derived rulers. Read-only; returns disabled when stance_v2_mode is off.",
+		"historical analogies with mismatch_risk and paired derived rulers. Read-only; work-only when invoked as an agent tool " +
+		"(agent-supplied is_owner_private_space is ignored without platform caller_scene); returns disabled when stance_v2_mode is off.",
 		InputSchema: tensionBriefToolSchema()},
 }
 

@@ -458,12 +458,14 @@ func TestBroadDomains_IDFRarityOutranksCommonTermsAndBaseRank(t *testing.T) {
 	highRankCommon := RecallItem{
 		ID: "high-rank-common", Kind: RecallKindStanceTension, Domain: WireDomainWork,
 		TaskType: "solution_design", Verified: true, Rank: 760,
-		Text: "General workflow note about commonphrase and routinecheck across teams.",
+		Text:        "General workflow note about commonphrase and routinecheck across teams.",
+		PrivacyTier: RecallPrivacyPublicOrWork,
 	}
 	lowRankRare := RecallItem{
 		ID: "low-rank-rare", Kind: RecallKindStanceTension, Domain: WireDomainWork,
 		TaskType: "solution_design", Verified: false, Rank: 700,
-		Text: "Never hardcode quorumlease timeouts; expose them as declarative configuration.",
+		Text:        "Never hardcode quorumlease timeouts; expose them as declarative configuration.",
+		PrivacyTier: RecallPrivacyPublicOrWork,
 	}
 	idx := &RecallIndex{items: []RecallItem{highRankCommon, lowRankRare}}
 
@@ -547,7 +549,8 @@ func TestBroadDomains_IDFRarityOutranksCommonTermsAndBaseRank(t *testing.T) {
 		many = append(many, RecallItem{
 			ID: fmt.Sprintf("cap-%d", i), Kind: kinds[i%len(kinds)], Domain: WireDomainWork,
 			TaskType: "solution_design", Rank: 720,
-			Text: txt,
+			Text:        txt,
+			PrivacyTier: RecallPrivacyPublicOrWork,
 		})
 	}
 	capIdx := &RecallIndex{items: many}
@@ -631,12 +634,12 @@ func TestPrivacyClassifierAndRequestAllowlist(t *testing.T) {
 
 func TestRecallCorrectness_ExplicitMissRetryBypassesCapAndEmptyQueryTerms(t *testing.T) {
 	items := []RecallItem{
-		{ID: "id-1", Kind: RecallKindRuleScoped, Domain: WireDomainWork, Rank: 720, Text: "Rule alpha for service mesh routing."},
-		{ID: "id-2", Kind: RecallKindEntityFact, Domain: WireDomainWork, Rank: 710, Text: "Fact beta for broker failover queue."},
-		{ID: "id-3", Kind: RecallKindStanceTension, Domain: WireDomainGeneral, Rank: 705, Text: "Principle gamma for small staged rollouts."},
-		{ID: "id-4", Kind: RecallKindPersonProfile, Domain: WireDomainGeneral, Rank: 700, Text: "Profile delta for review cadence."},
-		{ID: "id-5", Kind: RecallKindRuleScoped, Domain: WireDomainWork, Rank: 695, Text: "Rule epsilon for schema compatibility."},
-		{ID: "id-life", Kind: RecallKindEntityFact, Domain: WireDomainLife, Rank: 750, Text: "Private life filing reminder."},
+		{ID: "id-1", Kind: RecallKindRuleScoped, Domain: WireDomainWork, Rank: 720, Text: "Rule alpha for service mesh routing.", PrivacyTier: RecallPrivacyPublicOrWork},
+		{ID: "id-2", Kind: RecallKindEntityFact, Domain: WireDomainWork, Rank: 710, Text: "Fact beta for broker failover queue.", PrivacyTier: RecallPrivacyPublicOrWork},
+		{ID: "id-3", Kind: RecallKindStanceTension, Domain: WireDomainGeneral, Rank: 705, Text: "Principle gamma for small staged rollouts.", PrivacyTier: RecallPrivacyPublicOrWork},
+		{ID: "id-4", Kind: RecallKindPersonProfile, Domain: WireDomainGeneral, Rank: 700, Text: "Profile delta for review cadence.", PrivacyTier: RecallPrivacyPublicOrWork},
+		{ID: "id-5", Kind: RecallKindRuleScoped, Domain: WireDomainWork, Rank: 695, Text: "Rule epsilon for schema compatibility.", PrivacyTier: RecallPrivacyPublicOrWork},
+		{ID: "id-life", Kind: RecallKindEntityFact, Domain: WireDomainLife, Rank: 750, Text: "Private life filing reminder.", PrivacyTier: RecallPrivacyOwnerPrivate},
 	}
 	idx := &RecallIndex{items: items}
 

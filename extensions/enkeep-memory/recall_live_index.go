@@ -230,12 +230,13 @@ type liveIndexStateDiff struct {
 // the background alongside RecallIndex. DocIDs are partitioned so [0..publicCount)
 // are non-private entries and [publicCount..totalDocs) are owner-private entries.
 type recallLiveInvertedIndex struct {
-	baseState   *store.State
-	snapSeq     uint64
-	deltaGen    uint64
-	buildGen    uint64
-	excluded    excludedContactSet
-	entityNames map[string][]string
+	baseState         *store.State
+	snapSeq           uint64
+	deltaGen          uint64
+	buildGen          uint64
+	legacyHealthGuard bool
+	excluded          excludedContactSet
+	entityNames       map[string][]string
 
 	docs           []*entry.Entry
 	docFlags       []uint8
@@ -1113,12 +1114,13 @@ func buildRecallLiveIndexCtxErr(
 		return nil, nil
 	}
 	idx := &recallLiveInvertedIndex{
-		baseState:   st,
-		snapSeq:     snapSeq,
-		deltaGen:    deltaGen,
-		buildGen:    buildGen,
-		excluded:    excluded,
-		entityNames: entityNames,
+		baseState:         st,
+		snapSeq:           snapSeq,
+		deltaGen:          deltaGen,
+		buildGen:          buildGen,
+		legacyHealthGuard: legacyHealthGuardForState(st),
+		excluded:          excluded,
+		entityNames:       entityNames,
 	}
 	if st == nil || len(st.Entries) == 0 {
 		return idx, nil
@@ -1251,6 +1253,9 @@ func (idx *recallLiveInvertedIndex) diffForState(
 	entityNames map[string][]string,
 ) (*liveIndexStateDiff, bool) {
 	if ctx != nil && ctx.Err() != nil {
+		return nil, false
+	}
+	if idx == nil || idx.legacyHealthGuard != legacyHealthGuardForState(st) {
 		return nil, false
 	}
 	idx.diffMu.Lock()
@@ -1994,6 +1999,7 @@ func queryLiveRecallCandidatesWithIndex(
 	if len(qTerms) == 0 && len(ents) == 0 && len(projs) == 0 && len(wantIDs) == 0 {
 		return nil, nil
 	}
+	opts.LegacyHealthTextGuard = legacyHealthGuardForState(in.State)
 	if len(qTerms) == 0 && len(ents) == 0 && len(projs) == 0 {
 		return projectExplicitLiveIDs(in, wantIDs, derived, allowLife, allowHealth, opts, day), nil
 	}
@@ -2001,6 +2007,11 @@ func queryLiveRecallCandidatesWithIndex(
 	matcher := memsrc.NewRecallTokenMatcher(qTerms, ents, projs)
 	var aBuf, bBuf [16]string
 
+	// Invalidate stale inverted index whenever the pre-relabel health guard state changes
+	// (e.g. DomainRelabelVersion 1 -> 0 rollback even when *entry.Entry pointers are unchanged).
+	if inv != nil && inv.legacyHealthGuard != opts.LegacyHealthTextGuard {
+		inv = nil
+	}
 	var suppressed map[uint32]struct{}
 	var deltaEntries []*entry.Entry
 	if inv == nil {

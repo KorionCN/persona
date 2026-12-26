@@ -337,10 +337,10 @@ func TestV04ProfileExcludesS3S6AndIsolatesWorkRulesFromSensitive(t *testing.T) {
 			}
 		}
 	}
-	// 2. Work rules mis-tagged emotion/health must land in general interaction section, NEVER in Sensitive.
-	inter, ok := sum.SectionByFacet(entry.Interaction)
-	if !ok || len(inter.Points) != 2 {
-		t.Fatalf("expected 2 general interaction points (mis-tagged work rules released), got %+v", inter.Points)
+	// 2. Strictest-tier-wins (Design 334): work-method entries carrying health/emotion tags
+	// MUST NEVER enter general interaction section.
+	if inter, ok := sum.SectionByFacet(entry.Interaction); ok && len(inter.Points) != 0 {
+		t.Fatalf("tagged entries leaked into general interaction section: %+v", inter.Points)
 	}
 	for _, sens := range sum.Sensitive {
 		for _, pt := range sens.Points {
@@ -601,16 +601,26 @@ func TestV05WorkMethodSensitiveCleanupAndDirectHumanRelease(t *testing.T) {
 		},
 	}
 	sum := BuildWith(nil, prov, now, "zh-Hans")
-	if len(sum.Sensitive) != 1 || sum.Sensitive[0].Category != entry.CatHealth || len(sum.Sensitive[0].Points) != 1 || sum.Sensitive[0].Points[0].ID != "ov-persona-health" {
-		t.Fatalf("work-method items leaked into Sensitive: %+v", sum.Sensitive)
+	// Under Design 334 strictest-tier-wins, items carrying finance/health categories or origin
+	// spaces MUST stay isolated in Sensitive and NEVER enter general workflow/tools sections.
+	if wf, ok := sum.SectionByFacet(entry.Workflow); ok && len(wf.Points) > 0 {
+		t.Fatalf("finance-tagged workflow item leaked into general workflow section: %+v", wf)
 	}
-	wf, ok := sum.SectionByFacet(entry.Workflow)
-	if !ok || len(wf.Points) != 1 || wf.Points[0].ID != "ov-work-fin" {
-		t.Fatalf("cleaned workflow rule missing from general workflow section: %+v", wf)
+	if tools, ok := sum.SectionByFacet(entry.Tools); ok && len(tools.Points) > 0 {
+		t.Fatalf("health-tagged tools item leaked into general tools section: %+v", tools)
 	}
-	tools, ok := sum.SectionByFacet(entry.Tools)
-	if !ok || len(tools.Points) != 1 || tools.Points[0].ID != "ov-tool-health" {
-		t.Fatalf("cleaned tools rule missing from general tools section: %+v", tools)
+	foundPersonaHealth := false
+	for _, ssec := range sum.Sensitive {
+		if ssec.Category == entry.CatHealth {
+			for _, pt := range ssec.Points {
+				if pt.ID == "ov-persona-health" {
+					foundPersonaHealth = true
+				}
+			}
+		}
+	}
+	if !foundPersonaHealth {
+		t.Fatalf("persona health item missing from Sensitive[health]: %+v", sum.Sensitive)
 	}
 
 	// Direct-human S3 self-statement is allowed via entry.IsUntrustedAgentOnly while dispatched task stays blocked.

@@ -72,8 +72,11 @@ func TestAllowInScene_FullMatrix(t *testing.T) {
 		{"owner_main_empty_domain", SceneRequest{CallerScene: SceneOwnerMain, AllowLife: true}, expect{true, true, true}},
 		{"owner_main_work_domain", SceneRequest{CallerScene: SceneOwnerMain, Domain: Work, AllowLife: true}, expect{true, false, false}},
 		{"owner_leader_general", SceneRequest{CallerScene: SceneOwnerLeader, Domain: General, AllowLife: true}, expect{true, true, true}},
-		{"owner_private_space_life", SceneRequest{CallerScene: SceneOwnerPrivateSpace, Domain: Life, IsOwnerPrivateSpace: true, AllowLife: true}, expect{true, true, true}},
-		{"owner_private_space_health", SceneRequest{CallerScene: SceneOwnerPrivateSpace, Domain: Health, IsOwnerPrivateSpace: true, AllowLife: true}, expect{true, true, true}},
+		{"owner_private_space_life", SceneRequest{CallerScene: SceneOwnerPrivateSpace, Domain: Life, IsOwnerPrivateSpace: true, AllowLife: true}, expect{true, true, false}},
+		{"owner_private_space_health", SceneRequest{CallerScene: SceneOwnerPrivateSpace, Domain: Health, IsOwnerPrivateSpace: true, AllowLife: true}, expect{true, false, true}},
+		{"owner_private_space_general", SceneRequest{CallerScene: SceneOwnerPrivateSpace, Domain: General, IsOwnerPrivateSpace: true, AllowLife: true}, expect{true, true, true}},
+		{"owner_main_life_strict", SceneRequest{CallerScene: SceneOwnerMain, Domain: Life, AllowLife: true}, expect{true, true, false}},
+		{"owner_main_health_strict", SceneRequest{CallerScene: SceneOwnerMain, Domain: Health, AllowLife: true}, expect{true, false, true}},
 
 		// Non-owner / outward / push / handoff scenes: zero life or health leaks, even if IsOwnerPrivateSpace=true!
 		{"work_space", SceneRequest{CallerScene: SceneWorkSpace, Domain: General, IsOwnerPrivateSpace: true, AllowLife: true}, expect{true, false, false}},
@@ -103,6 +106,9 @@ func TestAllowInScene_FullMatrix(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			if got := AllowInScene(PrivacyUnset, tc.req); got {
+				t.Errorf("unset tier must ALWAYS fail closed, got true for %+v", tc.req)
+			}
 			if got := AllowInScene(PrivacyWorkOrGeneral, tc.req); got != tc.want.work {
 				t.Errorf("work: got=%v want=%v", got, tc.want.work)
 			}

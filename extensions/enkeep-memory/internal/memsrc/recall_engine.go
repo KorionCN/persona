@@ -490,13 +490,8 @@ func filterRecallDomain(items []RecallItem, req RecallRequest) []RecallItem {
 		if req.ExitQuarantine.Has(it.ID) {
 			continue
 		}
-		spBuf := [1]string{it.OriginSpace}
-		var spaces []string
-		if it.OriginSpace != "" {
-			spaces = spBuf[:]
-		}
-		cls := ClassifyRecallPrivacy(RecallPrivacyInput{Domain: it.Domain, OriginSpaces: spaces})
-		if !RecallRequestAllowsTier(req, cls) {
+		// Mandatory computed tier: unset (0) fails closed in entry.AllowInScene.
+		if !RecallRequestAllowsTier(req, it.PrivacyTier) {
 			continue
 		}
 		out = append(out, it)

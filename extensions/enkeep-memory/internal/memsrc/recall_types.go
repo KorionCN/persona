@@ -210,6 +210,10 @@ type RecallItem struct {
 	Verified bool `json:"verified,omitempty"`
 	// Score is the deterministic rule score used before budget arbitration.
 	Score int `json:"score,omitempty"`
+	// PrivacyTier carries the mandatory privacy classification computed by entry.ClassifyPrivacy.
+	// Wire-invisible (json:"-"). Zero value (PrivacyUnset) is ALWAYS denied by AllowInScene so
+	// any future exit that forgets to classify fails closed.
+	PrivacyTier entry.PrivacyTier `json:"-"`
 }
 
 // RecallFeedback is the privacy-minimized miss-recall closure event. It stores

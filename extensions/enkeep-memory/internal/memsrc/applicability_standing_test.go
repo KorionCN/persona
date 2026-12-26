@@ -585,13 +585,15 @@ func TestApplicabilityStandingPersonalDetailsRetentionGate(t *testing.T) {
 	for _, c := range beforeCands {
 		beforeSet[c.ID] = true
 	}
-	for _, wantID := range []string{"pc-id-1", "pc-comm-1", "pc-comm-2", "pc-val-1", "pc-think-1", "pc-int-1", "pc-int-2", "synth-l0-id", "synth-l0-detail"} {
+	for _, wantID := range []string{"pc-id-1", "pc-comm-1", "pc-comm-2", "pc-val-1", "pc-think-1", "synth-l0-id", "synth-l0-detail"} {
 		if !beforeSet[wantID] {
 			t.Fatalf("with NonMainEntityRecallVerified=false, %s must remain standing; got=%v", wantID, mapKeysBool(beforeSet))
 		}
 	}
-	if beforeSet["pc-sens-1"] {
-		t.Fatal("sensitive portrait dimension claim must never enter standing")
+	for _, privID := range []string{"pc-sens-1", "pc-int-1", "pc-int-2"} {
+		if beforeSet[privID] {
+			t.Fatalf("sensitive/non_work_interests portrait claim %s must never enter standing", privID)
+		}
 	}
 
 	// After non-main entity recall is verified (true): basic identity stays standing; personal details move to recall_only.

@@ -160,10 +160,12 @@ func TestCardProfileMapping(t *testing.T) {
 	if slices.Contains(texts(prof.Facts), "sensitive-line") {
 		t.Fatalf("K13 on opened a category: %q", texts(prof.Facts))
 	}
+	// KB person pages are readable across all scenes, so sensitive/health entries stay out
+	// of KB writeback even when K22.health is enabled.
 	c.St.S.Switches[entry.K22Resident+"."+entry.CatHealth] = entry.SwitchSetting{Value: "on", By: "user"}
 	prof, _ = c.cardProfile(c.PersonCard(pA, "2026-11-08"), true)
-	if !slices.Contains(texts(prof.Facts), "sensitive-line") {
-		t.Fatalf("K22 on: %q", texts(prof.Facts))
+	if slices.Contains(texts(prof.Facts), "sensitive-line") {
+		t.Fatalf("K22 on leaked sensitive-line into KB writeback: %q", texts(prof.Facts))
 	}
 	// K15 off: no inferences.
 	prof, _ = c.cardProfile(c.PersonCard(pA, "2026-11-08"), false)

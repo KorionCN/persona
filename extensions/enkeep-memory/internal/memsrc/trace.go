@@ -715,14 +715,27 @@ func compileStandingWithOptions(st *store.State, extras []Extra, room int, wantT
 			})
 			continue
 		}
-		if !r.GuardrailExempt {
-			if cats := ledgerEffectiveCategories(r); len(cats) > 0 || ledgerEffectiveOriginSpace(r) != "" {
-				recordLedgerPre(entry.ExitTraceItem{
-					ID: id, Kind: traceKind, Text: tracePreview(rawText),
-					Disposition: entry.ExitDispRecallOnly, ExcludeReason: entry.ExitReasonSensitiveSceneGated,
-				})
-				continue
-			}
+		legacyGuard := legacyHealthGuardForState(st)
+		standingReq := entry.SceneRequest{Mode: entry.InjectStanding}
+		ledgerCats := ledgerEffectiveCategories(r)
+		var ledgerSpaces []string
+		if sp := ledgerEffectiveOriginSpace(r); sp != "" {
+			ledgerSpaces = []string{sp}
+		}
+		ledgerTier := entry.ClassifyPrivacy(entry.PrivacyInput{
+			Categories:           ledgerCats,
+			OriginSpaces:         ledgerSpaces,
+			GuardrailExempt:      r.GuardrailExempt,
+			LegacyHealthFallback: legacyGuard,
+			Texts:                []string{rawText},
+			Sources:              lookupEvidenceEntries(st, r.CoveredIDs),
+		})
+		if !entry.AllowInScene(ledgerTier, standingReq) || (!r.GuardrailExempt && (len(ledgerCats) > 0 || len(ledgerSpaces) > 0)) {
+			recordLedgerPre(entry.ExitTraceItem{
+				ID: id, Kind: traceKind, Text: tracePreview(rawText),
+				Disposition: entry.ExitDispRecallOnly, ExcludeReason: entry.ExitReasonSensitiveSceneGated,
+			})
+			continue
 		}
 
 		bucket := BucketContract
@@ -997,8 +1010,9 @@ func compileStandingWithOptions(st *store.State, extras []Extra, room int, wantT
 			default:
 				continue
 			}
-			// Hard privacy iron law: sensitive 4 portrait dimensions NEVER enter global standing.
-			if entry.IsSensitivePortraitDim(dim) {
+			// Hard privacy iron law: sensitive portrait dimensions (incl. non_work_interests),
+			// life/health tags, pre-relabel health text, or life/health backing entries NEVER enter standing.
+			if !entry.AllowInScene(classifyPortraitClaimPrivacy(st, cl), entry.SceneRequest{Mode: entry.InjectStanding}) {
 				recordPre(entry.ExitTraceItem{
 					ID: id, Kind: traceKind, Text: tracePreview(text),
 					Disposition: entry.ExitDispRecallOnly, ExcludeReason: entry.ExitReasonSensitiveSceneGated,
@@ -1354,7 +1368,22 @@ func compileStandingWithOptions(st *store.State, extras []Extra, room int, wantT
 			})
 			continue
 		}
-		if !x.GuardrailExempt && (len(e.Categories) > 0 || e.OriginSpace != "") {
+		var l1Spaces []string
+		if sp := strings.TrimSpace(e.OriginSpace); sp != "" && !x.GuardrailExempt {
+			l1Spaces = []string{sp}
+		}
+		l1Tier := entry.ClassifyPrivacy(entry.PrivacyInput{
+			Domain:               e.Domain,
+			Categories:           e.Categories,
+			OriginSpaces:         l1Spaces,
+			WorkMethod:           entry.IsWorkMethodFacet(entry.Facet(e.Facet)),
+			GuardrailExempt:      x.GuardrailExempt,
+			LegacyHealthFallback: legacyHealthGuardForState(st),
+			Texts:                []string{e.Text},
+			Entities:             e.Subjects,
+			Sources:              lookupEvidenceEntries(st, x.Evidence),
+		})
+		if !entry.AllowInScene(l1Tier, entry.SceneRequest{Mode: entry.InjectStanding}) || (!x.GuardrailExempt && (len(e.Categories) > 0 || e.OriginSpace != "")) {
 			recordPre(entry.ExitTraceItem{
 				ID: e.ID, Kind: TraceKindEntry, Text: tracePreview(e.Text),
 				Disposition: entry.ExitDispRecallOnly, ExcludeReason: entry.ExitReasonSensitiveSceneGated,

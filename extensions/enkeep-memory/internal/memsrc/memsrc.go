@@ -1115,6 +1115,9 @@ type Entry struct {
 	UpdatedAt       string            `json:"updated_at,omitempty"`
 	SpeakerVerified *bool             `json:"speaker_verified,omitempty"`
 	Supersedes      string            `json:"supersedes,omitempty"`
+	// PrivacyTier carries the mandatory classification computed by entry.ClassifyPrivacy.
+	// Wire-invisible (json:"-"). Zero value (PrivacyUnset) fails closed in matchesSceneParams.
+	PrivacyTier entry.PrivacyTier `json:"-"`
 }
 
 // ErrBadAfter is an after this source did not give.
@@ -3205,6 +3208,8 @@ func pageWithCtx(ctx context.Context, st *store.State, sum *profile.Summary, ext
 		}
 		if emitContract2Meta {
 			ent = enrichContract2WireEntry(st, ent, ci.e, ci.last())
+		} else {
+			ent = stampWireEntryPrivacy(st, ent, ci.e)
 		}
 		if p.HasSceneParams() && !matchesSceneParams(ent, p) {
 			return Entry{}, false
@@ -3292,6 +3297,8 @@ func pageWithCtx(ctx context.Context, st *store.State, sum *profile.Summary, ext
 			}
 			if emitContract2Meta {
 				ent = enrichContract2WireEntry(st, ent, it.e, it.last)
+			} else {
+				ent = stampWireEntryPrivacy(st, ent, it.e)
 			}
 			if hasScene && !matchesSceneParams(ent, p) {
 				continue
@@ -6603,7 +6610,7 @@ func portraitPoolItemsWithAuditOpts(st *store.State, views []*entry.PortraitExpo
 			}
 			dim := strings.ToLower(strings.TrimSpace(cl.Dimension))
 			cats := portraitClaimCategories(cl)
-			isSens := entry.IsSensitivePortraitDim(dim) || (!cl.GuardrailExempt && (len(cats) > 0 || strings.TrimSpace(cl.OriginSpace) != ""))
+			isSens := classifyPortraitClaimPrivacy(st, cl) != entry.PrivacyWorkOrGeneral || (!cl.GuardrailExempt && (len(cats) > 0 || strings.TrimSpace(cl.OriginSpace) != ""))
 			if isSens {
 				sensClaims = append(sensClaims, cl)
 				continue
@@ -6660,6 +6667,34 @@ func portraitPoolItemsWithAuditOpts(st *store.State, views []*entry.PortraitExpo
 		}
 	}
 
+	// Pre-synthesis privacy filter on portrait:overview: remove any sentence backed by
+	// a life/health claim (e.g. non_work_interests or health) before emitting portrait:overview.
+	if bioOverview != "" && len(bioSentences) > 0 {
+		var publicSents []entry.PortraitBioSentence
+		for _, bs := range bioSentences {
+			keep := true
+			for _, cid := range bs.ClaimIDs {
+				if cl, ok := claimByID[strings.TrimSpace(cid)]; ok && classifyPortraitClaimPrivacy(st, cl) != entry.PrivacyWorkOrGeneral {
+					keep = false
+					break
+				}
+			}
+			if keep {
+				publicSents = append(publicSents, bs)
+			}
+		}
+		if len(publicSents) < len(bioSentences) {
+			bioSentences = publicSents
+			var parts []string
+			for _, bs := range publicSents {
+				if t := strings.TrimSpace(bs.Text); t != "" {
+					parts = append(parts, t)
+				}
+			}
+			bioOverview = strings.Join(parts, " ")
+		}
+	}
+
 	// Unified synthesis filtering for portrait:overview under claims_read=on
 	// (applies regardless of whether wire_applicability is active).
 	if bioOverview != "" && synthActive {
@@ -6693,7 +6728,6 @@ func portraitPoolItemsWithAuditOpts(st *store.State, views []*entry.PortraitExpo
 		entry.PortraitDimValuesBeliefs,
 		entry.PortraitDimThinkingDecision,
 		entry.PortraitDimCommunicationCognition,
-		entry.PortraitDimNonWorkInterests,
 	}
 	for _, dim := range generalDims {
 		cls := dimClaims[dim]
@@ -6845,16 +6879,20 @@ func portraitPoolItemsWithAuditOpts(st *store.State, views []*entry.PortraitExpo
 				}
 			}
 		}
+		sensTier := classifyPortraitClaimPrivacy(st, cl)
+		sensCats := entry.EnsureHubSensitiveCategories(cats[:min(len(cats), MaxCats)], sensTier)
 		e := Entry{
 			ID:          id,
 			Text:        clip(title+"："+claimText, MaxText),
 			Facet:       string(entry.Persona),
 			Status:      "active",
+			Domain:      entry.PrivacyTierToWireDomain("", sensTier),
 			OriginSpace: validSpace(cl.OriginSpace),
-			Categories:  cats[:min(len(cats), MaxCats)],
+			Categories:  sensCats[:min(len(sensCats), MaxCats)],
 			Standing:    false, // HARD INVARIANT: sensitive portrait claims NEVER stand
 			Rank:        920,
 			Subjects:    collectBoundedSubjects(meta.subjects, []string{cat}, cl.Subjects, sensRecallExtras),
+			PrivacyTier: sensTier,
 		}
 		out = append(out, item{x: &e, standing: false, rank: e.Rank, last: last, backingIDs: cl.EvidenceIDs})
 	}
@@ -7163,6 +7201,16 @@ func profileItems(st *store.State, sum *profile.Summary, extras []Extra, tombsto
 		points  []profile.Point
 		dropped bool
 	}
+	legacyGuard := legacyHealthGuardForState(st)
+	pointPrivacyOK := func(pt profile.Point) bool {
+		if st != nil && pt.ID != "" {
+			if e := st.Entries[pt.ID]; e != nil {
+				return entry.ClassifyEntryInMap(st.Entries, e, legacyGuard) == entry.PrivacyWorkOrGeneral
+			}
+		}
+		return entry.ClassifyPrivacy(entry.PrivacyInput{LegacyHealthFallback: legacyGuard, Texts: []string{pt.Text}}) == entry.PrivacyWorkOrGeneral
+	}
+
 	anyDropped := false
 	fsecs := make([]filteredSec, 0, len(sum.Sections))
 	for _, sec := range sum.Sections {
@@ -7172,7 +7220,7 @@ func profileItems(st *store.State, sum *profile.Summary, extras []Extra, tombsto
 		var kept []profile.Point
 		dropped := false
 		for _, pt := range sec.Points {
-			if profilePointTombstoned(pt, tombstones) || !allowPoint(pt) {
+			if profilePointTombstoned(pt, tombstones) || !pointPrivacyOK(pt) || !allowPoint(pt) {
 				dropped = true
 				anyDropped = true
 				continue
@@ -7212,9 +7260,10 @@ func profileItems(st *store.State, sum *profile.Summary, extras []Extra, tombsto
 		if len(sum.Recent) > 0 {
 			synthAudit.Record(exitline.SynthesisReasonUntraceable, "profile:overview:recent")
 		}
-	} else {
+	} else if !anyDropped {
 		for _, r := range sum.Recent {
-			if !profileTextMatchesTombstone(r, tombstones) {
+			if !profileTextMatchesTombstone(r, tombstones) &&
+				entry.ClassifyPrivacy(entry.PrivacyInput{LegacyHealthFallback: legacyGuard, Texts: []string{r}}) == entry.PrivacyWorkOrGeneral {
 				keptRecent = append(keptRecent, r)
 			}
 		}
@@ -7441,7 +7490,6 @@ func filterPortraitBioOverview(
 		entry.PortraitDimValuesBeliefs,
 		entry.PortraitDimThinkingDecision,
 		entry.PortraitDimCommunicationCognition,
-		entry.PortraitDimNonWorkInterests,
 	}
 	count := 0
 	for _, dim := range bioGeneralDims {

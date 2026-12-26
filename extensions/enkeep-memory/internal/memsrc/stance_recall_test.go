@@ -278,10 +278,11 @@ func TestOffMode_LegacyBareProjectSubjectParity(t *testing.T) {
 	// Ensure bare "project:alpha" subjects on legacy standing entries are NOT
 	// treated as explicit scope:project: exclusions under Params.Projects.
 	standingEntry := Entry{
-		ID:       "legacy-1",
-		Text:     "Keep status notes crisp",
-		Standing: true,
-		Subjects: []string{"project:alpha"},
+		ID:          "legacy-1",
+		Text:        "Keep status notes crisp",
+		Standing:    true,
+		Subjects:    []string{"project:alpha"},
+		PrivacyTier: entry.PrivacyWorkOrGeneral,
 	}
 	hasScope, matched := entryProjectMatch(standingEntry, []string{"beta"})
 	if hasScope || matched {
