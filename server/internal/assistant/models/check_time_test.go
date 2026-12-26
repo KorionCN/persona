@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -97,13 +98,13 @@ func TestCardRevisionFollowsEveryChange(t *testing.T) {
 // inACheck is a host whose questions go through the check they belong to, as the assistant's own do (Service.call).
 type inACheck struct {
 	*roleLaunchTestHost
-	lists int
+	lists atomic.Int64
 }
 
 func (h *inACheck) Call(ctx context.Context, device, method string, params, out any) error {
 	send := func(ctx context.Context, device, method string, params, out any) error {
 		if method == assistantwire.DeviceLaunchersList {
-			h.lists++
+			h.lists.Add(1)
 		}
 		return h.roleLaunchTestHost.Call(ctx, device, method, params, out)
 	}
@@ -123,8 +124,8 @@ func TestADroppedLauncherListIsAskedForAgain(t *testing.T) {
 	read := func(want int) {
 		t.Helper()
 		var list MachineLauncherListing
-		if err := c.CachedLauncherList(check, "box", launcherlist.ReadIn(""), &list); err != nil || len(list.Launchers) == 0 || h.lists != want {
-			t.Errorf("%d launchers after %d questions, want %d: %v", len(list.Launchers), h.lists, want, err)
+		if err := c.CachedLauncherList(check, "box", launcherlist.ReadIn(""), &list); err != nil || len(list.Launchers) == 0 || int(h.lists.Load()) != want {
+			t.Errorf("%d launchers after %d questions, want %d: %v", len(list.Launchers), h.lists.Load(), want, err)
 		}
 	}
 	read(1)
