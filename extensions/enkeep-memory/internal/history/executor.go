@@ -668,7 +668,7 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 			hasDone, _ := done.Has(key)
 			if !hasDone {
 				kind := chatNames.kind(ctx, it.Chat)
-				if admit, reason := AdmitDayStructural(kind, KBDay{Chat: it.Chat, Day: it.Day, Messages: messages}, cfg.Admission); !admit {
+				if admit, reason := AdmitDayStructural(kind, KBDay{Day: it.Day, Messages: messages}, cfg.Admission); !admit {
 					if serr := queue.Skip(it, reason); serr != nil {
 						addError("skip structurally excluded item %s: %v", key, serr)
 					}
@@ -1127,7 +1127,7 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 				kbDay, derr = deps.KB.ReadDay(ctx, rj.chat, d)
 				if derr != nil {
 					if errors.Is(derr, ErrDayNotFound) {
-						kbDay = KBDay{Chat: rj.chat, Day: d}
+						kbDay = KBDay{Day: d}
 					} else {
 						return makeErrorOutcomes(rj.items, derr.Error())
 					}
@@ -1278,7 +1278,7 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 				commitMu.Unlock()
 				return []UnitOutcome{oc}
 			}
-			if model.IsUnreadable(err) {
+			if errors.Is(err, model.ErrUnreadableOutput) {
 				oc.Status = "skipped"
 				oc.Reason = SkipReasonUnreadableExhausted
 				unreadableSkips.Add(1)
@@ -1338,10 +1338,10 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 			return makeErrorOutcomes(items, "open raw archive: "+aerr.Error())
 		}
 		batchDays := make([]string, len(subDays))
-		batchFPs := make([]string, len(subDays))
+		batchItems := make([]QueueItem, len(subDays))
 		for i, d := range subDays {
 			batchDays[i] = d.Ranked.Item.Day
-			batchFPs[i] = d.Ranked.Item.Fingerprint
+			batchItems[i] = d.Ranked.Item
 		}
 		headItem := subDays[0].Ranked.Item
 		archiveMonth := headItem.Day
@@ -1351,7 +1351,7 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 		baseArchiveKey := ArchiveKeyFor(headItem.Chat, headItem.Day, headItem.Fingerprint)
 		var batchDaysMeta []string
 		if len(subDays) > 1 {
-			baseArchiveKey = ArchiveKeyForBatch(chat, batchDays, BatchFingerprint(batchFPs))
+			baseArchiveKey = ArchiveKeyForBatch(chat, batchDays, BatchFingerprint(batchItems))
 			batchDaysMeta = batchDays
 		}
 

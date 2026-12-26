@@ -102,7 +102,7 @@ func TestReplayArchiveMonthZeroModel(t *testing.T) {
 func TestReplayRuleChangeAliasZeroModel(t *testing.T) {
 	proc := newTestBatchProcessor()
 	item := QueueItem{Chat: "synth-chat", Day: "2008-07-01", Fingerprint: "fp"}
-	day := KBDay{Chat: "synth-chat", Day: "2008-07-01", Messages: []KBMessage{{N: 1, Text: "09:00 Me: My hometown is Synth Old Town."}}}
+	day := KBDay{Day: "2008-07-01", Messages: []KBMessage{{N: 1, Text: "09:00 Me: My hometown is Synth Old Town."}}}
 	pA, err := ReplaySettlementAt(context.Background(), proc, item, day, synthHometownAnswer, "2026-12-05", nil, nil)
 	if err != nil {
 		t.Fatal(err)

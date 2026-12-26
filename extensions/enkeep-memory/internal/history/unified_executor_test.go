@@ -20,13 +20,15 @@ func TestStructuralAdmissionExcludesBotsZeroOwnerGroupsAndShortFragments(t *test
 	kb := newFakeKB()
 	q := hs.TypedQueue()
 
-	longOwner := "09:00 Alex Rivera: We finished tuning the greenhouse ventilation louvers and verified the morning watering timer across all four benches."
+	longOwner := "09:00 Alex Rivera: We finished tuning the greenhouse ventilation louvers and verified the morning watering timer across all four cedar benches before noon."
 	longStranger := "09:05 Jordan Lee: Posting the automated neighborhood newsletter digest with weekly recycling hours, street sweeping schedules, and park notices."
 	shortLine := "09:00 Alex Rivera: ok thanks"
 
 	addChat := func(id, kind, day string, lines []string) QueueItem {
+		lastAt, _ := time.Parse("2006-01-02T15:04:05Z", day+"T10:00:00Z")
 		kb.mu.Lock()
-		kb.chats[id] = KBMeta{ID: id, Name: "Chat " + id, Kind: kind, Source: "synth-im", Messages: len(lines), LastAt: day + "T10:00:00Z"}
+		kb.metas[id] = KBMeta{ID: id, Name: "Chat " + id, Kind: kind, Source: "synth-im", Messages: int64(len(lines)), LastAt: lastAt}
+		kb.chats = append(kb.chats, KBChat{ID: id, Source: "synth-im", Updated: lastAt})
 		kb.mu.Unlock()
 		kb.addDay(id, day, lines, "")
 		it := QueueItem{Chat: id, Day: day, Fingerprint: "fp-" + id, Era: EraHistory, Source: "synth-im", Batch: "adm-test"}
@@ -258,12 +260,14 @@ func TestMissingDaySkipIsNotPermanentAndReappearanceProcessesOnce(t *testing.T) 
 	dayLine := "09:00 Me: Reappearing synthetic journal note covering bench maintenance, watering schedules, and seasonal greenhouse inventory checks."
 
 	// 1. Initial discovery sees chat-rezone with day 2025-04-02 and enqueues it.
+	rezoneAt := time.Date(2025, 4, 2, 9, 0, 0, 0, time.UTC)
 	kb.addDay("chat-rezone", "2025-04-02", []string{dayLine}, "")
 	kb.mu.Lock()
-	kb.chats["chat-rezone"] = KBMeta{ID: "chat-rezone", Name: "Rezone Chat", Kind: "dm", Source: "synth-im", Messages: 1, LastAt: "2025-04-02T09:00:00Z"}
+	kb.metas["chat-rezone"] = KBMeta{ID: "chat-rezone", Name: "Rezone Chat", Kind: "dm", Source: "synth-im", Messages: 1, LastAt: rezoneAt}
+	kb.chats = []KBChat{{ID: "chat-rezone", Source: "synth-im", Updated: rezoneAt}}
 	kb.mu.Unlock()
 
-	dcfg := DiscoverConfig{Horizon: "2026-03-01", Now: func() time.Time { return now }}
+	dcfg := DiscoverConfig{Horizon: "2026-03-01", Now: now}
 	drep1, err := RunDiscover(context.Background(), DiscoverDeps{Store: hs, KB: kb, Config: dcfg})
 	if err != nil {
 		t.Fatalf("discover 1: %v", err)
@@ -275,7 +279,7 @@ func TestMissingDaySkipIsNotPermanentAndReappearanceProcessesOnce(t *testing.T) 
 	// 2. Day file disappears before execution (e.g. timezone shift moves it temporarily).
 	kb.mu.Lock()
 	delete(kb.days["chat-rezone"], "2025-04-02")
-	kb.chats["chat-rezone"] = KBMeta{ID: "chat-rezone", Name: "Rezone Chat", Kind: "dm", Source: "synth-im", Messages: 0, LastAt: "2025-04-02T09:00:00Z"}
+	kb.metas["chat-rezone"] = KBMeta{ID: "chat-rezone", Name: "Rezone Chat", Kind: "dm", Source: "synth-im", Messages: 0, LastAt: rezoneAt}
 	kb.mu.Unlock()
 
 	caller := &fakeCaller{answer: `{"facts":[],"observations":[]}`}
@@ -303,9 +307,11 @@ func TestMissingDaySkipIsNotPermanentAndReappearanceProcessesOnce(t *testing.T) 
 	}
 
 	// 3. Day file later reappears with the EXACT SAME content (same fingerprint!).
+	rezoneAt2 := time.Date(2025, 4, 2, 9, 5, 0, 0, time.UTC)
 	kb.addDay("chat-rezone", "2025-04-02", []string{dayLine}, "")
 	kb.mu.Lock()
-	kb.chats["chat-rezone"] = KBMeta{ID: "chat-rezone", Name: "Rezone Chat", Kind: "dm", Source: "synth-im", Messages: 2, LastAt: "2025-04-02T09:05:00Z"}
+	kb.metas["chat-rezone"] = KBMeta{ID: "chat-rezone", Name: "Rezone Chat", Kind: "dm", Source: "synth-im", Messages: 2, LastAt: rezoneAt2}
+	kb.chats = []KBChat{{ID: "chat-rezone", Source: "synth-im", Updated: rezoneAt2}}
 	kb.mu.Unlock()
 
 	drep2, err := RunDiscover(context.Background(), DiscoverDeps{Store: hs, KB: kb, Config: dcfg})

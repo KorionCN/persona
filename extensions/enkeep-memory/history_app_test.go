@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/history"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/kbsrc"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 	"github.com/nwverse/persona/sdk/go/wire"
 )
@@ -41,11 +42,11 @@ func writeH2Fixture(t *testing.T) string {
 		t.Fatal(err)
 	}
 	mkChat("h2-open-dm", "openwechat", "2025-06-15T10:00:00Z", map[string]string{
-		"2025-06-14": "- 09:00 SynthPol: Older imported message covering greenhouse bench checks, seed tray labels, and morning watering schedule details.\n",
-		"2025-06-15": "- 09:00 SynthPol: Newer imported message: water the seed trays only from the blue can because the green can holds outdoor fertilizer.\n- 09:01 Rho: Reply confirming we always water the indoor seed trays from the blue can and label every bench tray before dusk.\n",
+		"2025-06-14": "- 09:00 " + norm.Me + ": Older imported message covering greenhouse bench checks, seed tray labels, ventilation louvers, and morning watering schedule details.\n",
+		"2025-06-15": "- 09:00 " + norm.Me + ": Newer imported message: water the seed trays only from the blue can because the green can holds outdoor fertilizer for the terrace beds.\n- 09:01 Rho: Reply confirming we always water the indoor seed trays from the blue can, label every bench tray before dusk, and check soil moisture twice daily.\n",
 	})
 	mkChat("h2-lark-dm", "lark", "2025-06-10T09:00:00Z", map[string]string{
-		"2025-06-10": "- 10:00 Comet: Out-of-scope source day discussion covering long synthetic planning notes and logistics across the fixture.\n",
+		"2025-06-10": "- 10:00 Comet: Out-of-scope source day discussion covering long synthetic planning notes, seasonal supply timelines, and logistics across the fixture.\n",
 	})
 	return root
 }
@@ -72,7 +73,7 @@ func newH2TestApp(t *testing.T, enabled bool, sources []string) (*app, *store.St
 	cfg.HistoryLane.MaxDaysPerNight = 0
 	now := time.Date(2026, 12, 5, 2, 0, 0, 0, time.UTC)
 	a := newApp()
-	a.c = &curate.Curator{Src: fx, St: st, Cfg: cfg, Loc: time.UTC, Now: func() time.Time { return now }}
+	a.c = &curate.Curator{Src: fx, St: st, Cfg: cfg, Lang: "en", Loc: time.UTC, Now: func() time.Time { return now }}
 	a.openLedger(st.Dir)
 	t.Cleanup(a.Close)
 	return a, st

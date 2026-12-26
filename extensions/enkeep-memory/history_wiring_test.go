@@ -42,7 +42,9 @@ const wiringSynthAnswer = `{
       "ctx": "real",
       "chg": false,
       "unc": false,
-      "evidence": [{"n": 1, "quote": "water the seed trays only from the blue can", "speaker": "SynthPol"}]
+      "confidence": "high",
+      "impact": {"moment": "kb_lookup", "action": "Specify the blue watering can when planning indoor seed tray care.", "object": "seed trays"},
+      "evidence": [{"n": 1, "quote": "water the seed trays only from the blue can"}]
     }
   ]
 }`
@@ -248,9 +250,9 @@ func TestRunHistoryExecuteShadowWiring(t *testing.T) {
 		t.Fatalf("extract-done count=%d err=%v, want 1", doneN, err)
 	}
 	// No history entries reached state.json in shadow.
-	for id := range st.S.Entries {
-		if len(id) >= 3 && id[:3] == "h3-" {
-			t.Fatalf("shadow must not write h3 entries to state: %s", id)
+	for id, e := range st.S.Entries {
+		if st.S.EntryAllHistoryEvidence(e) {
+			t.Fatalf("shadow must not write era=history entries to state: %s", id)
 		}
 	}
 }
@@ -490,11 +492,11 @@ func writePilotScopeFixture(t *testing.T) string {
 		}
 	}
 	mkChat("ps-chat-a", map[string]string{
-		"2024-03-10": "- 09:00 Me: synthetic scoped month one line\n",
-		"2025-09-12": "- 09:00 Me: synthetic scoped month two line\n",
+		"2024-03-10": "- 09:00 Me: Synthetic scoped month one greenhouse journal entry covering morning watering, seed tray rotation, louver checks, and soil moisture calibration.\n",
+		"2025-09-12": "- 09:00 Me: Synthetic scoped month two greenhouse journal entry covering autumn tray preparation, water can labeling, and evening ventilation schedules.\n",
 	})
 	mkChat("ps-chat-b", map[string]string{
-		"2025-06-15": "- 09:00 Me: synthetic out-of-scope month line\n",
+		"2025-06-15": "- 09:00 Me: Synthetic out-of-scope month greenhouse journal entry covering mid-summer irrigation tests, shade cloth adjustments, and bench maintenance.\n",
 	})
 	return root
 }
@@ -791,10 +793,12 @@ func TestRunHistoryRoundLogsDiscoverSummaryWithoutChatIDs(t *testing.T) {
 }
 
 func synthHistoryProjection() *history.UnitProjection {
+	text := "A synthetic checkpoint observation."
 	return &history.UnitProjection{Entries: []*entry.Entry{{
-		ID:     "h3-synthetic-checkpoint",
+		ID:     curate.EntryID(entry.World, entry.Action, text, ""),
 		Facet:  entry.World,
-		Text:   "A synthetic checkpoint observation.",
+		Grain:  entry.Action,
+		Text:   text,
 		Origin: entry.Behavior,
 		Evidence: []entry.Evidence{{
 			Ref: "chats/synthetic",
@@ -867,7 +871,7 @@ func TestHistoryStateSinkBatchesSaveAndReplayIsIdempotent(t *testing.T) {
 	if err := sink2.CommitHistoryUnit(context.Background(), p, history.ModePilot); err != nil {
 		t.Fatal(err)
 	}
-	e := st2.S.Entries["h3-synthetic-checkpoint"]
+	e := st2.S.Entries[p.Entries[0].ID]
 	if e == nil || len(e.Evidence) != 1 {
 		t.Fatalf("replayed entry = %+v, want exactly one evidence row", e)
 	}
@@ -1024,7 +1028,7 @@ func TestAppCloseDrainsHistoryRoundCheckpoint(t *testing.T) {
 	defer reopened.Close()
 	historyEntries := 0
 	for _, e := range reopened.S.Entries {
-		if strings.HasPrefix(e.ID, "h3-") {
+		if reopened.S.EntryAllHistoryEvidence(e) {
 			historyEntries++
 		}
 	}

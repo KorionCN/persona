@@ -634,9 +634,11 @@ func TestDrainHistoryLaneZeroLossAndLiveDeltaResume(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// Enqueue a second synthetic history unit on a distinct chat so multi-day
+		// same-chat packing keeps them as 2 batches: unit 1 commits and unit 2 blocks on ctx.Done().
 		item2 := history.QueueItem{
-			Chat: "h2-open-dm", Day: "2025-06-14", Fingerprint: "fp-wiring-2",
-			Era: history.EraHistory, Source: "synth-im", Batch: "wiring-test",
+			Chat: "h2-lark-dm", Day: "2025-06-10", Fingerprint: "fp-wiring-2",
+			Era: history.EraHistory, Source: "lark", Batch: "wiring-test",
 			EnqueuedAt: "2026-12-01T00:00:01Z", Kind: history.QueueKindEnqueued,
 		}
 		if _, err := hs.TypedQueue().EnqueueIfNew(item2); err != nil {

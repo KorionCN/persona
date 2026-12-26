@@ -155,7 +155,7 @@ func fixedClock() func() time.Time {
 }
 
 func testExecConfig() ExecConfig {
-	cfg := testExecConfig()
+	cfg := DefaultExecConfig()
 	cfg.Processor = newTestBatchProcessor()
 	cfg.Admission.Disabled = true
 	return cfg

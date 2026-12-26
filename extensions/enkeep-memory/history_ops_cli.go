@@ -75,7 +75,7 @@ func isOfflineOwnerSpeaker(speaker string, owners []string) bool {
 	if s == "" {
 		return false
 	}
-	if s == norm.Me || strings.EqualFold(s, "me") || s == "我自己" {
+	if s == norm.Me || strings.EqualFold(s, "me") || s == "我自己" { // i18n-ignore: exact KB self-speaker label
 		return true
 	}
 	q := norm.Q(s)

@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/history"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/kbsrc"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
 
@@ -43,11 +44,11 @@ func TestAppHistoryUnifiedPipelineEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(chatDir, "2025-05-01.md"),
-		[]byte("- 09:00 Alex Rivera: The orchard drip controller was switched to zone 2 on 2025-05-01 to balance summer watering across the hillside.\n"), 0o600); err != nil {
+		[]byte("- 09:00 "+norm.Me+": The orchard drip controller was switched to zone 2 on 2025-05-01 to balance summer watering across the upper and lower hillside terraces.\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(chatDir, "2025-05-02.md"),
-		[]byte("- 09:00 Morgan Lin: Did you test the valve pressure this morning?\n- 09:10 Alex Rivera: Yes, I always flush the hillside drip filter before changing pressure valves.\n"), 0o600); err != nil {
+		[]byte("- 09:00 Morgan Lin: Did you test the valve pressure this morning?\n- 09:10 "+norm.Me+": Yes, I always flush the hillside drip filter before changing pressure valves.\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -87,21 +88,27 @@ func TestAppHistoryUnifiedPipelineEndToEnd(t *testing.T) {
 		reply: `{
 		  "summary": [],
 		  "facts": [{
-		    "kind": "fact",
-		    "claim": "The orchard drip controller switched to zone 2 on 2025-05-01.",
+		    "kind": "status",
+		    "claim": "The orchard drip controller was switched to zone 2 on 2025-05-01.",
 		    "about": "orchard drip controller",
 		    "when": "2025-05-01",
-		    "impact": "Use zone 2 when adjusting orchard irrigation.",
-		    "evidence": [{"n": 1, "quote": "orchard drip controller was switched to zone 2 on 2025-05-01", "speaker": "Alex Rivera"}]
+		    "domain": "life",
+		    "confidence": "high",
+		    "moment": "kb_lookup",
+		    "impact": "Use zone 2 settings when adjusting orchard drip controller schedules.",
+		    "impact_object": "orchard drip controller",
+		    "evidence": [{"n": 1, "quote": "orchard drip controller was switched to zone 2 on 2025-05-01"}]
 		  }],
 		  "observations": [{
 		    "facet": "persona",
 		    "type": "habit",
-		    "text": "Flushes the hillside drip filter before changing pressure valves.",
+		    "text": "Always flush the hillside drip filter before changing pressure valves.",
 		    "domain": "life",
 		    "kind": "trait",
 		    "ctx": "real",
-		    "evidence": [{"n": 3, "quote": "flush the hillside drip filter before changing pressure valves", "speaker": "Alex Rivera"}]
+		    "confidence": "high",
+		    "impact": {"moment": "kb_lookup", "action": "Include hillside drip filter flush step before pressure valve maintenance.", "object": "hillside drip filter"},
+		    "evidence": [{"n": 3, "quote": "flush the hillside drip filter before changing pressure valves"}]
 		  }]
 		}`,
 	}
@@ -151,7 +158,7 @@ func TestAppHistoryUnifiedPipelineEndToEnd(t *testing.T) {
 	}
 
 	// Verify hot-tier recall prefixes the all-history World fact with its historical date.
-	src := recallSourceFromEntryWithLookup(worldE, st.S, nil)
+	src := recallSourceFromEntryWithLookup(st.S, worldE, nil, nil)
 	if !strings.HasPrefix(src.Text, "[Historical record 2025-05-01 (past context, not current state)] ") {
 		t.Fatalf("all-history world recall text missing historical prefix: %q", src.Text)
 	}

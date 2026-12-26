@@ -290,7 +290,7 @@ func (s *historyStateSink) CommitHistoryUnit(_ context.Context, p *history.UnitP
 	for i, e := range commit {
 		var observedID string
 		if s.a != nil && s.a.c != nil {
-			observedID = s.a.c.Observe(e)
+			observedID = s.a.c.Observe(e, "history")
 		} else {
 			st.PutNewEntry(e)
 			observedID = e.ID

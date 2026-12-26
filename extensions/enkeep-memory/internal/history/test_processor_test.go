@@ -122,22 +122,25 @@ func (p testBatchProcessor) ExtractBatch(ctx context.Context, req BatchExtractRe
 		return nil, err
 	}
 	creq := ContractRequest{
-		Step:     "daily",
-		UserJSON: string(b),
-		Multiple: req.Multiple,
-		Chat:     req.Chat,
-		Day:      req.Days[0].Item.Day,
+		Step:      "daily",
+		System:    "test-daily-system",
+		UserJSON:  string(b),
+		Schema:    []byte(`{"type":"object"}`),
+		MaxTokens: 4096,
+		Multiple:  req.Multiple,
+		Chat:      req.Chat,
+		Day:       req.Days[0].Item.Day,
 	}
 	raw, err := req.Call(ctx, creq)
 	if err != nil {
 		return nil, err
 	}
 	if verr := p.ValidateRawAnswer(raw); verr != nil {
-		return nil, model.MarkUnreadable(verr)
+		return nil, &model.UnreadableOutputError{Message: verr.Error()}
 	}
 	res, perr := p.project(req.Chat, req.Days, []BatchPartOutput{{Prompt: schema.DailyPrompt, Text: raw}}, req.NowRFC)
 	if perr != nil {
-		return nil, model.MarkUnreadable(perr)
+		return nil, &model.UnreadableOutputError{Message: perr.Error()}
 	}
 	res.ModelCalls = 1
 	return res, nil
@@ -174,6 +177,10 @@ func (testBatchProcessor) project(chat string, days []BatchDayInput, parts []Bat
 		if err := json.Unmarshal([]byte(testExtractJSON(pt.Text)), &w); err != nil {
 			return nil, err
 		}
+		originVer := schema.Ruleset + "+history-h3"
+		if pv := strings.TrimSpace(pt.Prompt); pv != "" {
+			originVer = pv + "@" + schema.Ruleset + "+history-h3"
+		}
 		for _, f := range w.Facts {
 			var evs []entry.Evidence
 			minDay, maxDay := "", ""
@@ -203,7 +210,8 @@ func (testBatchProcessor) project(chat string, days []BatchDayInput, parts []Bat
 			ent := &entry.Entry{
 				ID: "w-" + hex.EncodeToString(h[:5]), Facet: entry.World, Grain: entry.Action,
 				Kind: entry.KindState, Text: f.Claim, Status: entry.Candidate, Origin: entry.Behavior,
-				First: minDay, Last: maxDay, Updated: nowRFC, Evidence: evs,
+				OriginVersion: originVer,
+				First:         minDay, Last: maxDay, Updated: nowRFC, Evidence: evs,
 			}
 			res.Entries = append(res.Entries, ent)
 			res.Facts++
@@ -245,9 +253,9 @@ func (testBatchProcessor) project(chat string, days []BatchDayInput, parts []Bat
 			h := sha256.Sum256([]byte(string(facet) + "|" + norm.Q(o.Text)))
 			ent := &entry.Entry{
 				ID: "h-" + hex.EncodeToString(h[:5]), Facet: facet, Grain: entry.Action,
-				Type: o.Type, Kind: entry.EntryKind(o.Kind), Domain: entry.Domain(o.Domain),
+				Type: o.Type, Kind: entry.EntryKind(o.Kind), Domain: o.Domain,
 				Subject: o.Subject, Target: o.Target, Text: o.Text, Vt: o.Vt,
-				Status: entry.Candidate, Origin: entry.Behavior,
+				Status: entry.Candidate, Origin: entry.Behavior, OriginVersion: originVer,
 				First: minDay, Last: maxDay, Updated: nowRFC, Evidence: evs,
 			}
 			res.Entries = append(res.Entries, ent)

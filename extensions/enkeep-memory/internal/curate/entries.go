@@ -367,9 +367,11 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 		e.ValidFrom = e.First // a relation holds from when it was first seen until newer evidence says otherwise
 	}
 	e.Scopes, e.ScopeDefaulted = accumulateScopesForMode(c.applicabilityMergeMode(), ScopeParty{}, scopePartyOfInState(c.St.S, e))
-	rawObs := initNewEntryClaimsWithOpts(e, opts)
-	if c.fastObsSink != nil && len(rawObs) > 0 {
-		c.fastObsSink[id] = append(c.fastObsSink[id], rawObs...)
+	if !allHistory {
+		rawObs := initNewEntryClaimsWithOpts(e, opts)
+		if c.fastObsSink != nil && len(rawObs) > 0 {
+			c.fastObsSink[id] = append(c.fastObsSink[id], rawObs...)
+		}
 	}
 	entry.AccumulateObservedProvenance(e, e.Evidence, c.quoteHintLookup())
 	recountOwn(e)

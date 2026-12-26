@@ -710,7 +710,7 @@ func runHistoryReplayOpts(opts historyReplayCLIOptions) (*historyReplayReport, e
 				}
 			}
 		}
-		observedID := cur.Observe(e)
+		observedID := cur.Observe(e, "history-replay")
 		if observedID == "" {
 			out.Skipped++
 			continue

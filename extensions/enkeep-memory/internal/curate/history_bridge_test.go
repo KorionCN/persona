@@ -6,12 +6,14 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/history"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/kbsrc"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
 
@@ -59,9 +61,9 @@ func TestHistoryBridgeFactsAndLifeHealthNotDropped(t *testing.T) {
 		"dm-family": {
 			meta: `{"source":"synth-im","kind":"dm","name":"Morgan Rivera","messages":3,"last_at":"2025-05-10T10:00:00Z"}`,
 			days: map[string]string{
-				"2025-05-10": "- 09:00 Alex Rivera: Our seasonal allergy checkup at Maple Clinic is scheduled for 2025-05-18 at 10:00.\n" +
-					"- 09:05 Alex Rivera: We renewed the apartment lease for Harbor Building unit 4B through 2026-05-31.\n" +
-					"- 09:10 Alex Rivera: I always keep printed backup travel documents in the front zipper pocket.\n",
+				"2025-05-10": "- 09:00 " + norm.Me + ": The seasonal allergy medical checkup at Maple Clinic is scheduled for 2025-05-18 at 10:00.\n" +
+					"- 09:05 " + norm.Me + ": We renewed the apartment lease for Harbor Building unit 4B through 2026-05-31.\n" +
+					"- 09:10 " + norm.Me + ": I always keep printed backup travel documents in the front zipper pocket.\n",
 			},
 		},
 	})
@@ -81,40 +83,54 @@ func TestHistoryBridgeFactsAndLifeHealthNotDropped(t *testing.T) {
 	  "summary": [],
 	  "facts": [
 	    {
-	      "kind": "fact",
-	      "claim": "The seasonal allergy checkup at Maple Clinic is scheduled for 2025-05-18.",
+	      "kind": "status",
+	      "claim": "The seasonal allergy medical checkup at Maple Clinic is scheduled for 2025-05-18.",
 	      "about": "Maple Clinic",
 	      "when": "2025-05-18",
+	      "domain": "life",
 	      "sensitive": "health",
-	      "impact": "Remember the Maple Clinic appointment date.",
-	      "evidence": [{"n": 1, "quote": "seasonal allergy checkup at Maple Clinic is scheduled for 2025-05-18", "speaker": "Alex Rivera"}]
+	      "confidence": "high",
+	      "moment": "kb_lookup",
+	      "impact": "Check Maple Clinic appointment schedule before planning travel.",
+	      "impact_object": "Maple Clinic",
+	      "evidence": [{"n": 1, "quote": "seasonal allergy medical checkup at Maple Clinic is scheduled for 2025-05-18"}]
 	    },
 	    {
-	      "kind": "fact",
-	      "claim": "The Harbor Building unit 4B lease was renewed through 2026-05-31.",
+	      "kind": "status",
+	      "claim": "Renewed the apartment lease for Harbor Building unit 4B through 2026-05-31.",
 	      "about": "Harbor Building",
 	      "when": "2025-05-10",
-	      "impact": "Track the Harbor Building unit 4B lease end date.",
-	      "evidence": [{"n": 2, "quote": "renewed the apartment lease for Harbor Building unit 4B through 2026-05-31", "speaker": "Alex Rivera"}]
+	      "domain": "life",
+	      "confidence": "high",
+	      "moment": "kb_lookup",
+	      "impact": "Check Harbor Building unit 4B lease renewal deadline in spring.",
+	      "impact_object": "Harbor Building",
+	      "evidence": [{"n": 2, "quote": "renewed the apartment lease for Harbor Building unit 4B through 2026-05-31"}]
 	    },
 	    {
-	      "kind": "fact",
+	      "kind": "status",
 	      "claim": "Hallucinated claim with a fabricated quote.",
 	      "about": "nobody",
 	      "when": "2025-05-10",
-	      "impact": "Should never survive verification.",
-	      "evidence": [{"n": 1, "quote": "this quote does not exist anywhere in the chat", "speaker": "Alex Rivera"}]
+	      "domain": "life",
+	      "confidence": "high",
+	      "moment": "kb_lookup",
+	      "impact": "Reject fabricated quote during verification checks.",
+	      "impact_object": "nobody",
+	      "evidence": [{"n": 1, "quote": "this quote does not exist anywhere in the chat"}]
 	    }
 	  ],
 	  "observations": [
 	    {
 	      "facet": "persona",
 	      "type": "habit",
-	      "text": "Keeps printed backup travel documents in the front zipper pocket.",
+	      "text": "Always keep printed backup travel documents in the front zipper pocket.",
 	      "domain": "life",
 	      "kind": "trait",
 	      "ctx": "real",
-	      "evidence": [{"n": 3, "quote": "keep printed backup travel documents in the front zipper pocket", "speaker": "Alex Rivera"}]
+	      "confidence": "high",
+	      "impact": {"moment": "kb_lookup", "action": "Check front zipper pocket checklist when preparing travel documents.", "object": "travel documents"},
+	      "evidence": [{"n": 3, "quote": "keep printed backup travel documents in the front zipper pocket"}]
 	    }
 	  ]
 	}` + "\n```"
@@ -151,7 +167,7 @@ func TestHistoryBridgeFactsAndLifeHealthNotDropped(t *testing.T) {
 		}
 		if strings.Contains(e.Text, "Maple Clinic") {
 			sawHealth = true
-			if !e.HasCategory(entry.CatHealth) {
+			if !slices.Contains(e.Cats(), entry.CatHealth) {
 				t.Errorf("health fact missing CatHealth tag: categories=%v", e.Categories)
 			}
 		}
@@ -194,7 +210,7 @@ func TestHistoryBridgeGroupStrangerNotAttributedToOwner(t *testing.T) {
 			meta: `{"source":"synth-im","kind":"group","name":"Neighborhood Cycling Club","messages":2,"last_at":"2025-06-01T11:00:00Z"}`,
 			days: map[string]string{
 				"2025-06-01": "- 10:00 Jordan Lee: I commute by folding bicycle every weekday and prefer steel frames over carbon.\n" +
-					"- 10:05 Alex Rivera: I ride the north river loop on Sunday mornings whenever the trail is dry.\n",
+					"- 10:05 " + norm.Me + ": I ride the north river loop on Sunday mornings whenever the trail is dry.\n",
 			},
 		},
 	})
@@ -216,20 +232,24 @@ func TestHistoryBridgeGroupStrangerNotAttributedToOwner(t *testing.T) {
 	    {
 	      "facet": "persona",
 	      "type": "habit",
-	      "text": "Commutes by folding bicycle every weekday and prefers steel frames.",
+	      "text": "Commute by folding bicycle every weekday and prefer steel frames.",
 	      "domain": "life",
 	      "kind": "trait",
 	      "ctx": "real",
-	      "evidence": [{"n": 1, "quote": "commute by folding bicycle every weekday and prefer steel frames", "speaker": "Jordan Lee"}]
+	      "confidence": "high",
+	      "impact": {"moment": "kb_lookup", "action": "Suggest folding bicycle commuter gear when asked about weekday rides.", "object": "bicycle"},
+	      "evidence": [{"n": 1, "quote": "commute by folding bicycle every weekday and prefer steel frames"}]
 	    },
 	    {
 	      "facet": "persona",
 	      "type": "habit",
-	      "text": "Rides the north river loop on Sunday mornings when the trail is dry.",
+	      "text": "Ride the north river loop on Sunday mornings whenever the trail is dry.",
 	      "domain": "life",
 	      "kind": "trait",
 	      "ctx": "real",
-	      "evidence": [{"n": 2, "quote": "ride the north river loop on Sunday mornings whenever the trail is dry", "speaker": "Alex Rivera"}]
+	      "confidence": "high",
+	      "impact": {"moment": "kb_lookup", "action": "Check Sunday trail weather before suggesting north river loop plans.", "object": "north river loop"},
+	      "evidence": [{"n": 2, "quote": "ride the north river loop on Sunday mornings whenever the trail is dry"}]
 	    }
 	  ]
 	}`
@@ -284,10 +304,10 @@ func TestHistoryBridgeSingleDayVsMergedDayEquivalenceAndCrossReplay(t *testing.T
 		"dm-work": {
 			meta: `{"source":"synth-im","kind":"dm","name":"Taylor Kim","messages":4,"last_at":"2025-04-02T10:00:00Z"}`,
 			days: map[string]string{
-				"2025-04-01": "- 09:00 Alex Rivera: The cedar greenhouse roof inspection passed on 2025-04-01 with zero leaks found.\n" +
+				"2025-04-01": "- 09:00 " + norm.Me + ": The cedar greenhouse roof inspection passed on 2025-04-01 with zero leaks found.\n" +
 					"- 09:05 Taylor Kim: Great news, I logged the inspection certificate.\n",
 				"2025-04-02": "- 08:30 Taylor Kim: Did the pump replacement arrive today?\n" +
-					"- 08:45 Alex Rivera: Yes, the solar irrigation pump installation completed on 2025-04-02 for bed 3.\n",
+					"- 08:45 " + norm.Me + ": Yes, the solar irrigation pump installation completed on 2025-04-02 for bed 3.\n",
 			},
 		},
 	})
@@ -304,24 +324,32 @@ func TestHistoryBridgeSingleDayVsMergedDayEquivalenceAndCrossReplay(t *testing.T
 	singleAns1 := `{
 	  "summary": [],
 	  "facts": [{
-	    "kind": "fact",
+	    "kind": "status",
 	    "claim": "The cedar greenhouse roof inspection passed on 2025-04-01 with zero leaks.",
 	    "about": "cedar greenhouse",
 	    "when": "2025-04-01",
-	    "impact": "No roof repair is needed for the cedar greenhouse.",
-	    "evidence": [{"n": 1, "quote": "cedar greenhouse roof inspection passed on 2025-04-01 with zero leaks", "speaker": "Alex Rivera"}]
+	    "domain": "life",
+	    "confidence": "high",
+	    "moment": "kb_lookup",
+	    "impact": "Skip roof leak repair scheduling for cedar greenhouse this season.",
+	    "impact_object": "cedar greenhouse",
+	    "evidence": [{"n": 1, "quote": "The cedar greenhouse roof inspection passed on 2025-04-01 with zero leaks"}]
 	  }],
 	  "observations": []
 	}`
 	singleAns2 := `{
 	  "summary": [],
 	  "facts": [{
-	    "kind": "fact",
+	    "kind": "status",
 	    "claim": "The solar irrigation pump installation completed on 2025-04-02 for bed 3.",
 	    "about": "bed 3",
 	    "when": "2025-04-02",
-	    "impact": "Bed 3 now runs on the solar irrigation pump.",
-	    "evidence": [{"n": 2, "quote": "solar irrigation pump installation completed on 2025-04-02 for bed 3", "speaker": "Alex Rivera"}]
+	    "domain": "life",
+	    "confidence": "high",
+	    "moment": "kb_lookup",
+	    "impact": "Route bed 3 watering maintenance through solar irrigation pump checks.",
+	    "impact_object": "bed 3",
+	    "evidence": [{"n": 2, "quote": "the solar irrigation pump installation completed on 2025-04-02 for bed 3"}]
 	  }],
 	  "observations": []
 	}`
@@ -331,20 +359,28 @@ func TestHistoryBridgeSingleDayVsMergedDayEquivalenceAndCrossReplay(t *testing.T
 	  "summary": [],
 	  "facts": [
 	    {
-	      "kind": "fact",
+	      "kind": "status",
 	      "claim": "The cedar greenhouse roof inspection passed on 2025-04-01 with zero leaks.",
 	      "about": "cedar greenhouse",
 	      "when": "2025-04-01",
-	      "impact": "No roof repair is needed for the cedar greenhouse.",
-	      "evidence": [{"n": 1, "quote": "cedar greenhouse roof inspection passed on 2025-04-01 with zero leaks", "speaker": "Alex Rivera"}]
+	      "domain": "life",
+	      "confidence": "high",
+	      "moment": "kb_lookup",
+	      "impact": "Skip roof leak repair scheduling for cedar greenhouse this season.",
+	      "impact_object": "cedar greenhouse",
+	      "evidence": [{"n": 1, "quote": "The cedar greenhouse roof inspection passed on 2025-04-01 with zero leaks"}]
 	    },
 	    {
-	      "kind": "fact",
+	      "kind": "status",
 	      "claim": "The solar irrigation pump installation completed on 2025-04-02 for bed 3.",
 	      "about": "bed 3",
 	      "when": "2025-04-02",
-	      "impact": "Bed 3 now runs on the solar irrigation pump.",
-	      "evidence": [{"n": 4, "quote": "solar irrigation pump installation completed on 2025-04-02 for bed 3", "speaker": "Alex Rivera"}]
+	      "domain": "life",
+	      "confidence": "high",
+	      "moment": "kb_lookup",
+	      "impact": "Route bed 3 watering maintenance through solar irrigation pump checks.",
+	      "impact_object": "bed 3",
+	      "evidence": [{"n": 4, "quote": "the solar irrigation pump installation completed on 2025-04-02 for bed 3"}]
 	    }
 	  ],
 	  "observations": []
@@ -375,7 +411,7 @@ func TestHistoryBridgeSingleDayVsMergedDayEquivalenceAndCrossReplay(t *testing.T
 	}
 	stSingle.Lock()
 	for _, e := range append(r1.Entries, r2.Entries...) {
-		cSingle.Observe(e)
+		cSingle.Observe(e, "hist-single")
 	}
 	stSingle.Unlock()
 
@@ -402,7 +438,7 @@ func TestHistoryBridgeSingleDayVsMergedDayEquivalenceAndCrossReplay(t *testing.T
 	}
 	stMerged.Lock()
 	for _, e := range rMerged.Entries {
-		cMerged.Observe(e)
+		cMerged.Observe(e, "hist-merged")
 	}
 	stMerged.Unlock()
 
@@ -441,7 +477,7 @@ func TestHistoryBridgeSingleDayVsMergedDayEquivalenceAndCrossReplay(t *testing.T
 	// 2. Cross-replay merged entries into single-day store -> zero duplicate entries or evidence rows.
 	stSingle.Lock()
 	for _, e := range rMerged.Entries {
-		cSingle.Observe(e)
+		cSingle.Observe(e, "hist-cross")
 	}
 	stSingle.Unlock()
 	if len(stSingle.S.Entries) != 2 {
@@ -521,10 +557,10 @@ func TestHistoryObserveProtectsLiveDeletedAndUserEdited(t *testing.T) {
 	}
 
 	st.Lock()
-	gotLive := c.Observe(makeHist(liveText))
-	gotDel := c.Observe(makeHist(delText))
-	gotRet := c.Observe(makeHist(retText))
-	gotEdit := c.Observe(makeHist(editText))
+	gotLive := c.Observe(makeHist(liveText), "hist")
+	gotDel := c.Observe(makeHist(delText), "hist")
+	gotRet := c.Observe(makeHist(retText), "hist")
+	gotEdit := c.Observe(makeHist(editText), "hist")
 	st.Unlock()
 
 	if gotLive != liveID {

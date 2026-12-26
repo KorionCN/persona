@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -18,6 +19,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/triage"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/verify"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/voice"
 )
 
 // HistoryBridge connects the history executor and zero-model archive replay to the
@@ -144,7 +146,7 @@ func (b *HistoryBridge) buildComposite(ctx context.Context, chat string, days []
 		}
 		for _, m := range bd.Day.Messages {
 			compN++
-			l := norm.Parse(m.N, m.Text)
+			l := voice.Relabel(norm.Parse(m.N, m.Text))
 			l.N = compN
 			if multiDay {
 				if strings.TrimSpace(l.Time) != "" {
@@ -211,7 +213,7 @@ func (b *HistoryBridge) buildComposite(ctx context.Context, chat string, days []
 
 	return historyComposite{
 		u:         u,
-		d:         triage.Decision{Action: triage.Admit, Tier: tier, Shown: shown},
+		d:         triage.Decision{Action: triage.Include, Tier: tier, Shown: shown},
 		lineDay:   lineDay,
 		lineOrigN: lineOrigN,
 		prov:      prov,
@@ -295,7 +297,7 @@ func (b *HistoryBridge) ExtractBatch(ctx context.Context, req history.BatchExtra
 			return "", err
 		}
 		if _, perr := parseDailyOutput([]byte(extractBalancedDailyJSON(raw))); perr != nil {
-			return "", model.MarkUnreadable(perr)
+			return "", &model.UnreadableOutputError{Message: perr.Error()}
 		}
 		return raw, nil
 	}
@@ -477,7 +479,7 @@ func (b *HistoryBridge) projectAnswer(comp historyComposite, shown map[int]bool,
 					rej = itemGateWithOptions(w, store.Fact, it, ev, k, false, gateCtx)
 				}
 			}
-			if rej == "" {
+			if rej == "" && schema.DailyAtLeast(effectivePrompt, 8) {
 				rej = factCheck(it)
 			}
 			if rej == "" {
@@ -658,7 +660,7 @@ func formatLinePartRange(ns []int) string {
 	}
 	cp := append([]int(nil), ns...)
 	sort.Ints(cp)
-	return norm.Itoa(cp[0]) + "-" + norm.Itoa(cp[len(cp)-1])
+	return strconv.Itoa(cp[0]) + "-" + strconv.Itoa(cp[len(cp)-1])
 }
 
 // extractBalancedDailyJSON strips an optional markdown code fence and extracts the

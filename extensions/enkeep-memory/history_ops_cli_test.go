@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/history"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
 
@@ -32,10 +33,10 @@ func TestHistoryReplayDryRunApplyIdempotentAndOneStepUndo(t *testing.T) {
 		t.Fatal(err)
 	}
 	dayBody := "" +
-		"- 09:00 Alex Rivera: We switched the greenhouse heater fuel delivery to Harbor Supply on 2025-05-10.\n" +
-		"- 09:05 Alex Rivera: The north orchard gate uses keypad code schedule updates every spring season.\n" +
-		"- 09:10 Alex Rivera: The old storage shed roof warranty expired on 2025-05-10.\n" +
-		"- 09:15 Alex Rivera: The potting bench lamp uses warm LED bulbs for early morning seedlings.\n"
+		"- 09:00 " + norm.Me + ": We switched the greenhouse heater fuel delivery to Harbor Supply on 2025-05-10.\n" +
+		"- 09:05 " + norm.Me + ": The north orchard gate uses keypad code schedule updates every spring season.\n" +
+		"- 09:10 " + norm.Me + ": The old storage shed roof warranty expired on 2025-05-10.\n" +
+		"- 09:15 " + norm.Me + ": The potting bench lamp uses warm LED bulbs for early morning seedlings.\n"
 	if err := os.WriteFile(filepath.Join(chatDir, "2025-05-10.md"), []byte(dayBody), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -44,36 +45,52 @@ func TestHistoryReplayDryRunApplyIdempotentAndOneStepUndo(t *testing.T) {
 	  "summary": [],
 	  "facts": [
 	    {
-	      "kind": "fact",
-	      "claim": "Greenhouse heater fuel delivery switched to Harbor Supply on 2025-05-10.",
+	      "kind": "status",
+	      "claim": "We switched the greenhouse heater fuel delivery to Harbor Supply on 2025-05-10.",
 	      "about": "Harbor Supply",
 	      "when": "2025-05-10",
-	      "impact": "Order heater fuel from Harbor Supply.",
-	      "evidence": [{"n": 1, "quote": "switched the greenhouse heater fuel delivery to Harbor Supply on 2025-05-10", "speaker": "Alex Rivera"}]
+	      "domain": "life",
+	      "confidence": "high",
+	      "moment": "kb_lookup",
+	      "impact": "Order greenhouse heater fuel refills through Harbor Supply.",
+	      "impact_object": "Harbor Supply",
+	      "evidence": [{"n": 1, "quote": "switched the greenhouse heater fuel delivery to Harbor Supply on 2025-05-10"}]
 	    },
 	    {
-	      "kind": "fact",
-	      "claim": "North orchard gate keypad schedule updates every spring season.",
+	      "kind": "status",
+	      "claim": "The north orchard gate uses keypad code schedule updates every spring season.",
 	      "about": "north orchard gate",
 	      "when": "2025-05-10",
-	      "impact": "Update the north orchard gate keypad each spring.",
-	      "evidence": [{"n": 2, "quote": "north orchard gate uses keypad code schedule updates every spring season", "speaker": "Alex Rivera"}]
+	      "domain": "life",
+	      "confidence": "high",
+	      "moment": "kb_lookup",
+	      "impact": "Update north orchard gate keypad codes each spring season.",
+	      "impact_object": "north orchard gate",
+	      "evidence": [{"n": 2, "quote": "north orchard gate uses keypad code schedule updates every spring season"}]
 	    },
 	    {
-	      "kind": "fact",
-	      "claim": "Old storage shed roof warranty expired on 2025-05-10.",
+	      "kind": "status",
+	      "claim": "The old storage shed roof warranty expired on 2025-05-10.",
 	      "about": "storage shed",
 	      "when": "2025-05-10",
-	      "impact": "Budget roof repairs without warranty coverage.",
-	      "evidence": [{"n": 3, "quote": "old storage shed roof warranty expired on 2025-05-10", "speaker": "Alex Rivera"}]
+	      "domain": "life",
+	      "confidence": "high",
+	      "moment": "kb_lookup",
+	      "impact": "Budget storage shed roof repairs without warranty coverage.",
+	      "impact_object": "storage shed",
+	      "evidence": [{"n": 3, "quote": "old storage shed roof warranty expired on 2025-05-10"}]
 	    },
 	    {
-	      "kind": "fact",
-	      "claim": "Potting bench lamp uses warm LED bulbs for early morning seedlings.",
+	      "kind": "status",
+	      "claim": "The potting bench lamp uses warm LED bulbs for early morning seedlings.",
 	      "about": "potting bench lamp",
 	      "when": "2025-05-10",
-	      "impact": "Keep spare warm LED bulbs for the potting bench lamp.",
-	      "evidence": [{"n": 4, "quote": "potting bench lamp uses warm LED bulbs for early morning seedlings", "speaker": "Alex Rivera"}]
+	      "domain": "life",
+	      "confidence": "high",
+	      "moment": "kb_lookup",
+	      "impact": "Stock spare warm LED bulbs for the potting bench lamp.",
+	      "impact_object": "potting bench lamp",
+	      "evidence": [{"n": 4, "quote": "potting bench lamp uses warm LED bulbs for early morning seedlings"}]
 	    }
 	  ],
 	  "observations": []
@@ -99,7 +116,7 @@ func TestHistoryReplayDryRunApplyIdempotentAndOneStepUndo(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Pre-populate: 1 live entry (will merge), 1 deleted entry (will skip), 1 user-edited entry (will skip).
-	mergeText := "North orchard gate keypad schedule updates every spring season."
+	mergeText := "The north orchard gate uses keypad code schedule updates every spring season."
 	mergeID := curate.EntryID(entry.World, entry.Action, mergeText, "")
 	st.S.Entries[mergeID] = &entry.Entry{
 		ID: mergeID, Facet: entry.World, Grain: entry.Action, Kind: entry.KindState,
@@ -107,13 +124,13 @@ func TestHistoryReplayDryRunApplyIdempotentAndOneStepUndo(t *testing.T) {
 		Count: 3, First: "2026-01-01", Last: "2026-06-15",
 		Evidence: []entry.Evidence{{Source: entry.SrcChat, Ref: "chats/dm-live", Day: "2026-06-15", N: 1, Who: entry.WhoSelf, Role: "user"}},
 	}
-	delText := "Old storage shed roof warranty expired on 2025-05-10."
+	delText := "The old storage shed roof warranty expired on 2025-05-10."
 	delID := curate.EntryID(entry.World, entry.Action, delText, "")
 	st.S.Entries[delID] = &entry.Entry{
 		ID: delID, Facet: entry.World, Grain: entry.Action, Text: delText,
 		Status: entry.Candidate, Deleted: true, First: "2025-05-10", Last: "2025-05-10",
 	}
-	editText := "Potting bench lamp uses warm LED bulbs for early morning seedlings."
+	editText := "The potting bench lamp uses warm LED bulbs for early morning seedlings."
 	editID := curate.EntryID(entry.World, entry.Action, editText, "")
 	st.S.Entries[editID] = &entry.Entry{
 		ID: editID, Facet: entry.World, Grain: entry.Action, Text: editText,
@@ -169,7 +186,7 @@ func TestHistoryReplayDryRunApplyIdempotentAndOneStepUndo(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	addID := curate.EntryID(entry.World, entry.Action, "Greenhouse heater fuel delivery switched to Harbor Supply on 2025-05-10.", "")
+	addID := curate.EntryID(entry.World, entry.Action, "We switched the greenhouse heater fuel delivery to Harbor Supply on 2025-05-10.", "")
 	added := stAfterApply.S.Entries[addID]
 	if added == nil || added.Status != entry.Candidate || added.Count != 0 || len(added.Evidence) != 1 || added.Evidence[0].Era != entry.EraHistory {
 		t.Fatalf("added history fact wrong: %+v", added)
@@ -254,7 +271,7 @@ func TestHistoryCleanQueueAndResetWatermarkRepeatable(t *testing.T) {
 			}
 		}
 	}
-	longOwner := "- 09:00 Alex Rivera: Detailed greenhouse bench maintenance note covering irrigation pressure, louver alignment, and morning seedling checks.\n"
+	longOwner := "- 09:00 Alex Rivera: Detailed greenhouse bench maintenance note covering irrigation pressure, louver alignment, thermal sensors, and morning seedling checks across all beds.\n"
 	longStranger := "- 09:05 Jordan Lee: Weekly neighborhood announcement listing community recycling schedules, library hours, and park maintenance dates.\n"
 
 	writeChat("bot-1", "bot", "2025-04-01", longOwner)
@@ -402,7 +419,7 @@ func TestHistoryAuditMisattributedDryRunWithdrawAndUndo(t *testing.T) {
 	st.S.Entries["w-world-ok"] = &entry.Entry{
 		ID: "w-world-ok", Facet: entry.World, Grain: entry.Action, Text: "Club meets at the north river bridge.",
 		Status: entry.Candidate, First: "2025-05-01", Last: "2025-05-01",
-		Evidence: []entry.Evidence{{Source: entry.SrcChat, Ref: "chats/grp-club", Day: "2025-05-01", N: 1, Who: entry.WhoOther, Era: entry.EraHistory}},
+		Evidence: []entry.Evidence{{Source: entry.SrcChat, Ref: "chats/grp-club", Day: "2025-05-01", N: 1, Who: "person:jordan", Era: entry.EraHistory}},
 	}
 	if err := st.Save(); err != nil {
 		t.Fatal(err)

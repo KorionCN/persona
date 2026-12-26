@@ -34,12 +34,12 @@ func TestRunHistoryExecutePassesPrivacyAndBlockLists(t *testing.T) {
 		{
 			name: "block-senders",
 			configure: func(cf *curate.Config) {
-				cf.BlockSenders = []string{"SynthPol"}
+				cf.BlockSenders = []string{"Rho"}
 			},
 			wantModel:     1,
 			wantCommitted: 1,
-			forbidden:     "Newer imported",
-			contained:     "Reply",
+			forbidden:     "Reply",
+			contained:     "Newer imported",
 		},
 		{
 			name: "block-chat-display-name",

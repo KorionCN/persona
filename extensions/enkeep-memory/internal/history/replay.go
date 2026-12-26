@@ -219,7 +219,7 @@ func ReplayArchiveMonth(ctx context.Context, hs *Store, month string, opts Repla
 				item.Day = rec.Day
 				item.Fingerprint = rec.Fingerprint
 			}
-			kbDay := KBDay{Chat: item.Chat, Day: item.Day}
+			kbDay := KBDay{Day: item.Day}
 			if opts.KB != nil && item.Chat != "" && item.Day != "" {
 				if loaded, derr := opts.KB.ReadDay(ctx, item.Chat, item.Day); derr == nil {
 					if opts.Privacy.contentActive() {

@@ -230,7 +230,7 @@ func TestSaveOutsideStoreLock_ConcurrentMemoryEntriesP99(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if reloaded.Entries["h3-synthetic-checkpoint"] == nil {
+	if reloaded.Entries[synthHistoryProjection().Entries[0].ID] == nil {
 		t.Fatal("the detached checkpoint save lost the history entry")
 	}
 }

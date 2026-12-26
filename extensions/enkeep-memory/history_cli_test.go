@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/history"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/memguard"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
 
@@ -24,12 +25,16 @@ const cliSynthAnswer = `{
   "summary": [],
   "facts": [
     {
-      "kind": "fact",
-      "claim": "The greenhouse shifted its watering schedule to 06:30 in June 2025.",
+      "kind": "decision",
+      "claim": "We moved the greenhouse watering schedule to 06:30 starting today.",
       "about": "greenhouse",
       "when": "2025-06-15",
+      "domain": "life",
+      "confidence": "high",
+      "moment": "kb_lookup",
       "impact": "Follow the 06:30 morning watering schedule when planning greenhouse tasks.",
-      "evidence": [{"n": 1, "quote": "We moved the greenhouse watering schedule to 06:30 starting today.", "speaker": "Me"}]
+      "impact_object": "greenhouse",
+      "evidence": [{"n": 1, "quote": "We moved the greenhouse watering schedule to 06:30 starting today"}]
     }
   ],
   "observations": []
@@ -95,7 +100,7 @@ func buildHistoryCLIFixture(t *testing.T) string {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(kbChatDir, "2025-06-15.md"),
-		[]byte("- 09:00 Me: We moved the greenhouse watering schedule to 06:30 starting today so the trays stay cool before noon.\n"), 0o600); err != nil {
+		[]byte("- 09:00 "+norm.Me+": We moved the greenhouse watering schedule to 06:30 starting today so the trays stay cool before noon.\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 

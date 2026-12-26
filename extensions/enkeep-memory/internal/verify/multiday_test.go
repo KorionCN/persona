@@ -72,16 +72,16 @@ func TestWindowMultiDayEvidenceDatesAndSupply(t *testing.T) {
 		t.Fatalf("Supply crossed distant days: got %q, want %q", srej, DetailNotInEvidence)
 	}
 
-	// Supply MUST still borrow from the same day (line 4 on 2025-03-20).
+	// Supply MUST still borrow from the same day (line 3 on 2025-03-20).
 	ev2, rej2, _ := w.Item(schema.Item{
-		Claim:      "Cutover was noted.",
+		Claim:      "Noted on HeliosAPI.",
 		Confidence: "high",
-		Evidence:   []schema.Evidence{{N: 4, Quote: "Noted", Speaker: "Me"}},
+		Evidence:   []schema.Evidence{{N: 4, Quote: "Noted on HeliosAPI", Speaker: "Me"}},
 	})
 	if rej2 != "" {
 		t.Fatalf("unexpected reject: %s", rej2)
 	}
-	supplied, srej2 := w.Supply("HeliosAPI cutover was noted.", ev2)
+	supplied, srej2 := w.Supply("HeliosAPI cutover confirmed, noted.", ev2)
 	if srej2 != "" {
 		t.Fatalf("Supply same-day failed: %s", srej2)
 	}
