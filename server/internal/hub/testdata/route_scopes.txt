@@ -1517,6 +1517,7 @@ todos.write          POST /api/v1/todos/{id}/workspace-naming/preview
 -                    POST /api/v1/translate/mail
 -                    POST /api/v1/translate/message
 -                    POST /api/v1/usage/windows/refresh
+-                    POST /api/v1/web-boot-errors
 -                    POST /api/v1/weekly-reviews
 -                    POST /api/v1/weekly-reviews/{id}/meeting
 -                    POST /api/v1/workspace-board
@@ -1566,6 +1567,7 @@ spaces               PUT /api/v1/assistant/conversations/{id}/categories
 -                    PUT /api/v1/assistant/conversations/{id}/compact-window
 -                    PUT /api/v1/assistant/conversations/{id}/group
 -                    PUT /api/v1/assistant/conversations/{id}/model
+-                    PUT /api/v1/assistant/conversations/{id}/pin
 -                    PUT /api/v1/assistant/conversations/{id}/placement
 -                    PUT /api/v1/assistant/conversations/{id}/project
 -                    PUT /api/v1/assistant/conversations/{id}/tags

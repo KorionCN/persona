@@ -257,6 +257,7 @@ type app struct {
 	recallBuildCancel     context.CancelFunc // cancels active background builder on Close
 	recallBuildDone       chan struct{}      // closed when the active background builder exits
 	recallBuildFallback   *store.State       // optional state for publish callers when Live snapshot is absent
+	recallBuildWarmPool   *store.State       // snapshot to warm after recall index/catalog update completes
 	recallBuildReclaimFn  func(phase string) bool
 	recallDerived         atomic.Pointer[recallSnapshotDerived]
 	recallRestoredToolMu  sync.Mutex
@@ -434,6 +435,7 @@ func (a *app) init(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[string]
 		a.hubAPI = h
 		more := sources.With(withConversations, h, loc)
 		more.Logf = withConversations.Logf
+		more.ProvenanceRules = entry.NewSessionProvenanceRulesLoader(dir, more.Logf)
 		src, collect = more, more
 	}
 	// The model route (docs/model-routes.md): each call names its model and falls back by length; its counts are kept

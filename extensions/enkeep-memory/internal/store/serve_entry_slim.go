@@ -31,6 +31,8 @@ type msLazyMeta struct {
 	ptr               *entry.Entry
 	coldClaimsVersion int
 	coldClaimsLen     int
+	resolved          int
+	allTagged         bool
 }
 
 func makeMSLazyMeta(e *entry.Entry, ms *entry.MemberSummary) msLazyMeta {
@@ -41,6 +43,8 @@ func makeMSLazyMeta(e *entry.Entry, ms *entry.MemberSummary) msLazyMeta {
 		ptr:               e,
 		coldClaimsVersion: ms.ColdClaimsVersion,
 		coldClaimsLen:     len(ms.ColdClaims),
+		resolved:          ms.Resolved,
+		allTagged:         ms.AllTagged,
 	}
 }
 
@@ -343,6 +347,18 @@ func (s *State) MemberSummaryOf(e *entry.Entry) *entry.MemberSummary {
 // HasLazyMemberSummary reports whether s has lazily released MemberSummary projections on disk.
 func (s *State) HasLazyMemberSummary() bool {
 	return s != nil && len(s.msLazy) > 0
+}
+
+func (s *State) EntryMemberSummaryTaggedMeta(e *entry.Entry) (int, bool, bool) {
+	if e != nil && e.MemberSummary != nil {
+		return e.MemberSummary.Resolved, e.MemberSummary.AllTagged, true
+	}
+	if s != nil {
+		if m, ok := entryIsMSLazy(e, s.msLazy); ok {
+			return m.resolved, m.allTagged, true
+		}
+	}
+	return 0, false, false
 }
 
 // EntryColdClaimsMeta returns (ColdClaimsVersion, len(ColdClaims)) in O(1) without disk I/O.
@@ -1258,7 +1274,7 @@ func (s *Store) dehydrateServeEntriesImpl(committed map[string]*entry.Entry) {
 		}
 
 		if wantEv {
-			meta := makeLazyEvidenceMeta(e, e.Evidence)
+			meta := makeLazyEvidenceMeta(e, e.Evidence, s.S.QuoteHintLookup())
 			// Allocate a fresh 1-element slice to disconnect the backing array of the full evidence slice.
 			e.Evidence = []entry.Evidence{e.Evidence[len(e.Evidence)-1]}
 			if evMap == nil {

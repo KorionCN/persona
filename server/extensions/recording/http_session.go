@@ -592,7 +592,15 @@ func (a *runtimeApp) roomForAsk(ctx context.Context, id string) (state *docwrite
 				return nil, nil, ""
 			}
 			if _, compacting := compactionSeen(state.Room.Lean, st, 0, a.roomClock()); st.State == sessionport.RoomIdle && !compacting {
-				return state, free, ""
+				began, unsure := a.withdrawPhotos(ctx, at)
+				if !began && !unsure {
+					return state, free, ""
+				}
+				free()
+				if !began {
+					return nil, nil, "" // the material has no deleted photo
+				}
+				break // its turn first: the answer must not use what was deleted
 			}
 			free()
 		case livealgo.RoomStarting:
@@ -1529,10 +1537,16 @@ func (a *recordingAPI) handleAttendance(w http.ResponseWriter, r *http.Request) 
 	}
 	a.app.publishLiveEvent(id, []string{"room"}, revs)
 	a.app.kickRoom(id)
-	writeJSON(w, http.StatusOK, struct {
-		Attendance string `json:"attendance"`
-		CanSpeak   bool   `json:"can_speak"`
-	}{Attendance: attendance, CanSpeak: false})
+	response := struct {
+		Attendance       string `json:"attendance"`
+		CanSpeak         bool   `json:"can_speak"`
+		SpeakUnavailable string `json:"speak_unavailable,omitempty"`
+	}{Attendance: attendance}
+	if a.app.capture != nil {
+		response.CanSpeak, response.SpeakUnavailable, _ = a.app.capture.Speech(id)
+		a.app.capture.TellAttendance(id, attendance)
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
 func (a *runtimeApp) afterMeetingEnded(id string) {

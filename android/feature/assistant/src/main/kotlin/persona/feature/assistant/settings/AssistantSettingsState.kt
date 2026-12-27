@@ -22,7 +22,6 @@ import persona.core.contracts.api.RepositoryProvider
 import persona.core.contracts.api.RepositoryRemoval
 import persona.core.contracts.api.StandingMemoryBytes
 import persona.core.contracts.api.AssistantManagement
-import persona.core.contracts.api.AssistantRefused
 import persona.core.contracts.api.AssistantSkills
 import persona.core.contracts.api.MemoryEdit
 import persona.core.contracts.api.MemoryFile
@@ -753,7 +752,7 @@ internal class AssistantSettingsState(
             set { copy(skills = SkillsState(list)) }
         } catch (error: CancellationException) { throw error }
         catch (error: Exception) {
-            val reason = (error as? AssistantRefused)?.message?.trim()?.ifEmpty { null }
+            val reason = hubOwnedReason(error)
             set { copy(skills = skills.copy(loading = false, failed = true, reason = reason)) }
         }
     }
@@ -786,7 +785,7 @@ internal class AssistantSettingsState(
             set { copy(places = PlacesState(entries = entries)) }
         } catch (error: CancellationException) { throw error }
         catch (error: Exception) {
-            val reason = error.message?.trim()?.ifEmpty { null }
+            val reason = failureDetailReason(error)
             set {
                 copy(places = places.copy(loading = false, failed = true, error = reason ?: places.error))
             }
@@ -845,9 +844,7 @@ internal class AssistantSettingsState(
         return try { block(); true }
         catch (error: CancellationException) { throw error }
         catch (error: Exception) {
-            val text = if (preferMessage) {
-                error.message?.trim()?.takeIf { it.isNotEmpty() }?.let(SettingsText::plain) ?: failure
-            } else failure
+            val text = if (preferMessage) failureSettingsText(error, failure) else failure
             set { copy(notice = SettingsNotice(text, error = true)) }
             false
         }
@@ -1244,7 +1241,7 @@ internal class AssistantSettingsState(
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
-            AutoCompactSaveOutcome.Failed(error.message?.trim().orEmpty())
+            AutoCompactSaveOutcome.Failed(failureDetailReason(error).orEmpty())
         } finally {
             set { copy(busy = false) }
         }
@@ -1366,8 +1363,7 @@ internal class AssistantSettingsState(
             }
             null
         } catch (error: Exception) {
-            val text = error.message?.trim()?.takeIf { it.isNotEmpty() }?.let(SettingsText::plain)
-                ?: SettingsText(R.string.assistant_settings_save_failed)
+            val text = failureSettingsText(error, SettingsText(R.string.assistant_settings_save_failed))
             set { copy(notice = SettingsNotice(text, error = true)) }
             null
         } finally {
@@ -1399,7 +1395,7 @@ internal class AssistantSettingsState(
         } catch (_: UnsupportedOperationException) {
             set { copy(repositories = RepositoriesState(supported = false)) }
         } catch (error: Exception) {
-            val reason = error.message?.trim()?.ifEmpty { null }
+            val reason = failureDetailReason(error)
             set {
                 copy(
                     repositories = repositories.copy(

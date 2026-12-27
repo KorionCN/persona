@@ -263,6 +263,7 @@ go server/internal/assistant/deployverify/deploymentwake core
 go server/internal/assistant/deployverify/ledger core
 go server/internal/assistant/devicelist core
 go server/internal/assistant/devicelist/integration core
+go server/internal/assistant/devicelist/machinetools core
 go server/internal/assistant/devupdate core
 go server/internal/assistant/dictationsocket core
 go server/internal/assistant/directionidle core
@@ -321,6 +322,10 @@ go server/internal/assistant/healthtell core
 go server/internal/assistant/histguard core
 go server/internal/assistant/histguard/integration core
 go server/internal/assistant/hometerm core
+go server/internal/assistant/inbox/ledger core
+go server/internal/assistant/inbox/ledger/internal/door core
+go server/internal/assistant/inbox/ledger/ledgertest core
+go server/internal/assistant/inbox/record core
 go server/internal/assistant/inboxage core
 go server/internal/assistant/inboxfollow core
 go server/internal/assistant/inboxfollow/inboxfollowadapt core
@@ -351,6 +356,7 @@ go server/internal/assistant/kblark core
 go server/internal/assistant/kbsent core
 go server/internal/assistant/kbgraph core
 go server/internal/assistant/kbtools core
+go server/internal/assistant/kbtools/kbtoolstest core
 go server/internal/assistant/keptwatch core
 go server/internal/assistant/keptwatch/integration core
 go server/internal/assistant/kernel core
@@ -405,6 +411,7 @@ go server/internal/assistant/meetingtools core
 go server/internal/assistant/memoryapp core
 go server/internal/assistant/memorycontrols core
 go server/internal/assistant/memorycontrols/provenance core
+go server/internal/assistant/memorycontrols/purge core
 go server/internal/assistant/memorydream core
 go server/internal/assistant/memorylab core
 go server/internal/assistant/memorymerge core
@@ -502,6 +509,7 @@ go server/internal/assistant/repomirrors core
 go server/internal/assistant/reportline core
 go server/internal/assistant/reportline/reportlinetest core
 go server/internal/assistant/repository core
+go server/internal/assistant/repository/catalogtools core
 go server/internal/assistant/repositorystore core
 go server/internal/assistant/reqbody core
 go server/internal/assistant/requestrole core
@@ -778,6 +786,8 @@ go server/internal/extension/sourcevalidate core
 go server/internal/extension/uistream core
 go server/internal/extmgr core
 go server/internal/extmgr/aggregatecursor core
+go server/internal/extmgr/autohandoff core
+go server/internal/extmgr/botguard core
 go server/internal/extmgr/channelcall core
 go server/internal/extmgr/eventbus core
 go server/internal/extmgr/guestdm core
@@ -788,9 +798,12 @@ go server/internal/extmgr/jobrelay core
 go server/internal/extmgr/jobrunner core
 go server/internal/extmgr/larkxdm core
 go server/internal/extmgr/mailhost core
+go server/internal/extmgr/memoryhost core
 go server/internal/extmgr/memoryrpc core
 go server/internal/extmgr/nodecallback core
 go server/internal/extmgr/owneraction core
+go server/internal/extmgr/procdrain core
+go server/internal/extmgr/sourcesubs core
 go server/internal/extmgr/storage core
 go server/internal/extmgr/xcall core
 go server/internal/extsignal core
@@ -1166,6 +1179,7 @@ go server/internal/startdir/settle core
 go server/internal/stoploss core
 go server/internal/streams core
 go server/internal/subscriptions core
+go server/internal/subscriptions/shaping core
 go server/internal/subscriptionsui core
 go server/internal/supervise core
 go server/internal/supervise/liveness core
@@ -1222,7 +1236,6 @@ go server/internal/workspacenaming core
 go server/internal/workspacenaming/workspacenamingtest core
 go server/internal/writeboundary core
 go server/internal/writeboundary/ossandbox core
-go server/plugins core
 go server/scripts/assistant_extract core
 go server/scripts/fleetsoak core
 go server/scripts/pushrec core

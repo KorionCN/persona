@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/herdr"
@@ -1056,7 +1055,7 @@ func (n *Node) resumeOtherWith(ctx context.Context, id string, st sessionState, 
 		return err
 	}
 	if len(paths) > 0 {
-		text = strings.TrimSpace(text) + "\n\n<attached_images>\n" + strings.Join(paths, "\n") + "\n</attached_images>"
+		text = n.attachSavedImages(text, paths, images)
 	}
 	ws, err := n.tabSpace(ctx, launch, st.Cwd, "")
 	if err != nil {
@@ -1144,7 +1143,7 @@ func (n *Node) resumeCodex(ctx context.Context, launch host.Launcher, id string,
 		return err // the tab is closed: no pane to bind
 	}
 	defer typed.done()
-	n.bindPane(pane, id) // the pane runs this thread (kept in its state): no guessing another rollout for it
+	n.bindPaneSeen(pane, id, func() time.Time { return time.Time{} }) // the pane runs this thread (kept in its state): no guessing another rollout for it
 	n.bindReadonlyReports(reportToken, pane, id)
 	if src, ok := n.codexSource(id); ok && src.home != "" && n.codices != nil {
 		n.codices.mu.Lock()

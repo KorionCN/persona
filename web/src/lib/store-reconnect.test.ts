@@ -7,6 +7,8 @@ import { offlineNow } from "./feedback";
 import { liveEntry, resetLive } from "./live";
 import { messageFeedback } from "./message-send";
 import { clientInstance } from "./device-id";
+import { CROSS_TAB_RELOAD_LOCK_KEY, RELOAD_LOCK_LEASE_MS, resetEdgeAuthForTests } from "./edge-auth";
+import { preserveForSignInReload, registerSignInPreserver, resetSignInPreservationForTests, signInPreservationState } from "./sign-in-preservation";
 
 let firstMessages: Promise<void> | undefined;
 let mainPending = false;
@@ -492,13 +494,13 @@ describe("a slow refresh() does not put back an older snapshot", () => {
     const held = holdFetch(["/assistant", "/tasks"]);
     connect();
     mainPending = false;
-    const pending = refreshTodos({ coalesce: true });
+    const pending = Promise.all([refreshTodos({ coalesce: true }), refreshTodos({ invalidate: true })]);
     await settle();
     expect(fetched(fetcher)).not.toContain("/api/v1/todos");
     last().open();
     last().push({ type: "hello", features: ["tasks_contracts_v1"] });
     await settle();
-    expect(fetched(fetcher)).toContain("/api/v1/tasks");
+    expect(held["/tasks"]).toHaveLength(1);
     const headers = { "X-Persona-Tasks-Owner-Rows": "1" };
     for (const reply of held["/tasks"]) reply({ tasks: [] }, { headers });
     await settle();
@@ -514,9 +516,24 @@ describe("a slow refresh() does not put back an older snapshot", () => {
     await settle();
     expect(fetched(fetcher)).not.toContain("/api/v1/todos");
     held["/assistant"][0]({ main: "main", tasks_kernel: true });
+    await vi.advanceTimersByTimeAsync(4250);
+    expect(fetched(fetcher)).not.toContain("/api/v1/tasks");
+    expect(fetched(fetcher)).not.toContain("/api/v1/todos");
+    last().push({ type: "features_changed", features: ["tasks_contracts_v1"] });
     await settle();
     expect(fetched(fetcher)).toContain("/api/v1/tasks");
     expect(fetched(fetcher)).not.toContain("/api/v1/todos");
+  });
+
+  it("bounds discovery when a kernel profile arrives but the relay never advertises", async () => {
+    mainPending = true;
+    const held = holdFetch(["/assistant", "/tasks"]);
+    online([]);
+    held["/assistant"][0]({ main: "main", tasks_kernel: true });
+    await vi.advanceTimersByTimeAsync(7999);
+    expect(fetched(fetcher)).not.toContain("/api/v1/tasks");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fetched(fetcher)).toContain("/api/v1/tasks");
   });
 
   it("bounds the wait for an older hub and drops a deferred read at logout", async () => {
@@ -1443,6 +1460,39 @@ describe("resumed hello requires the same non-empty stream (I8_ResumedNeedsCurso
       expect(query.get("event_seq")).toBe("7");
     } finally {
       off();
+    }
+  });
+
+  it("clears the edge-auth reload lock and notifies recovery on WebSocket hello", () => {
+    const storageMap = new Map<string, string>([
+      ["persona.token", "tok"],
+      [CROSS_TAB_RELOAD_LOCK_KEY, JSON.stringify({ owner: "peer-tab", nonce: "n-1", at: Date.now(), expiresAt: Date.now() + RELOAD_LOCK_LEASE_MS })],
+    ]);
+    const dispatchEvent = vi.fn();
+    vi.stubGlobal("localStorage", {
+      getItem: (k: string) => storageMap.get(k) ?? null,
+      setItem: (k: string, v: string) => void storageMap.set(k, v),
+      removeItem: (k: string) => void storageMap.delete(k),
+    });
+    vi.stubGlobal("window", {
+      setTimeout: (f: () => void, ms: number) => setTimeout(f, ms),
+      clearTimeout: (t: number) => clearTimeout(t),
+      dispatchEvent,
+    });
+    const unregister = registerSignInPreserver({ hasWork: () => true });
+    try {
+      expect(preserveForSignInReload()).toBe(false);
+      expect(signInPreservationState().required).toBe(true);
+
+      online();
+
+      expect(signInPreservationState().required).toBe(false);
+      expect(storageMap.has(CROSS_TAB_RELOAD_LOCK_KEY)).toBe(false);
+      expect(dispatchEvent).toHaveBeenCalledWith(expect.objectContaining({ type: "persona:edge-auth-recovered" }));
+    } finally {
+      unregister();
+      resetSignInPreservationForTests();
+      resetEdgeAuthForTests(null);
     }
   });
 });
