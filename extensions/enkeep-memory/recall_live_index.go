@@ -1142,7 +1142,7 @@ func buildRecallLiveIndexCtxErr(
 		if !ok {
 			continue
 		}
-		if cls == memsrc.RecallPrivacyPublicOrWork && memsrc.IsKnownPublicRecallDomain(e.Domain) {
+		if cls == entry.PrivacyWorkOrGeneral && entry.IsKnownPublicDomain(e.Domain) {
 			pubDocs = append(pubDocs, e)
 		} else {
 			privDocs = append(privDocs, e)

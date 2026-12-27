@@ -40,7 +40,7 @@ import (
 
 const (
 	FileName           = "profile-summary.json"
-	CurrentVersion     = 4 // 4: real generation Day + DataThrough, IsWorkMethodFacet sensitive cleanup, script-contamination guard
+	CurrentVersion     = 5 // 5: SourceIDs provenance on Points for fail-closed scene privacy
 	ModeDeterministic  = "deterministic"
 	ModeModel          = "model"
 	MaxPointsPerFacet  = 8
@@ -92,7 +92,8 @@ type CandidateItem struct {
 	Person string
 	// Others are the other people a world relation line names (its target, when a person): they count towards the
 	// one-line-per-person cap like Person.
-	Others []string
+	Others    []string
+	SourceIDs []string // backing store entry IDs for fail-closed provenance classification
 }
 
 // InputProvider supplies normalized candidate items for building a profile Summary.
@@ -123,30 +124,24 @@ func (EntriesProvider) Items(st *store.State) []CandidateItem {
 		if e.Facet == entry.Tools && !hasUserSensitiveCategory(e, cats) {
 			cats = nil
 		}
+		relabelVer := st.DomainRelabelVer()
 		var spaces []string
 		if sp := strings.TrimSpace(e.OriginSpace); sp != "" && !entry.IsGuardrailExempt(e) && !(len(cats) == 0 && entry.IsWorkMethodFacet(e.Facet)) {
 			spaces = []string{sp}
 		}
-		var members []*entry.Entry
+		tier := entry.ClassifyPrivacy(entry.PrivacyInput{
+			Domain: e.Domain, Categories: cats, OriginSpaces: spaces,
+			WorkMethod: entry.IsWorkMethodFacet(e.Facet), GuardrailExempt: entry.IsGuardrailExempt(e) && entry.CanExemptGuardrail(e),
+			LegacyHealthFallback: entry.LegacyFallbackForVersion(relabelVer),
+		})
 		for _, mid := range e.Members {
 			if m := st.Entries[mid]; m != nil && m.Live() {
-				members = append(members, m)
+				tier = entry.MaxPrivacyTier(tier, entry.ClassifyEntryInMap(st.Entries, m, relabelVer))
 			}
 		}
-		tier := entry.ClassifyPrivacy(entry.PrivacyInput{
-			Domain:       e.Domain,
-			Categories:   cats,
-			OriginSpaces: spaces,
-			WorkMethod:   entry.IsWorkMethodFacet(e.Facet),
-			Sources:      members,
-		})
 		// Someone else's sensitive facts (a colleague's loan, a friend's diet) are not the user's profile: they stay in
 		// the person's card and the sensitive review list, never in profile:cat:* nor in the general sections.
-		if e.Facet == entry.People && (len(cats) > 0 || tier != entry.PrivacyWorkOrGeneral) {
-			continue
-		}
-		// Pre-synthesis privacy filter: life/health entries MUST NEVER enter general profile overview/sections.
-		if tier != entry.PrivacyWorkOrGeneral && len(cats) == 0 {
+		if (e.Facet == entry.People && len(cats) > 0) || (tier != entry.PrivacyWorkOrGeneral && (e.Facet == entry.People || len(cats) == 0)) {
 			continue
 		}
 		// Entries from a non-empty domain space outside interaction/persona stay out of general profile unless tagged sensitive.
@@ -197,6 +192,7 @@ func (EntriesProvider) Items(st *store.State) []CandidateItem {
 			Own:                 own(e),
 			Person:              person,
 			Others:              others,
+			SourceIDs:           []string{e.ID},
 		})
 	}
 	return out
@@ -204,20 +200,21 @@ func (EntriesProvider) Items(st *store.State) []CandidateItem {
 
 // Summary is the persisted user profile summary.
 type Summary struct {
-	Version      int                `json:"version"`
-	GeneratedAt  string             `json:"generated_at"`
-	Day          string             `json:"day,omitempty"`          // real generation date (YYYY-MM-DD derived from GeneratedAt)
-	DataThrough  string             `json:"data_through,omitempty"` // latest curated data / rerun window day (YYYY-MM-DD)
-	Lang         string             `json:"lang,omitempty"`
-	Mode         string             `json:"mode"`
-	InputSource  string             `json:"input_source,omitempty"`
-	BasisHash    string             `json:"basis_hash"`
-	SourceCount  int                `json:"source_count"`
-	CoveredCount int                `json:"covered_count"`
-	Overview     string             `json:"overview,omitempty"`
-	Recent       []string           `json:"recent,omitempty"`
-	Sections     []Section          `json:"sections"`
-	Sensitive    []SensitiveSection `json:"sensitive,omitempty"`
+	Version         int                `json:"version"`
+	GeneratedAt     string             `json:"generated_at"`
+	Day             string             `json:"day,omitempty"`          // real generation date (YYYY-MM-DD derived from GeneratedAt)
+	DataThrough     string             `json:"data_through,omitempty"` // latest curated data / rerun window day (YYYY-MM-DD)
+	Lang            string             `json:"lang,omitempty"`
+	Mode            string             `json:"mode"`
+	InputSource     string             `json:"input_source,omitempty"`
+	BasisHash       string             `json:"basis_hash"`
+	SourceCount     int                `json:"source_count"`
+	CoveredCount    int                `json:"covered_count"`
+	Overview        string             `json:"overview,omitempty"`
+	Recent          []string           `json:"recent,omitempty"`
+	RecentSourceIDs []string           `json:"recent_source_ids,omitempty"`
+	Sections        []Section          `json:"sections"`
+	Sensitive       []SensitiveSection `json:"sensitive,omitempty"`
 }
 
 // Section is one of the six facets in the general (non-sensitive) profile summary.
@@ -232,10 +229,11 @@ type Section struct {
 
 // Point is one grounded bullet inside a section.
 type Point struct {
-	ID      string `json:"id"`
-	Text    string `json:"text"`
-	Last    string `json:"last,omitempty"`
-	Pattern bool   `json:"pattern,omitempty"` // a cross-event pattern (CandidateItem.Pattern)
+	ID        string   `json:"id"`
+	Text      string   `json:"text"`
+	Last      string   `json:"last,omitempty"`
+	Pattern   bool     `json:"pattern,omitempty"`    // a cross-event pattern (CandidateItem.Pattern)
+	SourceIDs []string `json:"source_ids,omitempty"` // backing store entry IDs for fail-closed scene privacy
 }
 
 // SensitiveSection groups stable entries of one sensitive category apart from the general profile.
@@ -667,20 +665,14 @@ func BuildWith(st *store.State, src InputProvider, now time.Time, lang string) *
 				}
 			}
 		}
-		var spaces []string
-		if sp := strings.TrimSpace(it.OriginSpace); sp != "" {
-			spaces = []string{sp}
-		}
-		// Pre-synthesis privacy filter through entry.ClassifyPrivacy (structured fields only;
-		// no text fallback outside memory.recall): life/health items never enter general overview/sections.
-		tier := entry.ClassifyPrivacy(entry.PrivacyInput{
-			Domain:       it.Domain,
-			Categories:   cats,
-			OriginSpaces: spaces,
-			WorkMethod:   entry.IsWorkMethodFacet(it.Facet),
-		})
-		if tier != entry.PrivacyWorkOrGeneral && len(cats) == 0 {
-			continue
+		if len(cats) == 0 {
+			var spaces []string
+			if sp := strings.TrimSpace(it.OriginSpace); sp != "" {
+				spaces = []string{sp}
+			}
+			if entry.ClassifyPrivacy(entry.PrivacyInput{Domain: it.Domain, OriginSpaces: spaces, WorkMethod: entry.IsWorkMethodFacet(it.Facet)}) != entry.PrivacyWorkOrGeneral {
+				continue
+			}
 		}
 		sort.Strings(cats)
 		it.Categories = cats
@@ -736,7 +728,7 @@ func BuildWith(st *store.State, src InputProvider, now time.Time, lang string) *
 				people++
 			}
 			seen[key] = true
-			pts = append(pts, Point{ID: it.ID, Text: it.Text, Last: it.Last, Pattern: it.Pattern})
+			pts = append(pts, Point{ID: it.ID, Text: it.Text, Last: it.Last, Pattern: it.Pattern, SourceIDs: slices.Clone(it.SourceIDs)})
 			picked = append(picked, it)
 			if len(pts) >= MaxPointsPerFacet {
 				break
@@ -784,6 +776,7 @@ func BuildWith(st *store.State, src InputProvider, now time.Time, lang string) *
 		}
 		seenRecent[key] = true
 		sum.Recent = append(sum.Recent, it.Text)
+		sum.RecentSourceIDs = append(sum.RecentSourceIDs, it.SourceIDs...)
 		if len(sum.Recent) >= MaxRecent {
 			break
 		}
@@ -830,7 +823,7 @@ func BuildWith(st *store.State, src InputProvider, now time.Time, lang string) *
 				continue
 			}
 			seen[key] = true
-			pts = append(pts, Point{ID: it.ID, Text: it.Text, Last: it.Last})
+			pts = append(pts, Point{ID: it.ID, Text: it.Text, Last: it.Last, SourceIDs: slices.Clone(it.SourceIDs)})
 			picked = append(picked, it)
 			if len(pts) >= MaxSensitivePoints {
 				break
@@ -868,7 +861,8 @@ func computeBasisHash(lang, srcName string, items []CandidateItem, recent []stri
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// Load reads profile-summary.json from dir. Returns (nil, nil) if the file does not exist.
+// Load reads profile-summary.json from dir. Returns (nil, nil) if the file does not exist
+// or was persisted by an older schema version (triggering a clean rebuild).
 func Load(dir string) (*Summary, error) {
 	if dir == "" {
 		return nil, nil
@@ -883,6 +877,9 @@ func Load(dir string) (*Summary, error) {
 	var s Summary
 	if err := json.Unmarshal(raw, &s); err != nil {
 		return nil, err
+	}
+	if s.Version != CurrentVersion {
+		return nil, nil
 	}
 	return &s, nil
 }

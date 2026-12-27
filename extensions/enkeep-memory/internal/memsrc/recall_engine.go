@@ -915,7 +915,7 @@ func (s *recallTokenSet) matchSlice(texts []string, matched uint64) uint64 {
 					if s.needBoundary[idx] && ((i > 0 && isRecallASCIIAlphaNum(hay[i-1])) || (end < len(hay) && isRecallASCIIAlphaNum(hay[end]))) {
 						continue
 					}
-					if hasPrefixASCIIFold(hay[i+2:], tok[2:]) {
+					if len(hay[i+2:]) >= len(tok[2:]) && strings.EqualFold(hay[i+2:i+len(tok)], tok[2:]) {
 						matched |= uint64(1) << uint(idx)
 					}
 				}
@@ -1170,27 +1170,11 @@ func ContainsQueryTokenFold(hay, tokLower string) bool {
 		if needBoundary && ((i > 0 && isRecallASCIIAlphaNum(hay[i-1])) || (i+len(tokLower) < len(hay) && isRecallASCIIAlphaNum(hay[i+len(tokLower)]))) {
 			continue
 		}
-		if hasPrefixASCIIFold(hay[i+1:], tokLower[1:]) {
+		if len(hay[i+1:]) >= len(tokLower[1:]) && strings.EqualFold(hay[i+1:i+len(tokLower)], tokLower[1:]) {
 			return true
 		}
 	}
 	return false
-}
-
-func hasPrefixASCIIFold(s, lower string) bool {
-	if len(s) < len(lower) {
-		return false
-	}
-	for i := 0; i < len(lower); i++ {
-		c := s[i]
-		if c >= 'A' && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		if c != lower[i] {
-			return false
-		}
-	}
-	return true
 }
 
 func isAllASCII(s string) bool {

@@ -65,74 +65,74 @@ func Coverage(s *State) (covered int, by map[string]map[string]int) {
 	return covered, by
 }
 
-// private says whether a pattern's words stay out of a notification or report:
-// routed through the single entry.ClassifyPrivacy entry point + AllowInScene(SceneLockscreenPush).
-func private(p *Pattern) bool {
-	return privateInState(nil, p)
-}
+func private(p *Pattern) bool { return privateInState(nil, p) }
 
 func privateInState(st *store.State, p *Pattern) bool {
 	if p == nil {
 		return true
 	}
+	relabelVer := st.DomainRelabelVer()
 	var spaces []string
 	if sp := strings.TrimSpace(p.OriginSpace); sp != "" {
 		spaces = []string{sp}
 	}
-	var srcs []*entry.Entry
-	if st != nil {
-		for _, eid := range p.EvidenceIDs {
-			if e := st.Entries[eid]; e != nil {
-				srcs = append(srcs, e)
-			}
-		}
-	}
 	tier := entry.ClassifyPrivacy(entry.PrivacyInput{
-		Categories:   p.Categories,
-		OriginSpaces: spaces,
-		WorkMethod:   entry.IsWorkMethodFacet(entry.Facet(p.Facet)),
-		Sources:      srcs,
+		Categories: p.Categories, OriginSpaces: spaces,
+		WorkMethod: entry.IsWorkMethodFacet(entry.Facet(p.Facet)), LegacyHealthFallback: entry.LegacyFallbackForVersion(relabelVer),
 	})
+	if st != nil {
+		tier = entry.MaxPrivacyTier(tier, entry.ClassifyBackingIDs(st.Entries, union(p.EvidenceIDs, p.CoveredIDs...), relabelVer, false))
+	}
 	return !entry.AllowInScene(tier, entry.SceneRequest{CallerScene: entry.SceneLockscreenPush, Mode: entry.InjectOnDemand, AllowLife: true})
 }
 
-// FilterForLockscreen returns a detached State clone with every life/health pattern
-// removed BEFORE synthesizing Section, Summary, counts, or push-change decisions.
-// Prunes removed pattern IDs from Weeks[*].Changed and Months[*].Changed so an
-// all-private week produces zero changed IDs and triggers zero lockscreen pushes.
+// SealedLockscreenPush is the compile-time sealed lockscreen notification payload
+// (unexported fields prevent forging outside package overview).
+type SealedLockscreenPush struct {
+	sealed, changed bool
+	title, body     string
+}
+
+func (p SealedLockscreenPush) IsSealed() bool { return p.sealed }
+func (p SealedLockscreenPush) Title() string  { return p.title }
+func (p SealedLockscreenPush) Body() string   { return p.body }
+func (p SealedLockscreenPush) Changed() bool  { return p.changed }
+
+func BuildSealedLockscreenPush(st *store.State, ovSnap *State, week, title, weeklyBody string, counts map[string]int, weeklyChanged bool, lang string) (SealedLockscreenPush, string) {
+	ovs := (&State{}).Clone()
+	if ovSnap != nil {
+		ovs = FilterForLockscreen(ovSnap, st)
+	}
+	run := ovs.Weeks[week]
+	return SealedLockscreenPush{
+		sealed: true, changed: weeklyChanged || (run != nil && len(run.Changed) > 0),
+		title: title, body: Summary(ovs, run, counts, lang),
+	}, "# " + title + "\n\n" + Section(ovs, run, lang) + "\n\n" + weeklyBody + "\n"
+}
+
+// FilterForLockscreen removes all life/health patterns and prunes their IDs from Weeks/Months.Changed.
 func FilterForLockscreen(s *State, st *store.State) *State {
 	if s == nil {
 		return nil
 	}
-	cp := s.Clone()
-	removed := map[string]bool{}
+	cp, removed := s.Clone(), map[string]bool{}
 	for id, p := range cp.Patterns {
 		if privateInState(st, p) {
 			delete(cp.Patterns, id)
 			removed[id] = true
 		}
 	}
-	if len(removed) == 0 {
-		return cp
-	}
-	pruneRuns := func(runs map[string]*Run) {
-		for k, r := range runs {
-			if r == nil || len(r.Changed) == 0 {
-				continue
-			}
-			rc := *r
-			var kept []string
-			for _, id := range r.Changed {
-				if !removed[id] {
-					kept = append(kept, id)
+	if len(removed) > 0 {
+		for _, runs := range []map[string]*Run{cp.Weeks, cp.Months} {
+			for k, r := range runs {
+				if r != nil && len(r.Changed) > 0 {
+					rc := *r
+					rc.Changed = slices.DeleteFunc(slices.Clone(r.Changed), func(id string) bool { return removed[id] })
+					runs[k] = &rc
 				}
 			}
-			rc.Changed = kept
-			runs[k] = &rc
 		}
 	}
-	pruneRuns(cp.Weeks)
-	pruneRuns(cp.Months)
 	return cp
 }
 

@@ -132,41 +132,45 @@ func CompileSelfCardSurface(in SurfaceCompileInput) *SelfCardSurface {
 		if text == "" {
 			continue
 		}
+		backing := mergeUniqueStrings(c.EvidenceIDs, c.CoveredIDs)
+		if len(backing) == 0 && len(c.wireBackingIDs) > 0 {
+			backing = append([]string(nil), c.wireBackingIDs...)
+		}
 		coreEntries = append(coreEntries, Entry{
-			ID:          c.ID,
-			Text:        text,
-			Facet:       c.Facet,
-			Status:      "active",
-			Standing:    true,
-			Rank:        SurfaceCoreRankBase - i,
-			Subjects:    Core15WeldSubjects(c.Subjects, c.AnchorTerms),
-			PrivacyTier: entry.PrivacyWorkOrGeneral,
+			ID:         c.ID,
+			Text:       text,
+			Facet:      c.Facet,
+			Status:     "active",
+			Standing:   true,
+			Rank:       SurfaceCoreRankBase - i,
+			Subjects:   Core15WeldSubjects(c.Subjects, c.AnchorTerms),
+			BackingIDs: backing,
+			RuleBacked: c.RuleBacked,
 		})
 	}
 
 	selfEntries := make([]Entry, 0, len(card.Lines))
 	for _, l := range card.Lines {
 		selfEntries = append(selfEntries, Entry{
-			ID:          "w2:selfcard:" + l.Slot,
-			Text:        l.Text,
-			Facet:       string(entry.Persona),
-			Status:      "active",
-			Standing:    true,
-			Rank:        l.Rank,
-			PrivacyTier: entry.PrivacyWorkOrGeneral,
+			ID:         "w2:selfcard:" + l.Slot,
+			Text:       l.Text,
+			Facet:      string(entry.Persona),
+			Status:     "active",
+			Standing:   true,
+			Rank:       l.Rank,
+			BackingIDs: append([]string(nil), l.BackingIDs...),
 		})
 	}
 
 	atlasEntries := make([]Entry, 0, len(atlas.Lines))
 	for i, l := range atlas.Lines {
 		atlasEntries = append(atlasEntries, Entry{
-			ID:          fmt.Sprintf("w2:atlas:%s:%02d", l.Section, i),
-			Text:        l.Text,
-			Facet:       "overview",
-			Status:      "active",
-			Standing:    true,
-			Rank:        AtlasRankBase - i,
-			PrivacyTier: entry.PrivacyWorkOrGeneral,
+			ID:       fmt.Sprintf("w2:atlas:%s:%02d", l.Section, i),
+			Text:     l.Text,
+			Facet:    "overview",
+			Status:   "active",
+			Standing: true,
+			Rank:     AtlasRankBase - i,
 		})
 	}
 
@@ -459,10 +463,7 @@ func pageWithSelfCardSurface(ctx context.Context, st *store.State, base *poolBas
 	if p.After != "" {
 		b, err := base64.RawURLEncoding.DecodeString(p.After)
 		var k key
-		if err != nil || json.Unmarshal(b, &k) != nil || k.I == "" {
-			return rawPageResult{}, Counts{}, ErrBadAfter
-		}
-		if k.H != wantSceneHash {
+		if err != nil || json.Unmarshal(b, &k) != nil || k.I == "" || k.H != wantSceneHash {
 			return rawPageResult{}, Counts{}, ErrBadAfter
 		}
 		from = &k
@@ -472,7 +473,7 @@ func pageWithSelfCardSurface(ctx context.Context, st *store.State, base *poolBas
 	effectiveUnified := p.UnifiedLine || profile == StandingProfileApplicability
 	emitContract2Meta := profile == StandingProfileNucleus4K || p.HasSceneParams()
 	hasScene := p.HasSceneParams()
-	raw := rawPageResult{entries: make([]Entry, 0, min(limit, 64)), tagged: true, standingBytes: Core15TotalBudgetBytes}
+	res := Result{Entries: make([]Entry, 0, min(limit, 64)), Tagged: true, StandingBytes: Core15TotalBudgetBytes}
 
 	selfCardItems := make([]item, 0, len(selfCardSurface.Entries))
 	selfCardIDs := make(map[string]bool, len(selfCardSurface.Entries))
@@ -493,17 +494,17 @@ func pageWithSelfCardSurface(ctx context.Context, st *store.State, base *poolBas
 		if hub {
 			x.Subjects = Core15WeldSubjects(x.Subjects)
 		}
-		if len(raw.entries) == limit {
-			raw.hasMore = true
+		if len(res.Entries) == limit {
+			res.HasMore = true
 			return false
 		}
 		entryLen := exactEntryJSONLen(x)
-		if size+entryLen+1 > MaxBytes && len(raw.entries) > 0 {
-			raw.hasMore = true
+		if size+entryLen+1 > MaxBytes && len(res.Entries) > 0 {
+			res.HasMore = true
 			return false
 		}
 		size += entryLen + 1
-		raw.entries = append(raw.entries, x)
+		res.Entries = append(res.Entries, x)
 		k.H = wantSceneHash
 		emittedKeys = append(emittedKeys, k)
 		return true
@@ -537,16 +538,14 @@ func pageWithSelfCardSurface(ctx context.Context, st *store.State, base *poolBas
 		}
 	}
 
+	coldLookup := st.ColdPrivacyLookup()
 	stampAndMatch := func(ent Entry, backing *entry.Entry, last string) (Entry, bool) {
 		if emitContract2Meta {
-			ent = enrichContract2WireEntry(st, ent, backing, last)
+			ent = enrichContract2WireEntry(st, coldLookup, ent, backing, last)
 		} else {
-			ent = stampWireEntryPrivacy(st, ent, backing)
+			ent = stampWireEntryPrivacy(st, coldLookup, ent, backing)
 		}
-		if hasScene && !matchesSceneParams(ent, p) {
-			return Entry{}, false
-		}
-		return ent, true
+		return ent, !hasScene || matchesSceneParams(ent, p)
 	}
 
 	renderCtx := newPageRenderCtx(base)
@@ -570,11 +569,7 @@ func pageWithSelfCardSurface(ctx context.Context, st *store.State, base *poolBas
 					continue
 				}
 			}
-			var backing *entry.Entry
-			if st != nil {
-				backing = st.Entries[ent.ID]
-			}
-			ent, ok := stampAndMatch(ent, backing, it.last)
+			ent, ok := stampAndMatch(ent, st.EntriesMap()[ent.ID], it.last)
 			if !ok {
 				continue
 			}
@@ -638,13 +633,13 @@ func pageWithSelfCardSurface(ctx context.Context, st *store.State, base *poolBas
 		}
 	}
 done:
-	if !raw.hasMore {
-		raw.after = ""
+	if !res.HasMore {
+		res.After = ""
 	} else {
 		for i := len(emittedKeys) - 1; i >= 0; i-- {
 			kb, _ := json.Marshal(emittedKeys[i])
 			if a := base64.RawURLEncoding.EncodeToString(kb); len(a) <= MaxAfter {
-				raw.after = a
+				res.After = a
 				break
 			}
 		}
@@ -685,5 +680,5 @@ done:
 			*p.WireAudit = snapAudit.Clone()
 		}
 	}
-	return raw, n, nil
+	return rawPageResult{res: res}, n, nil
 }

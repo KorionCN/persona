@@ -564,19 +564,18 @@ func decodeMemoryParams(raw json.RawMessage, out *memsrc.Params) error {
 	if len(out.AuthorizedTiers) > 8 {
 		return fmt.Errorf("authorized_tiers at most 8 items")
 	}
-	if len(out.AuthorizedTiers) > 0 {
-		cleaned := make([]string, 0, len(out.AuthorizedTiers))
-		for _, t := range out.AuthorizedTiers {
-			t = strings.ToLower(strings.TrimSpace(t))
-			if t == "" {
-				continue
-			}
-			if !memsrc.ValidWireEnumToken(t) {
-				return fmt.Errorf("invalid authorized_tier %q", t)
-			}
-			cleaned = append(cleaned, t)
+	cleanedTiers := out.AuthorizedTiers[:0]
+	for _, t := range out.AuthorizedTiers {
+		if t = strings.ToLower(strings.TrimSpace(t)); t == "" {
+			continue
 		}
-		out.AuthorizedTiers = cleaned
+		if !memsrc.ValidWireEnumToken(t) {
+			return fmt.Errorf("invalid authorized_tier %q", t)
+		}
+		cleanedTiers = append(cleanedTiers, t)
+	}
+	if len(out.AuthorizedTiers) > 0 {
+		out.AuthorizedTiers = cleanedTiers
 	}
 	return nil
 }
@@ -591,19 +590,17 @@ const (
 	rpcKindAck
 )
 
-// rawMemoryRPC is the unsealed carrier returned by every memory.* RPC handler;
-// memorySealed MUST pass it through sealMemoryRPC to produce sealedMemoryRPC.
+// rawMemoryRPC is the unsealed carrier returned by dispatchMemoryRPC; memorySealed MUST seal it.
 type rawMemoryRPC struct {
-	kind          memoryRPCKind
-	entries       memsrc.Result
-	entriesParams memsrc.Params
-	recall        *memsrc.RecallResponse
-	recallReq     memsrc.RecallRequest
-	tension       *analogy.TensionBriefResponse
-	tensionScene  string
-	tensionTiers  []string
-	tensionDomain string
-	ack           any
+	kind              memoryRPCKind
+	entries           memsrc.Result
+	entriesParams     memsrc.Params
+	recall            *memsrc.RecallResponse
+	recallReq         memsrc.RecallRequest
+	tension           *analogy.TensionBriefResponse
+	tensionReq        entry.SceneRequest
+	tensionRelabelVer int
+	feedback          *analogy.LedgerFeedbackResponse
 }
 
 // sealedMemoryRPC is the ONLY outbound type accepted by the Hub memory.* namespace.
@@ -625,16 +622,29 @@ func handleSealedRPC(fn func(context.Context, string, json.RawMessage) (sealedMe
 	}
 }
 
-func classifyGatedAnalogyPrivacy(ag analogy.GatedAnalogy) entry.PrivacyTier {
-	var spaces []string
-	if sp := strings.TrimSpace(ag.OriginSpace); sp != "" {
-		spaces = []string{sp}
+func (a *app) currentRelabelVer() int {
+	if a == nil || a.c == nil {
+		return 0
 	}
-	dom := ag.OriginDomain
-	if ag.LifePersonalOnly && entry.IsKnownPublicDomain(dom) {
-		dom = entry.Life
-	}
-	return entry.ClassifyPrivacy(entry.PrivacyInput{Domain: dom, OriginSpaces: spaces})
+	st, done := a.read()
+	defer done()
+	return st.DomainRelabelVer()
+}
+
+func sealTensionAnalogies(analogies []analogy.GatedAnalogy, relabelVer int, req entry.SceneRequest) []analogy.GatedAnalogy {
+	return slices.DeleteFunc(slices.Clone(analogies), func(ag analogy.GatedAnalogy) bool {
+		var spaces []string
+		if sp := strings.TrimSpace(ag.OriginSpace); sp != "" {
+			spaces = []string{sp}
+		}
+		dom := ag.OriginDomain
+		if ag.LifePersonalOnly && entry.IsKnownPublicDomain(dom) {
+			dom = entry.Life
+		}
+		return !entry.AllowInScene(entry.ClassifyPrivacy(entry.PrivacyInput{
+			Domain: dom, OriginSpaces: spaces, LegacyHealthFallback: entry.LegacyFallbackForVersion(relabelVer),
+		}), req)
+	})
 }
 
 // sealMemoryRPC is the SINGLE dispatch-point privacy seal for all memory.* RPCs.
@@ -653,22 +663,13 @@ func sealMemoryRPC(raw rawMemoryRPC) (sealedMemoryRPC, error) {
 			return sealedMemoryRPC{}, errors.New("nil tension brief response")
 		}
 		resp := *raw.tension
-		if len(resp.Analogies) > 0 {
-			req := entry.SceneRequest{
-				CallerScene: raw.tensionScene, Domain: raw.tensionDomain, AuthorizedTiers: raw.tensionTiers,
-				Mode: entry.InjectOnDemand, AllowLife: true,
-			}
-			kept := make([]analogy.GatedAnalogy, 0, len(resp.Analogies))
-			for _, ag := range resp.Analogies {
-				if entry.AllowInScene(classifyGatedAnalogyPrivacy(ag), req) {
-					kept = append(kept, ag)
-				}
-			}
-			resp.Analogies = kept
-		}
+		resp.Analogies = sealTensionAnalogies(resp.Analogies, raw.tensionRelabelVer, raw.tensionReq)
 		return sealedMemoryRPC{sealed: true, payload: &resp}, nil
 	case rpcKindAck:
-		return sealedMemoryRPC{sealed: true, payload: raw.ack}, nil
+		if raw.feedback == nil {
+			return sealedMemoryRPC{}, errors.New("nil ledger feedback response")
+		}
+		return sealedMemoryRPC{sealed: true, payload: raw.feedback}, nil
 	default:
 		return sealedMemoryRPC{}, errors.New("unsealed memory RPC kind")
 	}
@@ -683,13 +684,9 @@ func (a *app) dispatchMemoryRPC(ctx context.Context, method string, raw json.Raw
 	case "recall":
 		return a.memoryRecall(ctx, raw)
 	case "entries":
-		return a.memoryEntriesRPC(ctx, raw)
 	default:
 		return rawMemoryRPC{}, ext.UnknownMethod("memory." + method)
 	}
-}
-
-func (a *app) memoryEntriesRPC(ctx context.Context, raw json.RawMessage) (rawMemoryRPC, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return rawMemoryRPC{}, err
@@ -2432,7 +2429,7 @@ func selfCardSlotInputsFromStateWithSharedClaims(st *store.State, dir, day strin
 	groups := map[string]*group{}
 	for _, id := range sortedSurfaceEntryIDs(st) {
 		e := st.Entries[id]
-		if !selfCardSlotEntryEligible(e) {
+		if !selfCardSlotEntryEligible(e) || entry.ClassifyEntryInMap(st.Entries, e, st.DomainRelabelVer()) != entry.PrivacyWorkOrGeneral {
 			continue
 		}
 		// rule/trait keep the legacy promotion channel and never project to the
@@ -2444,11 +2441,7 @@ func selfCardSlotInputsFromStateWithSharedClaims(st *store.State, dir, day strin
 		if !ok || !res.Core {
 			continue
 		}
-		if spec, found := settle.CoreSlot(settle.StripNamespace(res.Slot)); found && spec.ProjectToSelfCard {
-			if !entry.AllowInScene(entry.ClassifyEntryInMap(st.Entries, e, false), entry.SceneRequest{Mode: entry.InjectStanding}) {
-				continue
-			}
-		}
+		_, _ = settle.CoreSlot(settle.StripNamespace(res.Slot))
 		e = st.HydrateEntryView(e)
 		if useClaims {
 			if okSynth, _ := exitline.CheckSynthesisSources(claimsIn.Source, claimsIn.Base, day, exitline.SynthesisSourceSpec{
@@ -2494,7 +2487,7 @@ func selfCardSlotInputsFromStateWithSharedClaims(st *store.State, dir, day strin
 // atlasRuleClusters groups active ledger rules into at most 10 cluster directory
 // rows (cluster name + count; never rule body). Global rules group by
 // guardrail/permission polarity; project/runtime-scoped rules group by scope.
-func atlasRuleClusters(led *ledger.State, lang string) []memsrc.AtlasRuleCluster {
+func atlasRuleClusters(st *store.State, led *ledger.State, lang string) []memsrc.AtlasRuleCluster {
 	type acc struct {
 		name  string
 		count int
@@ -2529,11 +2522,15 @@ func atlasRuleClusters(led *ledger.State, lang string) []memsrc.AtlasRuleCluster
 			if sp := strings.TrimSpace(r.OriginSpace); sp != "" && !r.GuardrailExempt {
 				rSpaces = []string{sp}
 			}
-			if !entry.AllowInScene(entry.ClassifyPrivacy(entry.PrivacyInput{
-				Categories:      r.Categories,
-				OriginSpaces:    rSpaces,
-				GuardrailExempt: r.GuardrailExempt,
-			}), entry.SceneRequest{Mode: entry.InjectStanding}) {
+			relabelVer := st.DomainRelabelVer()
+			tier := entry.MaxPrivacyTier(
+				entry.ClassifyPrivacy(entry.PrivacyInput{
+					Categories: r.Categories, OriginSpaces: rSpaces, GuardrailExempt: r.GuardrailExempt,
+					LegacyHealthFallback: entry.LegacyFallbackForVersion(relabelVer),
+				}),
+				entry.ClassifyBackingIDs(st.EntriesMap(), r.EvidenceIDs, relabelVer, true),
+			)
+			if !entry.AllowInScene(tier, entry.SceneRequest{Mode: entry.InjectStanding}) {
 				continue
 			}
 			scope := strings.TrimSpace(r.Scope)
@@ -2621,7 +2618,7 @@ func atlasRuleClusters(led *ledger.State, lang string) []memsrc.AtlasRuleCluster
 func buildSelfCardAtlasInput(st *store.State, ov *overview.State, led *ledger.State, lang string) memsrc.AtlasInput {
 	in := memsrc.AtlasInput{Lang: lang}
 	if st == nil {
-		in.RuleClusters = atlasRuleClusters(led, lang)
+		in.RuleClusters = atlasRuleClusters(st, led, lang)
 		return in
 	}
 
@@ -2645,7 +2642,7 @@ func buildSelfCardAtlasInput(st *store.State, ov *overview.State, led *ledger.St
 	}
 	for _, id := range sortedSurfaceEntryIDs(st) {
 		e := st.Entries[id]
-		if e == nil || e.Deleted {
+		if e == nil || e.Deleted || entry.ClassifyEntryInMap(st.Entries, e, st.DomainRelabelVer()) != entry.PrivacyWorkOrGeneral {
 			continue
 		}
 		touched := map[string]bool{}
@@ -2807,7 +2804,7 @@ func buildSelfCardAtlasInput(st *store.State, ov *overview.State, led *ledger.St
 	}
 
 	// 4. Rule-cluster directory.
-	in.RuleClusters = atlasRuleClusters(led, lang)
+	in.RuleClusters = atlasRuleClusters(st, led, lang)
 	return in
 }
 

@@ -196,38 +196,20 @@ func deriveWireLayer(st *store.State, e *entry.Entry, x Entry) string {
 	}
 }
 
-func stateEntriesMap(st *store.State) map[string]*entry.Entry {
-	if st == nil {
-		return nil
-	}
-	return st.Entries
-}
-
-func classifyPortraitClaimPrivacy(st *store.State, cl entry.PortraitExportClaim) entry.PrivacyTier {
+func classifyPortraitClaimPrivacy(st *store.State, coldLookup func(string) *entry.Entry, cl entry.PortraitExportClaim) entry.PrivacyTier {
 	var spaces []string
 	if sp := strings.TrimSpace(cl.OriginSpace); sp != "" && !cl.GuardrailExempt {
 		spaces = []string{sp}
 	}
-	return entry.ClassifyPrivacy(entry.PrivacyInput{
-		PortraitDim:     cl.Dimension,
-		Categories:      portraitClaimCategories(cl),
-		OriginSpaces:    spaces,
-		GuardrailExempt: cl.GuardrailExempt,
-		Sources:         lookupEvidenceEntries(st, cl.EvidenceIDs),
+	relabelVer := st.DomainRelabelVer()
+	own := entry.ClassifyPrivacy(entry.PrivacyInput{
+		PortraitDim:          cl.Dimension,
+		Categories:           portraitClaimCategories(cl),
+		OriginSpaces:         spaces,
+		GuardrailExempt:      cl.GuardrailExempt,
+		LegacyHealthFallback: entry.LegacyFallbackForVersion(relabelVer),
 	})
-}
-
-func lookupEvidenceEntries(st *store.State, ids []string) []*entry.Entry {
-	if st == nil || len(ids) == 0 {
-		return nil
-	}
-	var out []*entry.Entry
-	for _, raw := range ids {
-		if e := st.Entries[baseLineageID(raw)]; e != nil {
-			out = append(out, e)
-		}
-	}
-	return out
+	return entry.MaxPrivacyTier(own, entry.ClassifyBackingIDsWithLookup(st.EntriesMap(), coldLookup, entry.PortraitBackingIDs(cl.EvidenceIDs, cl.ID, cl.LedgerRef), relabelVer, false))
 }
 
 func wireDomainHint(e *entry.Entry, x Entry) string {
@@ -237,53 +219,64 @@ func wireDomainHint(e *entry.Entry, x Entry) string {
 	if strings.TrimSpace(x.Domain) != "" {
 		return x.Domain
 	}
-	hasWork, hasLife, hasHealth := false, false, false
+	var hasWork, hasLife bool
 	for _, s := range x.Subjects {
 		switch strings.ToLower(strings.TrimSpace(s)) {
 		case "track:health", "domain:health", "cat:health":
-			hasHealth = true
+			return WireDomainHealth
 		case "track:work", "domain:work":
 			hasWork = true
 		case "track:life", "domain:life":
 			hasLife = true
 		}
 	}
-	if hasHealth {
-		return WireDomainHealth
-	}
-	if hasWork && !hasLife {
-		return WireDomainWork
-	}
-	if hasLife && !hasWork {
+	if hasWork != hasLife {
+		if hasWork {
+			return WireDomainWork
+		}
 		return WireDomainLife
 	}
 	return WireDomainGeneral
 }
 
-func classifyWireEntryPrivacy(st *store.State, e *entry.Entry, x Entry) entry.PrivacyTier {
-	tier := x.PrivacyTier
-	if e != nil {
-		tier = entry.MaxPrivacyTier(tier, entry.ClassifyEntryInMap(stateEntriesMap(st), e, false))
-	}
+func classifyWireOwnPrivacy(e *entry.Entry, x Entry, relabelVer int) entry.PrivacyTier {
 	var spaces []string
 	if sp := strings.TrimSpace(x.OriginSpace); sp != "" {
 		spaces = []string{sp}
 	}
-	wireTier := entry.ClassifyPrivacy(entry.PrivacyInput{
-		Domain:          wireDomainHint(e, x),
-		Categories:      x.Categories,
-		OriginSpaces:    spaces,
-		WorkMethod:      e != nil && entry.IsWorkMethodFacet(e.Facet),
-		GuardrailExempt: e != nil && entry.IsGuardrailExempt(e) && entry.CanExemptGuardrail(e),
+	cats := x.Categories
+	if e == nil && x.RuleBacked && strings.TrimSpace(x.Text) != "" {
+		if pc := entry.PayloadCategories(entry.Facet(x.Facet), x.Text); len(pc) > 0 {
+			cats = append(slices.Clone(cats), pc...)
+		}
+	}
+	return entry.ClassifyPrivacy(entry.PrivacyInput{
+		Domain: wireDomainHint(e, x), Categories: cats, OriginSpaces: spaces,
+		WorkMethod:           e != nil && entry.IsWorkMethodFacet(e.Facet),
+		GuardrailExempt:      e != nil && entry.IsGuardrailExempt(e) && entry.CanExemptGuardrail(e),
+		LegacyHealthFallback: entry.LegacyFallbackForVersion(relabelVer),
 	})
-	return entry.MaxPrivacyTier(tier, wireTier)
+}
+
+func classifyWireEntryPrivacy(st *store.State, coldLookup func(string) *entry.Entry, e *entry.Entry, x Entry) entry.PrivacyTier {
+	relabelVer := st.DomainRelabelVer()
+	tier := entry.MaxPrivacyTier(x.PrivacyTier, classifyWireOwnPrivacy(e, x, relabelVer))
+	if e != nil {
+		return entry.MaxPrivacyTier(tier, entry.ClassifyEntryInMapWithCold(st.EntriesMap(), e, relabelVer, st.HasColdTier()))
+	}
+	if x.PrimaryStance {
+		return tier
+	}
+	return entry.MaxPrivacyTier(tier, entry.ClassifyBackingIDsWithLookup(st.EntriesMap(), coldLookup, x.BackingIDs, relabelVer, x.RuleBacked))
 }
 
 // deriveWireDomain maps a curated entry or synthetic wire Entry to the closed
-// 4-value Contract 2 domain vocabulary (work | life | health | general) using
-// the single entry.ClassifyPrivacy entry point (strictest-tier-wins).
+// 4-value Contract 2 domain vocabulary (work | life | health | general).
 func deriveWireDomain(e *entry.Entry, x Entry) string {
-	tier := classifyWireEntryPrivacy(nil, e, x)
+	tier := entry.MaxPrivacyTier(x.PrivacyTier, classifyWireOwnPrivacy(e, x, 0))
+	if e != nil {
+		tier = entry.MaxPrivacyTier(tier, entry.ClassifyEntryInMap(nil, e, 0))
+	}
 	return entry.PrivacyTierToWireDomain(wireDomainHint(e, x), tier)
 }
 
@@ -415,8 +408,8 @@ func cleanWireTopicToken(raw string) string {
 // stampWireEntryPrivacy unconditionally computes PrivacyTier via the single
 // entry.ClassifyPrivacy entry point, stamps accurate Domain on life/health entries
 // (no synthetic categories injected), and strips Standing from any non-work entry.
-func stampWireEntryPrivacy(st *store.State, x Entry, e *entry.Entry) Entry {
-	tier := classifyWireEntryPrivacy(st, e, x)
+func stampWireEntryPrivacy(st *store.State, coldLookup func(string) *entry.Entry, x Entry, e *entry.Entry) Entry {
+	tier := classifyWireEntryPrivacy(st, coldLookup, e, x)
 	x.PrivacyTier = tier
 	if tier != entry.PrivacyWorkOrGeneral {
 		x.Domain = entry.PrivacyTierToWireDomain(wireDomainHint(e, x), tier)
@@ -425,8 +418,8 @@ func stampWireEntryPrivacy(st *store.State, x Entry, e *entry.Entry) Entry {
 	return x
 }
 
-func enrichContract2WireEntry(st *store.State, x Entry, e *entry.Entry, last string) Entry {
-	x = stampWireEntryPrivacy(st, x, e)
+func enrichContract2WireEntry(st *store.State, coldLookup func(string) *entry.Entry, x Entry, e *entry.Entry, last string) Entry {
+	x = stampWireEntryPrivacy(st, coldLookup, x, e)
 	if x.Layer == "" {
 		x.Layer = deriveWireLayer(st, e, x)
 	}
@@ -443,26 +436,22 @@ func enrichContract2WireEntry(st *store.State, x Entry, e *entry.Entry, last str
 	return x
 }
 
-// matchesSceneParams evaluates optional Contract 2 scene filters (space, domain,
-// layers, projects, query) against an emitted Entry. When p has no scene params,
-// unfiltered full sync emits all entries (with accurate Domain + Hub sceneuse
-// sensitive Categories populated by enrichContract2WireEntry).
-func matchesSceneParams(x Entry, p Params) bool {
-	if !p.HasSceneParams() {
-		return true
-	}
+func allowEntryInParams(x Entry, p Params) bool {
 	mode := entry.InjectOnDemand
 	if x.Standing {
 		mode = entry.InjectStanding
 	}
-	// Mandatory computed PrivacyTier: PrivacyUnset (0) fails closed.
-	if !entry.AllowInScene(x.PrivacyTier, entry.SceneRequest{
-		CallerScene:     p.CallerScene,
-		Domain:          p.Domain,
-		AuthorizedTiers: p.AuthorizedTiers,
-		Mode:            mode,
-		AllowLife:       recallAllowLifeDomain,
-	}) {
+	return entry.AllowInScene(x.PrivacyTier, entry.SceneRequest{
+		CallerScene: p.CallerScene, Domain: p.Domain, AuthorizedTiers: p.AuthorizedTiers,
+		Mode: mode, AllowLife: recallAllowLifeDomain,
+	})
+}
+
+func matchesSceneParams(x Entry, p Params) bool {
+	if !p.HasSceneParams() {
+		return true
+	}
+	if !allowEntryInParams(x, p) {
 		return false
 	}
 	if len(p.Layers) > 0 {
@@ -668,7 +657,7 @@ func effectiveSceneScanCap(limit, override int) int {
 // cheapBaseItemMayMatchScene performs a conservative pre-filter on raw base items
 // before full unified rendering, claims folding, and Contract 2 enrichment. It
 // never returns false unless the final rendered Entry is guaranteed not to match p.
-func cheapBaseItemMayMatchScene(st *store.State, ci compactItem, p Params) bool {
+func cheapBaseItemMayMatchScene(st *store.State, coldLookup func(string) *entry.Entry, ci compactItem, p Params) bool {
 	if !p.HasSceneParams() {
 		return true
 	}
@@ -706,7 +695,11 @@ func cheapBaseItemMayMatchScene(st *store.State, ci compactItem, p Params) bool 
 		if gotDom == "" {
 			gotDom = deriveWireDomain(e, x)
 		}
-		switch classifyWireEntryPrivacy(st, e, x) {
+		tier := x.PrivacyTier
+		if tier == entry.PrivacyUnset {
+			tier = classifyWireEntryPrivacy(st, coldLookup, e, x)
+		}
+		switch tier {
 		case entry.PrivacyOwnerHealth:
 			gotDom = WireDomainHealth
 		case entry.PrivacyOwnerLife:
@@ -728,92 +721,54 @@ func cheapBaseItemMayMatchScene(st *store.State, ci compactItem, p Params) bool 
 	return true
 }
 
-type rawPageResult struct {
-	entries       []Entry
-	hasMore       bool
-	after         string
-	tagged        bool
-	standingBytes int
-}
-
-type rawStandingEntries []Entry
+type rawPageResult struct{ res Result }
 
 var logUnclassifiedDrop = log.Printf
 
-// sealPageResult is the SINGLE outbound privacy seal for memory.entries pages
-// (standard paging and selfcard_atlas). Drops PrivacyUnset(0) on all requests
-// (logging count + kind only, never content), strips Standing on non-work items,
-// and enforces entry.AllowInScene on scene-filtered requests.
+// sealPageResult is the SINGLE outbound privacy seal for memory.entries pages.
 func sealPageResult(raw rawPageResult, p Params) Result {
-	hasScene := p.HasSceneParams()
-	kept := make([]Entry, 0, len(raw.entries))
+	res, hasScene := raw.res, p.HasSceneParams()
+	kept := make([]Entry, 0, len(res.Entries))
 	var unsetDropped int
 	var droppedKinds map[string]int
-	for _, x := range raw.entries {
+	for _, x := range res.Entries {
 		if x.PrivacyTier == entry.PrivacyUnset {
 			unsetDropped++
 			if droppedKinds == nil {
 				droppedKinds = map[string]int{}
 			}
-			k := strings.TrimSpace(x.Layer)
-			if k == "" {
-				k = strings.TrimSpace(x.Facet)
-			}
-			if k == "" {
-				k = "unknown"
-			}
-			droppedKinds[k]++
+			droppedKinds[firstNonEmpty(strings.TrimSpace(x.Layer), strings.TrimSpace(x.Facet), "unknown")]++
 			continue
 		}
 		if x.PrivacyTier != entry.PrivacyWorkOrGeneral {
 			x.Standing = false
 			x.Domain = entry.PrivacyTierToWireDomain(x.Domain, x.PrivacyTier)
 		}
-		if hasScene {
-			mode := entry.InjectOnDemand
-			if x.Standing {
-				mode = entry.InjectStanding
-			}
-			if !entry.AllowInScene(x.PrivacyTier, entry.SceneRequest{
-				CallerScene: p.CallerScene, Domain: p.Domain, AuthorizedTiers: p.AuthorizedTiers,
-				Mode: mode, AllowLife: recallAllowLifeDomain,
-			}) {
-				continue
-			}
+		if hasScene && !allowEntryInParams(x, p) {
+			continue
 		}
 		kept = append(kept, x)
 	}
 	if unsetDropped > 0 {
-		ks := make([]string, 0, len(droppedKinds))
-		for k := range droppedKinds {
-			ks = append(ks, k)
+		parts := make([]string, 0, len(droppedKinds))
+		for k, n := range droppedKinds {
+			parts = append(parts, fmt.Sprintf("%s=%d", k, n))
 		}
-		sort.Strings(ks)
-		for i, k := range ks {
-			ks[i] = fmt.Sprintf("%s=%d", k, droppedKinds[k])
-		}
-		logUnclassifiedDrop("enkeep-memory: dropped %d unclassified memory.entries item(s) without PrivacyTier (kinds=%s)", unsetDropped, strings.Join(ks, ","))
+		slices.Sort(parts)
+		logUnclassifiedDrop("enkeep-memory: dropped %d unclassified memory.entries item(s) without PrivacyTier (kinds=%s)", unsetDropped, strings.Join(parts, ","))
 	}
-	return Result{Entries: kept, HasMore: raw.hasMore, After: raw.after, Tagged: raw.tagged, StandingBytes: raw.standingBytes}
+	res.Entries = kept
+	return res
 }
 
-// SealResult applies sealPageResult at the RPC dispatch boundary.
-func SealResult(res Result, p Params) Result {
-	return sealPageResult(rawPageResult{entries: res.Entries, hasMore: res.HasMore, after: res.After, tagged: res.Tagged, standingBytes: res.StandingBytes}, p)
-}
+func SealResult(res Result, p Params) Result { return sealPageResult(rawPageResult{res: res}, p) }
 
-func sealStandingEntries(raw rawStandingEntries) []Entry {
+func sealStandingEntries(raw []Entry) []Entry {
 	if len(raw) == 0 {
 		return nil
 	}
 	req := entry.SceneRequest{Mode: entry.InjectStanding}
-	out := make([]Entry, 0, len(raw))
-	for _, x := range raw {
-		if entry.AllowInScene(x.PrivacyTier, req) {
-			out = append(out, x)
-		}
-	}
-	return out
+	return slices.DeleteFunc(slices.Clone(raw), func(x Entry) bool { return !entry.AllowInScene(x.PrivacyTier, req) })
 }
 
 // SealRecallResponse is the dispatch-boundary privacy seal for memory.recall.
@@ -822,17 +777,11 @@ func SealRecallResponse(req RecallRequest, resp RecallResponse) RecallResponse {
 		return resp
 	}
 	sceneReq := req.SceneRequest(recallAllowLifeDomain)
-	kept := make([]RecallItem, 0, len(resp.Items))
-	for _, it := range resp.Items {
-		if entry.AllowInScene(it.PrivacyTier, sceneReq) {
-			kept = append(kept, it)
-		}
-	}
+	kept := slices.DeleteFunc(slices.Clone(resp.Items), func(it RecallItem) bool { return !entry.AllowInScene(it.PrivacyTier, sceneReq) })
 	if len(kept) == len(resp.Items) {
 		return resp
 	}
-	resp.Items = kept
-	resp.TotalBytes = 0
+	resp.Items, resp.TotalBytes = kept, 0
 	for _, it := range kept {
 		resp.TotalBytes += len(it.Text) + 32
 	}

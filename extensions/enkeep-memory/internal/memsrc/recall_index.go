@@ -534,7 +534,7 @@ var validTaskTypes = map[string]bool{
 }
 
 func projectWorkflow(s RecallSource, opts RecallIndexOptions) (RecallItem, string, bool) {
-	cls := classifyRecallSourcePrivacy(s, opts.LegacyHealthTextGuard)
+	cls := ClassifyRecallSourcePrivacyWithGuard(s, opts.LegacyHealthTextGuard)
 	dom := RecallPrivacyToWireDomain(s.Domain, cls)
 	// Gate 1: structural completeness — >=2 ordered steps and a closed task type.
 	steps := deriveWorkflowSteps(s)
@@ -716,7 +716,7 @@ func projectTool(s RecallSource, opts RecallIndexOptions, day string) (RecallIte
 	if s.AssistantOnly && !s.UserCorrected && !s.UserEdited {
 		return RecallItem{}, "speaker_ai_only", false
 	}
-	cls := classifyRecallSourcePrivacy(s, opts.LegacyHealthTextGuard)
+	cls := ClassifyRecallSourcePrivacyWithGuard(s, opts.LegacyHealthTextGuard)
 	if reason, blocked := recallPrivacyRejected(cls); blocked {
 		return RecallItem{}, reason, false
 	}
@@ -802,7 +802,7 @@ func projectOther(s RecallSource, kind string, legacyGuard bool) (RecallItem, st
 	if s.AssistantOnly && !s.UserCorrected && !s.UserEdited && !s.Confirmed {
 		return RecallItem{}, "speaker_ai_only", false
 	}
-	cls := classifyRecallSourcePrivacy(s, legacyGuard)
+	cls := ClassifyRecallSourcePrivacyWithGuard(s, legacyGuard)
 	if reason, blocked := recallPrivacyRejected(cls); blocked {
 		return RecallItem{}, reason, false
 	}
@@ -1006,7 +1006,7 @@ func buildCatalogData(workflows, tools []RecallItem, sources []RecallSource, leg
 		if s.Tombstoned || s.Rejected {
 			continue
 		}
-		cls := classifyRecallSourcePrivacy(s, legacyGuard)
+		cls := ClassifyRecallSourcePrivacyWithGuard(s, legacyGuard)
 		if !entry.AllowInScene(cls, standingReq) {
 			continue
 		}
@@ -1312,103 +1312,56 @@ func recallPrivacyRejected(cls RecallPrivacyClass) (string, bool) {
 	return "", false
 }
 
-func isHealthTag(s string) bool { return entry.IsHealthTag(s) }
-
-// IsKnownPublicRecallDomain delegates to entry.IsKnownPublicDomain.
-func IsKnownPublicRecallDomain(dom string) bool { return entry.IsKnownPublicDomain(dom) }
-
-// RecallPrivacyInput carries named structured fields for ClassifyRecallPrivacy.
 type RecallPrivacyInput struct {
-	Domain                string
-	Categories            []string
-	OriginSpaces          []string
-	WorkMethod            bool
-	Entities              []string // consulted only when LegacyHealthTextGuard is true
-	Texts                 []string // consulted only when LegacyHealthTextGuard is true
-	LegacyHealthTextGuard bool     // true only before State.DomainRelabelVersion >= 1
+	Domain                            string
+	Categories, OriginSpaces          []string
+	WorkMethod, LegacyHealthTextGuard bool
+	Entities, Texts                   []string
 }
 
-// ClassifyRecallPrivacy delegates directly to the single entry.ClassifyPrivacy entry point
-// (which also folds the pre-relabel health text guard when LegacyHealthTextGuard is true).
 func ClassifyRecallPrivacy(in RecallPrivacyInput) RecallPrivacyClass {
 	return entry.ClassifyPrivacy(entry.PrivacyInput{
-		Domain:               in.Domain,
-		Categories:           in.Categories,
-		OriginSpaces:         in.OriginSpaces,
-		WorkMethod:           in.WorkMethod,
-		LegacyHealthFallback: in.LegacyHealthTextGuard,
-		Entities:             in.Entities,
-		Texts:                in.Texts,
+		Domain: in.Domain, Categories: in.Categories, OriginSpaces: in.OriginSpaces,
+		WorkMethod: in.WorkMethod, LegacyHealthFallback: in.LegacyHealthTextGuard, Entities: in.Entities, Texts: in.Texts,
 	})
 }
 
-// ClassifyRecallSourcePrivacy applies structured ClassifyRecallPrivacy to s.
-func ClassifyRecallSourcePrivacy(s RecallSource) RecallPrivacyClass {
-	return classifyRecallSourcePrivacy(s, false)
-}
-
 func ClassifyRecallSourcePrivacyWithGuard(s RecallSource, legacyGuard bool) RecallPrivacyClass {
-	return classifyRecallSourcePrivacy(s, legacyGuard)
-}
-
-func classifyRecallSourcePrivacy(s RecallSource, legacyGuard bool) RecallPrivacyClass {
-	spBuf := [1]string{s.OriginSpace}
-	var spaces []string
-	if s.OriginSpace != "" {
-		spaces = spBuf[:]
-	}
 	in := RecallPrivacyInput{
-		Domain:                s.Domain,
-		Categories:            s.Categories,
-		OriginSpaces:          spaces,
-		WorkMethod:            entry.IsWorkMethodFacet(entry.Facet(strings.ToLower(strings.TrimSpace(s.Facet)))),
-		LegacyHealthTextGuard: legacyGuard,
+		Domain: s.Domain, Categories: s.Categories,
+		WorkMethod: entry.IsWorkMethodFacet(entry.Facet(strings.ToLower(strings.TrimSpace(s.Facet)))), LegacyHealthTextGuard: legacyGuard,
+	}
+	if s.OriginSpace != "" {
+		in.OriginSpaces = []string{s.OriginSpace}
 	}
 	if legacyGuard {
 		in.Entities = s.Entities
-		texts := make([]string, 0, 14+len(s.Steps)+len(s.AntiPatterns)+len(s.ErrorSigs)+len(s.Flags)+len(s.SessionClasses)+len(s.ActiveDays))
-		texts = append(texts, s.ID, s.Kind, s.Facet, s.MemoryClass, s.TaskType, s.TaskHint, s.WorkflowKind,
+		in.Texts = append(append(append(append(append(append([]string{
+			s.ID, s.Kind, s.Facet, s.MemoryClass, s.TaskType, s.TaskHint, s.WorkflowKind,
 			s.ToolScope, s.Text, s.Situation, s.Choice, s.Pitfall, s.Fix, s.Object, s.Origin, s.HardRedline,
-			s.LineageKey, s.SourceRef, s.UpdatedAt, s.FirstDay, s.LastDay)
-		texts = append(texts, s.Steps...)
-		texts = append(texts, s.AntiPatterns...)
-		texts = append(texts, s.ErrorSigs...)
-		texts = append(texts, s.Flags...)
-		texts = append(texts, s.SessionClasses...)
-		texts = append(texts, s.ActiveDays...)
-		in.Texts = texts
+			s.LineageKey, s.SourceRef, s.UpdatedAt, s.FirstDay, s.LastDay,
+		}, s.Steps...), s.AntiPatterns...), s.ErrorSigs...), s.Flags...), s.SessionClasses...), s.ActiveDays...)
 	}
 	return ClassifyRecallPrivacy(in)
 }
 
-// RecallPrivacyToWireDomain delegates to entry.PrivacyTierToWireDomain.
 func RecallPrivacyToWireDomain(rawDomain string, cls RecallPrivacyClass) string {
 	return entry.PrivacyTierToWireDomain(rawDomain, cls)
 }
 
-// SceneRequest builds the canonical entry.SceneRequest for req.
 func (req RecallRequest) SceneRequest(allowLife bool) entry.SceneRequest {
 	return entry.SceneRequest{
-		CallerScene:         req.CallerScene,
-		Domain:              req.Domain,
-		IsOwnerPrivateSpace: req.IsOwnerPrivateSpace,
-		AuthorizedTiers:     req.AuthorizedTiers,
-		Mode:                entry.InjectOnDemand,
-		AllowLife:           allowLife,
+		CallerScene: req.CallerScene, Domain: req.Domain, IsOwnerPrivateSpace: req.IsOwnerPrivateSpace,
+		AuthorizedTiers: req.AuthorizedTiers, Mode: entry.InjectOnDemand, AllowLife: allowLife,
 	}
 }
 
-// RecallRequestAllowsTier delegates to entry.AllowInScene for the unified scene-privacy gate.
 func RecallRequestAllowsTier(req RecallRequest, cls RecallPrivacyClass) bool {
 	return entry.AllowInScene(cls, req.SceneRequest(recallAllowLifeDomain))
 }
-
-// RecallRequestAllowsLife reports whether req is authorized to receive owner-private life items.
 func RecallRequestAllowsLife(req RecallRequest) bool {
 	return RecallRequestAllowsTier(req, RecallPrivacyOwnerPrivate)
 }
-
-// RecallRequestAllowsHealth reports whether req is authorized to receive owner-private health items.
 func RecallRequestAllowsHealth(req RecallRequest) bool {
 	return RecallRequestAllowsTier(req, RecallPrivacyOwnerHealth)
 }

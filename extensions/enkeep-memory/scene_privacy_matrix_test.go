@@ -6,6 +6,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/analogy"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/ledger"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/memsrc"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/overview"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/profile"
@@ -694,17 +696,18 @@ func TestScenePrivacy_Round3_SealingN6_EngineeringNonRegressionAndPositiveRecall
 			"2026-W51": {Changed: []string{"ov:l-only"}},
 		},
 	}
-	push, _, _ := buildSealedLockscreenPush(stPrivateWeek, ovPrivateWeek, "2026-W51", []string{"2026-12-18", "2026-12-19", "2026-12-20", "2026-12-21"}, "2026-12-21", "en", time.UTC, nil)
-	if push.changed {
-		t.Fatalf("N6: all-private week still marked push.changed=true (body=%q)", push.body)
+	repPrivate := buildWeekly(stPrivateWeek, "2026-W51", []string{"2026-12-18", "2026-12-19", "2026-12-20", "2026-12-21"}, "2026-12-21", "en", time.UTC, nil)
+	push, _ := overview.BuildSealedLockscreenPush(stPrivateWeek, ovPrivateWeek, "2026-W51", repPrivate.Title, repPrivate.Body, repPrivate.Counts, repPrivate.Changed, "en")
+	if push.Changed() {
+		t.Fatalf("N6: all-private week still marked push.Changed()=true (body=%q)", push.Body())
 	}
 	aPush := &app{}
 	body, sent, err := aPush.sendLockscreenPush(context.Background(), push, false)
 	if err != nil || sent || body != "" {
 		t.Fatalf("N6: all-private week triggered push: body=%q sent=%v err=%v", body, sent, err)
 	}
-	if _, _, err := aPush.sendLockscreenPush(context.Background(), sealedLockscreenPush{title: "forged", body: "forged", changed: true}, true); err == nil {
-		t.Fatal("unsealed sealedLockscreenPush was not rejected fail-closed")
+	if _, _, err := aPush.sendLockscreenPush(context.Background(), overview.SealedLockscreenPush{}, true); err == nil {
+		t.Fatal("unsealed SealedLockscreenPush was not rejected fail-closed")
 	}
 
 	// 2. Unsealed RPC / tool seals reject zero values and strip PrivacyUnset(0) items.
@@ -751,7 +754,7 @@ func TestScenePrivacy_Round3_SealingN6_EngineeringNonRegressionAndPositiveRecall
 		t.Fatalf("sealToolOutput(tension): %v", err)
 	}
 	var tbParsed analogy.TensionBriefResponse
-	if err := json.Unmarshal([]byte(sealedTool.text), &tbParsed); err != nil {
+	if err := json.Unmarshal([]byte(sealedTool), &tbParsed); err != nil {
 		t.Fatalf("unmarshal sealed tension tool: %v", err)
 	}
 	if len(tbParsed.Analogies) != 1 || tbParsed.Analogies[0].FrameID != "r-work" {
@@ -838,5 +841,481 @@ func TestScenePrivacy_Round3_SealingN6_EngineeringNonRegressionAndPositiveRecall
 	}, idxEng, nil, time.Now())
 	if len(respOwnerLife.Items) != 1 || respOwnerLife.Items[0].ID != "life-positive" {
 		t.Fatalf("owner_main failed positive relevance recall for life-positive: %+v", respOwnerLife.Items)
+	}
+}
+
+// TestRound4_RegressionsMutationsAndSyntheticMatrix verifies all Round 4 requirements:
+//   - R1: person:fact:* backed by Domain:health/life without Categories blocked in work_space/outward.
+//   - R2: overview.Pattern backed by Domain:health/life blocked across all 3 exits (entries, recall, OverviewBackedProvider).
+//   - R3: enkeep_overview_status strips v.Text/tr.Text; ContractViolations excludes Domain:health/life fast_hot & contracts.
+//   - R4a: old v4 profile-summary.json rejected by profile.Load; unbacked Summary fails closed in work_space.
+//   - R5: Domain:work + OriginSpace:health/personal in v0 blocked in both memory.entries and memory.recall.
+//   - R3-M1: sealMemoryRPC strips life/health tension analogies in work_space.
+//   - R3-M5: selfCardSlotInputs excludes Domain:health/life ProjectToSelfCard entries before settlement.
+//   - Provenance-less synthetic items x all exits x all 8 scenes (default-deny: owner on-demand only, never standing).
+//   - Refinement 5: mixed-source hard ledger rule visible in work_space; all-life-source hard ledger rule blocked in work_space.
+func TestRound4_RegressionsMutationsAndSyntheticMatrix(t *testing.T) {
+	ev := []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-20", Quote: "direct", Ref: "chats/c1"}}
+	days := []string{"2026-12-18", "2026-12-20"}
+
+	// --- R1: person:fact:* backed by Facet:People + Domain:health + Categories:nil ---
+	stR1 := &store.State{
+		DomainRelabelVersion: 1,
+		Switches:             map[string]entry.SwitchSetting{entry.K14People: {Value: "on"}},
+		Contacts:             map[string]*entry.Contact{"person:alice": {Person: "person:alice", Name: "Alice", Score: 5, Last: "2026-12-20"}},
+		Entries: map[string]*entry.Entry{
+			"pf-health": {
+				ID: "pf-health", Facet: entry.People, Grain: entry.Class, Part: entry.PartFact, Person: "person:alice",
+				Status: entry.Stable, Domain: entry.Health, Text: "Alice clinic recovery schedule tokr1health",
+				Count: 3, Sessions: 2, ActiveDays: days, Evidence: ev, Last: "2026-12-20",
+			},
+			"pf-work": {
+				ID: "pf-work", Facet: entry.People, Grain: entry.Class, Part: entry.PartFact, Person: "person:bob",
+				Status: entry.Stable, Domain: entry.Work, Text: "Bob owns payment gateway release tokr1work",
+				Count: 3, Sessions: 2, ActiveDays: days, Evidence: ev, Last: "2026-12-20",
+			},
+		},
+	}
+	stR1.Contacts["person:bob"] = &entry.Contact{Person: "person:bob", Name: "Bob", Score: 5, Last: "2026-12-20"}
+	portraits := exportPersonPortraitsFromStateWithClaims(stR1, "2026-12-20", 10, "en", true, sharedClaimsInput{}, nil)
+	extrasR1 := []memsrc.Extra{{PersonPortraits: portraits}}
+	for _, sc := range []string{entry.SceneWorkSpace, entry.SceneOutward, entry.SceneDevAgentHandoff} {
+		res, _, err := memsrc.HubPageWith(stR1, nil, extrasR1, memsrc.Params{Contribution: "memory", Limit: 50, CallerScene: sc, Domain: memsrc.WireDomainGeneral})
+		if err != nil {
+			t.Fatalf("R1 HubPageWith(%s): %v", sc, err)
+		}
+		for _, x := range res.Entries {
+			if strings.Contains(x.Text, "tokr1health") {
+				t.Fatalf("R1: person:fact health leaked into %s: %+v", sc, x)
+			}
+		}
+	}
+	resR1Owner, _, err := memsrc.HubPageWith(stR1, nil, extrasR1, memsrc.Params{Contribution: "memory", Limit: 50, CallerScene: entry.SceneOwnerMain, Domain: memsrc.WireDomainGeneral})
+	if err != nil {
+		t.Fatalf("R1 HubPageWith(owner_main): %v", err)
+	}
+	var sawR1Owner bool
+	for _, x := range resR1Owner.Entries {
+		if strings.HasPrefix(x.ID, "person:fact:") && strings.Contains(x.Text, "tokr1health") {
+			sawR1Owner = true
+		}
+	}
+	if !sawR1Owner {
+		t.Fatalf("R1: owner_main failed to retrieve person:fact health on demand: %+v", resR1Owner.Entries)
+	}
+
+	// --- R2: overview.Pattern backed by Domain:health/life across ALL 3 exits (entries, recall, OverviewBackedProvider) ---
+	stR2 := &store.State{
+		DomainRelabelVersion: 1,
+		Entries: map[string]*entry.Entry{
+			"e-r2-health": {ID: "e-r2-health", Facet: entry.World, Status: entry.Stable, Domain: entry.Health, Text: "Synthetic health source tokr2health", Count: 3, Sessions: 2, ActiveDays: days, Evidence: ev, Last: "2026-12-20"},
+			"e-r2-work":   {ID: "e-r2-work", Facet: entry.World, Status: entry.Stable, Domain: entry.Work, Text: "Synthetic work source tokr2work", Count: 3, Sessions: 2, ActiveDays: days, Evidence: ev, Last: "2026-12-20"},
+		},
+	}
+	ovR2 := &overview.State{
+		Patterns: map[string]*overview.Pattern{
+			"ov:r2health": {ID: "ov:r2health", Facet: string(entry.World), Lifecycle: overview.Core, Text: "Synthesized health pattern tokr2pathealth", EvidenceIDs: []string{"e-r2-health"}, SourcesCount: 2, ScenesCount: 2, LastEvidence: "2026-12-20"},
+			"ov:r2cov":    {ID: "ov:r2cov", Facet: string(entry.World), Lifecycle: overview.Core, Text: "Covered health pattern tokr2covhealth", EvidenceIDs: []string{"e-r2-work"}, CoveredIDs: []string{"e-r2-health"}, SourcesCount: 2, ScenesCount: 2, LastEvidence: "2026-12-20"},
+			"ov:r2work":   {ID: "ov:r2work", Facet: string(entry.World), Lifecycle: overview.Core, Text: "Synthesized work pattern tokr2patwork", EvidenceIDs: []string{"e-r2-work"}, SourcesCount: 2, ScenesCount: 2, LastEvidence: "2026-12-20"},
+		},
+	}
+	// R2a: memory.entries
+	resR2Ent, _, err := memsrc.HubPageWith(stR2, nil, overview.ExitsWithState(stR2, ovR2), memsrc.Params{Contribution: "memory", Limit: 50, CallerScene: entry.SceneWorkSpace, Domain: memsrc.WireDomainGeneral})
+	if err != nil {
+		t.Fatalf("R2a HubPageWith: %v", err)
+	}
+	for _, x := range resR2Ent.Entries {
+		if strings.Contains(x.Text, "tokr2pathealth") || strings.Contains(x.Text, "tokr2covhealth") {
+			t.Fatalf("R2a: overview pattern leaked into work_space memory.entries: %+v", x)
+		}
+	}
+	// R2b: memory.recall
+	inR2 := RecallProjectionInputs{State: stR2, Overview: ovR2}
+	optsR2 := memsrc.DefaultRecallIndexOptions()
+	optsR2.NowDay = "2026-12-24"
+	optsR2.IncludesSidecars = true
+	idxR2 := BuildRecallIndexFromInputs(inR2, optsR2)
+	for _, q := range []string{"tokr2pathealth", "tokr2covhealth"} {
+		resp := memsrc.SelectRecall(memsrc.RecallRequest{Trigger: memsrc.RecallTriggerTurnOpen, CallerScene: entry.SceneWorkSpace, Domain: memsrc.WireDomainGeneral, Query: q}, idxR2, nil, time.Now())
+		if len(resp.Items) != 0 {
+			t.Fatalf("R2b: overview pattern leaked into work_space memory.recall (%s): %+v", q, resp.Items)
+		}
+	}
+	// R2c: OverviewBackedProvider -> profile.BuildWith
+	profR2 := profile.BuildWith(stR2, overview.OverviewBackedProvider{Snapshot: func() *overview.State { return ovR2 }}, time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC), "en")
+	if strings.Contains(profR2.Overview, "tokr2pathealth") || strings.Contains(profR2.Overview, "tokr2covhealth") {
+		t.Fatalf("R2c: OverviewBackedProvider leaked health pattern into profile.Overview: %q", profR2.Overview)
+	}
+	for _, sec := range profR2.Sections {
+		for _, pt := range sec.Points {
+			if strings.Contains(pt.Text, "tokr2pathealth") || strings.Contains(pt.Text, "tokr2covhealth") {
+				t.Fatalf("R2c: OverviewBackedProvider leaked health pattern into section point: %+v", pt)
+			}
+		}
+	}
+
+	// --- R3: overview.ContractViolations excludes Domain:health fast_hot & contracts; status prints ZERO text ---
+	stR3 := &store.State{
+		DomainRelabelVersion: 1,
+		Entries: map[string]*entry.Entry{
+			"fh-health": {ID: "fh-health", Facet: entry.Interaction, Status: entry.Stable, Domain: entry.Health, Text: "SECRET_FAST_HOT_HEALTH_TEXT", Flags: []string{"fast_hot:2026-12-20"}, Count: 2, Last: "2026-12-20"},
+			"fh-work":   {ID: "fh-work", Facet: entry.Interaction, Status: entry.Stable, Domain: entry.Work, Text: "VISIBLE_FAST_HOT_WORK_TEXT", Flags: []string{"fast_hot:2026-12-20"}, Count: 2, Last: "2026-12-20"},
+			"c-health":  {ID: "c-health", Facet: entry.Interaction, Status: entry.Stable, Domain: entry.Health, Text: "SECRET_CONTRACT_SRC", Count: 2, Last: "2026-12-20"},
+		},
+	}
+	ovR3 := &overview.State{
+		Patterns: map[string]*overview.Pattern{
+			"ov:c-h": {ID: "ov:c-h", Facet: string(entry.Interaction), Kind: overview.KindContract, Lifecycle: overview.Core, Text: "SECRET_CONTRACT_HEALTH_TEXT", EvidenceIDs: []string{"c-health"}, ViolationCount: 3},
+		},
+	}
+	vstats := overview.ContractViolations(stR3, ovR3, "2026-12-18", "2026-12-24", 10)
+	for _, v := range vstats {
+		if v.ID == "fh-health" || v.ID == "ov:c-h" {
+			t.Fatalf("R3: ContractViolations leaked health item: %+v", v)
+		}
+	}
+	dirR3 := t.TempDir()
+	stStoreR3, err := store.Open(dirR3)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	stStoreR3.S = stR3
+	ovHolderR3, err := overview.Open(dirR3)
+	if err != nil {
+		t.Fatalf("overview.Open: %v", err)
+	}
+	if err := ovHolderR3.Update(func(s *overview.State) (bool, error) { s.Patterns = ovR3.Patterns; return true, nil }); err != nil {
+		t.Fatalf("overview.Update: %v", err)
+	}
+	aR3 := newApp()
+	aR3.c = &curate.Curator{St: stStoreR3}
+	aR3.ov = ovHolderR3
+	statusText := aR3.overviewStatusRange("2026-12-18", "2026-12-24", "")
+	for _, leaked := range []string{"SECRET_FAST_HOT_HEALTH_TEXT", "VISIBLE_FAST_HOT_WORK_TEXT", "SECRET_CONTRACT_HEALTH_TEXT"} {
+		if strings.Contains(statusText, leaked) {
+			t.Fatalf("R3: enkeep_overview_status printed memory body text %q:\n%s", leaked, statusText)
+		}
+	}
+
+	// --- R4a: old v4 profile-summary.json rejected by profile.Load; unbacked Summary fails closed in work_space ---
+	dirR4a := t.TempDir()
+	v4JSON := `{"version":4,"day":"2026-12-20","source_count":1,"overview":"Legacy health summary","sections":[{"facet":"world","summary":"Legacy health","points":[{"id":"missing-id","text":"Legacy health point"}]}]}`
+	if err := os.WriteFile(filepath.Join(dirR4a, profile.FileName), []byte(v4JSON), 0o600); err != nil {
+		t.Fatalf("write v4 profile: %v", err)
+	}
+	if loaded, err := profile.Load(dirR4a); err != nil || loaded != nil {
+		t.Fatalf("R4a: expected v4 profile.Load to return (nil, nil), got loaded=%+v err=%v", loaded, err)
+	}
+	unbackedSum := &profile.Summary{Version: 4, Day: "2026-12-20", SourceCount: 1, Overview: "Legacy unbacked overview", Sections: []profile.Section{{Facet: entry.World, Points: []profile.Point{{ID: "unknown-old", Text: "Legacy unbacked point"}}}}}
+	resR4a, _, err := memsrc.HubPageWith(stR2, unbackedSum, nil, memsrc.Params{Contribution: "memory", Limit: 50, CallerScene: entry.SceneWorkSpace, Domain: memsrc.WireDomainGeneral})
+	if err != nil {
+		t.Fatalf("R4a HubPageWith: %v", err)
+	}
+	for _, x := range resR4a.Entries {
+		if strings.HasPrefix(x.ID, "profile:") {
+			t.Fatalf("R4a: unbacked legacy profile entry leaked into work_space: %+v", x)
+		}
+	}
+
+	// --- R5: Domain:work + OriginSpace:health / personal in v0 (DomainRelabelVersion==0) blocked in entries & recall ---
+	stR5 := &store.State{
+		DomainRelabelVersion: 0,
+		Entries: map[string]*entry.Entry{
+			"r5-health":   {ID: "r5-health", Facet: entry.World, Status: entry.Stable, Domain: entry.Work, OriginSpace: "health/clinic", Text: "Legacy work-labeled health space tokr5h", Count: 3, Sessions: 2, ActiveDays: days, Evidence: ev, Last: "2026-12-20"},
+			"r5-personal": {ID: "r5-personal", Facet: entry.World, Status: entry.Stable, Domain: entry.Work, OriginSpace: "personal/visa", Text: "Legacy work-labeled personal space tokr5p", Count: 3, Sessions: 2, ActiveDays: days, Evidence: ev, Last: "2026-12-20"},
+		},
+	}
+	resR5Ent, _, err := memsrc.HubPageWith(stR5, nil, nil, memsrc.Params{Contribution: "memory", Limit: 50, CallerScene: entry.SceneWorkSpace, Domain: memsrc.WireDomainGeneral})
+	if err != nil {
+		t.Fatalf("R5 HubPageWith: %v", err)
+	}
+	for _, x := range resR5Ent.Entries {
+		if x.ID == "r5-health" || x.ID == "r5-personal" {
+			t.Fatalf("R5: v0 OriginSpace leaked into work_space memory.entries: %+v", x)
+		}
+	}
+	idxR5 := BuildRecallIndexFromInputs(RecallProjectionInputs{State: stR5}, optsR2)
+	for _, q := range []string{"tokr5h", "tokr5p"} {
+		resp := memsrc.SelectRecall(memsrc.RecallRequest{Trigger: memsrc.RecallTriggerTurnOpen, CallerScene: entry.SceneWorkSpace, Domain: memsrc.WireDomainGeneral, Query: q}, idxR5, nil, time.Now())
+		if len(resp.Items) != 0 {
+			t.Fatalf("R5: v0 OriginSpace leaked into work_space memory.recall (%s): %+v", q, resp.Items)
+		}
+	}
+
+	// --- R3-M1: sealMemoryRPC strips life/health tension analogies in work_space ---
+	sealedTB, err := sealMemoryRPC(rawMemoryRPC{
+		kind:       rpcKindTensionBrief,
+		tensionReq: entry.SceneRequest{CallerScene: entry.SceneWorkSpace, Domain: memsrc.WireDomainGeneral, Mode: entry.InjectOnDemand, AllowLife: true},
+		tension: &analogy.TensionBriefResponse{
+			Analogies: []analogy.GatedAnalogy{
+				{FrameID: "f-work", OriginDomain: analogy.DomainWork},
+				{FrameID: "f-life", OriginDomain: analogy.DomainLife},
+				{FrameID: "f-health", OriginDomain: entry.Health},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("R3-M1 sealMemoryRPC(tension_brief): %v", err)
+	}
+	tbOut := sealedTB.payload.(*analogy.TensionBriefResponse)
+	if len(tbOut.Analogies) != 1 || tbOut.Analogies[0].FrameID != "f-work" {
+		t.Fatalf("R3-M1: sealMemoryRPC leaked non-work tension analogies: %+v", tbOut.Analogies)
+	}
+
+	// --- R3-M5: selfCardSlotInputs excludes Domain:health/life ProjectToSelfCard entries before settlement ---
+	stM5 := &store.State{
+		DomainRelabelVersion: 1,
+		Entries: map[string]*entry.Entry{
+			"sc-work-role": {
+				ID: "sc-work-role", Facet: entry.Persona, Type: "role", Kind: entry.KindState, Status: entry.Stable, Origin: entry.SelfReport,
+				Domain: entry.Work, Predicate: "self|career.level", Choice: "Staff Engineer",
+				Text: "Role: Staff Engineer", Count: 2, First: "2026-12-18", Last: "2026-12-20", Evidence: ev,
+			},
+			"sc-life-home": {
+				ID: "sc-life-home", Facet: entry.Persona, Type: "hometown", Kind: entry.KindState, Status: entry.Stable, Origin: entry.SelfReport,
+				Domain: entry.Life, Predicate: "self|bio.hometown", Choice: "SECRET_HOMETOWN_VAL",
+				Text: "Hometown: SECRET_HOMETOWN_VAL", Count: 2, First: "2026-12-18", Last: "2026-12-20", Evidence: ev,
+			},
+		},
+	}
+	slotIns := selfCardSlotInputsFromStateWithSharedClaims(stM5, t.TempDir(), "2026-12-24", sharedClaimsInput{}, nil)
+	var sawWorkSlot bool
+	for _, si := range slotIns {
+		if si.Spec.Slot == "career.level" && len(si.Decision.Current) == 1 {
+			sawWorkSlot = true
+		}
+		if si.Spec.Slot == "bio.hometown" && len(si.Decision.Current) > 0 {
+			t.Fatalf("R3-M5: selfCardSlotInputs leaked life bio.hometown into Decision.Current: %+v", si.Decision.Current)
+		}
+	}
+	if !sawWorkSlot {
+		t.Fatalf("R3-M5: expected work career.level slot to remain populated")
+	}
+	cardM5 := memsrc.BuildSelfCard(slotIns, "en")
+	for _, ln := range cardM5.Lines {
+		if strings.Contains(ln.Text, "SECRET_HOMETOWN_VAL") {
+			t.Fatalf("R3-M5: selfCardSlotInputs leaked life core slot into SelfCard: %+v", ln)
+		}
+	}
+
+	// --- Master Matrix: Provenance-less synthetic item x all exits x 8 scenes + Refinement 5 (2 hard ledger rule groups) ---
+	stMat := &store.State{
+		DomainRelabelVersion: 1,
+		Entries: map[string]*entry.Entry{
+			"m-work": {ID: "m-work", Facet: entry.Interaction, Status: entry.Stable, Domain: entry.Work, Text: "Verify staging migrations before deploy", Count: 3, Sessions: 2, ActiveDays: days, Evidence: ev, Last: "2026-12-20"},
+			"m-life": {ID: "m-life", Facet: entry.World, Status: entry.Stable, Domain: entry.Life, Text: "Family weekend calendar coordination", Count: 3, Sessions: 2, ActiveDays: days, Evidence: ev, Last: "2026-12-20"},
+		},
+	}
+	extrasMat := []memsrc.Extra{
+		// Provenance-less synthetic pattern (no Evidence, no CoveredIDs) -> default-deny to owner-only!
+		{
+			Entry: memsrc.Entry{ID: "ov:pattern:unbacked01", Text: "Unbacked synthetic item tokunbacked", Facet: string(entry.World), Status: "active", Rank: 900},
+			Last:  "2026-12-20", Kind: entry.KindUnderstanding, Score: 100,
+		},
+		// Refinement 5 ledger rules: mixed-source hard rule (visible in work_space) vs all-life-source hard rule (blocked in work_space).
+		{
+			LedgerItems: []entry.ResidentLedgerItem{
+				{
+					ID: "lr-mixed-hard", Status: entry.LedgerStatusHard, Kind: entry.LedgerKindRule,
+					Text:          "Always run staging dry-run before applying changes tokmixedrule",
+					CoveredIDs:    []string{"m-work@chats/c1@2026-12-20", "m-life@chats/c2@2026-12-20"},
+					EvidenceCount: 2, LastEvidenceAt: "2026-12-20",
+				},
+				{
+					ID: "lr-alllife-hard", Status: entry.LedgerStatusHard, Kind: entry.LedgerKindRule,
+					Text:          "Keep weekend household errands grouped on Saturday tokallliferule",
+					CoveredIDs:    []string{"m-life@chats/c2@2026-12-20"},
+					EvidenceCount: 2, LastEvidenceAt: "2026-12-20",
+				},
+			},
+		},
+	}
+	allScenes := []struct {
+		scene       string
+		tiers       []string
+		wantUnback  bool
+		wantMixed   bool
+		wantAllLife bool
+	}{
+		{entry.SceneOwnerMain, nil, true, true, true},
+		{entry.SceneOwnerLeader, nil, true, true, true},
+		{entry.SceneOwnerPrivateSpace, nil, true, true, true},
+		{entry.SceneWorkSpace, nil, false, true, false},
+		{entry.SceneDevAgentHandoff, nil, false, true, false},
+		{entry.SceneOutward, nil, false, true, false},
+		{entry.SceneLockscreenPush, nil, false, true, false},
+		{entry.SceneThirdPartyExt, nil, false, true, false},
+		{entry.SceneThirdPartyExt, []string{entry.Life}, true, true, true},
+		{"", nil, false, true, false},
+		{"unknown_scene", nil, false, true, false},
+	}
+	for _, sc := range allScenes {
+		res, _, err := memsrc.HubPageWith(stMat, nil, extrasMat, memsrc.Params{
+			Contribution: "memory", Limit: 50, CallerScene: sc.scene, AuthorizedTiers: sc.tiers, Domain: memsrc.WireDomainGeneral,
+		})
+		if err != nil {
+			t.Fatalf("matrix HubPageWith(%q): %v", sc.scene, err)
+		}
+		var sawUnback, sawMixed, sawAllLife bool
+		for _, x := range res.Entries {
+			switch x.ID {
+			case "ov:pattern:unbacked01":
+				sawUnback = true
+				if x.Standing {
+					t.Fatalf("matrix scene=%q: unbacked synthetic item must NEVER be Standing", sc.scene)
+				}
+			case "lr-mixed-hard":
+				sawMixed = true
+			case "lr-alllife-hard":
+				sawAllLife = true
+				if x.Standing {
+					t.Fatalf("matrix scene=%q: all-life ledger rule must NEVER be Standing", sc.scene)
+				}
+			}
+		}
+		if sawUnback != sc.wantUnback || sawMixed != sc.wantMixed || sawAllLife != sc.wantAllLife {
+			t.Fatalf("matrix scene=%q tiers=%v got(unback=%v,mixed=%v,allLife=%v) want(%v,%v,%v)",
+				sc.scene, sc.tiers, sawUnback, sawMixed, sawAllLife, sc.wantUnback, sc.wantMixed, sc.wantAllLife)
+		}
+	}
+	// StandingEntriesWith must NEVER admit provenance-less synthetic or all-life ledger rule.
+	standMat, err := memsrc.StandingEntriesWith(stMat, nil, extrasMat, memsrc.Params{Contribution: "memory", ResidentBytes: 16384})
+	if err != nil {
+		t.Fatalf("StandingEntriesWith(matrix): %v", err)
+	}
+	for _, x := range standMat {
+		if x.ID == "ov:pattern:unbacked01" || x.ID == "lr-alllife-hard" {
+			t.Fatalf("StandingEntriesWith admitted unbacked/all-life synthetic item: %+v", x)
+		}
+	}
+	// Also verify memory.recall ledger sidecar matches Refinement 5 (mixed hard rule visible in work_space; all-life blocked).
+	ledMat := &ledger.State{
+		Rules: map[string]*ledger.LedgerRule{
+			"lr-mixed-hard": {
+				ID: "lr-mixed-hard", Status: ledger.StatusHard, Kind: ledger.KindRule,
+				Text: "Always run staging dry-run tokmixedrecall", EvidenceIDs: []string{"m-work@c1", "m-life@c2"}, LastEvidenceAt: "2026-12-20",
+			},
+			"lr-alllife-hard": {
+				ID: "lr-alllife-hard", Status: ledger.StatusHard, Kind: ledger.KindRule,
+				Text: "Keep weekend household errands tokallliferecall", EvidenceIDs: []string{"m-life@c2"}, LastEvidenceAt: "2026-12-20",
+			},
+		},
+	}
+	idxMat := BuildRecallIndexFromInputs(RecallProjectionInputs{State: stMat, Ledger: ledMat}, optsR2)
+	recMixed := memsrc.SelectRecall(memsrc.RecallRequest{Trigger: memsrc.RecallTriggerTurnOpen, CallerScene: entry.SceneWorkSpace, Domain: memsrc.WireDomainGeneral, Query: "tokmixedrecall"}, idxMat, nil, time.Now())
+	if len(recMixed.Items) != 1 || recMixed.Items[0].ID != "led:lr-mixed-hard" {
+		t.Fatalf("Refinement 5 recall: mixed-source hard rule missing in work_space: %+v", recMixed.Items)
+	}
+	recAllLife := memsrc.SelectRecall(memsrc.RecallRequest{Trigger: memsrc.RecallTriggerTurnOpen, CallerScene: entry.SceneWorkSpace, Domain: memsrc.WireDomainGeneral, Query: "tokallliferecall"}, idxMat, nil, time.Now())
+	if len(recAllLife.Items) != 0 {
+		t.Fatalf("Refinement 5 recall: all-life-source hard rule leaked into work_space: %+v", recAllLife.Items)
+	}
+	recAllLifeOwner := memsrc.SelectRecall(memsrc.RecallRequest{Trigger: memsrc.RecallTriggerTurnOpen, CallerScene: entry.SceneOwnerMain, Domain: memsrc.WireDomainGeneral, Query: "tokallliferecall"}, idxMat, nil, time.Now())
+	if len(recAllLifeOwner.Items) != 1 || recAllLifeOwner.Items[0].ID != "led:lr-alllife-hard" {
+		t.Fatalf("Refinement 5 recall: all-life-source hard rule missing in owner_main: %+v", recAllLifeOwner.Items)
+	}
+}
+
+// TestRound4_UnbackedAndDanglingPortraitAndRuleFailClosed verifies the reverse invariant:
+// identical portrait claims and hard ledger rules with empty backing IDs OR dangling
+// non-existent backing IDs MUST be blocked in work_space and standing, while remaining
+// retrievable on demand in owner_main (whereas work-backed controls stay visible in work_space).
+func TestRound4_UnbackedAndDanglingPortraitAndRuleFailClosed(t *testing.T) {
+	ev := []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-20", Quote: "direct", Ref: "chats/c1"}}
+	st := &store.State{
+		DomainRelabelVersion: 1,
+		Entries: map[string]*entry.Entry{
+			"rev-work": {ID: "rev-work", Facet: entry.Interaction, Status: entry.Dormant, Domain: entry.Work, Text: "Synthetic work anchor", Evidence: ev, Last: "2026-12-20"},
+		},
+	}
+	extras := []memsrc.Extra{
+		{
+			Portrait: &entry.PortraitExportView{
+				GeneratedAt: "2026-12-20",
+				Claims: []entry.PortraitExportClaim{
+					{ID: "pt-rev-backed", Dimension: entry.PortraitDimIdentityStage, Status: entry.PortraitStatusConfirmed, SourceKind: "self_statement", Text: "Backed work identity tokptbacked", EvidenceIDs: []string{"rev-work"}, UpdatedAt: "2026-12-20"},
+					{ID: "pt-rev-empty", Dimension: entry.PortraitDimIdentityStage, Status: entry.PortraitStatusConfirmed, SourceKind: "self_statement", Text: "Empty-ID identity tokptempty", EvidenceIDs: nil, UpdatedAt: "2026-12-20"},
+					{ID: "pt-rev-dangling", Dimension: entry.PortraitDimIdentityStage, Status: entry.PortraitStatusConfirmed, SourceKind: "self_statement", Text: "Dangling-ID identity tokptdangling", EvidenceIDs: []string{"does-not-exist-1"}, UpdatedAt: "2026-12-20"},
+				},
+			},
+		},
+		{
+			LedgerItems: []entry.ResidentLedgerItem{
+				{ID: "lr-rev-backed", Kind: entry.LedgerKindRule, Scope: "global", Status: entry.LedgerStatusHard, Text: "Backed work rule toklrbacked", CoveredIDs: []string{"rev-work"}, EvidenceCount: 2, LastEvidenceAt: "2026-12-20"},
+				{ID: "lr-rev-empty", Kind: entry.LedgerKindRule, Scope: "global", Status: entry.LedgerStatusHard, Text: "Empty-ID rule toklrempty", CoveredIDs: nil, EvidenceCount: 2, LastEvidenceAt: "2026-12-20"},
+				{ID: "lr-rev-dangling", Kind: entry.LedgerKindRule, Scope: "global", Status: entry.LedgerStatusHard, Text: "Dangling-ID rule toklrdangling", CoveredIDs: []string{"does-not-exist-2"}, EvidenceCount: 2, LastEvidenceAt: "2026-12-20"},
+			},
+		},
+	}
+
+	// 1. work_space AND non-private general scene: empty & dangling portrait/rule MUST be blocked; work-backed controls MUST appear.
+	for _, sc := range []struct {
+		name  string
+		scene string
+		dom   string
+	}{
+		{"work_space", entry.SceneWorkSpace, memsrc.WireDomainGeneral},
+		{"general_non_private", "", memsrc.WireDomainGeneral},
+	} {
+		wsRes, _, err := memsrc.HubPageWith(st, nil, extras, memsrc.Params{
+			Contribution: "memory", Limit: 100, ResidentBytes: 16384, CallerScene: sc.scene, Domain: sc.dom,
+		})
+		if err != nil {
+			t.Fatalf("HubPageWith(%s): %v", sc.name, err)
+		}
+		var sawPtBacked, sawLrBacked bool
+		for _, x := range wsRes.Entries {
+			for _, bad := range []string{"tokptempty", "tokptdangling", "toklrempty", "toklrdangling"} {
+				if strings.Contains(x.Text, bad) {
+					t.Fatalf("%s leaked unbacked/dangling item (%s): %+v", sc.name, bad, x)
+				}
+			}
+			if strings.Contains(x.Text, "tokptbacked") {
+				sawPtBacked = true
+			}
+			if strings.Contains(x.Text, "toklrbacked") {
+				sawLrBacked = true
+			}
+		}
+		if !sawPtBacked || !sawLrBacked {
+			t.Fatalf("%s missing work-backed controls: pt=%v lr=%v entries=%+v", sc.name, sawPtBacked, sawLrBacked, wsRes.Entries)
+		}
+	}
+
+	// 2. StandingEntriesWith: empty & dangling portrait/rule MUST NOT enter standing.
+	stand, err := memsrc.StandingEntriesWith(st, nil, extras, memsrc.Params{Contribution: "memory", ResidentBytes: 16384})
+	if err != nil {
+		t.Fatalf("StandingEntriesWith: %v", err)
+	}
+	for _, x := range stand {
+		for _, bad := range []string{"tokptempty", "tokptdangling", "toklrempty", "toklrdangling"} {
+			if strings.Contains(x.Text, bad) {
+				t.Fatalf("StandingEntriesWith admitted unbacked/dangling item (%s): %+v", bad, x)
+			}
+		}
+	}
+
+	// 3. owner_main: ALL 4 empty/dangling portrait & rule items MUST remain retrievable on demand (Standing=false).
+	ownerRes, _, err := memsrc.HubPageWith(st, nil, extras, memsrc.Params{
+		Contribution: "memory", Limit: 100, ResidentBytes: 16384, CallerScene: entry.SceneOwnerMain, Domain: memsrc.WireDomainGeneral,
+	})
+	if err != nil {
+		t.Fatalf("HubPageWith(owner_main): %v", err)
+	}
+	wantOwner := map[string]bool{"tokptempty": false, "tokptdangling": false, "toklrempty": false, "toklrdangling": false}
+	for _, x := range ownerRes.Entries {
+		for tok := range wantOwner {
+			if strings.Contains(x.Text, tok) {
+				if x.Standing {
+					t.Fatalf("owner_main unbacked/dangling item %s must have Standing=false: %+v", tok, x)
+				}
+				wantOwner[tok] = true
+			}
+		}
+	}
+	for tok, found := range wantOwner {
+		if !found {
+			t.Fatalf("owner_main failed to retrieve unbacked/dangling item %s on demand; entries=%+v", tok, ownerRes.Entries)
+		}
 	}
 }

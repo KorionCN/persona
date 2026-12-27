@@ -862,6 +862,7 @@ type Candidate struct {
 	RecentViol14d   int      // violations in the last 14 days (promotes to Band 0 when >= 2)
 	SeedConfirmed   bool     // user-confirmed seed (eligible for uncovered L1 fallback)
 	FromLedger      bool     // compiled from ledger-state.json (ResidentLedgerItem)
+	RuleBacked      bool     // true ONLY for hard/active ledger rules (eligible for rule-mode backing provenance)
 	GuardrailExempt bool     // pure anti-misread guardrail exempt from sensitive eviction
 	HardReason      string   // user_confirmed | seed_hard | violation_promoted
 	ConfirmedBy     string   // user | seed | evidence_auto (projected from ResidentLedgerItem)
@@ -3288,7 +3289,7 @@ func standingForbidden(st *store.State, e *entry.Entry) bool {
 		entry.IsAdhocIncidentShell(e) || entry.IsAssistantReportingScript(e) {
 		return true
 	}
-	if !entry.AllowInScene(entry.ClassifyEntryInMap(stateEntriesMap(st), e, false), entry.SceneRequest{Mode: entry.InjectStanding}) {
+	if !entry.AllowInScene(entry.ClassifyEntryInMap(st.EntriesMap(), e, st.DomainRelabelVer()), entry.SceneRequest{Mode: entry.InjectStanding}) {
 		return true
 	}
 	if entry.IsGuardrailExempt(e) && entry.CanExemptGuardrail(e) {
@@ -3314,7 +3315,7 @@ func standingForbidden(st *store.State, e *entry.Entry) bool {
 		}
 		for _, mid := range e.Members {
 			if m := st.Entries[mid]; m != nil && m.Live() {
-				if !entry.AllowInScene(entry.ClassifyEntryOwnPrivacy(m), entry.SceneRequest{Mode: entry.InjectStanding}) {
+				if !entry.AllowInScene(entry.ClassifyEntryInMap(nil, m, st.DomainRelabelVer()), entry.SceneRequest{Mode: entry.InjectStanding}) {
 					return true
 				}
 				if mc, ms, _ := Tags(st, m); len(mc) > 0 || ms != "" {

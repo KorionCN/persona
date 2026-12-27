@@ -622,6 +622,7 @@ func compileStandingWithOptions(st *store.State, extras []Extra, room int, wantT
 	portraitCovered := map[string]bool{}
 
 	// 1. Compile v0.5/v0.6 LedgerItems (ResidentLedgerItem) -> Band 0, Band 1A ([界]), Band 1B ([画]), Band 2 ([硬]/[契]).
+	ledgerColdLookup := st.ColdPrivacyLookup()
 	for _, r := range views.ledger {
 		id := ledgerItemID(st, r)
 		if id == "" || seenLedger[id] {
@@ -715,19 +716,19 @@ func compileStandingWithOptions(st *store.State, extras []Extra, room int, wantT
 			})
 			continue
 		}
-		standingReq := entry.SceneRequest{Mode: entry.InjectStanding}
-		ledgerCats := ledgerEffectiveCategories(r)
+		ledgerCats, ledgerSpace, relabelVer := ledgerEffectiveCategories(r), ledgerEffectiveOriginSpace(r), st.DomainRelabelVer()
 		var ledgerSpaces []string
-		if sp := ledgerEffectiveOriginSpace(r); sp != "" {
-			ledgerSpaces = []string{sp}
+		if ledgerSpace != "" {
+			ledgerSpaces = []string{ledgerSpace}
 		}
-		ledgerTier := entry.ClassifyPrivacy(entry.PrivacyInput{
-			Categories:      ledgerCats,
-			OriginSpaces:    ledgerSpaces,
-			GuardrailExempt: r.GuardrailExempt,
-			Sources:         lookupEvidenceEntries(st, r.CoveredIDs),
-		})
-		if !entry.AllowInScene(ledgerTier, standingReq) || (!r.GuardrailExempt && (len(ledgerCats) > 0 || len(ledgerSpaces) > 0)) {
+		ledgerTier := entry.MaxPrivacyTier(
+			entry.ClassifyPrivacy(entry.PrivacyInput{
+				Categories: ledgerCats, OriginSpaces: ledgerSpaces, GuardrailExempt: r.GuardrailExempt,
+				LegacyHealthFallback: entry.LegacyFallbackForVersion(relabelVer),
+			}),
+			entry.ClassifyBackingIDsWithLookup(st.EntriesMap(), ledgerColdLookup, r.CoveredIDs, relabelVer, status == entry.LedgerStatusHard || status == entry.LedgerStatusActive),
+		)
+		if !entry.AllowInScene(ledgerTier, entry.SceneRequest{Mode: entry.InjectStanding}) || (!r.GuardrailExempt && (len(ledgerCats) > 0 || ledgerSpace != "")) {
 			recordLedgerPre(entry.ExitTraceItem{
 				ID: id, Kind: traceKind, Text: tracePreview(rawText),
 				Disposition: entry.ExitDispRecallOnly, ExcludeReason: entry.ExitReasonSensitiveSceneGated,
@@ -835,6 +836,7 @@ func compileStandingWithOptions(st *store.State, extras []Extra, room int, wantT
 			Facet:              facet,
 			L1:                 true,
 			FromLedger:         true,
+			RuleBacked:         status == entry.LedgerStatusHard || status == entry.LedgerStatusActive,
 			UserOwned:          r.UserEdited || strings.EqualFold(r.Origin, "user_authored"),
 			UserEdited:         r.UserEdited,
 			SeedConfirmed:      strings.EqualFold(r.Origin, "seed_confirmed"),
@@ -1009,7 +1011,7 @@ func compileStandingWithOptions(st *store.State, extras []Extra, room int, wantT
 			}
 			// Hard privacy iron law: sensitive portrait dimensions (incl. non_work_interests),
 			// life/health tags, pre-relabel health text, or life/health backing entries NEVER enter standing.
-			if !entry.AllowInScene(classifyPortraitClaimPrivacy(st, cl), entry.SceneRequest{Mode: entry.InjectStanding}) {
+			if !entry.AllowInScene(classifyPortraitClaimPrivacy(st, ledgerColdLookup, cl), entry.SceneRequest{Mode: entry.InjectStanding}) {
 				recordPre(entry.ExitTraceItem{
 					ID: id, Kind: traceKind, Text: tracePreview(text),
 					Disposition: entry.ExitDispRecallOnly, ExcludeReason: entry.ExitReasonSensitiveSceneGated,
@@ -1350,6 +1352,7 @@ func compileStandingWithOptions(st *store.State, extras []Extra, room int, wantT
 	}
 
 	// 4. Collect regular L1 overview Extras across bands and track covered L0 IDs.
+	coldLookup := st.ColdPrivacyLookup()
 	for _, x := range extras {
 		e := x.Entry
 		if strings.TrimSpace(e.ID) == "" || st.Entries[e.ID] != nil || !idRe.MatchString(e.ID) {
@@ -1365,18 +1368,19 @@ func compileStandingWithOptions(st *store.State, extras []Extra, room int, wantT
 			})
 			continue
 		}
+		relabelVer := st.DomainRelabelVer()
 		var l1Spaces []string
 		if sp := strings.TrimSpace(e.OriginSpace); sp != "" && !x.GuardrailExempt {
 			l1Spaces = []string{sp}
 		}
-		l1Tier := entry.ClassifyPrivacy(entry.PrivacyInput{
-			Domain:          e.Domain,
-			Categories:      e.Categories,
-			OriginSpaces:    l1Spaces,
-			WorkMethod:      entry.IsWorkMethodFacet(entry.Facet(e.Facet)),
-			GuardrailExempt: x.GuardrailExempt,
-			Sources:         lookupEvidenceEntries(st, x.Evidence),
-		})
+		l1Tier := entry.MaxPrivacyTier(
+			entry.ClassifyPrivacy(entry.PrivacyInput{
+				Domain: e.Domain, Categories: e.Categories, OriginSpaces: l1Spaces,
+				WorkMethod: entry.IsWorkMethodFacet(entry.Facet(e.Facet)), GuardrailExempt: x.GuardrailExempt,
+				LegacyHealthFallback: entry.LegacyFallbackForVersion(relabelVer),
+			}),
+			entry.ClassifyBackingIDsWithLookup(st.EntriesMap(), coldLookup, mergeUniqueStrings(x.Evidence, x.CoveredIDs), relabelVer, false),
+		)
 		if !entry.AllowInScene(l1Tier, entry.SceneRequest{Mode: entry.InjectStanding}) || (!x.GuardrailExempt && (len(e.Categories) > 0 || e.OriginSpace != "")) {
 			recordPre(entry.ExitTraceItem{
 				ID: e.ID, Kind: TraceKindEntry, Text: tracePreview(e.Text),

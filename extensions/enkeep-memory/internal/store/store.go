@@ -565,6 +565,38 @@ func (s *State) IsProjection() bool {
 	return s != nil && s.readOnlyProjection
 }
 
+// DomainRelabelVer returns DomainRelabelVersion (0 when s is nil, keeping pre-relabel fallbacks active).
+func (s *State) DomainRelabelVer() int {
+	if s == nil {
+		return 0
+	}
+	return s.DomainRelabelVersion
+}
+
+// EntriesMap returns s.Entries (nil when s is nil).
+func (s *State) EntriesMap() map[string]*entry.Entry {
+	if s == nil {
+		return nil
+	}
+	return s.Entries
+}
+
+func (s *State) HasColdTier() bool { return s != nil && s.coldStore != nil }
+
+func (s *State) ColdPrivacyLookup() func(string) *entry.Entry {
+	if !s.HasColdTier() {
+		return nil
+	}
+	cache := map[string]*entry.Entry{}
+	return func(id string) *entry.Entry {
+		if e, ok := cache[id]; ok {
+			return e
+		}
+		cache[id] = s.ColdEntryByID(id)
+		return cache[id]
+	}
+}
+
 // ProposalsSlimmed reports whether s is a serving projection whose Proposals
 // were cleared or reduced to lightweight display summaries without full payloads.
 func (s *State) ProposalsSlimmed() bool {

@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/profile"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
 
@@ -23,16 +25,16 @@ func TestSealPageResult_DropsUnclassifiedAndLogsSanitized(t *testing.T) {
 	}
 	t.Cleanup(func() { logUnclassifiedDrop = origLog })
 
-	raw := rawPageResult{
-		entries: []Entry{
+	raw := rawPageResult{res: Result{
+		Entries: []Entry{
 			{ID: "u1", Text: "SECRET_UNCLASSIFIED_BODY_1", Layer: WireLayerFact, PrivacyTier: entry.PrivacyUnset},
 			{ID: "u2", Text: "SECRET_UNCLASSIFIED_BODY_2", Facet: string(entry.World), PrivacyTier: entry.PrivacyUnset},
 			{ID: "w1", Text: "work item", Domain: WireDomainWork, Standing: true, PrivacyTier: entry.PrivacyWorkOrGeneral},
 			{ID: "l1", Text: "life item", Domain: WireDomainWork, Standing: true, PrivacyTier: entry.PrivacyOwnerLife},
 			{ID: "h1", Text: "health item", Domain: WireDomainWork, Standing: true, PrivacyTier: entry.PrivacyOwnerHealth},
 		},
-		tagged: true,
-	}
+		Tagged: true,
+	}}
 
 	// Unfiltered full sync: drops PrivacyUnset(0), strips Standing on life/health, stamps accurate Domain.
 	res := sealPageResult(raw, Params{Contribution: "memory", Limit: 20})
@@ -116,7 +118,7 @@ func TestStandingEntriesWithContext_SealsLifeHealthAndUnset(t *testing.T) {
 		t.Fatalf("StandingEntriesWithContext dropped work entry: %+v", got)
 	}
 	// Direct sealStandingEntries drops PrivacyUnset(0), life, health.
-	sealed := sealStandingEntries(rawStandingEntries{
+	sealed := sealStandingEntries([]Entry{
 		{ID: "u", PrivacyTier: entry.PrivacyUnset},
 		{ID: "l", PrivacyTier: entry.PrivacyOwnerLife},
 		{ID: "h", PrivacyTier: entry.PrivacyOwnerHealth},
@@ -220,7 +222,14 @@ func TestSelfCardSurface_DiskReloadAndSceneMatrix(t *testing.T) {
 //   - Without BioSentences (legacy plain-text BioOverview): tagged PrivacyOwnerLife / PrivacyOwnerHealth so
 //     non-owner scenes drop the entire block while owner_main still retrieves it on demand.
 func TestPortraitOverview_N2_WithAndWithoutBioSentences(t *testing.T) {
-	st := &store.State{DomainRelabelVersion: 1, Entries: map[string]*entry.Entry{}}
+	st := &store.State{
+		DomainRelabelVersion: 1,
+		Entries: map[string]*entry.Entry{
+			"e-work":   {ID: "e-work", Facet: entry.Persona, Status: entry.Stable, Domain: entry.Work, Text: "Builds distributed systems"},
+			"e-nwi":    {ID: "e-nwi", Facet: entry.Persona, Status: entry.Stable, Domain: entry.Life, Text: "Enjoys weekend pottery"},
+			"e-health": {ID: "e-health", Facet: entry.Persona, Status: entry.Stable, Domain: entry.Health, Text: "Tracks blood pressure weekly"},
+		},
+	}
 
 	// Case A: BioSentences present — private sentence stripped pre-synthesis, public sentence kept.
 	extrasWithSents := []Extra{{
@@ -234,9 +243,9 @@ func TestPortraitOverview_N2_WithAndWithoutBioSentences(t *testing.T) {
 				{Text: "Tracks blood pressure weekly.", ClaimIDs: []string{"c-health"}},
 			},
 			Claims: []entry.PortraitExportClaim{
-				{ID: "c-work", Dimension: entry.PortraitDimIdentityStage, Status: entry.PortraitStatusConfirmed, Text: "Builds distributed systems", UpdatedAt: "2026-12-20"},
-				{ID: "c-nwi", Dimension: entry.PortraitDimNonWorkInterests, Status: entry.PortraitStatusConfirmed, Text: "Enjoys weekend pottery", UpdatedAt: "2026-12-20"},
-				{ID: "c-health", Dimension: entry.PortraitDimHealthLifestyle, Status: entry.PortraitStatusConfirmed, Text: "Tracks blood pressure weekly", UpdatedAt: "2026-12-20"},
+				{ID: "c-work", Dimension: entry.PortraitDimIdentityStage, Status: entry.PortraitStatusConfirmed, Text: "Builds distributed systems", EvidenceIDs: []string{"e-work"}, UpdatedAt: "2026-12-20"},
+				{ID: "c-nwi", Dimension: entry.PortraitDimNonWorkInterests, Status: entry.PortraitStatusConfirmed, Text: "Enjoys weekend pottery", EvidenceIDs: []string{"e-nwi"}, UpdatedAt: "2026-12-20"},
+				{ID: "c-health", Dimension: entry.PortraitDimHealthLifestyle, Status: entry.PortraitStatusConfirmed, Text: "Tracks blood pressure weekly", EvidenceIDs: []string{"e-health"}, UpdatedAt: "2026-12-20"},
 			},
 		},
 	}}
@@ -294,6 +303,311 @@ func TestPortraitOverview_N2_WithAndWithoutBioSentences(t *testing.T) {
 	}
 	if !sawOwnerOv {
 		t.Fatal("legacy BioOverview missing on owner_main on-demand read")
+	}
+}
+
+// seedDormantWorkBacking inserts one dormant work backing entry into st (allocating st.Entries if nil)
+// and returns []string{id} for synthetic test fixtures that require provenance under default-deny.
+func seedDormantWorkBacking(st *store.State, id string) []string {
+	if st.Entries == nil {
+		st.Entries = map[string]*entry.Entry{}
+	}
+	if _, ok := st.Entries[id]; !ok {
+		st.Entries[id] = &entry.Entry{
+			ID: id, Facet: entry.Interaction, Status: entry.Retired,
+			Domain: entry.Work, Text: "Synthetic work backing entry",
+		}
+	}
+	return []string{id}
+}
+
+// TestRound4_R4b_FrozenSurfaceVersionAndR3M4_ProfilePointPrivacy covers:
+//   - R4b: old v1 FrozenSurface rejected on load (nil, nil); v2 round-trip preserves BackingIDs/RuleBacked.
+//   - R3-M4: profileItems pointPrivacyOK drops private points and rebuilds overview/section text without leaking.
+func TestRound4_R4b_FrozenSurfaceVersionAndR3M4_ProfilePointPrivacy(t *testing.T) {
+	dir := t.TempDir()
+	// R4b: old v1 sidecar on disk must be rejected (nil, nil) so caller rebuilds with provenance.
+	v1Raw := `{"schema":"enkeep-resident-freeze-surface/1","day":"2026-12-20","entries":[{"id":"w2:selfcard:role","text":"secret health note","standing":true,"rank":1000}]}`
+	if err := os.WriteFile(FrozenSurfacePath(dir), []byte(v1Raw), 0o600); err != nil {
+		t.Fatalf("write v1 frozen surface: %v", err)
+	}
+	if loaded, err := LoadFrozenSurface(dir); err != nil || loaded != nil {
+		t.Fatalf("R4b: expected v1 FrozenSurface to be rejected (nil, nil), got loaded=%+v err=%v", loaded, err)
+	}
+	// R4b: v2 round-trip persists BackingIDs & RuleBacked and enforces provenance on disk reload.
+	st := &store.State{
+		DomainRelabelVersion: 1,
+		Entries: map[string]*entry.Entry{
+			"e-work":   {ID: "e-work", Facet: entry.World, Status: entry.Stable, Domain: entry.Work, Text: "Work anchor"},
+			"e-health": {ID: "e-health", Facet: entry.Persona, Status: entry.Stable, Domain: entry.Health, Text: "Health anchor"},
+			"e-life":   {ID: "e-life", Facet: entry.World, Status: entry.Stable, Domain: entry.Life, Text: "Life anchor"},
+		},
+	}
+	v2 := &FrozenSurface{
+		Day: "2026-12-20",
+		Entries: []Entry{
+			{ID: "w2:selfcard:role", Text: "Role: Staff Engineer", Facet: "persona", Status: "active", Standing: true, Rank: 1000, BackingIDs: []string{"e-work"}},
+			{ID: "w2:selfcard:hometown", Text: "Private clinic slot", Facet: "persona", Status: "active", Standing: true, Rank: 999, BackingIDs: []string{"e-health"}},
+			{ID: "w2:core:mixed", Text: "Mixed hard rule", Facet: "interaction", Status: "active", Standing: true, Rank: 988, BackingIDs: []string{"e-work@src1", "e-life@src2"}, RuleBacked: true},
+			{ID: "w2:core:all-life", Text: "All-life hard rule", Facet: "interaction", Status: "active", Standing: true, Rank: 987, BackingIDs: []string{"e-life@src1"}, RuleBacked: true},
+			{ID: "w2:atlas:timeline:00", Text: "2026 · records 3", Facet: "overview", Status: "active", Standing: true, Rank: 973},
+		},
+	}
+	if err := SaveFrozenSurface(dir, v2); err != nil {
+		t.Fatalf("SaveFrozenSurface v2: %v", err)
+	}
+	reloaded, err := LoadFrozenSurface(dir)
+	if err != nil || reloaded == nil || reloaded.Schema != FrozenSurfaceSchema {
+		t.Fatalf("LoadFrozenSurface v2 failed: %+v err=%v", reloaded, err)
+	}
+	surf := &SelfCardSurface{AsOf: reloaded.Day, Entries: reloaded.Entries}
+	resWork, _, err := HubPageWith(st, nil, nil, Params{
+		Contribution: "memory", Limit: 50, CallerScene: entry.SceneWorkSpace, Domain: WireDomainGeneral,
+		SelfCardSurface: surf,
+	})
+	if err != nil {
+		t.Fatalf("HubPageWith v2 work_space: %v", err)
+	}
+	workIDs := map[string]bool{}
+	for _, e := range resWork.Entries {
+		workIDs[e.ID] = true
+	}
+	if !workIDs["w2:selfcard:role"] || !workIDs["w2:core:mixed"] {
+		t.Fatalf("v2 work_space missing allowed work selfcard/mixed-rule: %v", workIDs)
+	}
+	for _, banned := range []string{"w2:selfcard:hometown", "w2:core:all-life", "w2:atlas:timeline:00"} {
+		if workIDs[banned] {
+			t.Fatalf("R4b: v2 work_space leaked %s: %v", banned, workIDs)
+		}
+	}
+
+	// R3-M4: profileItems pointPrivacyOK must drop a point backed by health/life and rebuild overview/section text.
+	sum := &profile.Summary{
+		Version:     profile.CurrentVersion,
+		Day:         "2026-12-20",
+		SourceCount: 2,
+		Overview:    "Work overview and SECRET_HEALTH_POINT_TEXT",
+		Sections: []profile.Section{{
+			Facet:   entry.World,
+			Summary: "Work section with SECRET_HEALTH_POINT_TEXT",
+			Points: []profile.Point{
+				{ID: "e-work", Text: "Work point kept", SourceIDs: []string{"e-work"}},
+				{ID: "e-health", Text: "SECRET_HEALTH_POINT_TEXT", SourceIDs: []string{"e-health"}},
+			},
+		}},
+	}
+	resProf, _, err := HubPageWith(st, sum, nil, Params{Contribution: "memory", Limit: 50, CallerScene: entry.SceneWorkSpace, Domain: WireDomainGeneral})
+	if err != nil {
+		t.Fatalf("HubPageWith profileItems R3-M4: %v", err)
+	}
+	var sawProfOv bool
+	for _, e := range resProf.Entries {
+		if strings.Contains(e.Text, "SECRET_HEALTH_POINT_TEXT") {
+			t.Fatalf("R3-M4: profileItems leaked private point text in %s: %q", e.ID, e.Text)
+		}
+		if e.ID == "profile:overview" {
+			sawProfOv = true
+		}
+	}
+	if !sawProfOv {
+		t.Fatal("R3-M4: expected work-backed profile:overview to remain visible in work_space")
+	}
+}
+
+// TestRound4_ColdTierProvenanceAndMemberSummaryFailClosed verifies:
+//   - Cold-tier health entry backing a rule/portrait is blocked in work_space & standing, visible on demand in owner_main;
+//   - Cold-tier work entry backing a rule/portrait is allowed in work_space & standing;
+//   - Per-build memoization looks up a repeated direct cold ID at most once and performs 0 cold reads for ready hot-container members;
+//   - Hot container with cold members whose MemberSummary is missing, lacks ColdMaxPrivacy, or is old format (ColdPrivacyVersion=0) fails closed.
+func TestRound4_ColdTierProvenanceAndMemberSummaryFailClosed(t *testing.T) {
+	ClearPagePoolCache()
+	t.Cleanup(ClearPagePoolCache)
+
+	dir := t.TempDir()
+	oldDay, asOf := "2025-01-10", "2026-12-20"
+	stOpen, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	stOpen.Lock()
+	stOpen.S.DomainRelabelVersion = 1
+	stOpen.S.ActiveDays = []string{oldDay, asOf}
+	coldWork := &entry.Entry{ID: "cold-work-leaf", Facet: entry.Interaction, Grain: entry.Action, Status: entry.Dormant, Domain: entry.Work, Text: "Cold work backing note", First: oldDay, Last: oldDay, Count: 2}
+	coldHealth := &entry.Entry{ID: "cold-health-leaf", Facet: entry.Persona, Grain: entry.Action, Status: entry.Dormant, Domain: entry.Health, Text: "Cold health clinic record", First: oldDay, Last: oldDay, Count: 2}
+	coldWorkMem := &entry.Entry{ID: "cold-work-mem", Facet: entry.Interaction, Grain: entry.Action, Status: entry.Dormant, Domain: entry.Work, Text: "Cold work member", First: oldDay, Last: oldDay, Count: 2}
+	coldHealthMem := &entry.Entry{ID: "cold-health-mem", Facet: entry.Persona, Grain: entry.Action, Status: entry.Dormant, Domain: entry.Health, Text: "Cold health member", First: oldDay, Last: oldDay, Count: 2}
+	hotWorkCont := &entry.Entry{
+		ID: "hot-cont-work", Facet: entry.Interaction, Grain: entry.Class, Status: entry.Stable, Domain: entry.Work,
+		Pinned: true, Origin: entry.Behavior, Text: "Hot work container tokhotworkcont",
+		Members: []string{coldWorkMem.ID}, First: oldDay, Last: asOf, Count: 3,
+	}
+	hotHealthCont := &entry.Entry{
+		ID: "hot-cont-health", Facet: entry.Interaction, Grain: entry.Class, Status: entry.Stable, Domain: entry.Work,
+		Pinned: true, Origin: entry.Behavior, Text: "Hot container hiding cold health tokhothealthcont",
+		Members: []string{coldHealthMem.ID}, First: oldDay, Last: asOf, Count: 3,
+	}
+	for _, e := range []*entry.Entry{coldWork, coldHealth, coldWorkMem, coldHealthMem, hotWorkCont, hotHealthCont} {
+		stOpen.S.Entries[e.ID] = e
+	}
+	if err := stOpen.Save(); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	if err := stOpen.Retier(asOf); err != nil {
+		t.Fatalf("Retier: %v", err)
+	}
+	stOpen.Unlock()
+	_ = stOpen.Close()
+
+	reopened, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	st := reopened.S
+	for _, cid := range []string{coldWork.ID, coldHealth.ID, coldWorkMem.ID, coldHealthMem.ID} {
+		if st.Entries[cid] != nil {
+			t.Fatalf("expected %s to be tiered to cold, still hot", cid)
+		}
+	}
+	if !st.HasColdTier() {
+		t.Fatal("expected reopened store to have cold tier attached")
+	}
+
+	lookupCounts := map[string]int{}
+	st.ColdLookupHook = func(id string) { lookupCounts[id]++ }
+
+	extras := []Extra{
+		{
+			Entry: Entry{ID: "ov:pattern:cold-cont-ok", Facet: "interaction", Text: "Overview backed by hot work container tokovcontok", Status: "active", Rank: 910},
+			Last:  asOf, Score: 90, Kind: entry.KindRules, L1Kind: BucketContract,
+			Evidence: []string{hotWorkCont.ID}, CoveredIDs: []string{hotWorkCont.ID, coldWorkMem.ID},
+		},
+		{
+			LedgerItems: []entry.ResidentLedgerItem{
+				{ID: "lr-cold-work", Kind: entry.LedgerKindRule, Scope: "global", Status: entry.LedgerStatusHard, Text: "Cold work hard rule toklrcoldwork", CoveredIDs: []string{coldWork.ID}, EvidenceCount: 3, LastEvidenceAt: asOf},
+				{ID: "lr-cold-health", Kind: entry.LedgerKindRule, Scope: "global", Status: entry.LedgerStatusHard, Text: "Cold health hard rule toklrcoldhealth", CoveredIDs: []string{coldHealth.ID}, EvidenceCount: 3, LastEvidenceAt: asOf},
+			},
+			Portrait: &entry.PortraitExportView{
+				GeneratedAt: asOf,
+				Claims: []entry.PortraitExportClaim{
+					{ID: "pt-cold-work", Dimension: entry.PortraitDimIdentityStage, Status: entry.PortraitStatusConfirmed, SourceKind: "self_statement", Text: "Cold work portrait tokptcoldwork", EvidenceIDs: []string{coldWork.ID}, UpdatedAt: asOf},
+					{ID: "pt-cold-health", Dimension: entry.PortraitDimIdentityStage, Status: entry.PortraitStatusConfirmed, SourceKind: "self_statement", Text: "Cold health portrait tokptcoldhealth", EvidenceIDs: []string{coldHealth.ID}, UpdatedAt: asOf},
+				},
+			},
+		},
+	}
+
+	// 1. work_space: cold-work rule/portrait + hot work container allowed; cold-health rule/portrait + hot-cont-health blocked.
+	wsRes, _, err := HubPageWith(st, nil, extras, Params{
+		Contribution: "memory", Limit: 100, ResidentBytes: 16384, AsOfDay: asOf,
+		CallerScene: entry.SceneWorkSpace, Domain: WireDomainGeneral,
+	})
+	if err != nil {
+		t.Fatalf("HubPageWith(work_space): %v", err)
+	}
+	var sawLrWork, sawPtWork, sawHotWork bool
+	for _, x := range wsRes.Entries {
+		for _, bad := range []string{"toklrcoldhealth", "tokptcoldhealth", "tokhothealthcont"} {
+			if strings.Contains(x.Text, bad) {
+				t.Fatalf("work_space leaked cold-health item (%s): %+v", bad, x)
+			}
+		}
+		if strings.Contains(x.Text, "toklrcoldwork") {
+			sawLrWork = true
+		}
+		if strings.Contains(x.Text, "tokptcoldwork") {
+			sawPtWork = true
+		}
+		if x.ID == hotWorkCont.ID {
+			sawHotWork = true
+		}
+	}
+	if !sawLrWork || !sawPtWork || !sawHotWork {
+		t.Fatalf("work_space missing cold-work/hot-work items: lr=%v pt=%v hot=%v entries=%+v", sawLrWork, sawPtWork, sawHotWork, wsRes.Entries)
+	}
+	// Per-build cold lookup discipline: cold members covered by ready hot containers trigger 0 cold reads.
+	if lookupCounts[coldWorkMem.ID] != 0 || lookupCounts[coldHealthMem.ID] != 0 {
+		t.Fatalf("expected 0 cold reads for ready hot-container members, got counts=%v", lookupCounts)
+	}
+
+	// Verify per-build memoization on a single HubPageWith page pass (cold-work-leaf referenced by both lr-cold-work & pt-cold-work).
+	lookupCounts = map[string]int{}
+	_, _, err = HubPageWith(st, nil, extras, Params{
+		Contribution: "memory", Limit: 100, ResidentBytes: 16384, AsOfDay: asOf,
+		CallerScene: entry.SceneWorkSpace, Domain: WireDomainGeneral,
+	})
+	if err != nil {
+		t.Fatalf("cached HubPageWith(work_space): %v", err)
+	}
+	if lookupCounts[coldWork.ID] > 1 || lookupCounts[coldHealth.ID] > 1 {
+		t.Fatalf("expected at most 1 cold lookup per ID within a single build, got counts=%v", lookupCounts)
+	}
+
+	// 2. owner_main: cold-health rule & portrait remain retrievable on demand (Standing=false, Domain=health).
+	ownerRes, _, err := HubPageWith(st, nil, extras, Params{
+		Contribution: "memory", Limit: 100, ResidentBytes: 16384, AsOfDay: asOf,
+		CallerScene: entry.SceneOwnerMain, Domain: WireDomainGeneral,
+	})
+	if err != nil {
+		t.Fatalf("HubPageWith(owner_main): %v", err)
+	}
+	var sawOwnerLrHealth, sawOwnerPtHealth bool
+	for _, x := range ownerRes.Entries {
+		if strings.Contains(x.Text, "toklrcoldhealth") {
+			if x.Standing || x.Domain != WireDomainHealth {
+				t.Fatalf("owner_main cold-health rule must be Standing=false Domain=health: %+v", x)
+			}
+			sawOwnerLrHealth = true
+		}
+		if strings.Contains(x.Text, "tokptcoldhealth") {
+			if x.Standing || x.Domain != WireDomainHealth {
+				t.Fatalf("owner_main cold-health portrait must be Standing=false Domain=health: %+v", x)
+			}
+			sawOwnerPtHealth = true
+		}
+	}
+	if !sawOwnerLrHealth || !sawOwnerPtHealth {
+		t.Fatalf("owner_main missing cold-health items: lr=%v pt=%v", sawOwnerLrHealth, sawOwnerPtHealth)
+	}
+
+	// 3. Missing, incomplete, or old-format MemberSummary on a hot container with cold members MUST fail closed.
+	origMS := st.Entries[hotWorkCont.ID].MemberSummary.Clone()
+	summaryCases := []struct {
+		name   string
+		mutate func(*entry.Entry)
+	}{
+		{"old_format_version_zero", func(e *entry.Entry) {
+			cp := origMS.Clone()
+			cp.ColdPrivacyVersion = 0
+			e.MemberSummary = cp
+		}},
+		{"missing_cold_max_privacy", func(e *entry.Entry) {
+			cp := origMS.Clone()
+			cp.ColdMaxPrivacy = entry.PrivacyUnset
+			e.MemberSummary = cp
+		}},
+		{"nil_member_summary_on_cold_store", func(e *entry.Entry) {
+			e.MemberSummary = nil
+		}},
+	}
+	for _, sc := range summaryCases {
+		t.Run(sc.name, func(t *testing.T) {
+			ClearPagePoolCache()
+			sc.mutate(st.Entries[hotWorkCont.ID])
+			defer func() { st.Entries[hotWorkCont.ID].MemberSummary = origMS.Clone() }()
+			res, _, err := HubPageWith(st, nil, extras, Params{
+				Contribution: "memory", Limit: 100, ResidentBytes: 16384, AsOfDay: asOf,
+				CallerScene: entry.SceneWorkSpace, Domain: WireDomainGeneral,
+			})
+			if err != nil {
+				t.Fatalf("HubPageWith(%s): %v", sc.name, err)
+			}
+			for _, x := range res.Entries {
+				if x.ID == hotWorkCont.ID || x.ID == "ov:pattern:cold-cont-ok" {
+					t.Fatalf("%s: container with unverified MemberSummary leaked into work_space: %+v", sc.name, x)
+				}
+			}
+		})
 	}
 }
 

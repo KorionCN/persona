@@ -608,11 +608,7 @@ type rawToolOutput struct {
 	kind       toolOutputKind
 	text       string
 	tensionRes *analogy.TensionBriefRunResult
-}
-
-type sealedToolOutput struct {
-	sealed bool
-	text   string
+	relabelVer int
 }
 
 func adminToolOutput(text string, err error) (rawToolOutput, error) {
@@ -623,33 +619,24 @@ func adminToolOutput(text string, err error) (rawToolOutput, error) {
 }
 
 // sealToolOutput is the SINGLE dispatch-point privacy seal for all MCP tools.
-func sealToolOutput(raw rawToolOutput) (sealedToolOutput, error) {
+func sealToolOutput(raw rawToolOutput) (string, error) {
 	switch raw.kind {
 	case toolKindTensionBrief:
 		if raw.tensionRes == nil {
-			return sealedToolOutput{}, errors.New("unsealed tension brief tool output")
+			return "", errors.New("unsealed tension brief tool output")
 		}
 		resp := raw.tensionRes.Response
-		workReq := entry.SceneRequest{CallerScene: entry.SceneWorkSpace, Mode: entry.InjectOnDemand, AllowLife: true}
-		kept := make([]analogy.GatedAnalogy, 0, len(resp.Analogies))
-		for _, ag := range resp.Analogies {
-			if entry.AllowInScene(classifyGatedAnalogyPrivacy(ag), workReq) {
-				kept = append(kept, ag)
-			}
-		}
+		kept := sealTensionAnalogies(resp.Analogies, raw.relabelVer, entry.SceneRequest{CallerScene: entry.SceneWorkSpace, Mode: entry.InjectOnDemand, AllowLife: true})
 		if len(kept) != len(resp.Analogies) {
 			resp.Analogies = kept
 			b, err := json.Marshal(resp)
-			if err != nil {
-				return sealedToolOutput{}, err
-			}
-			return sealedToolOutput{sealed: true, text: string(b)}, nil
+			return string(b), err
 		}
-		return sealedToolOutput{sealed: true, text: raw.text}, nil
+		return raw.text, nil
 	case toolKindAdmin:
-		return sealedToolOutput{sealed: true, text: raw.text}, nil
+		return raw.text, nil
 	default:
-		return sealedToolOutput{}, errors.New("unsealed tool output kind")
+		return "", errors.New("unsealed tool output kind")
 	}
 }
 
@@ -662,11 +649,7 @@ func (a *app) callToolWithMeta(ctx context.Context, name string, raw json.RawMes
 	if err != nil {
 		return "", err
 	}
-	sealed, err := sealToolOutput(unsealed)
-	if err != nil {
-		return "", err
-	}
-	return sealed.text, nil
+	return sealToolOutput(unsealed)
 }
 
 func (a *app) dispatchToolWithMeta(ctx context.Context, name string, raw json.RawMessage, requestID, callerSession string) (rawToolOutput, error) {

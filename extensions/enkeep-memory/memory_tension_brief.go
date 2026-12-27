@@ -174,23 +174,15 @@ type tensionBriefRPCRequest struct {
 	AuthorizedTiers []string `json:"authorized_tiers,omitempty"`
 }
 
-// gateTensionBriefRequest enforces the unified scene-privacy gate before passing req
-// to internal/analogy. Caller-supplied is_owner_private_space is NEVER trusted;
-// without an authoritative platform caller_scene that allows life memories, req is
-// forced work-only (IsOwnerPrivateSpace=false, life domain downgraded to work).
+// gateTensionBriefRequest enforces scene privacy before analogy lookup (ignores caller IsOwnerPrivateSpace).
 func gateTensionBriefRequest(req *analogy.TensionBriefRequest, callerScene string, authorizedTiers []string) {
 	if req == nil {
 		return
 	}
-	allowLife := entry.AllowInScene(entry.PrivacyOwnerLife, entry.SceneRequest{
-		CallerScene:         callerScene,
-		Domain:              req.Domain,
-		IsOwnerPrivateSpace: false,
-		AuthorizedTiers:     authorizedTiers,
-		Mode:                entry.InjectOnDemand,
-		AllowLife:           true,
-	})
-	if allowLife {
+	if entry.AllowInScene(entry.PrivacyOwnerLife, entry.SceneRequest{
+		CallerScene: callerScene, Domain: req.Domain, AuthorizedTiers: authorizedTiers,
+		Mode: entry.InjectOnDemand, AllowLife: true,
+	}) {
 		req.IsOwnerPrivateSpace = true
 		return
 	}
@@ -217,11 +209,8 @@ func (a *app) memoryTensionBrief(ctx context.Context, raw json.RawMessage) (rawM
 		return rawMemoryRPC{}, &ext.Error{Code: "invalid", Message: err.Error()}
 	}
 	return rawMemoryRPC{
-		kind:          rpcKindTensionBrief,
-		tension:       &res.Response,
-		tensionScene:  p.CallerScene,
-		tensionTiers:  p.AuthorizedTiers,
-		tensionDomain: p.Domain,
+		kind: rpcKindTensionBrief, tension: &res.Response, tensionRelabelVer: a.currentRelabelVer(),
+		tensionReq: entry.SceneRequest{CallerScene: p.CallerScene, Domain: p.Domain, AuthorizedTiers: p.AuthorizedTiers, Mode: entry.InjectOnDemand, AllowLife: true},
 	}, nil
 }
 
@@ -244,7 +233,7 @@ func (a *app) tensionBriefTool(ctx context.Context, raw json.RawMessage) (rawToo
 	if err != nil {
 		return rawToolOutput{}, err
 	}
-	return rawToolOutput{kind: toolKindTensionBrief, text: string(res.RawJSON), tensionRes: &res}, nil
+	return rawToolOutput{kind: toolKindTensionBrief, text: string(res.RawJSON), tensionRes: &res, relabelVer: a.currentRelabelVer()}, nil
 }
 
 func (a *app) execTensionBrief(ctx context.Context, req analogy.TensionBriefRequest) (analogy.TensionBriefRunResult, error) {
@@ -393,7 +382,7 @@ func (a *app) memoryLedgerFeedback(ctx context.Context, raw json.RawMessage) (ra
 	mode := cfg.EffectiveStanceV2Mode()
 	if mode == curate.StanceV2Off {
 		resp := analogy.RejectAllFeedbackModeOff(p)
-		return rawMemoryRPC{kind: rpcKindAck, ack: &resp}, nil
+		return rawMemoryRPC{kind: rpcKindAck, feedback: &resp}, nil
 	}
 
 	dir := a.tensionBriefDataDir()
@@ -404,5 +393,5 @@ func (a *app) memoryLedgerFeedback(ctx context.Context, raw json.RawMessage) (ra
 	if err != nil {
 		return rawMemoryRPC{}, &ext.Error{Code: "internal", Message: err.Error()}
 	}
-	return rawMemoryRPC{kind: rpcKindAck, ack: &res}, nil
+	return rawMemoryRPC{kind: rpcKindAck, feedback: &res}, nil
 }

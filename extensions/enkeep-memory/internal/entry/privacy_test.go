@@ -47,15 +47,15 @@ func TestClassifyEntryOwnPrivacy_GuardrailExempt(t *testing.T) {
 		OriginSpace:     "personal/home",
 		GuardrailExempt: true,
 	}
-	if got := ClassifyEntryOwnPrivacy(e); got != PrivacyWorkOrGeneral {
+	if got := ClassifyEntryInMap(nil, e, 0); got != PrivacyWorkOrGeneral {
 		t.Fatalf("guardrail-exempt tools entry got %v, want work/general", got)
 	}
 	lifeEntry := &Entry{Facet: Persona, Domain: Life}
-	if got := ClassifyEntryOwnPrivacy(lifeEntry); got != PrivacyOwnerLife {
+	if got := ClassifyEntryInMap(nil, lifeEntry, 0); got != PrivacyOwnerLife {
 		t.Fatalf("domain=life with empty cats got %v, want PrivacyOwnerLife", got)
 	}
 	healthEntry := &Entry{Facet: Persona, Domain: Health}
-	if got := ClassifyEntryOwnPrivacy(healthEntry); got != PrivacyOwnerHealth {
+	if got := ClassifyEntryInMap(nil, healthEntry, 0); got != PrivacyOwnerHealth {
 		t.Fatalf("domain=health got %v, want PrivacyOwnerHealth", got)
 	}
 }
@@ -145,5 +145,48 @@ func TestReconcileDomain(t *testing.T) {
 	}
 	if got := ReconcileDomain(Work, Life, true); got != Work {
 		t.Fatalf("work+life(workMethod)=%q want work", got)
+	}
+}
+
+func TestClassifyBackingIDs_NormalizationLifecycleAndModes(t *testing.T) {
+	entries := map[string]*Entry{
+		"e-work":     {ID: "e-work", Facet: World, Status: Stable, Domain: Work, Text: "work"},
+		"e-dormant":  {ID: "e-dormant", Facet: World, Status: Dormant, Domain: Work, Text: "dormant work"},
+		"e-retired":  {ID: "e-retired", Facet: World, Status: Retired, Domain: Work, Text: "retired work"},
+		"e-archived": {ID: "e-archived", Facet: World, Status: Stable, MergedInto: "e-work", Domain: Work, Text: "archived work"},
+		"e-life":     {ID: "e-life", Facet: World, Status: Stable, Domain: Life, Text: "life"},
+		"e-health":   {ID: "e-health", Facet: World, Status: Dormant, Domain: Health, Text: "dormant health"},
+		"e-deleted":  {ID: "e-deleted", Facet: World, Status: Stable, Domain: Work, Deleted: true, Text: "deleted"},
+		"e-wrong":    {ID: "e-wrong", Facet: World, Status: Stable, Domain: Work, Verdicts: []Verdict{{Mark: "wrong"}}, Text: "wrong"},
+	}
+	// Empty / nil -> fail closed to owner life.
+	if got := ClassifyBackingIDs(entries, nil, 1, false); got != PrivacyOwnerLife {
+		t.Fatalf("empty strict=%v want life", got)
+	}
+	if got := ClassifyBackingIDs(entries, nil, 1, true); got != PrivacyOwnerLife {
+		t.Fatalf("empty rule=%v want life", got)
+	}
+	// @source suffix normalization + dormant/retired/archived count as found and classify by own tier.
+	if got := ClassifyBackingIDs(entries, []string{"e-work@chats/c1@2026-12-20", "e-dormant@ref", "e-retired@ref", "e-archived@ref"}, 1, false); got != PrivacyWorkOrGeneral {
+		t.Fatalf("normalized work/dormant/retired/archived strict=%v want work", got)
+	}
+	if got := ClassifyBackingIDs(entries, []string{"e-work@ref", "e-health@chats/c2@2026-12-20"}, 1, false); got != PrivacyOwnerHealth {
+		t.Fatalf("strict with dormant health@ref=%v want health", got)
+	}
+	// Missing / deleted / marked-wrong count as unknown -> strict denies.
+	for _, bad := range []string{"e-missing@ref", "e-deleted@ref", "e-wrong@ref"} {
+		if got := ClassifyBackingIDs(entries, []string{"e-work", bad}, 1, false); got != PrivacyOwnerLife {
+			t.Fatalf("strict with unknown %q=%v want life", bad, got)
+		}
+	}
+	// Rule mode (anyWorkAllowed=true): >=1 valid work source allows WorkOrGeneral; all-life/unknown denies.
+	if got := ClassifyBackingIDs(entries, []string{"e-life@src1", "e-work@src2", "e-missing@src3"}, 1, true); got != PrivacyWorkOrGeneral {
+		t.Fatalf("rule mode mixed life+work@src=%v want work", got)
+	}
+	if got := ClassifyBackingIDs(entries, []string{"e-life@src1", "e-deleted@src2"}, 1, true); got != PrivacyOwnerLife {
+		t.Fatalf("rule mode all-life/deleted=%v want life", got)
+	}
+	if got := ClassifyBackingIDs(entries, []string{"e-health@src1"}, 1, true); got != PrivacyOwnerHealth {
+		t.Fatalf("rule mode health-only=%v want health", got)
 	}
 }

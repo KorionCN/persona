@@ -1634,27 +1634,20 @@ func (c *Curator) proposePeople(ctx context.Context, today string, run *store.Ru
 	c.proposePeopleWithKnown(today, nil, func() *known { return c.knownEntities(ctx) }, run)
 }
 
-// sealedKBCardInput holds a people.Input pre-filtered for SceneOutward KB writeback.
-type sealedKBCardInput struct {
-	sealed bool
-	in     people.Input
-}
-
-// sealedKBCard holds a people.Card built strictly from sealedKBCardInput;
-// cardProfile ONLY accepts sealedKBCard (compile-time enforced).
+// sealedKBCard is constructed ONLY by sealKBCard (AST-guarded) from SceneOutward-filtered input.
 type sealedKBCard struct {
 	sealed bool
 	card   *people.Card
 }
 
-func sealKBCardInput(s *store.State, in people.Input) sealedKBCardInput {
+func newSealedKBCardIndex(s *store.State, in people.Input) *people.CardIndex {
 	kbReq := entry.SceneRequest{CallerScene: entry.SceneOutward, Mode: entry.InjectOnDemand, AllowLife: true}
-	allEntries := in.Entries
+	allEntries, relabelVer := in.Entries, s.DomainRelabelVer()
 	if s != nil && s.Entries != nil {
 		allEntries = s.Entries
 	}
 	allow := func(e *entry.Entry) bool {
-		return entry.AllowInScene(entry.ClassifyEntryInMap(allEntries, e, false), kbReq)
+		return entry.AllowInScene(entry.ClassifyEntryInMap(allEntries, e, relabelVer), kbReq)
 	}
 	filtered := make(map[string]*entry.Entry, len(in.Entries))
 	for id, e := range in.Entries {
@@ -1665,38 +1658,17 @@ func sealKBCardInput(s *store.State, in people.Input) sealedKBCardInput {
 	in.Entries = filtered
 	if origCold := in.ColdForPerson; origCold != nil {
 		in.ColdForPerson = func(persons []string, aliasTokens map[string]bool) []*entry.Entry {
-			raw := origCold(persons, aliasTokens)
-			out := make([]*entry.Entry, 0, len(raw))
-			for _, e := range raw {
-				if allow(e) {
-					out = append(out, e)
-				}
-			}
-			return out
+			return slices.DeleteFunc(origCold(persons, aliasTokens), func(e *entry.Entry) bool { return !allow(e) })
 		}
 	}
-	return sealedKBCardInput{sealed: true, in: in}
+	return people.NewCardIndex(in)
 }
 
-func (si sealedKBCardInput) newIndex() *people.CardIndex {
-	if !si.sealed {
-		return nil
-	}
-	return people.NewCardIndex(si.in)
-}
-
-func (si sealedKBCardInput) sealCard(idx *people.CardIndex, key string) sealedKBCard {
-	if !si.sealed || idx == nil {
+func sealKBCard(idx *people.CardIndex, key string) sealedKBCard {
+	if idx == nil {
 		return sealedKBCard{}
 	}
 	return sealedKBCard{sealed: true, card: idx.BuildCard(key)}
-}
-
-func (c *Curator) sealedPersonCard(person, today string) sealedKBCard {
-	in, _, cleanup := c.cardInputWithClaims(today, nil)
-	defer cleanup()
-	si := sealKBCardInput(c.St.S, in)
-	return si.sealCard(si.newIndex(), person)
 }
 
 // proposePeopleWithKnown proposes writing Focus Roster cards using pre-fetched known entities (zero RPCs when k != nil).
@@ -1719,8 +1691,7 @@ func (c *Curator) proposePeopleWithKnown(today string, k *known, loadKnown func(
 		defer loader.Close()
 		in.ColdForPerson = loader.ForPerson
 	}
-	si := sealKBCardInput(s, in)
-	idx := si.newIndex()
+	idx := newSealedKBCardIndex(s, in)
 	inferred := entry.On(s.Switches, entry.K15Inferred)
 	for _, ct := range people.FocusRoster(s.Contacts, c.Config().FocusLimit(), today) {
 		key := idx.Key(ct.Person)
@@ -1728,7 +1699,7 @@ func (c *Curator) proposePeopleWithKnown(today string, k *known, loadKnown func(
 			continue
 		}
 		seen[key] = true
-		sc := si.sealCard(idx, key)
+		sc := sealKBCard(idx, key)
 		card := sc.card
 		if card == nil || card.LocalOnly {
 			continue // plugin-local contacts have no KB person page to write back to
