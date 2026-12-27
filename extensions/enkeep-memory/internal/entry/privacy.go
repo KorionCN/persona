@@ -313,13 +313,14 @@ func ResolveDerivedTier(own PrivacyTier, ownReason string, mode DerivedMode, ids
 }
 
 // ClassifyPersonExportTiers computes FactPrivacyTier and PrivatePrivacyTier independently.
+// Private person evaluations (person:portrait:*) never drop below owner_life.
 func ClassifyPersonExportTiers(factIDs, privateIDs []string, lookup PrivacyLookup) (factTier, privateTier PrivacyTier) {
-	agg := func(ids []string) PrivacyTier {
+	agg := func(base PrivacyTier, ids []string) PrivacyTier {
 		if len(ids) == 0 {
-			return PrivacyWorkOrGeneral
+			return base
 		}
-		t, _, _ := ResolveDerivedTier(PrivacyWorkOrGeneral, "work", DerivedStrict, ids, "", "", lookup, nil)
+		t, _, _ := ResolveDerivedTier(base, string(base), DerivedStrict, ids, "", "", lookup, nil)
 		return t
 	}
-	return agg(factIDs), agg(privateIDs)
+	return agg(PrivacyWorkOrGeneral, factIDs), agg(PrivacyOwnerLife, privateIDs)
 }
