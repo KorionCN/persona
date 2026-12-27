@@ -6730,10 +6730,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         {!picker && reCtl?.readOnlyComposer}
         {/* kept while a call or history view is on (its draft, attachments and quotes stay), the bar in its place */}
         <div ref={composerBox} className="shrink-0" hidden={takeover || Boolean(picker) || composerLockedByHistory}>
-        {session && (session.pending_permission_mode || session.bypass_pending || session.pending_effort || session.pending_model ||
+        {session && <Suspense fallback={null}><SessionChangeStatus session={session} history={live.history} quiet={!(session.pending_permission_mode || session.bypass_pending || session.pending_effort || session.pending_model ||
           (session.model_pick && composerLayout.visibility["core/composer.model"] !== "hidden") ||
-          (leading && nativeCodexModes(session) && !listedModesOf(session) && composerLayout.visibility["core/composer.permission-mode"] !== "hidden")) &&
-          <Suspense fallback={null}><SessionChangeStatus session={session} /></Suspense>}
+          (leading && nativeCodexModes(session) && !listedModesOf(session) && composerLayout.visibility["core/composer.permission-mode"] !== "hidden"))} /></Suspense>}
         {(commandQueueHeld || docked.some((request) => request.tool_name === "command_input")) && canDirectSend && (
           <Suspense fallback={null}>
             <CommandWaitingNotice interactions={docked} mid={mid} sid={sid} queueHeld={commandQueueHeld} dock={dockAbove}
