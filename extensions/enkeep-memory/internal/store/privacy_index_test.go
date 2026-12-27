@@ -189,7 +189,8 @@ func TestPrivacyIndex_Scale83kPerformanceAndMemory(t *testing.T) {
 	}
 
 	runtime.GC()
-	var mBefore, mAfter runtime.MemStats
+	runtime.GC()
+	var mBefore, mPeak, mAfter runtime.MemStats
 	runtime.ReadMemStats(&mBefore)
 	t0 := time.Now()
 	idx, err := BuildPrivacyIndex(st, nil)
@@ -197,11 +198,18 @@ func TestPrivacyIndex_Scale83kPerformanceAndMemory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildPrivacyIndex(83k): %v", err)
 	}
+	runtime.ReadMemStats(&mPeak)
+	runtime.GC()
 	runtime.GC()
 	runtime.ReadMemStats(&mAfter)
-	var buildHeapDelta int64
+	runtime.KeepAlive(st)
+	runtime.KeepAlive(idx)
+	var buildHeapDelta, buildRetainedDelta int64
+	if mPeak.HeapAlloc > mBefore.HeapAlloc {
+		buildHeapDelta = int64(mPeak.HeapAlloc - mBefore.HeapAlloc)
+	}
 	if mAfter.HeapAlloc > mBefore.HeapAlloc {
-		buildHeapDelta = int64(mAfter.HeapAlloc - mBefore.HeapAlloc)
+		buildRetainedDelta = int64(mAfter.HeapAlloc - mBefore.HeapAlloc)
 	}
 
 	if idx.KnownCount() != total {
@@ -218,8 +226,11 @@ func TestPrivacyIndex_Scale83kPerformanceAndMemory(t *testing.T) {
 	if err := idx.Save(dir); err != nil {
 		t.Fatalf("Save(83k): %v", err)
 	}
-	// Release original index before measuring warm load time and resident heap.
+	// Release source state and original index before measuring warm load time and resident heap.
+	st = nil
+	hot = nil
 	idx = nil
+	runtime.GC()
 	runtime.GC()
 	var wBefore, wAfter runtime.MemStats
 	runtime.ReadMemStats(&wBefore)
@@ -230,7 +241,9 @@ func TestPrivacyIndex_Scale83kPerformanceAndMemory(t *testing.T) {
 		t.Fatalf("LoadPrivacyIndex(83k): %v", err)
 	}
 	runtime.GC()
+	runtime.GC()
 	runtime.ReadMemStats(&wAfter)
+	runtime.KeepAlive(loaded)
 	var residentDelta int64
 	if wAfter.HeapAlloc > wBefore.HeapAlloc {
 		residentDelta = int64(wAfter.HeapAlloc - wBefore.HeapAlloc)
@@ -254,6 +267,6 @@ func TestPrivacyIndex_Scale83kPerformanceAndMemory(t *testing.T) {
 	if _, ok := loaded.Lookup("missing-id"); ok {
 		t.Errorf("loaded Lookup(missing-id) = true, want false")
 	}
-	t.Logf("83k scale: build=%v build_heap_delta=%.2fMiB warm_load=%v resident=%.2fMiB non_work=%d",
-		buildDur, float64(buildHeapDelta)/(1<<20), warmDur, float64(residentDelta)/(1<<20), len(loaded.NonWork))
+	t.Logf("83k scale: build=%v build_heap_delta=%.2fMiB build_retained=%.2fMiB warm_load=%v resident=%.2fMiB non_work=%d",
+		buildDur, float64(buildHeapDelta)/(1<<20), float64(buildRetainedDelta)/(1<<20), warmDur, float64(residentDelta)/(1<<20), len(loaded.NonWork))
 }
