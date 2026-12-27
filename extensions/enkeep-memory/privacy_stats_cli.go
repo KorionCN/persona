@@ -97,10 +97,11 @@ func privacyStatsCmd(args []string) error {
 }
 
 func runPrivacyStats(dir, outPath string, explicit map[string]string, frozen, quar *entry.ExitQuarantine, engSet map[string]bool, w io.Writer) error {
-	st, err := store.LoadHotReadOnlyLazyEvidence(filepath.Join(dir, "state.json"))
+	opened, err := store.OpenWithOptions(dir, store.OpenOptions{LazyEvidence: true, LazyLedgers: true})
 	if err != nil {
 		return err
 	}
+	st := opened.S
 	runtime.GC()
 	var m0, m1 runtime.MemStats
 	runtime.ReadMemStats(&m0)
