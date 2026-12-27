@@ -963,11 +963,16 @@ func Open(dir string) (*Store, error) {
 // OpenWithOptions loads (or starts) the state in dir with optional lazy evidence and lazy ledger loading
 // for split-layout directories.
 func OpenWithOptions(dir string, opts OpenOptions) (*Store, error) {
-	if err := os.MkdirAll(filepath.Join(dir, "raw"), 0o700); err != nil {
-		return nil, err
+	if !opts.ReadOnly {
+		if err := os.MkdirAll(filepath.Join(dir, "raw"), 0o700); err != nil {
+			return nil, err
+		}
+		cleanupOrphanTemps(dir)
 	}
-	cleanupOrphanTemps(dir)
 	st := &Store{Dir: dir, Now: time.Now, openOpts: opts}
+	if opts.ReadOnly {
+		st.NoEvents = true
+	}
 	if err := st.loadStateLocked(); err != nil {
 		return nil, err
 	}
@@ -975,10 +980,16 @@ func OpenWithOptions(dir string, opts OpenOptions) (*Store, error) {
 	st.S.quotes = st.quoteSidecar
 	st.S.ensureReadCacheLocked()
 	st.S.wireReadCacheToSidecars()
-	if ld, _, lerr := OpenLiveDelta(dir); lerr == nil {
-		st.liveDelta = ld
+	if opts.ReadOnly {
+		if ld, lerr := OpenLiveDeltaReadOnly(dir); lerr == nil {
+			st.liveDelta = ld
+		}
+	} else {
+		if ld, _, lerr := OpenLiveDelta(dir); lerr == nil {
+			st.liveDelta = ld
+		}
+		_ = st.RecoverRotatingEvents()
 	}
-	_ = st.RecoverRotatingEvents()
 	if err := st.openColdTier(); err != nil {
 		return nil, err
 	}
@@ -1018,18 +1029,22 @@ func (s *Store) loadStateLocked() error {
 		if closeErr != nil {
 			return closeErr
 		}
-		if err := recoverPrevSplitManifest(dir, s.S); err != nil {
-			return err
+		if !s.openOpts.ReadOnly {
+			if err := recoverPrevSplitManifest(dir, s.S); err != nil {
+				return err
+			}
 		}
 		if err := checkStateReaderVersion(dir, s.S); err != nil {
 			return err
 		}
 	}
 	// A migration that stopped before its swap leaves its pending core behind; state.json is still in charge.
-	_ = os.Remove(filepath.Join(dir, splitPendingStateName))
-	_ = os.Remove(filepath.Join(dir, splitPendingManifestName))
-	_ = os.Remove(filepath.Join(dir, rehydratePendingStateName))
-	_ = os.Remove(filepath.Join(dir, rehydratePendingManifestName))
+	if !s.openOpts.ReadOnly {
+		_ = os.Remove(filepath.Join(dir, splitPendingStateName))
+		_ = os.Remove(filepath.Join(dir, splitPendingManifestName))
+		_ = os.Remove(filepath.Join(dir, rehydratePendingStateName))
+		_ = os.Remove(filepath.Join(dir, rehydratePendingManifestName))
+	}
 	if isSplitState(s.S) {
 		rt, err := loadSplitIntoWith(dir, s.S, splitLoadOptions{
 			lazyEvidence:      s.openOpts.LazyEvidence,
@@ -1046,24 +1061,28 @@ func (s *Store) loadStateLocked() error {
 		}
 		s.splitOn.Store(true)
 		s.initLedgerSlotsLocked(rt, s.openOpts.LazyLedgers)
-		// A crash after state.json named a new sidecar generation and before the old one was deleted leaves the old
-		// one behind (it may hold what a forget removed): delete it now.
-		removeStaleEvidenceGens(dir, rt.ev.gen)
-		if rt.hot != nil && rt.hot.gen > 0 {
-			removeStaleEntriesGens(dir, hotEntriesFilePrefix, rt.hot.gen)
-		}
-		if rt.ms != nil && rt.ms.gen > 0 {
-			removeStaleEntriesGens(dir, memberSummaryFilePrefix, rt.ms.gen)
+		if !s.openOpts.ReadOnly {
+			// A crash after state.json named a new sidecar generation and before the old one was deleted leaves the old
+			// one behind (it may hold what a forget removed): delete it now.
+			removeStaleEvidenceGens(dir, rt.ev.gen)
+			if rt.hot != nil && rt.hot.gen > 0 {
+				removeStaleEntriesGens(dir, hotEntriesFilePrefix, rt.hot.gen)
+			}
+			if rt.ms != nil && rt.ms.gen > 0 {
+				removeStaleEntriesGens(dir, memberSummaryFilePrefix, rt.ms.gen)
+			}
 		}
 	} else {
 		s.split = nil
 		s.splitOn.Store(false)
 		s.initLedgerSlotsLocked(nil, false)
-		// An interrupted split migration leaves split-manifest.json beside a single-file state.json;
-		// remove the uncommitted manifest so tools and the next migration see a clean single-file directory.
-		_ = os.Remove(filepath.Join(dir, SplitManifestName))
-		if _, err := mergeDirtyRecordingsFile(dir, s.S); err != nil {
-			return err
+		if !s.openOpts.ReadOnly {
+			// An interrupted split migration leaves split-manifest.json beside a single-file state.json;
+			// remove the uncommitted manifest so tools and the next migration see a clean single-file directory.
+			_ = os.Remove(filepath.Join(dir, SplitManifestName))
+			if _, err := mergeDirtyRecordingsFile(dir, s.S); err != nil {
+				return err
+			}
 		}
 	}
 	if b, err := os.ReadFile(splitPath(dir, LedgerDirtyRecordingsFile)); err == nil {
@@ -1325,6 +1344,9 @@ func (s *Store) LockWithin(d time.Duration) bool {
 // Save writes the state atomically using true field-by-field streaming JSON encoding (avoiding whole-state buffers).
 // Call it with the lock held.
 func (s *Store) Save() error {
+	if s.openOpts.ReadOnly {
+		return errors.New("store: Save refused on read-only store")
+	}
 	if s.Dir == "" || s.fenced() {
 		return nil
 	}

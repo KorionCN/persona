@@ -1284,6 +1284,17 @@ func (s *Store) ensureColdLoaded() {
 	}
 }
 
+// LoadColdReadOnly hydrates every cold-tier entry into s.S.Entries in memory
+// without ever writing or re-tiering on disk. Intended for offline dry-run
+// inspection that must view the exact same hot+cold entry set as AcquireCold.
+// Call with the store's lock held.
+func (s *Store) LoadColdReadOnly() error {
+	if s == nil || s.S == nil || s.coldLoaded {
+		return nil
+	}
+	return s.loadColdLocked()
+}
+
 func (s *Store) loadColdLocked() error {
 	if s.cold == nil {
 		s.coldLoaded = true

@@ -191,6 +191,9 @@ func (s *Store) FlushEvents() error {
 // AppendEvents appends events to the event log (buffered if BeginEventBatch is active, else flushed immediately).
 // Call with the store's lock held.
 func (s *Store) AppendEvents(evs ...entry.Event) error {
+	if s.openOpts.ReadOnly {
+		return errors.New("store: AppendEvents refused on read-only store")
+	}
 	if len(evs) == 0 || s.NoEvents || s.Dir == "" {
 		return nil
 	}

@@ -67,6 +67,12 @@ func NewMonthlyRawArchive(historyRoot string) (*MonthlyRawArchive, error) {
 	return &MonthlyRawArchive{dir: dir}, nil
 }
 
+// NewMonthlyRawArchiveReadOnly opens the archive under <historyRoot>/raw without
+// creating directories on disk.
+func NewMonthlyRawArchiveReadOnly(historyRoot string) *MonthlyRawArchive {
+	return &MonthlyRawArchive{dir: filepath.Join(historyRoot, "raw")}
+}
+
 // Dir returns the archive directory.
 func (a *MonthlyRawArchive) Dir() string { return a.dir }
 

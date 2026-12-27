@@ -357,11 +357,15 @@ func main() {
 		}
 		return
 	}
-	if len(os.Args) > 1 && (os.Args[1] == "history-status" || os.Args[1] == "history-purge" || os.Args[1] == "history-replay") {
+	if len(os.Args) > 1 && (os.Args[1] == "history-status" || os.Args[1] == "history-purge" || os.Args[1] == "history-replay" ||
+		os.Args[1] == "history-clean-queue" || os.Args[1] == "history-reset-watermark" || os.Args[1] == "history-audit-misattributed") {
 		cmd := map[string]func([]string) error{
-			"history-status": historyStatusCmd,
-			"history-purge":  historyPurgeCmd,
-			"history-replay": historyReplayCmd,
+			"history-status":              historyStatusCmd,
+			"history-purge":               historyPurgeCmd,
+			"history-replay":              historyReplayCmd,
+			"history-clean-queue":         historyCleanQueueCmd,
+			"history-reset-watermark":     historyResetWatermarkCmd,
+			"history-audit-misattributed": historyAuditMisattributedCmd,
 		}[os.Args[1]]
 		if err := cmd(os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, "enkeep-memory "+os.Args[1]+":", err)

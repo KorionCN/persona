@@ -44,7 +44,8 @@ func validMonth(m string) bool {
 // instances would serialize their appends and compactions on different locks and a compaction
 // rename could race an append.
 type Store struct {
-	root string
+	root     string
+	readOnly bool
 
 	dirtyLog   *AppendOnlyLog
 	dirtySet   *DirtySet
@@ -102,13 +103,24 @@ func Open(dataDir string) (*Store, error) {
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		return nil, err
 	}
-	s := &Store{root: root}
+	return newStore(root, false), nil
+}
+
+// OpenReadOnly opens the history sidecar root without creating directories or
+// mutating any files on disk.
+func OpenReadOnly(dataDir string) (*Store, error) {
+	root := filepath.Join(dataDir, DirName)
+	return newStore(root, true), nil
+}
+
+func newStore(root string, readOnly bool) *Store {
+	s := &Store{root: root, readOnly: readOnly}
 	s.dirtyLog = NewAppendOnlyLog(s.Path("dirty.jsonl"))
 	s.dirtySet = NewDirtySet(s.dirtyLog)
 	s.queueLog = NewQueue(s.Path("queue.jsonl"))
 	s.typedQueue = NewTypedQueue(s.queueLog)
 	s.watermarks = NewWatermarkStore(s.Path("watermark.json"))
-	return s, nil
+	return s
 }
 
 // Root returns the sidecar root directory.
@@ -160,6 +172,9 @@ func (s *Store) DayFPLog(month string) (*AppendOnlyLog, error) {
 
 // RawArchive is the monthly packed raw-answer archive.
 func (s *Store) RawArchive() (*MonthlyRawArchive, error) {
+	if s.readOnly {
+		return NewMonthlyRawArchiveReadOnly(s.root), nil
+	}
 	return NewMonthlyRawArchive(s.root)
 }
 

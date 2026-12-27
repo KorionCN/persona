@@ -33,6 +33,10 @@ type OpenOptions struct {
 	// BuildGraphHotIndex optionally derives a lightweight immutable GraphHotIndex from
 	// State.Graph before releasing the raw graph in LazyLedgers mode.
 	BuildGraphHotIndex func(st *State) *GraphHotIndex
+	// ReadOnly opens the state directory strictly without creating directories,
+	// cleaning up temp/pending files, truncating logs, or recovering manifests.
+	// Any write method (Save, AppendEvents) on a ReadOnly store returns an error.
+	ReadOnly bool
 }
 
 // LedgerDomain identifies an on-demand historical ledger sidecar group.

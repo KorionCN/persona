@@ -611,6 +611,15 @@ func TestHistorySlotPopulationDeterministicOrderAndReplayIdempotent(t *testing.T
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.MkdirAll(filepath.Join(dir, "kb", "chats", "synth-det", "messages"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "kb", "chats", "synth-det", "meta.json"), []byte(`{"source":"synth-im","kind":"dm","name":"Synth Det"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "kb", "chats", "synth-det", "messages", "2025-06-15.md"), []byte("- 09:00 "+norm.Me+": My job level is synth-level-01.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	rr1, err := runHistoryReplay(dir, "2025-06", "2026-12-15", false)
 	if err != nil {

@@ -1,11 +1,195 @@
 package history
 
 import (
-	"slices"
 	"sort"
+	"strings"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 )
+
+// EvidenceCoord uniquely identifies one evidence row on an entry so offline
+// history operations (purge, delta undo, misattributed withdrawal) can strip
+// exact rows without overwriting whole entries or clobbering subsequent edits.
+type EvidenceCoord struct {
+	Ref string `json:"ref"`
+	Day string `json:"day"`
+	N   int    `json:"n"`
+	Seq int    `json:"seq,omitempty"`
+	Era string `json:"era,omitempty"`
+}
+
+// CoordOf returns the coordinate key for one evidence row.
+func CoordOf(ev entry.Evidence) EvidenceCoord {
+	return EvidenceCoord{
+		Ref: strings.TrimSpace(ev.Ref),
+		Day: strings.TrimSpace(ev.Day),
+		N:   ev.N,
+		Seq: ev.Seq,
+		Era: strings.TrimSpace(ev.Era),
+	}
+}
+
+// StripEvidenceResult describes the exact mutation performed by
+// StripEntryEvidenceCoords on a single entry.
+type StripEvidenceResult struct {
+	Removed       []entry.Evidence
+	RemovedCount  int
+	FrozeLegacy   bool
+	ClaimsChanged bool
+	DeleteEntry   bool
+	Changed       bool
+}
+
+// StripEntryEvidenceCoords is the shared coordinate-level stripping core reused
+// by PurgeHistoryEraEntries, history-replay -undo, and history-audit-misattributed.
+//
+// It removes every evidence row matching match(ev), freezing pre-claims legacy
+// Claims beforehand so birth-channel boundaries never widen; updates Claims
+// (ForgetEra(eraOnly) when eraOnly!="", or ForgetDay for stripped (Ref, Day)
+// coordinates that have no remaining evidence rows, followed by Claims.SetSeen);
+// and recomputes First, Last, and Kinds from the surviving evidence.
+//
+// When no evidence remains and deleteIfEmpty is true, DeleteEntry is set to true.
+func StripEntryEvidenceCoords(e *entry.Entry, match func(entry.Evidence) bool, eraOnly string, deleteIfEmpty bool) StripEvidenceResult {
+	var res StripEvidenceResult
+	if e == nil {
+		return res
+	}
+	anyMatch := false
+	for _, ev := range e.Evidence {
+		if match != nil && match(ev) {
+			anyMatch = true
+			break
+		}
+	}
+	hasEraClaims := eraOnly != "" && hasEraInClaims(e, eraOnly)
+	if !anyMatch && !hasEraClaims {
+		return res
+	}
+
+	if e.Claims == nil {
+		// Freeze pre-claims entries BEFORE stripping rows so a birth-channel host
+		// that absorbed history rows cannot later freeze with fewer rows and widen.
+		if lc, err := entry.LegacyClaims(e, entry.ClaimBirthChannel(e)); err == nil {
+			e.Claims = lc
+			res.FrozeLegacy = true
+		}
+	}
+
+	kept := make([]entry.Evidence, 0, len(e.Evidence))
+	removedDayPairs := map[string][2]string{}
+	for _, ev := range e.Evidence {
+		if match != nil && match(ev) {
+			res.Removed = append(res.Removed, ev)
+			if r, d := strings.TrimSpace(ev.Ref), strings.TrimSpace(ev.Day); r != "" && d != "" {
+				removedDayPairs[r+"\x00"+d] = [2]string{r, d}
+			}
+			continue
+		}
+		kept = append(kept, ev)
+	}
+	res.RemovedCount = len(res.Removed)
+	e.Evidence = kept
+
+	if len(e.Evidence) == 0 && deleteIfEmpty {
+		res.DeleteEntry = true
+		res.Changed = true
+		return res
+	}
+
+	keptDayPairs := map[string]bool{}
+	for _, ev := range e.Evidence {
+		if r, d := strings.TrimSpace(ev.Ref), strings.TrimSpace(ev.Day); r != "" && d != "" {
+			keptDayPairs[r+"\x00"+d] = true
+		}
+	}
+
+	claimsChanged := res.FrozeLegacy
+	if e.Claims != nil && e.Claims.V >= 1 && e.Claims.V <= entry.ClaimsVersion {
+		if eraOnly != "" {
+			if changed, err := e.Claims.ForgetEra(eraOnly); err == nil && changed {
+				claimsChanged = true
+			}
+		} else {
+			for k, pair := range removedDayPairs {
+				if keptDayPairs[k] {
+					continue
+				}
+				if changed, err := e.Claims.ForgetDay(pair[0], pair[1]); err == nil && changed {
+					claimsChanged = true
+				}
+			}
+		}
+		if res.RemovedCount > 0 || claimsChanged {
+			e.Claims.SetSeen(e.Evidence)
+		}
+	}
+	res.ClaimsChanged = claimsChanged
+
+	recomputeEntryMetadataFromEvidence(e)
+	res.Changed = res.RemovedCount > 0 || res.ClaimsChanged
+	return res
+}
+
+func hasEraInClaims(e *entry.Entry, era string) bool {
+	if e == nil || e.Claims == nil {
+		return false
+	}
+	for _, g := range e.Claims.G {
+		for _, p := range g.P {
+			if p.Era == era {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// recomputeEntryMetadataFromEvidence refreshes First, Last, and Kinds from e.Evidence
+// when evidence rows remain, keeping bounds accurate after stripping historical rows.
+func recomputeEntryMetadataFromEvidence(e *entry.Entry) {
+	if e == nil || len(e.Evidence) == 0 {
+		return
+	}
+	minDay, maxDay := "", ""
+	kindSet := map[string]bool{}
+	for _, ev := range e.Evidence {
+		if d := strings.TrimSpace(ev.Day); d != "" {
+			if minDay == "" || d < minDay {
+				minDay = d
+			}
+			if maxDay == "" || d > maxDay {
+				maxDay = d
+			}
+		}
+		if k := evidenceSourceKind(ev.Ref); k != "" {
+			kindSet[k] = true
+		}
+	}
+	if minDay != "" {
+		e.First = minDay
+	}
+	if maxDay != "" {
+		e.Last = maxDay
+	}
+	if len(kindSet) > 0 {
+		kinds := make([]string, 0, len(kindSet))
+		for k := range kindSet {
+			kinds = append(kinds, k)
+		}
+		sort.Strings(kinds)
+		e.Kinds = kinds
+	}
+}
+
+func evidenceSourceKind(ref string) string {
+	r := strings.TrimSpace(ref)
+	if r == "" {
+		return ""
+	}
+	k, _, _ := strings.Cut(r, "/")
+	return k
+}
 
 // One-click history pilot rollback:
 // PurgeHistoryEra deterministically removes the entries (and their evidence
@@ -101,36 +285,17 @@ func PurgeHistoryEraEntries(entries map[string]*entry.Entry) PurgeReport {
 		}
 		if hasAnyHistoryEvidence(e) || hasAnyHistoryClaims(e) {
 			rep.KeptMixed++
-			frozeLegacy := false
-			if e.Claims == nil {
-				// Freeze pre-claims mixed entries BEFORE stripping history rows
-				// so a birth-channel host that absorbed a history-era behavior
-				// row cannot later freeze with only birth rows left and widen.
-				if lc, err := entry.LegacyClaims(e, entry.ClaimBirthChannel(e)); err == nil {
-					e.Claims = lc
-					frozeLegacy = true
-					rep.FrozenMixedIDs = append(rep.FrozenMixedIDs, id)
-				}
-			}
-			beforeEv := len(e.Evidence)
-			e.Evidence = slices.DeleteFunc(e.Evidence, func(ev entry.Evidence) bool {
+			sr := StripEntryEvidenceCoords(e, func(ev entry.Evidence) bool {
 				return ev.Era == entry.EraHistory
-			})
-			evRemoved := beforeEv - len(e.Evidence)
-			rep.TrimmedMixedEvidence += evRemoved
-			claimsChanged := frozeLegacy
-			if e.Claims != nil && e.Claims.V >= 1 && e.Claims.V <= entry.ClaimsVersion {
-				if changed, err := e.Claims.ForgetEra(entry.EraHistory); err == nil && changed {
-					claimsChanged = true
-					rep.TrimmedMixedClaims++
-				} else if frozeLegacy {
-					rep.TrimmedMixedClaims++
-				}
-				if evRemoved > 0 || claimsChanged {
-					e.Claims.SetSeen(e.Evidence)
-				}
+			}, entry.EraHistory, false)
+			rep.TrimmedMixedEvidence += sr.RemovedCount
+			if sr.FrozeLegacy {
+				rep.FrozenMixedIDs = append(rep.FrozenMixedIDs, id)
 			}
-			if evRemoved > 0 || claimsChanged {
+			if sr.ClaimsChanged {
+				rep.TrimmedMixedClaims++
+			}
+			if sr.Changed {
 				rep.TrimmedMixedIDs = append(rep.TrimmedMixedIDs, id)
 			}
 		}

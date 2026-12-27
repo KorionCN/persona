@@ -337,6 +337,16 @@ type LiveDeltaLog struct {
 // left by a mid-write crash. When dir is empty, an in-memory-only LiveDeltaLog is returned.
 // Returns (log, repairedTornTail, err).
 func OpenLiveDelta(dir string) (*LiveDeltaLog, bool, error) {
+	return openLiveDelta(dir, false)
+}
+
+// OpenLiveDeltaReadOnly loads live-delta.jsonl without truncating or writing to disk.
+func OpenLiveDeltaReadOnly(dir string) (*LiveDeltaLog, error) {
+	l, _, err := openLiveDelta(dir, true)
+	return l, err
+}
+
+func openLiveDelta(dir string, readOnly bool) (*LiveDeltaLog, bool, error) {
 	l := &LiveDeltaLog{
 		seenIDs: map[string]bool{},
 		nextSeq: 1,
@@ -344,7 +354,7 @@ func OpenLiveDelta(dir string) (*LiveDeltaLog, bool, error) {
 	if dir != "" {
 		l.path = filepath.Join(dir, LiveDeltaFile)
 	}
-	repaired, err := l.loadLocked()
+	repaired, err := l.loadLocked(readOnly)
 	if err != nil {
 		return nil, repaired, err
 	}
@@ -382,8 +392,9 @@ func (l *LiveDeltaLog) fireOnChange() {
 	}
 }
 
-// loadLocked scans live-delta.jsonl from disk, automatically truncating any torn trailing line.
-func (l *LiveDeltaLog) loadLocked() (bool, error) {
+// loadLocked scans live-delta.jsonl from disk, automatically truncating any torn trailing line
+// unless readOnly is true.
+func (l *LiveDeltaLog) loadLocked(readOnly bool) (bool, error) {
 	if l.path == "" {
 		return false, nil
 	}
@@ -469,7 +480,7 @@ func (l *LiveDeltaLog) loadLocked() (bool, error) {
 		// Unparsed line was indeed the last non-empty line before EOF -> torn tail.
 		needsTrunc = true
 	}
-	if needsTrunc {
+	if needsTrunc && !readOnly {
 		if err := os.Truncate(l.path, validEnd); err != nil {
 			return false, fmt.Errorf("live-delta repair truncate: %w", err)
 		}

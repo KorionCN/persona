@@ -4050,7 +4050,7 @@ func (s *Store) replayHistoryStageLocked() int {
 		s.PutNewEntry(ep)
 		added++
 	}
-	if valid < int64(len(b)) {
+	if valid < int64(len(b)) && !s.openOpts.ReadOnly {
 		_ = os.Truncate(path, valid)
 	}
 	s.histStageMu.Lock()

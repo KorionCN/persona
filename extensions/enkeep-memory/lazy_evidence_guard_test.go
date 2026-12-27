@@ -59,6 +59,11 @@ func TestNoDirectLazyEvidenceAccess(t *testing.T) {
 		"history_cli.go": {
 			"runHistoryPurge": "offline history purge CLI operates on eagerly loaded entries",
 		},
+		// Offline history ops CLI operates on eagerly loaded hot+cold entries or local clones.
+		"history_ops_cli.go": {
+			"setClonedEvidence":         "populates hydrated evidence on offline clone or eagerly loaded entry",
+			"entryEvidenceSliceOffline": "reads eagerly loaded evidence when building offline compensating events",
+		},
 		// History commit stages freshly synthesized entries before they enter State.
 		"history_wiring.go": {
 			"CommitHistoryUnit": "validates freshly produced history entries prior to store insertion",

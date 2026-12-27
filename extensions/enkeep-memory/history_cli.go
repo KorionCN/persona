@@ -12,7 +12,6 @@ package main
 // the operator's rollback). history-status and history-replay are read-only.
 
 import (
-	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -26,7 +25,6 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/history"
-	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/kbsrc"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
 
@@ -403,27 +401,45 @@ func runHistoryPurge(stateDir string, dryRun bool) (*historyPurgeReport, error) 
 
 // historyReplayReport is the history-replay JSON document.
 type historyReplayReport struct {
-	Command string                     `json:"command"`
-	DryRun  bool                       `json:"dry_run"`
-	Month   string                     `json:"month"`
-	AsOf    string                     `json:"as_of,omitempty"`
-	Report  *history.ReplayMonthReport `json:"report"`
-	Note    string                     `json:"note,omitempty"`
+	Command      string                       `json:"command"`
+	DryRun       bool                         `json:"dry_run"`
+	Applied      bool                         `json:"applied,omitempty"`
+	Undone       bool                         `json:"undone,omitempty"`
+	Month        string                       `json:"month,omitempty"`
+	Months       []string                     `json:"months,omitempty"`
+	AsOf         string                       `json:"as_of,omitempty"`
+	WillAdd      int                          `json:"will_add"`
+	WillMerge    int                          `json:"will_merge"`
+	WillSkip     int                          `json:"will_skip"`
+	Added        int                          `json:"added,omitempty"`
+	Merged       int                          `json:"merged,omitempty"`
+	Skipped      int                          `json:"skipped,omitempty"`
+	Restored     int                          `json:"restored,omitempty"`
+	RemovedAdded int                          `json:"removed_added,omitempty"`
+	UndoFile     string                       `json:"undo_file,omitempty"`
+	Report       *history.ReplayMonthReport   `json:"report,omitempty"`
+	MonthReports []*history.ReplayMonthReport `json:"month_reports,omitempty"`
+	Note         string                       `json:"note,omitempty"`
 }
 
-// historyReplayCmd: enkeep-memory history-replay -state <data dir> -month YYYY-MM [-dry-run] [-as-of YYYY-MM-DD]
+// historyReplayCmd: enkeep-memory history-replay -state <data dir> [-kb <kb dir>] (-month YYYY-MM | -all-months | -undo FILE) [-dry-run | -apply] [-undo-out FILE] [-as-of YYYY-MM-DD]
 //
-// Re-projects and re-settles every archived raw answer of one month with ZERO model
-// calls (reusing the archived extraction answers as input). It never writes state;
-// the structured counts let an operator verify a rule/settlement change before a
-// pilot recommit. -dry-run is accepted for CLI consistency; replay is read-only by
-// design.
+// Re-projects and re-settles archived raw answers with ZERO model calls. Dry-run is
+// the default (strictly read-only, 0 bytes written); -apply commits verified entries
+// through Curator.Observe after fsyncing a delta undo manifest so -undo reverses only
+// this replay's coordinates without clobbering subsequent edits.
 func historyReplayCmd(args []string) error {
 	fs := flag.NewFlagSet("history-replay", flag.ContinueOnError)
 	stateDir := fs.String("state", "", "extension data directory containing the history/ sidecar")
+	kbDir := fs.String("kb", "", "KB data directory for daily citation verification (defaults to <state>/kb; errors if absent)")
 	month := fs.String("month", "", "archive month to replay, YYYY-MM")
+	allMonths := fs.Bool("all-months", false, "replay every archived month in chronological order")
 	asOf := fs.String("as-of", "", "deterministic settlement day YYYY-MM-DD (default: the engine epoch default)")
-	dryRun := fs.Bool("dry-run", false, "accepted for consistency; replay is always read-only")
+	lang := fs.String("lang", "en", "contract language for wording checks (default: en)")
+	dryRun := fs.Bool("dry-run", false, "preview add/merge/skip counts without writing state (default)")
+	apply := fs.Bool("apply", false, "apply verified replay entries to state.json after writing a delta undo manifest")
+	undoFile := fs.String("undo", "", "delta-undo a prior history-replay -apply using its undo manifest")
+	undoOut := fs.String("undo-out", "", "path to write the pre-write delta undo manifest when -apply is set")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -431,9 +447,26 @@ func historyReplayCmd(args []string) error {
 	if dir == "" {
 		return fmt.Errorf("-state is required (the extension data directory)")
 	}
+	if *apply && *dryRun {
+		return fmt.Errorf("-apply and -dry-run are mutually exclusive")
+	}
+	if strings.TrimSpace(*undoFile) != "" {
+		if *apply || strings.TrimSpace(*month) != "" || *allMonths {
+			return fmt.Errorf("-undo cannot be combined with -apply, -month, or -all-months")
+		}
+		rep, err := runHistoryReplayUndo(dir, strings.TrimSpace(*undoFile))
+		if err != nil {
+			return err
+		}
+		return printHistoryJSON(rep)
+	}
 	m := strings.TrimSpace(*month)
-	if !historyCLIMonthRe.MatchString(m) {
-		return fmt.Errorf("-month must be YYYY-MM, got %q", *month)
+	if !*allMonths {
+		if !historyCLIMonthRe.MatchString(m) {
+			return fmt.Errorf("-month must be YYYY-MM (or pass -all-months), got %q", *month)
+		}
+	} else if m != "" {
+		return fmt.Errorf("-month and -all-months are mutually exclusive")
 	}
 	asOfDay := strings.TrimSpace(*asOf)
 	if asOfDay != "" {
@@ -441,53 +474,27 @@ func historyReplayCmd(args []string) error {
 			return fmt.Errorf("-as-of must be YYYY-MM-DD: %w", err)
 		}
 	}
-	rep, err := runHistoryReplay(dir, m, asOfDay, *dryRun)
+	rep, err := runHistoryReplayOpts(historyReplayCLIOptions{
+		StateDir:  dir,
+		KBDir:     strings.TrimSpace(*kbDir),
+		Month:     m,
+		AllMonths: *allMonths,
+		AsOf:      asOfDay,
+		Language:  strings.TrimSpace(*lang),
+		Apply:     *apply,
+		UndoOut:   strings.TrimSpace(*undoOut),
+	})
 	if err != nil {
 		return err
 	}
 	return printHistoryJSON(rep)
 }
 
-func runHistoryReplay(stateDir, month, asOf string, dryRun bool) (*historyReplayReport, error) {
-	dir := strings.TrimSpace(stateDir)
-	hs, err := history.Open(dir)
-	if err != nil {
-		return nil, fmt.Errorf("open history sidecar: %w", err)
-	}
-	st, err := store.Open(dir)
-	if err != nil {
-		return nil, fmt.Errorf("open state for slot population: %w", err)
-	}
-	var (
-		src      kbsrc.Source
-		kbReader history.KBReader
-	)
-	kbPath := filepath.Join(dir, "kb")
-	if fi, serr := os.Stat(kbPath); serr == nil && fi.IsDir() {
-		fx, ferr := kbsrc.LoadFixture(kbPath)
-		if ferr != nil {
-			return nil, fmt.Errorf("load kb fixture %s: %w", kbPath, ferr)
-		}
-		src = fx
-		kbReader = history.NewKBSourceAdapter(fx)
-	}
-	cur := &curate.Curator{Src: src, St: st, Cfg: curate.Defaults(), Lang: "en"}
-	rep, err := history.ReplayArchiveMonth(context.Background(), hs, month, history.ReplayOptions{
-		AsOf:       asOf,
-		Population: historySlotPopulation{st: st},
-		KB:         kbReader,
-		Processor:  curate.NewHistoryBridge(cur),
-		Language:   "en",
+func runHistoryReplay(stateDir, month, asOf string, _ bool) (*historyReplayReport, error) {
+	return runHistoryReplayOpts(historyReplayCLIOptions{
+		StateDir: stateDir,
+		Month:    month,
+		AsOf:     asOf,
+		Language: "en",
 	})
-	if err != nil {
-		return nil, fmt.Errorf("replay month %s: %w", month, err)
-	}
-	return &historyReplayReport{
-		Command: "history-replay",
-		DryRun:  dryRun,
-		Month:   month,
-		AsOf:    asOf,
-		Report:  rep,
-		Note:    "zero-model read-only re-settlement; no state was written",
-	}, nil
 }
