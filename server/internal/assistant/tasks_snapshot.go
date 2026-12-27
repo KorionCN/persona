@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/livesnapshot"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistant/task/workspace"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -90,7 +91,7 @@ func snapshotFailedStartsWithConfig(failed []Todo, all []listedTodo, now time.Ti
 			applyTodoProjectionSettings(&f, cfg)
 			v = projection.View(f, now)
 		}
-		if projectionViewCountsAsOpen(v) {
+		if workspace.ViewCountsAsOpen(v) {
 			open[t.ID] = true
 		}
 	}
@@ -469,6 +470,5 @@ const taskStateSeenOpen = "seen_open"
 var (
 	snapshotPlan   = livesnapshot.Plan
 	taskLead       = livesnapshot.Lead
-	agentWaits     = livesnapshot.AgentWaits
 	taskStateLabel = livesnapshot.TaskStateLabel
 )

@@ -14,6 +14,7 @@ import { chooseManager, MANAGER_HEADER, resetManagerChoice } from "../../lib/man
 import { resetRoster, setRoster } from "../../lib/managers";
 import { applyCompleteSessions, getState, patchAssistant, reset } from "../../lib/store";
 import { stateName } from "../../lib/state-labels";
+import { todoReadsChanged } from "../../lib/todo-read-changes";
 import { RESIZE_STEP } from "../../ui/ResizeHandle";
 import {
   resetTasksRailCollapsedForTest,
@@ -490,6 +491,7 @@ describe("TasksBasicPage", () => {
     act(() => doneTab.click());
     await flush();
     expect(requestedUrls.some((u) => u.includes("filter=closed"))).toBe(true);
+    expect(requestedUrls.filter((url) => url.startsWith("/api/v1/tasks?")).every((url) => url.includes("include=owner_rows"))).toBe(true);
     expect(getCachedTaskList(target ?? undefined, "done")?.tasks.map((x) => x.id)).toEqual(["todo_2"]);
     expect(getCachedTaskList(target ?? undefined, "active")?.tasks.map((x) => x.id)).toEqual(["todo_1", "todo_3"]);
     expect(host.textContent).toContain("Completed migration");
@@ -631,7 +633,9 @@ describe("TasksBasicPage", () => {
         const url = String(input);
         if (url === "/api/v1/managers") return json(roster);
         if (!url.startsWith("/api/v1/tasks")) return json({});
-        const q = new URL(url, "http://hub").searchParams.get("q") ?? "";
+        const params = new URL(url, "http://hub").searchParams;
+        if (params.get("include") !== "owner_rows") return json({ tasks: [] });
+        const q = params.get("q") ?? "";
         queries.push(q);
         if (q && refuse) return json({ code: "task_search_unavailable", error: "can't search" }, 409);
         if (q === "release") {
@@ -969,6 +973,7 @@ describe("TasksBasicPage", () => {
       "fetch",
       vi.fn((input: string) => {
         const params = new URL(String(input), "http://localhost").searchParams;
+        if (params.get("include") !== "owner_rows") return json({ tasks: [] });
         if (params.get("filter") !== "needs_you") return json({ tasks: [review], counts });
         const cursor = params.get("cursor");
         requestedCursors.push(cursor);
@@ -1006,6 +1011,121 @@ describe("TasksBasicPage", () => {
     expect(needsTab.querySelector(".text-attention")?.textContent).toBe(String(counts.needs_you));
     expect(host.querySelector('[data-testid="tasks-load-more-sentinel"]')).toBeNull();
     expect(requestedCursors).toEqual([null, "page2"]);
+  });
+
+  it("reclaims a push that failed after the tab was hidden without looping on a foreground refusal", async ({ onTestFinished }) => {
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+    onTestFinished(() => visibility.mockRestore());
+    let reject!: (error: Error) => void;
+    let requests = 0;
+    vi.stubGlobal("fetch", vi.fn((input: string) => {
+      if (new URL(String(input), "http://hub").pathname !== "/api/v1/tasks") return json({});
+      if (++requests === 2) return new Promise<Response>((_, fail) => { reject = fail; });
+      if (requests > 3) return json({}, 403);
+      return json({ tasks: [{ id: "a", title: "Task " + requests, phase: "working", manager: "assistant",
+        updated_at: "2026-12-01T11:00:00Z" }], counts: { open: 1, closed: 0, needs_you: 0 } });
+    }));
+    act(() => root.render(<TasksBasicPage />));
+    await flush();
+    act(() => todoReadsChanged());
+    await flush();
+    visibility.mockReturnValue("hidden");
+    reject(new Error("read refused"));
+    await flush();
+    expect(requests).toBe(2);
+    expect(host.textContent).toContain("Task 1");
+    visibility.mockReturnValue("visible");
+    act(() => { document.dispatchEvent(new Event("visibilitychange")); });
+    await flush();
+    expect(host.textContent).toContain("Task 3");
+    act(() => todoReadsChanged());
+    await flush();
+    act(() => { document.dispatchEvent(new Event("visibilitychange")); });
+    await flush();
+    expect(requests).toBe(4);
+  });
+
+  it("retries a transient push failure with the same scope, then stops on unmount", async () => {
+    vi.useFakeTimers();
+    try {
+      let requests = 0;
+      vi.stubGlobal("fetch", vi.fn((input: string) => {
+        if (new URL(String(input), "http://hub").pathname !== "/api/v1/tasks") return json({});
+        requests++;
+        if (requests % 2 === 0) throw new TypeError("Failed to fetch");
+        return json({ tasks: [{ id: "a", title: "Task " + requests, phase: "working", manager: "assistant",
+          updated_at: "2026-12-01T11:00:00Z" }], counts: { open: 1, closed: 0, needs_you: 0 } });
+      }));
+      act(() => root.render(<TasksBasicPage />));
+      await flush();
+      const push = () => act(async () => {
+        todoReadsChanged();
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      await push();
+      expect(requests).toBe(2);
+      expect(host.textContent).toContain("Task 1");
+      await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
+      expect(host.textContent).toContain("Task 3");
+      await push();
+      act(() => root.render(null));
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(requests).toBe(4);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("refreshes a paged task list from the new cursor chain after a push without changing tabs", async () => {
+    let updated = false;
+    const requests: Array<[string | null, string | null]> = [];
+    vi.stubGlobal("fetch", vi.fn((input: string, init?: RequestInit) => {
+      const url = new URL(String(input), "http://hub");
+      if (url.pathname !== "/api/v1/tasks") return json({});
+      const cursor = url.searchParams.get("cursor");
+      requests.push([cursor, new Headers(init?.headers).get("If-None-Match")]);
+      const row = { id: cursor ? "b" : "a", title: cursor ? "More" : "Review", phase: "needs_you", manager: "assistant",
+        freshness: updated ? "recheck" : "current", needs: { kind: "decision" }, updated_at: "2026-12-01T11:00:00Z" };
+      return json({ tasks: [row], counts: { open: 2, closed: 0, needs_you: 2 },
+        next_cursor: cursor ? undefined : updated ? "new" : "old" }, 200, { ETag: cursor ? '"tail"' : '"head"' });
+    }));
+    act(() => root.render(<TasksBasicPage />));
+    await flush();
+    act(() => triggerIntersection(host.querySelector('[data-testid="tasks-load-more-sentinel"]')!, true));
+    await flush();
+    expect(host.querySelectorAll('[data-needs-you="true"]')).toHaveLength(2);
+    updated = true;
+    act(() => { for (let i = 0; i < 6; i++) todoReadsChanged(); });
+    await flush();
+    expect(requests).toEqual([[null, null], ["old", null], [null, null], ["new", null]]);
+    expect(host.querySelectorAll('[data-task-row][data-needs-you="false"]')).toHaveLength(2);
+  });
+
+  it("includes standalone questions on a cold visit without reusing their rows or ETag for a read-only view", async () => {
+    const calls: [string | null, string | null][] = [];
+    vi.stubGlobal("fetch", vi.fn((input: string, init?: RequestInit) => {
+      const url = new URL(String(input), "http://hub");
+      if (url.pathname !== "/api/v1/tasks") return json({});
+      const include = url.searchParams.get("include");
+      calls.push([include, new Headers(init?.headers).get("If-None-Match")]);
+      if (!include) return json({ tasks: [], counts: { open: 0, closed: 0, needs_you: 0 } });
+      return json({
+        tasks: [{ id: "todo_ask_date", manager: "assistant", title: "Choose a date", phase: "needs_you",
+          needs: { kind: "decision" }, freshness: "recheck", updated_at: "2026-12-01T11:00:00Z" }],
+        counts: { open: 1, closed: 0, needs_you: 1 },
+      }, 200, { ETag: '"owner"', "X-Persona-Tasks-Owner-Rows": "1" });
+    }));
+    act(() => root.render(<TasksBasicPage />));
+    await flush();
+    expect(host.querySelector('[data-task-row="todo_ask_date"]')?.textContent).toContain(t("tasks-core.recheck"));
+    expect(getCachedTaskList(undefined, "active")?.counts.needs_you).toBe(1);
+
+    getState().readOnlySession = true;
+    act(() => root.render(<TasksBasicPage key="read-only" />));
+    expect(host.textContent).not.toContain("Choose a date");
+    await flush();
+    expect(calls).toEqual([["owner_rows", null], [null, null]]);
+    expect(getCachedTaskList(undefined, "active")?.counts.needs_you).toBe(0);
   });
 
   it.each([undefined, 0, 2])("keeps the Requests total separate from the attention hint with a scoped count of %s", async (n) => {

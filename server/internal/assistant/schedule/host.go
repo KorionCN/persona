@@ -28,9 +28,9 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Host supplies the assistant services used by scheduled tasks.
-// The assistant root implements it in schedule_wire.go
-// (docs/server/architecture.md "The assistant root package").
+// Host is what the schedule takes from the rest of the assistant: the platform's base, and what it asks of the other
+// parts, each the root Service's member or helper it names (docs/server/architecture.md "The assistant root
+// package"). The root's schedule_wire.go implements it.
 type Host interface {
 	platform.Base
 	platform.Routes
@@ -70,13 +70,13 @@ type Host interface {
 	LastTurnItems(ctx context.Context, machine string, sid string) ([]proto.Item, bool)
 	LoadWork(ctx context.Context) bool
 	MachineFallbackScheduleMachine(ctx context.Context, defMachine string, now time.Time) string
-	ManagerCardsOf(machine string, id string) (int, bool)
 	ManagerOriginDecision(ctx context.Context, machine string, session string, startOrigin string, newConversation bool) (string, bool)
 	MissingAssistantMachine(ctx context.Context) error
 	// OwnerFindingDropRequest requires a full-access owner app request with no extension identity.
 	OwnerFindingDropRequest(r *http.Request) bool
-	// Models supplies task model records, launchers and tiers. Hold its lock
-	// (LockModels and UnlockModels) around changes to a task's model.
+	// Models is the models component itself, Service.models (60 uses of 30 of its methods): a task's model record,
+	// launchers and tiers, and the models' lock (LockModels, UnlockModels) the schedule holds around a task's model
+	// edit, as it did before the move. With Knowledge, it is the one place a component reaches a sibling component.
 	Models() *models.Component
 	Muted(machineID string, sessionID string) bool
 	NodeCall(ctx context.Context, machine string, method string, params any, out any) error
@@ -84,7 +84,6 @@ type Host interface {
 	NoteAsked(session string)
 	NoteReportTurn(session string)
 	ObserveStoreWriteErr(err error)
-	OwnQuestionOut(machine string, id string) bool
 	OwnerHold(now time.Time) func(Task, time.Time) time.Duration
 	PrepareSpace(ctx context.Context, machine string, space string) (string, error)
 	// PrepareWorkoutRun assembles the report and selects the training chat for its local start day.
@@ -120,9 +119,8 @@ type Host interface {
 	UserOpened(ctx context.Context, id string) bool
 	ValidateScheduleTodo(ctx context.Context, self string, id *string) error
 	ValidateTaskSelections(ctx context.Context, machine string, sid string, params map[string]any, promptSelections bool) error
-	WaitKey(machine string, session string, c proto.Session) string
 	WorkEntry(k [2]string) (db.SessionWork, bool)
-
+	// The root's rules and shared constants the schedule asks for (schedule.map's c.host ident lines).
 	// AgentState is the state a session row shows (fleet.go).
 	AgentState(sess proto.Session, seenAt time.Time) string
 	// ListScopeIncludes: scope lists raw (conversations.go).
@@ -145,6 +143,23 @@ type Host interface {
 	ErrNotReady() error
 }
 
+// CardWaits is what the owner of the cards and of the published session states tells of a wait, each answer from one
+// moment.
+type CardWaits interface {
+	// WaitFacts are the ids of the cards session waits on, in any order, and the state published for it on machine with
+	// when it was entered; published is false when none was.
+	WaitFacts(machine, session string) (cards []string, state string, at time.Time, published bool)
+	// ManagerCardsOf is how many cards are held for session on exactly machine; only is false when one of them is not a
+	// question the manager opened about it.
+	ManagerCardsOf(machine, session string) (n int, only bool)
+}
+
+// OwnQuestions is the owner of the questions conversations raise through the manager's own tools.
+type OwnQuestions interface {
+	// OwnQuestionOut reports whether session has one out on machine, or on no machine in particular.
+	OwnQuestionOut(machine, session string) bool
+}
+
 type PageRoutines interface {
 	WritablePage(ctx context.Context, machine, session, id string, create bool) (RoutinePage, error)
 	Refresh(ctx context.Context, id string)
@@ -163,6 +178,9 @@ type Component struct {
 	briefing    Briefing
 	pages       PageRoutines
 	pushRoutine RoutinePush
+	cards       CardWaits
+	questions   OwnQuestions
+	fleetLocal  func() bool // this manager publishes the session states itself, so it can read one before that
 
 	sched                    Schedule   // schedule.go
 	delayedMu                sync.Mutex // delayed_waits.go: one local writer to the durable wait backlog
@@ -259,6 +277,12 @@ type Option func(*Component)
 // tasks at construction, avoiding a second composition-root call.
 func WithOwnedSlotResolver(fn func(Task) (modapi.ScheduleConsumer, error)) Option {
 	return func(c *Component) { c.ownedSlotResolver = fn }
+}
+
+// WithWaits wires the owners of the cards and of the conversations' own questions, and whether this manager runs the
+// fleet itself.
+func WithWaits(cards CardWaits, questions OwnQuestions, fleetLocal func() bool) Option {
+	return func(c *Component) { c.cards, c.questions, c.fleetLocal = cards, questions, fleetLocal }
 }
 
 // logf, lang, location and store are the Host's base under the names they had as the Service's methods, which

@@ -81,9 +81,8 @@ func (c *Component) RoutesOn(r platform.Routes) {
 	r.Handle("POST /api/v1/skills/import", c.ImportSkill)
 }
 
-// ImportSkill handles POST /api/v1/skills/import for full-access callers. It supports preview,
-// install, cancellation, undo and status checks for a skill ZIP
-// in the assistant's directory on its computer.
+// ImportSkill handles POST /api/v1/skills/import. Full-access callers can preview, install, cancel,
+// undo or check the status of a skill ZIP in the assistant's directory on its computer.
 func (c *Component) ImportSkill(w http.ResponseWriter, r *http.Request) {
 	if !requestrole.Full(r) {
 		apierr.Write(w, http.StatusForbidden, errors.New(http.StatusText(http.StatusForbidden)))

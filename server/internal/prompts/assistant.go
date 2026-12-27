@@ -827,6 +827,7 @@ type RelayRefused struct {
 	Language                       string
 	Tool, ID, Title, Code, Excerpt string
 	Held                           bool // not refused for good: it waits there until what Code names is put right
+	Passing                        bool // and that is expected to pass by itself
 }
 
 func RenderRelayRefused(d RelayRefused) string {
@@ -958,6 +959,7 @@ type Supervise struct {
 // started, escalated, ask, inbox…).
 type SuperviseEntry struct {
 	ID, Title, Kind string
+	Rewound         bool // AfterRewind
 	Audience        string
 	AgentReply      *DecisionAgentReply // decision_reply: a pending decision's owner message, not an inferred choice
 	Detail          string              // why: the judge's reason, the step it is stuck on, the model service's error, why it did not start
@@ -1066,6 +1068,7 @@ type SupervisePrerequisite struct {
 	Title     string
 	Reason    string // "done", "pr_merged", "user_check", "cancelled", "start_failed", or empty while unresolved
 	MergedPRs []string
+	Summary   string // optional completion reason for a done prerequisite
 }
 
 // SuperviseLastReview is a task's last task_review as a Fresh supervision message repeats it: the verdict, when (local

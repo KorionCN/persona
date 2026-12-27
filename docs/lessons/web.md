@@ -1994,6 +1994,15 @@ Hub scope and public owner from the authenticated socket hello, before page-even
 assistant. Keep the credential fence in that placement dispatch so other hello handlers can still refresh for the
 current sign-in. Test with a different assistant selected and let a retired read finish after switching credentials.
 
+## The hello's features are a snapshot (#42743)
+
+After a hub restart a page can reconnect before the assistant does. Its hello then lacks every capability that depends on
+a connected manager, and the layout page stayed read-only for hours on a healthy hub. Do not treat a missing feature as
+final: `features_changed` replaces the list on the same connection. It repeats every feature, so compare what a reader
+depends on before resetting anything: the same placements must not end an edit or be read again. When the owner leaves,
+keep the layout on screen and only lock it, or each assistant restart would flash the bundled layout. In a test, push the
+hello first and the capability second. A fixture whose first hello already has the feature cannot show this.
+
 ## Cache the main page without trusting old identity (#5025)
 
 - The saved device-token id can outlive the credential it described: pasting a device token and falling back to an old hub do not replace that id. Bind cache identity to a credential fingerprint as well as the device id, and include the proxy prefix in hub identity. Clear cached pages on sign-out/account change and fence asynchronous writes across logout followed by the same login.
@@ -2158,6 +2167,10 @@ first page. A list 300 rows deep became 50, the scroller clamped its offset, and
 every time they reached the bottom. Recover by reading a fresh view as deep as the reader has scrolled plus one page,
 keeping the old rows on screen until it arrives (web `SessionList.reread`, #4431; iOS `SessionListModel.rebaseline`); any
 recovery that publishes fewer rows than are on screen moves the reader.
+
+The same applies to the open Tasks list after another client changes a task (#44279). The shared list refresh is a
+signal to revalidate the current query, not its answer: its scope, filter and cursors can differ. A page's validator
+only covers that page. Follow the fresh cursor chain to the loaded depth before replacing multiple pages together.
 
 ## Running an assistant's HTML card (2026-11-12, #4215)
 

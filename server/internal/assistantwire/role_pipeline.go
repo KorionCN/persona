@@ -479,8 +479,11 @@ type RolePipelineRecoveryReceipt struct {
 // RolePipeline is the durable pipeline document for one to-do.
 type RolePipeline struct {
 	// BlockedAt identifies the current blocked occurrence independently of later writes.
-	BlockedAt       time.Time             `json:"blocked_at,omitzero"`
-	Delivery        *RoleStageDelivery    `json:"delivery,omitempty"`
+	BlockedAt time.Time          `json:"blocked_at,omitzero"`
+	Delivery  *RoleStageDelivery `json:"delivery,omitempty"`
+	// HandoffPending records that the current stage entered running or rework (from a receipt advance, rework,
+	// or current-stage role swap) and still owes its handoff claim before an Agent is bound for this round.
+	HandoffPending  bool                  `json:"handoff_pending,omitempty"`
 	PersonalTurn    *RolePersonalTurn     `json:"personal_turn,omitempty"`
 	TodoID          RolePipelineTodoID    `json:"todo_id"`
 	Title           string                `json:"title,omitempty"`
@@ -534,8 +537,7 @@ type RolePipelineMachineID string
 
 type RolePipelineSessionID string
 
-// RolePipelineStageSession records the Agent used by a stage so Stage 0 can skip a duplicate
-// prompt and later stages can check whether the live session is compatible.
+// RolePipelineStageSession helps Stage 0 avoid duplicate prompts and later stages check session compatibility.
 type RolePipelineStageSession struct {
 	StageIndex int                   `json:"stage_index"`
 	MachineID  RolePipelineMachineID `json:"machine_id"`
