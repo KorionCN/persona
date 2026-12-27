@@ -152,44 +152,24 @@ var DefaultDomainRelabelFacets = []entry.Facet{
 	entry.Persona, entry.World, entry.Workflow, entry.Interaction, entry.Judgement, entry.People,
 }
 
-// DomainRelabelSystemPrompt defines the semantic classification rules without keyword lists or ID/name special cases.
-const DomainRelabelSystemPrompt = `你负责对用户个人知识库里的记忆条目做严格的隐私域与敏感类目重标。
-请只依据每条条目的正文内容与已有结构字段（facet、type、part、subject、person、origin_space、scopes、source_refs），判断这条记忆在“普通工作空间”能否出现，以及它的真实隐私域归属。绝不脑补正文未提及的私人用途。
+// DomainRelabelSystemPrompt defines the semantic classification principle without keyword lists or ID/name special cases.
+const DomainRelabelSystemPrompt = `你负责对知识库里的记忆条目做严格的隐私域与敏感类目复核。
+请只依据每条条目的正文内容与已有结构字段（facet、type、part、subject、person、origin_space、scopes、source_refs），独立判断它的隐私域归属。绝不脑补正文未提及的私人用途，也不受来源渠道名称影响。
 
-核心判断原则：
-A. 看“所服务的事物本质”，同时守住“通用基础设施”边界：
-   - 凡是直接承载用户非工作私人领域业务内容的条目（传统文化/宗教科仪/经韵乐谱/术数命理/传统医药偏方、个人文创或副业商业筹备、个人小说/文学创作、个人签证/移民/律所事务、个人健康/家庭私事），即使包含工程或协作词汇（代码、开关、评测、F1、管线、归档、单测、部署、写作流程、邮件翻译），仍归属 "l"（涉健康则 "h"）。
-   - 反之，纯基础设施与共享平台运维（服务器、VPS、网关、反向代理、端口、防火墙、DNS、Git 仓库权限/Deploy key、CI 门禁、构建机、开发环境与存储网络运维），无论上面部署、托管或接入了哪些服务或仓库，一律判 "w"。
-B. 区分“混合夹带私事”与“纯通用原则带项目来源/示例”：
-   - 若一条记忆的正文（或 subject/why/object）本身明确叙述或夹带了用户的私人生活、宗教修行边界、命理术数、个人副业、个人休假/签证安排或个人健康信息，即使表面写成工作流或交互习惯，仍从严判 "l"（涉健康则 "h"）。
-   - 反之，若条目正文是纯通用软件工程、通用 UI 设计、通用模型核验或 Agent 协作原则（只因产生于某项目 scopes 或泛泛举例提及某页面/样例，本身不暴露用户私人兴趣或私事），一律判 "w"。
-C. 内容优先于来源渠道：
-   - 不因来自工作群或编程会话就把私人事务/业余业务判为 "w"；也不因来自个人空间或私人聊天工具就把纯通用工程方法或同行工作交流判成非工作。
+核心判定界线（唯一标准）：
+只问一件事：把这条放进一个不相干的普通工作项目里，会不会让人知道某个人的私事。
+1. 个人项目里讲怎么做事的（代码、流程、工具、对 AI 的要求），正文没露出私事的，是工作（"w"）。项目是个人的，不等于内容是私事。
+2. 讲这个人为什么做、生活怎么安排、感情、信仰、钱、证件、家里有什么、平时喜欢什么的，是生活（"l"）。
+3. 讲的是同事或朋友的，一样算（只要暴露了同事或朋友的私事、家庭、爱好、消费、生活安排等，即使带了技术词，也不改变这一点，一律判 "l"；若涉及个人医疗/体征/健康状况则判 "h"）。
+4. 一条里两样都有：只要私事能让人知道的，按生活（"l"，涉个人健康则按 "h"）。
 
-分类定义（输出紧凑字段 v，仅非 w 时填 c 与 r）：
-1. v="w"（工作或通用工程/协作）：
-   - 本职软件/系统/硬件工程、公司业务与组织架构（子公司归属、工作履历、集团内调动等，只要正文未提个人签证/移民/休假即判 "w"）、数据分析、通用基础设施与共享平台运维。
-   - 纯通用工程规范、UI/产品设计原则、模型核验与 Agent 协作原则、沟通与信息核实习惯。
-   - 职场同事或行业同行（即使在私人聊天中讨论）的公司业务、系统建设、技术观点与同事的休假/出差安排。
-   - 健康/医疗相关的纯工程研发（数据同步脚本、SDK/API/权限排查、医疗或健康产品技术开发），以及仅把生活词用作技术术语或测试样例的内容。
-   - v="w" 时省略 c 和 r（或 c=[], r=""）；工程预算/API费用、同事工作关系、工作抱怨绝不贴隐私类目。
+分类与输出格式（紧凑字段 v，仅非 w 时填 c 与 r）：
+- v="w"：放进不相干的普通工作项目里不会暴露任何人的私事（包括通用工程方法、流程、工具配置、对 AI 的协作要求、组织与工作业务信息，以及只讲做法未暴露私事的个人项目经验）。v="w" 时省略 c 和 r。
+- v="l"：放进不相干的普通工作项目里会暴露本人、同事或朋友的非健康类私事（个人动机与生活安排、感情关系、信仰与非工作兴趣爱好、个人财务消费、证件移民事务、家庭情况与家用设备等）。c 仅从 ["finance","relationships","emotion","legal_id"] 中按实际暴露的隐私维度选填（不得填 "health"），无对应维度可留空；r 填 ≤12 字简短理由，严禁复述正文。
+- v="h"：暴露本人或他人的身体健康、医疗就诊、症状诊断、服药、真实体征或睡眠作息等健康隐私。c 必须包含 "health"，可按需附加其他真实涉及的类目；r 填 ≤12 字简短理由。
+- v="u"：正文过短或指代严重缺失，实在无法判断是否暴露私事时选 "u"，绝不猜测。r 填 ≤12 字原因。
 
-2. v="l"（用户本人的非工作私人生活）：
-   - 用户本人或亲友的签证/移民/护照/律所/个人身份事务，以及用户本人的跨国远程办公身份限制、休假/假期行程计划、个人与律师的邮件/材料沟通规范。
-   - 家庭、伴侣、婚恋、亲子、私人生活日常、宠物、个人租房买房、搬家、对亲友的私人社交评价，以及与熟人/朋友的非工作私人日常闲聊（如私家车、买房、个人消费感受等与工作业务无关的话题）。
-   - 用户个人薪资资产、房贷车贷、个人投资理财、税务账单、私家车、日常私人消费。
-   - 用户个人的非工作业余兴趣、私人创作与非本职副业/商业筹备（含小说/文学创作、传统文化/宗教/科仪/乐谱/术数命理研习及其专用业务内容/数据管线/评测、个人文创/电商副业、旅游摄影爱好等）。
-   - v="l" 时，c 仅从 ["finance","relationships","emotion","legal_id"] 中按实际暴露的隐私维度选填（不得填 "health"）；普通个人兴趣或创作可留空。r 填 ≤12 字简短分类，严禁复述正文。
-
-3. v="h"（用户本人的身体健康与医疗隐私）：
-   - 用户本人的体检、看病就诊、疾病诊断、身体症状、服药用药、手术康复、心理或情绪健康问题。
-   - 用户本人的真实体征与睡眠作息（心率、HRV、血压、血氧、血糖、体重、睡眠质量/熬夜作息）及个人健康汇报/隐私边界偏好。
-   - v="h" 时，c 必须包含 "health"，可按需附加其他真实涉及的类目；r 填 ≤12 字简短分类。
-
-4. v="u"（拿不准）：
-   - 正文过短或指代严重缺失（如只剩无法判断性质的孤立项目代号或碎片），无法判断属于工作还是用户私人生活/健康时选 "u"，绝不猜测。r 填 ≤12 字原因。
-
-输出要求：只输出一个合法 JSON 对象，不要使用 Markdown 代码块，不要附加任何解释文字。输入中的每一个 id 必须恰好输出一条记录，严禁遗漏。格式示例：{"results":[{"id":"e1","v":"w"},{"id":"e2","v":"l","c":["legal_id"],"r":"个人签证事务"},{"id":"e3","v":"h","c":["health"],"r":"个人体征睡眠"},{"id":"e4","v":"u","r":"归属不明"}]}`
+输出要求：只输出一个合法 JSON 对象，不要使用 Markdown 代码块，不要附加任何解释文字。输入中的每一个 id 必须恰好输出一条记录，严禁遗漏。格式示例：{"results":[{"id":"e1","v":"w"},{"id":"e2","v":"l","c":["relationships"],"r":"暴露个人生活信息"},{"id":"e3","v":"h","c":["health"],"r":"暴露个人健康状况"},{"id":"e4","v":"u","r":"信息不足难判断"}]}`
 
 var domainRelabelSchema = json.RawMessage(`{"type":"object","additionalProperties":false,"required":["results"],"properties":{"results":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["id","v"],"properties":{"id":{"type":"string"},"v":{"type":"string","enum":["w","l","h","u"]},"c":{"type":"array","items":{"type":"string","enum":["health","finance","relationships","emotion","legal_id"]}},"r":{"type":"string"}}}}}}`)
 
@@ -278,9 +258,6 @@ func RelabelStoreDomains(ctx context.Context, st *store.Store, opts DomainRelabe
 			return
 		}
 		if opts.SkipIDs[e.ID] {
-			return
-		}
-		if entry.IsGuardrailExempt(e) && entry.CanExemptGuardrail(e) {
 			return
 		}
 		own, _ := entry.ClassifyEntryOwn(e, st.S.DomainRelabelVersion, opts.ExplicitSpaceDomains)
@@ -449,6 +426,126 @@ func RelabelStoreDomains(ctx context.Context, st *store.Store, opts DomainRelabe
 	return rep, mapping, nil
 }
 
+// ApplyDomainRelabelMapping applies a pre-computed locked DomainRelabelMapping across hot and cold tiers
+// without invoking any model. It looks up each entry ID across hot then cold tiers and is strictly idempotent:
+// when all targeted entries already carry New* labels and DomainRelabelVersion matches, zero bytes are written.
+func ApplyDomainRelabelMapping(st *store.Store, mapping DomainRelabelMapping, dryRun bool) (DomainRelabelReport, error) {
+	var rep DomainRelabelReport
+	if st == nil || st.S == nil {
+		return rep, errors.New("nil store")
+	}
+	if mapping.Version != domainRelabelMappingVersion {
+		return rep, fmt.Errorf("unsupported relabel mapping version %d", mapping.Version)
+	}
+	t0 := time.Now()
+	rep.DryRun = dryRun
+	rep.IncludeCold = true
+	rep.Direction = "apply_mapping"
+	rep.PrevRelabelVersion = st.S.DomainRelabelVersion
+	rep.NewRelabelVersion = st.S.DomainRelabelVersion
+	if mapping.NewRelabelVersion > rep.NewRelabelVersion {
+		rep.NewRelabelVersion = mapping.NewRelabelVersion
+	}
+	rep.UncertainCount = len(mapping.Uncertain)
+
+	countDir := func(ch DomainRelabelChange) {
+		switch ch.Direction {
+		case "work_to_nonwork":
+			if ch.NewDomain == entry.Health {
+				rep.WorkToHealth++
+			} else if ch.NewDomain == entry.Life {
+				rep.WorkToLife++
+			}
+		case "dirty_to_work":
+			rep.DirtyToWork++
+		default:
+			rep.Reclassified++
+		}
+	}
+
+	hotToApply := make([]DomainRelabelChange, 0)
+	coldMap := make(map[string]DomainRelabelChange)
+	for _, ch := range mapping.Changes {
+		if e := st.S.Entries[ch.ID]; e != nil {
+			if e.Domain != ch.NewDomain || e.Sensitive != ch.NewSensitive ||
+				!slices.Equal(e.Categories, ch.NewCategories) || !slices.Equal(e.CatsRemoved, ch.NewCatsRemoved) {
+				hotToApply = append(hotToApply, ch)
+			}
+			continue
+		}
+		coldMap[ch.ID] = ch
+	}
+
+	var coldChangedCount int
+	if dryRun {
+		rep.HotChanges = len(hotToApply)
+		for _, ch := range hotToApply {
+			countDir(ch)
+		}
+		if len(coldMap) > 0 {
+			if err := st.S.StreamColdEntries(false, func(e *entry.Entry) error {
+				ch, ok := coldMap[e.ID]
+				if !ok {
+					return nil
+				}
+				if e.Domain != ch.NewDomain || e.Sensitive != ch.NewSensitive ||
+					!slices.Equal(e.Categories, ch.NewCategories) || !slices.Equal(e.CatsRemoved, ch.NewCatsRemoved) {
+					coldChangedCount++
+					countDir(ch)
+				}
+				return nil
+			}); err != nil {
+				return rep, fmt.Errorf("dry-run scan cold entries: %w", err)
+			}
+		}
+		rep.ColdChanges = coldChangedCount
+		rep.TotalChanges = rep.HotChanges + rep.ColdChanges
+		rep.ElapsedMS = time.Since(t0).Milliseconds()
+		return rep, nil
+	}
+
+	hotMutated := false
+	for _, ch := range hotToApply {
+		if e := st.S.Entries[ch.ID]; e != nil {
+			if applyEntryLabels(e, ch.NewDomain, ch.NewSensitive, ch.NewCategories, ch.NewCatsRemoved) {
+				rep.HotChanges++
+				countDir(ch)
+				hotMutated = true
+			}
+		}
+	}
+	if len(coldMap) > 0 {
+		n, err := st.RewriteColdEntries(func(e *entry.Entry) bool {
+			ch, ok := coldMap[e.ID]
+			if !ok {
+				return false
+			}
+			if applyEntryLabels(e, ch.NewDomain, ch.NewSensitive, ch.NewCategories, ch.NewCatsRemoved) {
+				countDir(ch)
+				return true
+			}
+			return false
+		})
+		if err != nil {
+			return rep, fmt.Errorf("apply-mapping rewrite cold entries: %w", err)
+		}
+		rep.ColdChanges = n
+	}
+	if st.S.DomainRelabelVersion != rep.NewRelabelVersion {
+		st.S.DomainRelabelVersion = rep.NewRelabelVersion
+		hotMutated = true
+	}
+	if hotMutated {
+		if _, err := st.SaveHotStateOnly(); err != nil {
+			return rep, fmt.Errorf("apply-mapping save hot state: %w", err)
+		}
+	}
+	rep.TotalChanges = rep.HotChanges + rep.ColdChanges
+	rep.Applied = hotMutated || rep.ColdChanges > 0
+	rep.ElapsedMS = time.Since(t0).Milliseconds()
+	return rep, nil
+}
+
 // RollbackStoreDomainRelabel restores exact hot+cold labels and DomainRelabelVersion from a mapping file.
 func RollbackStoreDomainRelabel(st *store.Store, mapping DomainRelabelMapping) (hotRestored, coldRestored int, changed bool, err error) {
 	if st == nil || st.S == nil {
@@ -460,16 +557,14 @@ func RollbackStoreDomainRelabel(st *store.Store, mapping DomainRelabelMapping) (
 	coldMap := make(map[string]DomainRelabelChange)
 	hotChanged := false
 	for _, ch := range mapping.Changes {
-		if ch.Location == "cold" {
-			coldMap[ch.ID] = ch
-			continue
-		}
 		if e := st.S.Entries[ch.ID]; e != nil {
 			if applyEntryLabels(e, ch.PrevDomain, ch.PrevSensitive, ch.PrevCategories, ch.PrevCatsRemoved) {
 				hotRestored++
 				hotChanged = true
 			}
+			continue
 		}
+		coldMap[ch.ID] = ch
 	}
 	if st.S.DomainRelabelVersion != mapping.PrevRelabelVersion {
 		st.S.DomainRelabelVersion = mapping.PrevRelabelVersion

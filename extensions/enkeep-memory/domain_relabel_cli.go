@@ -37,6 +37,7 @@ func runDomainRelabelCommand(args []string, out io.Writer, injectedModel model.M
 	stateDir := fs.String("state", "", "state directory holding state.json")
 	dryRun := fs.Bool("dry-run", false, "preview without modifying state.json or cold segments")
 	apply := fs.Bool("apply", false, "apply domain relabeling after saving mapping file")
+	applyMapping := fs.String("apply-mapping", "", "apply a pre-computed locked mapping file without invoking any model")
 	rollback := fs.String("rollback", "", "restore hot+cold domains/categories/version from a mapping file")
 	mapOut := fs.String("map-out", "", "path to write reversible mapping file (0600)")
 	cachePath := fs.String("cache", "", "content-hash JSONL model review cache file (0600)")
@@ -114,6 +115,30 @@ func runDomainRelabelCommand(args []string, out io.Writer, injectedModel model.M
 		_, err = fmt.Fprintf(out, "relabel-domain rollback: hot_restored=%d cold_restored=%d changed=%t relabel_version=%d\n",
 			hotR, coldR, changed, st.S.DomainRelabelVersion)
 		return err
+	}
+
+	if strings.TrimSpace(*applyMapping) != "" {
+		if !*dryRun {
+			lock, err := acquireServeExclusiveLock(*stateDir)
+			if err != nil {
+				return fmt.Errorf("relabel-domain apply-mapping lock: %w", err)
+			}
+			defer releaseServeLock(lock)
+		}
+		mapping, err := curate.ReadDomainRelabelMapping(*applyMapping)
+		if err != nil {
+			return err
+		}
+		st, err := store.OpenWithOptions(*stateDir, store.OpenOptions{LazyLedgers: true})
+		if err != nil {
+			return err
+		}
+		rep, err := curate.ApplyDomainRelabelMapping(st, mapping, *dryRun)
+		if err != nil {
+			return err
+		}
+		rep.MappingPath = *applyMapping
+		return emitDomainRelabelReport(out, rep, *asJSON)
 	}
 
 	willWrite := *apply && !*dryRun

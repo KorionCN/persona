@@ -235,3 +235,71 @@ func TestCollectDirtySourceIDsUnmasksNestedNonWorkMembers(t *testing.T) {
 		t.Fatalf("pass 2 want strict 0-change idempotency, got %+v err=%v", r2, err)
 	}
 }
+
+func TestRelabelGuardrailNotSkippedAndApplyMappingIdempotentRollback(t *testing.T) {
+	restore := store.SetColdTierMinEntriesForTest(1)
+	defer restore()
+
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	// Guardrail-exempt entry must NOT be skipped during relabeling.
+	st.S.Entries["i-guard"] = &entry.Entry{
+		ID: "i-guard", Facet: entry.Interaction, Grain: entry.Action, Status: entry.Stable,
+		Type: entry.LedgerKindGuardrail, GuardrailExempt: true, Flags: []string{entry.FlagGuardrailExempt},
+		Domain: entry.Work, Text: "personal spiritual boundary guardrail", First: "2026-12-20", Last: "2026-12-20",
+	}
+	st.S.Entries["w-cold"] = &entry.Entry{
+		ID: "w-cold", Facet: entry.World, Grain: entry.Action, Status: entry.Candidate,
+		Domain: entry.Work, Text: "cold personal family detail", First: "2026-06-01", Last: "2026-06-01",
+	}
+	if err := st.Save(); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	if err := st.Retier("2026-12-26"); err != nil {
+		t.Fatalf("retier: %v", err)
+	}
+
+	fm := &fakeRelabelModel{verdicts: map[string]relabelDecision{
+		"i-guard": {Verdict: entry.Life, Categories: []string{entry.CatEmotion}, Reason: "personal_boundary"},
+		"w-cold":  {Verdict: entry.Life, Categories: []string{entry.CatRelationships}, Reason: "family"},
+	}}
+	dryRep, mapping, err := RelabelStoreDomains(context.Background(), st, DomainRelabelOptions{
+		DryRun: true, IncludeCold: true, Direction: "both", MarkComplete: true, Model: fm,
+	})
+	if err != nil || dryRep.TotalChanges != 2 || dryRep.Applied {
+		t.Fatalf("dry-run want 2 changes incl. guardrail, got %+v err=%v", dryRep, err)
+	}
+
+	// Apply locked mapping with zero model calls.
+	ap1, err := ApplyDomainRelabelMapping(st, mapping, false)
+	if err != nil || !ap1.Applied || ap1.HotChanges != 1 || ap1.ColdChanges != 1 || st.S.DomainRelabelVersion != 1 {
+		t.Fatalf("apply-mapping pass 1: %+v err=%v", ap1, err)
+	}
+	if st.S.Entries["i-guard"].Domain != entry.Life {
+		t.Fatalf("i-guard not relabeled: %+v", st.S.Entries["i-guard"])
+	}
+	if ce := st.S.ColdEntryByID("w-cold"); ce == nil || ce.Domain != entry.Life {
+		t.Fatalf("w-cold not relabeled: %+v", ce)
+	}
+
+	// Repeat apply-mapping must be strictly idempotent (0 changes, applied=false).
+	ap2, err := ApplyDomainRelabelMapping(st, mapping, false)
+	if err != nil || ap2.Applied || ap2.TotalChanges != 0 {
+		t.Fatalf("apply-mapping pass 2 want 0 changes, got %+v err=%v", ap2, err)
+	}
+
+	// Rollback restores exact pre-relabel state.
+	hr, cr, changed, err := RollbackStoreDomainRelabel(st, mapping)
+	if err != nil || !changed || hr != 1 || cr != 1 || st.S.DomainRelabelVersion != 0 {
+		t.Fatalf("rollback: hr=%d cr=%d changed=%v ver=%d err=%v", hr, cr, changed, st.S.DomainRelabelVersion, err)
+	}
+	if st.S.Entries["i-guard"].Domain != entry.Work {
+		t.Fatalf("i-guard not restored: %+v", st.S.Entries["i-guard"])
+	}
+	if ce := st.S.ColdEntryByID("w-cold"); ce == nil || ce.Domain != entry.Work {
+		t.Fatalf("w-cold not restored: %+v", ce)
+	}
+}
