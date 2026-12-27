@@ -1,4 +1,4 @@
-package larksync
+package syncread
 
 import (
 	"context"
@@ -9,12 +9,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/botcard"
-	"github.com/nwverse/persona/server/internal/kbwire"
-	"github.com/nwverse/persona/server/internal/larksyncwire"
+	"github.com/nwverse/persona/server/extensions/lark/syncread/internal/wire"
 )
 
-// Index record kinds (larksyncwire.IndexRecord.Kind).
+// Index record kinds (wire.IndexRecord.Kind).
 const (
 	recMessage = "message"
 	recDoc     = "doc"
@@ -34,8 +32,8 @@ const (
 )
 
 // isScopeGap: e is a missing scope for one kind of document (noteScopeGap), not a reader's failure.
-func isScopeGap(e larksyncwire.ResourceError) bool {
-	return e.Kind == larksyncwire.ErrKindScope && strings.HasPrefix(e.Resource, scopeGapResource)
+func isScopeGap(e wire.ResourceError) bool {
+	return e.Kind == wire.ErrKindScope && strings.HasPrefix(e.Resource, scopeGapResource)
 }
 
 // run is one Run's state. Everything read is kept as sightings per resource (a cursor key) and only decided at the
@@ -43,10 +41,10 @@ func isScopeGap(e larksyncwire.ResourceError) bool {
 // content nor index records nor its cursor.
 type run struct {
 	s            *Syncer
-	b            larksyncwire.Binding
+	b            wire.Binding
 	sess         *session
 	cursors      map[string]string
-	idx          larksyncwire.Index
+	idx          wire.Index
 	start        time.Time // the run's "now": windows' ends and SeenAt
 	deadline     time.Time
 	stepDeadline time.Time // optional per-step deadline in ModeIM (zero: use deadline)
@@ -57,7 +55,7 @@ type run struct {
 	reads        int // documents and minutes whose content this run fetched (consider, readMinute)
 
 	res                map[string]*resourceState
-	errs               []larksyncwire.ResourceError
+	errs               []wire.ResourceError
 	scopeGaps          map[string]bool  // the details noteScopeGap reported already
 	scopeSkipped       map[string]error // document type -> the missing-scope refusal that passes it over this run
 	known              map[string]knownRecord
@@ -105,26 +103,26 @@ type resourceState struct {
 
 // knownRecord is the index's answer for one key, cached for the run (the run never writes the index).
 type knownRecord struct {
-	rec larksyncwire.IndexRecord
+	rec wire.IndexRecord
 	ok  bool
 }
 
 // sighting is one place a key was read in this run.
 type sighting struct {
 	resource string
-	ref      larksyncwire.SourceRef
+	ref      wire.SourceRef
 	revision int64
 	signals  []string
 }
 
 type msgState struct {
-	msg       larksyncwire.Message
+	msg       wire.Message
 	sightings []sighting
 }
 
 // docState is a document seen in this run: the best content read for it (the highest revision) and every sighting.
 type docState struct {
-	doc       larksyncwire.Doc
+	doc       wire.Doc
 	kind      string // recDoc | recMinute
 	fetched   bool   // doc holds the content of doc.Revision
 	hasMeta   bool   // a docx's revision was asked for (metaRev; 0 when it could not be read)
@@ -158,12 +156,12 @@ type minuteLead struct {
 	token, url, resource, entry string
 }
 
-func newRun(s *Syncer, b larksyncwire.Binding, token func(context.Context) (string, error), cursors map[string]string, idx larksyncwire.Index, deadline time.Time) *run {
+func newRun(s *Syncer, b wire.Binding, token func(context.Context) (string, error), cursors map[string]string, idx wire.Index, deadline time.Time) *run {
 	start := s.now()
 	return &run{
 		s:             s,
 		b:             b,
-		sess:          &session{s: s, base: botcard.ResolveDomain(b.App.Domain), token: token, deadline: deadline},
+		sess:          &session{s: s, base: resolveDomain(b.App.Domain), token: token, deadline: deadline},
 		cursors:       cursors,
 		idx:           idx,
 		start:         start,
@@ -225,11 +223,11 @@ func (r *run) fail(resource string, err error) {
 		return
 	}
 	st.failed, st.move = true, false
-	kind, detail := larksyncwire.ErrKindOther, err.Error()
+	kind, detail := wire.ErrKindOther, err.Error()
 	if e := asSyncError(err); e != nil {
 		kind = e.Kind
 	}
-	re := larksyncwire.ResourceError{Resource: resource, Kind: kind, Detail: detail}
+	re := wire.ResourceError{Resource: resource, Kind: kind, Detail: detail}
 	if id, ok := strings.CutPrefix(resource, chatResourceStem); ok {
 		re.Name = r.chats[id].name
 	}
@@ -243,7 +241,7 @@ func (r *run) noteScopeGap(kind, detail string) {
 		return
 	}
 	r.scopeGaps[detail] = true
-	r.errs = append(r.errs, larksyncwire.ResourceError{Resource: scopeGapResource + kind, Kind: larksyncwire.ErrKindScope, Detail: detail})
+	r.errs = append(r.errs, wire.ResourceError{Resource: scopeGapResource + kind, Kind: wire.ErrKindScope, Detail: detail})
 }
 
 // abandon drops what resource read so far without an error: the budget ran out in the middle of it.
@@ -274,7 +272,7 @@ func fatal(err error) bool {
 		return true
 	}
 	e := asSyncError(err)
-	return e != nil && (e.Kind == larksyncwire.ErrKindAuth || e.Kind == larksyncwire.ErrKindInvalidGrant)
+	return e != nil && (e.Kind == wire.ErrKindAuth || e.Kind == wire.ErrKindInvalidGrant)
 }
 
 // settle handles a reader's error for resource: a fatal one goes up, a context that ran out (the budget's safety net)
@@ -294,8 +292,8 @@ func (r *run) settle(ctx context.Context, resource string, err error) error {
 	return nil
 }
 
-func (r *run) ref(entry string) larksyncwire.SourceRef {
-	return larksyncwire.SourceRef{Channel: larksyncwire.ConnectorID, Binding: r.b.Key, Account: r.b.AccountID, Entry: entry, SeenAt: r.start}
+func (r *run) ref(entry string) wire.SourceRef {
+	return wire.SourceRef{Channel: wire.ConnectorID, Binding: r.b.Key, Account: r.b.AccountID, Entry: entry, SeenAt: r.start}
 }
 
 // isOwner reports whether id matches the binding owner's open_id.
@@ -305,8 +303,8 @@ func (r *run) isOwner(id string) bool {
 }
 
 // addMessage records a sighting of m in resource, through entry.
-func (r *run) addMessage(resource string, m larksyncwire.Message, entry string) {
-	key := larksyncwire.KeyMessage + m.ID
+func (r *run) addMessage(resource string, m wire.Message, entry string) {
+	key := wire.KeyMessage + m.ID
 	st := r.msgs[key]
 	if st == nil {
 		st = &msgState{msg: m}
@@ -337,7 +335,7 @@ func (r *run) lookup(ctx context.Context, keys ...string) error {
 			for _, k := range ask {
 				delete(r.known, k)
 			}
-			return &larksyncwire.Error{Kind: larksyncwire.ErrKindTransient, Op: "index lookup", Msg: err.Error()}
+			return &wire.Error{Kind: wire.ErrKindTransient, Op: "index lookup", Msg: err.Error()}
 		}
 		for _, k := range ask[:n] {
 			if rec, ok := got[k]; ok {
@@ -351,9 +349,9 @@ func (r *run) lookup(ctx context.Context, keys ...string) error {
 
 // finish decides every key read by the resources that did not fail, and builds the result: what is new or newer, the
 // cursors to save, the errors, and the index records (staged on the index, see stageRecords).
-func (r *run) finish(ctx context.Context) (larksyncwire.Result, error) {
-	var res larksyncwire.Result
-	var recs []larksyncwire.IndexRecord
+func (r *run) finish(ctx context.Context) (wire.Result, error) {
+	var res wire.Result
+	var recs []wire.IndexRecord
 	now := r.s.now()
 
 	var keys []string
@@ -369,12 +367,12 @@ func (r *run) finish(ctx context.Context) (larksyncwire.Result, error) {
 		st := r.msgs[k]
 		refs := refsOf(r.validSightings(st.sightings))
 		known := r.known[k]
-		switch larksyncwire.Decide(known.rec, known.ok, 0, "") {
-		case larksyncwire.DecideNew, larksyncwire.DecideNewer:
+		switch wire.Decide(known.rec, known.ok, 0, "") {
+		case wire.DecideNew, wire.DecideNewer:
 			m := st.msg
 			m.Sources = refs
 			res.Messages = append(res.Messages, m)
-			recs = append(recs, larksyncwire.IndexRecord{Key: k, Kind: recMessage, BodyHash: hashOf(m.Text), Sources: larksyncwire.MergeSources(known.rec.Sources, refs), Updated: now})
+			recs = append(recs, wire.IndexRecord{Key: k, Kind: recMessage, BodyHash: hashOf(m.Text), Sources: wire.MergeSources(known.rec.Sources, refs), Updated: now})
 		default:
 			if rec, changed := mergedRecord(known.rec, refs, now); changed {
 				recs = append(recs, rec)
@@ -407,20 +405,20 @@ func (r *run) finish(ctx context.Context) (larksyncwire.Result, error) {
 		if st.fetched && st.doc.Revision == rev {
 			hash = st.doc.BodyHash
 		}
-		dec := larksyncwire.Decide(known.rec, known.ok, rev, hash)
+		dec := wire.Decide(known.rec, known.ok, rev, hash)
 		promoted := st.kind == recDoc && known.ok && sightingsPromoted(known.rec.Sources, valid)
-		if (dec == larksyncwire.DecideNew || dec == larksyncwire.DecideNewer || promoted) && st.fetched && st.doc.Revision == rev {
+		if (dec == wire.DecideNew || dec == wire.DecideNewer || promoted) && st.fetched && st.doc.Revision == rev {
 			d := st.doc
 			d.Sources = refs
 			if st.kind == recDoc {
 				sigs := signalsOf(valid)
 				if known.ok {
-					sigs = kbwire.CanonicalSignals(append(sigs, strongSignalsFromSources(known.rec.Sources)...))
+					sigs = wire.CanonicalSignals(append(sigs, strongSignalsFromSources(known.rec.Sources)...))
 				}
 				d.Signals = sigs
 			}
 			res.Docs = append(res.Docs, d)
-			recs = append(recs, larksyncwire.IndexRecord{Key: k, Kind: st.kind, Revision: d.Revision, BodyHash: d.BodyHash, Sources: larksyncwire.MergeSources(known.rec.Sources, refs), Updated: now})
+			recs = append(recs, wire.IndexRecord{Key: k, Kind: st.kind, Revision: d.Revision, BodyHash: d.BodyHash, Sources: wire.MergeSources(known.rec.Sources, refs), Updated: now})
 			continue
 		}
 		if !known.ok {
@@ -447,7 +445,7 @@ func (r *run) finish(ctx context.Context) (larksyncwire.Result, error) {
 	res.Errors = r.errs
 	res.Partial = r.partial
 	if err := r.stageRecords(ctx, recs); err != nil {
-		return larksyncwire.Result{}, err
+		return wire.Result{}, err
 	}
 	return res, nil
 }
@@ -455,18 +453,18 @@ func (r *run) finish(ctx context.Context) (larksyncwire.Result, error) {
 // stageRecords hands the index records over. The manager's index stages them (Stage) and writes them in the same
 // transaction as the cursors and the handed-over content, so a run whose result is not handed over leaves the index
 // as it was; an index that cannot stage gets them written at once (Put).
-func (r *run) stageRecords(ctx context.Context, recs []larksyncwire.IndexRecord) error {
+func (r *run) stageRecords(ctx context.Context, recs []wire.IndexRecord) error {
 	if len(recs) == 0 || r.idx == nil {
 		return nil
 	}
 	if st, ok := r.idx.(interface {
-		Stage([]larksyncwire.IndexRecord)
+		Stage([]wire.IndexRecord)
 	}); ok {
 		st.Stage(recs)
 		return nil
 	}
 	if err := r.idx.Put(ctx, recs); err != nil {
-		return &larksyncwire.Error{Kind: larksyncwire.ErrKindTransient, Op: "index put", Msg: err.Error()}
+		return &wire.Error{Kind: wire.ErrKindTransient, Op: "index put", Msg: err.Error()}
 	}
 	return nil
 }
@@ -482,10 +480,10 @@ func (r *run) validSightings(all []sighting) []sighting {
 }
 
 // refsOf is the sightings' source refs, one per (channel, binding, entry).
-func refsOf(ss []sighting) []larksyncwire.SourceRef {
-	var refs []larksyncwire.SourceRef
+func refsOf(ss []sighting) []wire.SourceRef {
+	var refs []wire.SourceRef
 	for _, s := range ss {
-		refs = larksyncwire.MergeSources(refs, []larksyncwire.SourceRef{s.ref})
+		refs = wire.MergeSources(refs, []wire.SourceRef{s.ref})
 	}
 	return refs
 }
@@ -496,31 +494,31 @@ func signalsOf(ss []sighting) []string {
 	for _, s := range ss {
 		all = append(all, s.signals...)
 	}
-	return kbwire.CanonicalSignals(all)
+	return wire.CanonicalSignals(all)
 }
 
 // strongSignalsFromSources recovers stronger document signals (mentions, authored) implied by previously persisted
 // larksync index SourceRefs so a later incremental sighting (such as open_time doc_search) never downgrades them.
-func strongSignalsFromSources(refs []larksyncwire.SourceRef) []string {
+func strongSignalsFromSources(refs []wire.SourceRef) []string {
 	var all []string
 	for _, ref := range refs {
 		switch ref.Entry {
-		case larksyncwire.EntryMessage:
-			all = append(all, kbwire.SignalMentions)
-		case larksyncwire.EntryDrive, larksyncwire.EntryWiki:
-			all = append(all, kbwire.SignalAuthored)
+		case wire.EntryMessage:
+			all = append(all, wire.SignalMentions)
+		case wire.EntryDrive, wire.EntryWiki:
+			all = append(all, wire.SignalAuthored)
 		}
 	}
-	return kbwire.CanonicalSignals(all)
+	return wire.CanonicalSignals(all)
 }
 
 func entrySignalRank(entry string) int {
 	switch entry {
-	case larksyncwire.EntryMessage:
+	case wire.EntryMessage:
 		return 3
-	case larksyncwire.EntryDrive, larksyncwire.EntryWiki:
+	case wire.EntryDrive, wire.EntryWiki:
 		return 2
-	case larksyncwire.EntryDocSearch:
+	case wire.EntryDocSearch:
 		return 1
 	default:
 		return 0
@@ -531,18 +529,18 @@ func docSignalRank(signals []string) int {
 	best := 0
 	for _, s := range signals {
 		switch s {
-		case kbwire.SignalMentions, kbwire.SignalCommentMentions:
+		case wire.SignalMentions, wire.SignalCommentMentions:
 			best = max(best, 3)
-		case kbwire.SignalAuthored:
+		case wire.SignalAuthored:
 			best = max(best, 2)
-		case kbwire.SignalViewed:
+		case wire.SignalViewed:
 			best = max(best, 1)
 		}
 	}
 	return best
 }
 
-func maxSourceRank(refs []larksyncwire.SourceRef) int {
+func maxSourceRank(refs []wire.SourceRef) int {
 	best := 0
 	for _, ref := range refs {
 		best = max(best, entrySignalRank(ref.Entry))
@@ -554,7 +552,7 @@ func maxSourceRank(refs []larksyncwire.SourceRef) int {
 // than what knownSources already record (for example, a doc_search-only document later sighted via message_link or
 // personal Drive/Wiki at the same revision). Legacy records with empty sources return false so catch-up walks never
 // re-fetch already-indexed documents.
-func signalPromoted(knownSources []larksyncwire.SourceRef, entry string, incoming []string) bool {
+func signalPromoted(knownSources []wire.SourceRef, entry string, incoming []string) bool {
 	if len(knownSources) == 0 {
 		return false
 	}
@@ -565,7 +563,7 @@ func signalPromoted(knownSources []larksyncwire.SourceRef, entry string, incomin
 	return min(entrySignalRank(entry), docSignalRank(incoming)) > knownRank
 }
 
-func sightingsPromoted(knownSources []larksyncwire.SourceRef, ss []sighting) bool {
+func sightingsPromoted(knownSources []wire.SourceRef, ss []sighting) bool {
 	for _, s := range ss {
 		if signalPromoted(knownSources, s.ref.Entry, s.signals) {
 			return true
@@ -575,8 +573,8 @@ func sightingsPromoted(knownSources []larksyncwire.SourceRef, ss []sighting) boo
 }
 
 // mergedRecord is old with refs' new sources; changed is false when there was none (nothing to write).
-func mergedRecord(old larksyncwire.IndexRecord, refs []larksyncwire.SourceRef, now time.Time) (larksyncwire.IndexRecord, bool) {
-	merged := larksyncwire.MergeSources(old.Sources, refs)
+func mergedRecord(old wire.IndexRecord, refs []wire.SourceRef, now time.Time) (wire.IndexRecord, bool) {
+	merged := wire.MergeSources(old.Sources, refs)
 	if len(merged) == len(old.Sources) {
 		return old, false
 	}

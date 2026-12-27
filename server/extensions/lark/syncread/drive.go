@@ -1,4 +1,4 @@
-package larksync
+package syncread
 
 import (
 	"context"
@@ -8,8 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/kbwire"
-	"github.com/nwverse/persona/server/internal/larksyncwire"
+	"github.com/nwverse/persona/server/extensions/lark/syncread/internal/wire"
 )
 
 // Drive and wiki walking bounds.
@@ -47,7 +46,7 @@ type apiFile struct {
 // driveWalk is one Drive walk's progress.
 type driveWalk struct {
 	resource, entry string   // where the documents are sighted (the owner's Drive, or a folder search found)
-	signals         []string // kbwire.Signal* for documents discovered by this walk
+	signals         []string // wire.Signal* for documents discovered by this walk
 	floor           int64    // older edits than this end a folder's listing (newest first)
 	newest          int64
 	files           int // documents read (fetched); documents the index already holds at their revision are free
@@ -60,10 +59,10 @@ type driveWalk struct {
 // (less an hour: edits saved late). Cursor "drive" is the newest edit seen. A walk that fails or stops part way does
 // not move either cursor.
 func (r *run) readDrive(ctx context.Context) error {
-	const resource = larksyncwire.ResDrive
+	const resource = wire.ResDrive
 	old := parseUnix(r.cursors[resource])
 	full := r.cursors[resource+fullSuffix] != ""
-	w := &driveWalk{resource: resource, entry: larksyncwire.EntryDrive, signals: []string{kbwire.SignalAuthored}}
+	w := &driveWalk{resource: resource, entry: wire.EntryDrive, signals: []string{wire.SignalAuthored}}
 	if full && old > 0 {
 		w.floor = old - int64(editOverlap/time.Second)
 	}
@@ -168,7 +167,7 @@ func (r *run) driveFile(ctx context.Context, w *driveWalk, f apiFile, mod int64)
 	}
 	sigs := slices.Clone(w.signals)
 	if r.isOwner(f.OwnerID) {
-		sigs = append(sigs, kbwire.SignalAuthored)
+		sigs = append(sigs, wire.SignalAuthored)
 	}
 	return r.consider(ctx, w.resource, w.entry, docCandidate{
 		objToken: token,
@@ -176,7 +175,7 @@ func (r *run) driveFile(ctx context.Context, w *driveWalk, f apiFile, mod int64)
 		title:    f.Name,
 		url:      f.URL,
 		edited:   mod,
-		signals:  kbwire.CanonicalSignals(sigs),
+		signals:  wire.CanonicalSignals(sigs),
 	})
 }
 
@@ -240,7 +239,7 @@ func (r *run) readWiki(ctx context.Context) error {
 			q["page_token"] = tok
 		}
 		if err := r.sess.getJSON(ctx, request{family: famWiki, op: "list wiki spaces", path: "/open-apis/wiki/v2/spaces", query: q}, &data); err != nil {
-			return r.settle(ctx, larksyncwire.ResWiki, err)
+			return r.settle(ctx, wire.ResWiki, err)
 		}
 		for _, sp := range data.Items {
 			if sp.SpaceID == "" || skipWikiSpace(sp) {
@@ -256,7 +255,7 @@ func (r *run) readWiki(ctx context.Context) error {
 	// Walk spaces that have not completed a full walk yet first, then oldest-cursor spaces first (stable on ties),
 	// so partial runs rotate across every personal space instead of re-walking the first spaces on every run.
 	sort.SliceStable(spaces, func(i, j int) bool {
-		ri, rj := larksyncwire.ResWiki+":"+spaces[i], larksyncwire.ResWiki+":"+spaces[j]
+		ri, rj := wire.ResWiki+":"+spaces[i], wire.ResWiki+":"+spaces[j]
 		fi, fj := r.cursors[ri+fullSuffix] != "", r.cursors[rj+fullSuffix] != ""
 		if fi != fj {
 			return !fi
@@ -268,7 +267,7 @@ func (r *run) readWiki(ctx context.Context) error {
 			r.partial = true
 			return nil
 		}
-		resource := larksyncwire.ResWiki + ":" + space
+		resource := wire.ResWiki + ":" + space
 		old := parseUnix(r.cursors[resource])
 		full := r.cursors[resource+fullSuffix] != ""
 		w := &wikiWalk{space: space}
@@ -332,17 +331,17 @@ func (r *run) walkNodes(ctx context.Context, w *wikiWalk, resource, parent strin
 			if edited >= w.floor && n.ObjToken != "" {
 				var err error
 				if n.ObjType == "minutes" {
-					r.leads = append(r.leads, minuteLead{token: n.ObjToken, resource: resource, entry: larksyncwire.EntryWiki})
+					r.leads = append(r.leads, minuteLead{token: n.ObjToken, resource: resource, entry: wire.EntryWiki})
 				} else if docType(n.ObjType) {
 					reads := r.reads
-					err = r.consider(ctx, resource, larksyncwire.EntryWiki, docCandidate{
+					err = r.consider(ctx, resource, wire.EntryWiki, docCandidate{
 						objToken: n.ObjToken,
 						objType:  n.ObjType,
 						title:    n.Title,
 						url:      r.wikiURL(n.NodeToken),
 						alias:    n.NodeToken,
 						edited:   edited,
-						signals:  []string{kbwire.SignalAuthored},
+						signals:  []string{wire.SignalAuthored},
 					})
 					if r.reads > reads {
 						w.reads++

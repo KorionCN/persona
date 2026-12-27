@@ -1,4 +1,4 @@
-package larksync
+package syncread
 
 import (
 	"bytes"
@@ -11,9 +11,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/nwverse/persona/server/internal/botcard"
-	"github.com/nwverse/persona/server/internal/kbwire"
-	"github.com/nwverse/persona/server/internal/larksyncwire"
+	"github.com/nwverse/persona/server/extensions/lark/syncread/internal/wire"
 )
 
 // Content bounds.
@@ -52,7 +50,7 @@ type docCandidate struct {
 	alias             string   // a wiki node token
 	edited            int64    // last edit, seconds
 	metaFailCode      int      // non-zero when drive/v1/metas/batch_query returned this token in failed_list
-	signals           []string // kbwire.Signal* from the discovery path
+	signals           []string // wire.Signal* from the discovery path
 }
 
 // consider reads a listed or linked document (considerDoc). A listing (Drive, wiki, search) refused one kind of
@@ -61,7 +59,7 @@ type docCandidate struct {
 // authorization changes) and every other document still counts. The queue's own reads (readLinkedDocs) handle
 // their scope errors themselves.
 func (r *run) consider(ctx context.Context, resource, entry string, c docCandidate) error {
-	if resource == larksyncwire.PendingLinksCursor {
+	if resource == wire.PendingLinksCursor {
 		return r.considerDoc(ctx, resource, entry, c)
 	}
 	if err := r.scopeSkipped[c.objType]; err != nil {
@@ -69,7 +67,7 @@ func (r *run) consider(ctx context.Context, resource, entry string, c docCandida
 		return nil
 	}
 	err := r.considerDoc(ctx, resource, entry, c)
-	if e := asSyncError(err); e != nil && e.Kind == larksyncwire.ErrKindScope {
+	if e := asSyncError(err); e != nil && e.Kind == wire.ErrKindScope {
 		r.scopeSkipped[c.objType] = err
 		r.deferForScope(entry, c, err)
 		return nil
@@ -82,15 +80,15 @@ func (r *run) consider(ctx context.Context, resource, entry string, c docCandida
 // reason that will not pass (no permission on that one document, export disabled, file too large) is kept as its
 // title, link and reason (Note) at revision 0, so a later readable revision replaces it.
 func (r *run) considerDoc(ctx context.Context, resource, entry string, c docCandidate) error {
-	key := larksyncwire.KeyDoc + c.objToken
+	key := wire.KeyDoc + c.objToken
 	st := r.docs[key]
 	if st == nil {
-		st = &docState{kind: recDoc, doc: larksyncwire.Doc{Key: key, Kind: "docs", ObjToken: c.objToken, ObjType: c.objType, Revision: -1}}
+		st = &docState{kind: recDoc, doc: wire.Doc{Key: key, Kind: "docs", ObjToken: c.objToken, ObjType: c.objType, Revision: -1}}
 		r.docs[key] = st
 		r.docOrder = append(r.docOrder, key)
 	}
 	st.merge(c)
-	sigs := kbwire.CanonicalSignals(c.signals)
+	sigs := wire.CanonicalSignals(c.signals)
 	rev := c.edited
 	var metaErr error
 	if c.objType == "docx" {
@@ -122,8 +120,8 @@ func (r *run) considerDoc(ctx context.Context, resource, entry string, c docCand
 	retryingStub := known.ok && known.rec.Revision == 0 && known.rec.BodyHash == ""
 	promoted := known.ok && signalPromoted(known.rec.Sources, entry, sigs)
 	if !retryingStub && !promoted {
-		switch larksyncwire.Decide(known.rec, known.ok, rev, "") {
-		case larksyncwire.DecideSame, larksyncwire.DecideStale:
+		switch wire.Decide(known.rec, known.ok, rev, "") {
+		case wire.DecideSame, wire.DecideStale:
 			st.sightings = append(st.sightings, sighting{resource: resource, ref: r.ref(entry), revision: rev, signals: sigs})
 			return nil
 		}
@@ -141,7 +139,7 @@ func (r *run) considerDoc(ctx context.Context, resource, entry string, c docCand
 		if c.metaFailCode != 0 && st.doc.Title == "" {
 			rev = 0
 			note = fmt.Sprintf("unreadable: drive metadata failed (code %d)", c.metaFailCode)
-			st.lastErr = &larksyncwire.Error{Kind: larksyncwire.ErrKindOther, Op: "batch doc meta", Code: c.metaFailCode, Msg: note}
+			st.lastErr = &wire.Error{Kind: wire.ErrKindOther, Op: "batch doc meta", Code: c.metaFailCode, Msg: note}
 		}
 	}
 	switch {
@@ -204,7 +202,7 @@ func (st *docState) setContent(rev int64, body, note string, edited int64) {
 // limit or a server failure): the document is tried again next run. An oversized file or a single-document permission
 // error is not passing.
 func passing(err error) bool {
-	if errors.Is(err, botcard.ErrTooLarge) {
+	if errors.Is(err, ErrTooLarge) {
 		return false
 	}
 	if fatal(err) {
@@ -215,7 +213,7 @@ func passing(err error) bool {
 		return true
 	}
 	switch e.Kind {
-	case larksyncwire.ErrKindScope, larksyncwire.ErrKindRateLimited, larksyncwire.ErrKindTransient:
+	case wire.ErrKindScope, wire.ErrKindRateLimited, wire.ErrKindTransient:
 		return true
 	}
 	return false
@@ -226,7 +224,7 @@ func unreadableReason(err error) string {
 	if err == nil {
 		return ""
 	}
-	if errors.Is(err, botcard.ErrTooLarge) {
+	if errors.Is(err, ErrTooLarge) {
 		return "unreadable: file too large"
 	}
 	if e := asSyncError(err); e != nil {
@@ -430,7 +428,7 @@ func (r *run) bitableBody(ctx context.Context, token string) (string, error) {
 // readMinutes reads the minutes this run found linked or listed (resource "minutes"): the ones the index holds
 // already only gain the source; the others are read with their transcript.
 func (r *run) readMinutes(ctx context.Context) error {
-	const resource = larksyncwire.ResMinutes
+	const resource = wire.ResMinutes
 	var leads []minuteLead
 	seen := map[string]bool{}
 	for _, l := range r.leads {
@@ -445,7 +443,7 @@ func (r *run) readMinutes(ctx context.Context) error {
 	}
 	keys := make([]string, len(leads))
 	for i, l := range leads {
-		keys[i] = larksyncwire.KeyMinute + l.token
+		keys[i] = wire.KeyMinute + l.token
 	}
 	if err := r.lookup(ctx, keys...); err != nil {
 		return r.settle(ctx, resource, err)
@@ -465,7 +463,7 @@ func (r *run) readMinutes(ctx context.Context) error {
 func (r *run) readMinute(ctx context.Context, resource, key string, l minuteLead) error {
 	st := r.docs[key]
 	if st == nil {
-		st = &docState{kind: recMinute, doc: larksyncwire.Doc{Key: key, Kind: "meetings", ObjToken: l.token, ObjType: "minutes", URL: l.url, Revision: -1}}
+		st = &docState{kind: recMinute, doc: wire.Doc{Key: key, Kind: "meetings", ObjToken: l.token, ObjType: "minutes", URL: l.url, Revision: -1}}
 		r.docs[key] = st
 		r.docOrder = append(r.docOrder, key)
 	}
@@ -612,10 +610,10 @@ func (r *run) batchDocMeta(ctx context.Context, direct []linkedCandidate, indice
 // recordUnreadableDoc records a revision-0 stub with an explanatory Note for a linked document or wiki node that could
 // not be read, so the reason is persisted without blocking the run and a later readable revision can replace it.
 func (r *run) recordUnreadableDoc(resource, entry, token, objType, alias, u, note string, signals ...string) {
-	key := larksyncwire.KeyDoc + token
+	key := wire.KeyDoc + token
 	st := r.docs[key]
 	if st == nil {
-		st = &docState{kind: recDoc, doc: larksyncwire.Doc{
+		st = &docState{kind: recDoc, doc: wire.Doc{
 			Key:      key,
 			Kind:     "docs",
 			ObjToken: token,
@@ -637,13 +635,13 @@ func (r *run) recordUnreadableDoc(resource, entry, token, objType, alias, u, not
 		resource: resource,
 		ref:      r.ref(entry),
 		revision: max(st.doc.Revision, 0),
-		signals:  kbwire.CanonicalSignals(signals),
+		signals:  wire.CanonicalSignals(signals),
 	})
 }
 
 func (r *run) recordUnreadableEntries(resource string, entries []string, token, objType, alias, u, note string, signals ...string) {
 	if len(entries) == 0 {
-		entries = []string{larksyncwire.EntryMessage}
+		entries = []string{wire.EntryMessage}
 	}
 	for _, entry := range entries {
 		r.recordUnreadableDoc(resource, entry, token, objType, alias, u, note, signals...)
@@ -659,7 +657,7 @@ func (r *run) findMessageLeads(resource, entry, text string, at time.Time, backf
 	if !at.IsZero() {
 		msgAt = at.Unix()
 	}
-	for _, raw := range linkPattern.FindAllString(text, -1) {
+	for _, raw := range linkPattern().FindAllString(text, -1) {
 		u := trimLinkURL(raw)
 		objType, tok, ok := docLinkFromURL(u)
 		if !ok {
@@ -687,7 +685,7 @@ func (r *run) findMinuteLeads(resource, entry, text string) {
 	if !strings.Contains(text, "/minutes/") {
 		return
 	}
-	for _, raw := range linkPattern.FindAllString(text, -1) {
+	for _, raw := range linkPattern().FindAllString(text, -1) {
 		u := trimLinkURL(raw)
 		if kind, tok := TokenFromURL(u); kind == "minutes" {
 			r.leads = append(r.leads, minuteLead{token: tok, url: u, resource: resource, entry: entry})

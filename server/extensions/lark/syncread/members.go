@@ -1,4 +1,4 @@
-package larksync
+package syncread
 
 import (
 	"context"
@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/larksyncwire"
+	"github.com/nwverse/persona/server/extensions/lark/syncread/internal/wire"
 )
 
 // Naming senders a large group or a departure hides.
@@ -18,7 +18,7 @@ import (
 //
 // A member who left the group is in no member list. Their name may still be known from before: every name the sync
 // learns for a sender or a mentioned user (contact/v3, a member list, an @mention in any message, a single chat's peer)
-// goes into the binding's name book (larksyncwire.SenderNamesCursor, at most senderNamesMost entries, the newest
+// goes into the binding's name book (wire.SenderNamesCursor, at most senderNamesMost entries, the newest
 // learned kept), and the book names a sender nothing else names now. The sender-name backfill also reads the chat
 // around an unnamed sender's message for an @mention of them (mentionScanPagesMost pages each way).
 //
@@ -93,12 +93,12 @@ func (l *chatMemberList) find(ctx context.Context, sess *session, chatID, want s
 			if fatal(err) {
 				return "", err
 			}
-			if e := asSyncError(err); e != nil && (e.Kind == larksyncwire.ErrKindRateLimited || e.Kind == larksyncwire.ErrKindTransient) {
+			if e := asSyncError(err); e != nil && (e.Kind == wire.ErrKindRateLimited || e.Kind == wire.ErrKindTransient) {
 				l.stalled = true
 				return "", err
 			}
 			l.done = true
-			if e := asSyncError(err); e != nil && e.Kind == larksyncwire.ErrKindScope {
+			if e := asSyncError(err); e != nil && e.Kind == wire.ErrKindScope {
 				l.denied = true
 			}
 			return "", nil
@@ -117,7 +117,7 @@ func (l *chatMemberList) find(ctx context.Context, sess *session, chatID, want s
 	}
 }
 
-// nameBook is the binding's remembered names (larksyncwire.SenderNamesCursor): open_id or app_id -> display name,
+// nameBook is the binding's remembered names (wire.SenderNamesCursor): open_id or app_id -> display name,
 // with when each was last learned so the oldest go first past senderNamesMost.
 type nameBook struct {
 	names   map[string]bookName
@@ -197,8 +197,8 @@ func (b *nameBook) learnAll(names map[string]string, now time.Time) {
 	}
 }
 
-// nameBookNames reads a stored name book (larksyncwire.SenderNamesCursor) as open id -> name, for the sender-name
-// backfill (larksyncwire.NameResolveRequest.NameBook).
+// nameBookNames reads a stored name book (wire.SenderNamesCursor) as open id -> name, for the sender-name
+// backfill (wire.NameResolveRequest.NameBook).
 func nameBookNames(raw string) map[string]string {
 	out := map[string]string{}
 	for id, n := range parseNameBook(raw).names {

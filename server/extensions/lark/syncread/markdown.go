@@ -1,4 +1,4 @@
-package larksync
+package syncread
 
 import "github.com/nwverse/persona/server/extensions/lark/syncalgo"
 

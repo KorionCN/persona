@@ -1,14 +1,13 @@
-// Package larksync reads what changed for one Lark user sync binding: the owner's chats (with their threads and
-// attachments) and message search, Drive, Docx, Sheets, Bitable, Wiki and Minutes, read as the owner with their user
-// access token (internal/larksyncwire, docs/extensions/bots.md "Reading as you: daily sync").
+// Package syncread reads what changed for one Lark account: the owner's chats (with their threads and attachments) and
+// message search, Drive, Docx, Sheets, Bitable, Wiki and Minutes, read as the owner with their user access token
+// (docs/extensions/bots.md "Reading as you: daily sync"). The hub's built-in sync and the extension's run the same reader.
 //
-// The module owns the open platform here; the manager owns the state. A run never writes anything itself: it asks the
-// dedup index what it already holds (Index.Lookup), decides per canonical key (larksyncwire.Decide), and hands back
-// only what is new or newer together with the cursors to save and the index records to write (staged on the index
-// when it can stage, see stageRecords), so a run that fails to hand its result over moves nothing.
+// A run never writes anything itself: it asks the dedup index what it already holds (Index.Lookup), decides per canonical
+// key (Decide), and hands back only what is new or newer together with the cursors to save and the index records to write
+// (staged on the index when it can stage, see stageRecords), so a run that fails to hand its result over moves nothing.
 //
 //persona:layer application
-package larksync
+package syncread
 
 import (
 	"context"
@@ -19,8 +18,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/botcard"
-	"github.com/nwverse/persona/server/internal/larksyncwire"
+	"github.com/nwverse/persona/server/extensions/lark/syncread/internal/wire"
 )
 
 // Defaults for a binding that leaves them out.
@@ -48,13 +46,6 @@ type Syncer struct {
 	lim    *limiter
 }
 
-var (
-	_ larksyncwire.Syncer                = (*Syncer)(nil)
-	_ larksyncwire.NameResolver          = (*Syncer)(nil)
-	_ larksyncwire.ChatNameResolver      = (*Syncer)(nil)
-	_ larksyncwire.PendingLinkBackfiller = (*Syncer)(nil)
-)
-
 // NewSyncer is a binding's reader. httpClient nil uses a client with a 60 s timeout; now nil is time.Now.
 func NewSyncer(httpClient *http.Client, now func() time.Time) *Syncer {
 	if httpClient == nil {
@@ -68,12 +59,12 @@ func NewSyncer(httpClient *http.Client, now func() time.Time) *Syncer {
 	return s
 }
 
-// Run reads what changed since cursors (larksyncwire.Syncer). Every resource is read on its own: one that fails
+// Run reads what changed since cursors (wire.Syncer). Every resource is read on its own: one that fails
 // costs only its own content and cursor (a ResourceError), except a refused token, which stops the run with an
-// *larksyncwire.Error of ErrKindAuth (or the token func's own *Error) next to what was finished before it.
-func (s *Syncer) Run(ctx context.Context, b larksyncwire.Binding, token func(ctx context.Context) (string, error), cursors map[string]string, idx larksyncwire.Index) (larksyncwire.Result, error) {
+// *wire.Error of ErrKindAuth (or the token func's own *Error) next to what was finished before it.
+func (s *Syncer) Run(ctx context.Context, b wire.Binding, token func(ctx context.Context) (string, error), cursors map[string]string, idx wire.Index) (wire.Result, error) {
 	if token == nil {
-		return larksyncwire.Result{}, &larksyncwire.Error{Kind: larksyncwire.ErrKindAuth, Op: "run", Msg: "no token"}
+		return wire.Result{}, &wire.Error{Kind: wire.ErrKindAuth, Op: "run", Msg: "no token"}
 	}
 	budget := cmpDuration(b.Budget, defaultBudget)
 	// The budget is counted on the syncer's clock (tests drive it); the context bounds what a single request can
@@ -84,13 +75,13 @@ func (s *Syncer) Run(ctx context.Context, b larksyncwire.Binding, token func(ctx
 	err := r.read(runCtx)
 	switch {
 	case err != nil && ctx.Err() != nil:
-		return larksyncwire.Result{}, ctx.Err() // the caller gave up: nothing of this run counts
+		return wire.Result{}, ctx.Err() // the caller gave up: nothing of this run counts
 	case err != nil && runCtx.Err() != nil:
 		r.partial, err = true, nil // the budget's safety net: what finished counts, the rest is read next time
 	}
 	res, ferr := r.finish(ctx)
 	if ferr != nil {
-		return larksyncwire.Result{}, ferr
+		return wire.Result{}, ferr
 	}
 	return res, err
 }
@@ -100,12 +91,12 @@ func (s *Syncer) Run(ctx context.Context, b larksyncwire.Binding, token func(ctx
 // minutes linked from messages. Documents are read only in full runs while chats also have their own 15-minute runs,
 // so a chat backlog must not take the documents' turn; the linked documents need the chats first and still come
 // last (they also drain in ModeIM). In IM incremental mode
-// (larksyncwire.ModeIM), only IM chats, p2p chat discovery, and the cloud documents and minutes linked in those new
+// (wire.ModeIM), only IM chats, p2p chat discovery, and the cloud documents and minutes linked in those new
 // messages run, with reserved budget slices so a busy chat backlog cannot starve p2p discovery or linked docs.
 func (r *run) read(ctx context.Context) error {
 	defer r.saveNameBook()
-	if r.b.Mode == larksyncwire.ModeIM {
-		if r.b.Tier != larksyncwire.TierFull {
+	if r.b.Mode == wire.ModeIM {
+		if r.b.Tier != wire.TierFull {
 			return nil
 		}
 		budget := r.deadline.Sub(r.start)
@@ -144,7 +135,7 @@ func (r *run) read(ctx context.Context) error {
 		until    time.Time // the latest its group may read to
 	}
 	docsUntil, chatsUntil := r.deadline, r.deadline
-	if r.b.Tier == larksyncwire.TierFull {
+	if r.b.Tier == wire.TierFull {
 		budget := r.deadline.Sub(r.start)
 		docsUntil, chatsUntil = r.start.Add(budget*fullDocsShare/100), r.start.Add(budget*fullChatsShare/100)
 	}
@@ -185,18 +176,18 @@ func (r *run) read(ctx context.Context) error {
 }
 
 // ResolveUserNames looks up Lark user display names by open_id using the binding's user token and per-binding rate
-// limiter (larksyncwire.NameResolver). Non-user ids (such as cli_* bots) and per-user errors are skipped; a missing
+// limiter (wire.NameResolver). Non-user ids (such as cli_* bots) and per-user errors are skipped; a missing
 // contact scope, refused token, or cancelled context stops lookups and returns that error alongside whatever names were
 // already resolved.
-func (s *Syncer) ResolveUserNames(ctx context.Context, b larksyncwire.Binding, token func(ctx context.Context) (string, error), openIDs []string) (map[string]string, error) {
+func (s *Syncer) ResolveUserNames(ctx context.Context, b wire.Binding, token func(ctx context.Context) (string, error), openIDs []string) (map[string]string, error) {
 	if token == nil {
-		return nil, &larksyncwire.Error{Kind: larksyncwire.ErrKindAuth, Op: "user name", Msg: "no token"}
+		return nil, &wire.Error{Kind: wire.ErrKindAuth, Op: "user name", Msg: "no token"}
 	}
 	budget := cmpDuration(b.Budget, 2*time.Minute)
 	deadline := s.now().Add(budget)
 	runCtx, cancel := context.WithTimeout(ctx, budget+30*time.Second)
 	defer cancel()
-	sess := &session{s: s, base: botcard.ResolveDomain(b.App.Domain), token: token, deadline: deadline}
+	sess := &session{s: s, base: resolveDomain(b.App.Domain), token: token, deadline: deadline}
 	out := map[string]string{}
 	seen := map[string]bool{}
 	for _, id := range openIDs {
@@ -229,7 +220,7 @@ func (s *Syncer) ResolveUserNames(ctx context.Context, b larksyncwire.Binding, t
 			if fatal(err) {
 				return out, err
 			}
-			if e := asSyncError(err); e != nil && e.Kind == larksyncwire.ErrKindScope {
+			if e := asSyncError(err); e != nil && e.Kind == wire.ErrKindScope {
 				return out, err
 			}
 			continue
@@ -242,7 +233,7 @@ func (s *Syncer) ResolveUserNames(ctx context.Context, b larksyncwire.Binding, t
 }
 
 // ResolveNamesWithFallback resolves sender display names and unnamed p2p chat names for a binding's sender-name
-// backfill (larksyncwire.ChatNameResolver) using the binding's user token and per-binding rate limiter:
+// backfill (wire.ChatNameResolver) using the binding's user token and per-binding rate limiter:
 //  1. contact/v3/users/:open_id for human senders (same-tenant directory);
 //  2. GET /open-apis/im/v1/chats/:chat_id/members cached per chat when contact/v3 misses external users;
 //  3. GET /open-apis/im/v1/chats/:chat_id + chat members for unnamed p2p chats (peer name + bot DM name);
@@ -250,19 +241,19 @@ func (s *Syncer) ResolveUserNames(ctx context.Context, b larksyncwire.Binding, t
 //
 // A missing chat-members scope silently disables only the chat-members fallback; a missing contact scope stops
 // contact/v3 calls and is returned alongside partial results if any requested human open_id remains unresolved.
-func (s *Syncer) ResolveNamesWithFallback(ctx context.Context, b larksyncwire.Binding, token func(ctx context.Context) (string, error), req larksyncwire.NameResolveRequest) (larksyncwire.NameResolveResult, error) {
-	out := larksyncwire.NameResolveResult{
+func (s *Syncer) ResolveNamesWithFallback(ctx context.Context, b wire.Binding, token func(ctx context.Context) (string, error), req wire.NameResolveRequest) (wire.NameResolveResult, error) {
+	out := wire.NameResolveResult{
 		UserNames:    map[string]string{},
 		P2PChatNames: map[string]string{},
 	}
 	if token == nil {
-		return out, &larksyncwire.Error{Kind: larksyncwire.ErrKindAuth, Op: "user name", Msg: "no token"}
+		return out, &wire.Error{Kind: wire.ErrKindAuth, Op: "user name", Msg: "no token"}
 	}
 	budget := cmpDuration(b.Budget, 2*time.Minute)
 	deadline := s.now().Add(budget)
 	runCtx, cancel := context.WithTimeout(ctx, budget+30*time.Second)
 	defer cancel()
-	sess := &session{s: s, base: botcard.ResolveDomain(b.App.Domain), token: token, deadline: deadline}
+	sess := &session{s: s, base: resolveDomain(b.App.Domain), token: token, deadline: deadline}
 	overBudget := func() bool { return !s.now().Before(deadline) }
 	owner := openIDOf(b.AccountID)
 	now := s.now()
@@ -276,7 +267,7 @@ func (s *Syncer) ResolveNamesWithFallback(ctx context.Context, b larksyncwire.Bi
 	chatMembers := map[string]*chatMemberList{}
 	// finish ends the round: it keeps the progress and the names learned, and turns the budget running out into a
 	// partial round, which is not an error (the next round resumes).
-	finish := func(err error) (larksyncwire.NameResolveResult, error) {
+	finish := func(err error) (wire.NameResolveResult, error) {
 		for chatID, t := range tracked {
 			if l := chatMembers[chatID]; l != nil && !l.denied {
 				prog.keepScan(chatID, l, t.seen, t.at)
@@ -334,13 +325,13 @@ func (s *Syncer) ResolveNamesWithFallback(ctx context.Context, b larksyncwire.Bi
 			if fatal(err) {
 				return "", err
 			}
-			if e := asSyncError(err); e != nil && e.Kind == larksyncwire.ErrKindScope {
+			if e := asSyncError(err); e != nil && e.Kind == wire.ErrKindScope {
 				contactOff = true
 				contactScopeErr = err
 				return "", nil
 			}
 			contactTried[id] = ""
-			if e := asSyncError(err); e == nil || (e.Kind != larksyncwire.ErrKindRateLimited && e.Kind != larksyncwire.ErrKindTransient) {
+			if e := asSyncError(err); e == nil || (e.Kind != wire.ErrKindRateLimited && e.Kind != wire.ErrKindTransient) {
 				mark(&prog.Contact, id, now) // not visible to this user: asked again after namesRetryAfter
 			}
 			return "", nil
@@ -704,19 +695,19 @@ func chatWanted(senders []string) []string {
 }
 
 // Media fetches a message's image or file by its attachment Ref ("<binding key>|<message id>|<key>|<image|file>"),
-// at most limit bytes (botcard.ErrTooLarge beyond), and returns it with its content type.
-func (s *Syncer) Media(ctx context.Context, b larksyncwire.Binding, token func(ctx context.Context) (string, error), ref string, limit int64) ([]byte, string, error) {
+// at most limit bytes (ErrTooLarge beyond), and returns it with its content type.
+func (s *Syncer) Media(ctx context.Context, b wire.Binding, token func(ctx context.Context) (string, error), ref string, limit int64) ([]byte, string, error) {
 	if token == nil {
-		return nil, "", &larksyncwire.Error{Kind: larksyncwire.ErrKindAuth, Op: "media", Msg: "no token"}
+		return nil, "", &wire.Error{Kind: wire.ErrKindAuth, Op: "media", Msg: "no token"}
 	}
 	binding, messageID, key, kind, ok := parseRef(ref)
 	if !ok || binding != b.Key {
-		return nil, "", &larksyncwire.Error{Kind: larksyncwire.ErrKindOther, Op: "media", Msg: "not an attachment of this binding"}
+		return nil, "", &wire.Error{Kind: wire.ErrKindOther, Op: "media", Msg: "not an attachment of this binding"}
 	}
 	if limit <= 0 {
 		limit = 20 << 20
 	}
-	sess := &session{s: s, base: botcard.ResolveDomain(b.App.Domain), token: token}
+	sess := &session{s: s, base: resolveDomain(b.App.Domain), token: token}
 	return sess.download(ctx, request{family: famIM, op: "media", path: "/open-apis/im/v1/messages/" + pathEsc(messageID) + "/resources/" + pathEsc(key), query: map[string]string{"type": kind}}, limit)
 }
 
@@ -758,9 +749,9 @@ func cmpDuration(d, def time.Duration) time.Duration {
 	return def
 }
 
-// asSyncError is err's *larksyncwire.Error, or nil.
-func asSyncError(err error) *larksyncwire.Error {
-	var e *larksyncwire.Error
+// asSyncError is err's *wire.Error, or nil.
+func asSyncError(err error) *wire.Error {
+	var e *wire.Error
 	if errors.As(err, &e) {
 		return e
 	}

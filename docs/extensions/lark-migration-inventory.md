@@ -43,7 +43,7 @@ Paths are relative to `server/internal/modules/lark`. The prefixes `all/` and `e
 | A-L05 | Connector formats | extensions/lark/formats/topic_anchors.go | Manage bounded topic anchor fallbacks, unusable-anchor error classification, bounded time-map pruning and idempotency keys. |
 | A-L06 | Bot codecs | feishubot/frame.go, feishubot/botcard.go, feishubot/cardkit.go, feishubot/image.go | Adapt the bot codecs. The client still validates images, authenticates, writes and retries. |
 | A-L06 | Bot codecs | extensions/lark/botcodec/frame.go, extensions/lark/botcodec/botcard.go, extensions/lark/botcodec/cardkit.go, extensions/lark/botcodec/image.go, extensions/lark/botcodec/quota_pause.go, extensions/lark/botcodec/retry_wait.go, extensions/lark/botcodec/internal/wire/types.go | Encode and decode frames, format card references and writes with stable sequence keys, build image forms, gate monthly quota backoff and write pacing, and parse retry waits and wire fields. |
-| A-L07 | Sync algorithms | larksync/limiter.go, larksync/linked_queue.go, larksync/markdown.go, larksync/urls.go, larksync/names_progress.go | Adapt sync inputs and keep waits, fetching, run control and persisted cursors with the active binding. |
+| A-L07 | Sync algorithms | extensions/lark/syncread/limiter.go, extensions/lark/syncread/linked_queue.go, extensions/lark/syncread/markdown.go, extensions/lark/syncread/urls.go, extensions/lark/syncread/names_progress.go | Adapt sync inputs and keep waits, fetching, run control and persisted cursors with the active binding. |
 | A-L07 | Sync algorithms | extensions/lark/syncalgo/internal/wire/links.go, extensions/lark/syncalgo/internal/wire/names.go | Define the queue, candidate and progress formats shared with the active run. |
 | A-L07 | Sync algorithms | extensions/lark/syncalgo/limiter.go, extensions/lark/syncalgo/linked_queue.go, extensions/lark/syncalgo/markdown.go, extensions/lark/syncalgo/urls.go, extensions/lark/syncalgo/names_progress.go | Calculate quotas, order and compact links, render documents, identify links and messages, and encode progress. |
 | B-L01 | Inbox visibility | connector/larkcli/larkcli.go, connector/larkcli/inbox.go, connector/larkcli/inbox_addressed.go, connector/larkcli/inbox_replay.go | One active source per account. Preserve seen IDs, topics, sender checks and self-echo suppression. Explicit replay leaves live progress intact. |
@@ -52,8 +52,10 @@ Paths are relative to `server/internal/modules/lark`. The prefixes `all/` and `e
 | B-L01 | Inbox visibility | extmgr/lark_avatar_pages.go, extmgr/lark_avatars.go, extmgr/lark_image.go | One account-scoped gateway projection for avatars and fallback image reads. Never mix accounts or shadow the connector's tool. |
 | B-L02 | Addressed delivery | connector/larkcli/outbound.go, connector/larkcli/outbound_mentions.go | Preserve the approved identity, target, mentions, rendered preview, send key and settlement. |
 | B-L02 | Addressed delivery | connector/larkcli/doc_comments.go, connector/larkcli/owner_promise.go, connector/larkcli/park_reply.go, connector/larkcli/topic_followup.go, extmgr/lark_reply.go | Keep document watches, comment revisions, selected-group promises and bounded reply and topic observations tied to their source. |
-| B-L03 | Incremental sync | larksync/larksync.go, larksync/im.go, larksync/client.go, larksync/run.go, larksync/service_run.go | One run per account and bot binding across manual, scheduled and IM work. Preserve per-resource progress, refresh lock, staged records and outbox commit order. |
-| B-L04 | Content and search | larksync/drive.go, larksync/content.go, larksync/search_docs.go, larksync/search_messages.go, larksync/members.go | Drive, Wiki, document, minutes and message search windows, linked content and member names follow the binding's current scope. |
+| B-L03 | Incremental sync | extensions/lark/syncread/syncread.go, extensions/lark/syncread/types.go, extensions/lark/syncread/im.go, extensions/lark/syncread/client.go, extensions/lark/syncread/run.go, extensions/lark/syncread/internal/wire/types.go | The one reader of a binding, for the built-in sync and the extension. It returns what is new and never writes. |
+| B-L03 | Incremental sync | larksync/reader.go, larksync/service_run.go | Call the reader with the hub's contract types. One run per account and bot binding across manual, scheduled and IM work. Preserve per-resource progress, refresh lock, staged records and outbox commit order. |
+| B-L03 | Incremental sync | extensions/lark/syncread/syncreadtest/syncreadtest.go | The made-up platform the tests of both sides read from. |
+| B-L04 | Content and search | extensions/lark/syncread/drive.go, extensions/lark/syncread/content.go, extensions/lark/syncread/search_docs.go, extensions/lark/syncread/search_messages.go, extensions/lark/syncread/members.go | Drive, Wiki, document, minutes and message search windows, linked content and member names follow the binding's current scope. |
 | B-L04 | Content and search | extmgr/lark_docs.go | Preserve the read-only document route, selected CLI profile, links and response projection. |
 | B-L05 | Sync bindings | larksync/service.go, larksync/service_store.go, larksync/service_auth.go, larksync/service_connector.go, larksync/service_register.go, larksync/service_routes.go, extmgr/larksync_host.go | One service per manager owns settings, registration, sealed pending grants, routes, index and archive publication. Drain before reusing checkpoints. Start nothing while the extension has the sync. |
 | B-L06 | Bot transport | feishubot/api.go, feishubot/conn.go, feishubot/configure.go, feishubot/register.go, feishubot/user_access.go, feishubot/document_comment.go | One current connection per chat bot. Preserve app identity, grant source, event checks, multipart assembly and callback acknowledgements. |
@@ -348,8 +350,8 @@ the node's confirmation path for suspected outbound writes.
 
 | Step | Site | Entries | Responsibility |
 | --- | --- | --- | --- |
-| A-L07 | larksync/linked_queue.go | Syncer.ExtractDocLinks, Syncer.MergePendingLinks | Merge link candidates in the active run. |
-| A-L07 | larksync/urls.go | TokenFromURL, MessageFingerprint | Preserve URL tokens and message fingerprints. |
+| A-L07 | extensions/lark/syncread/linked_queue.go | Syncer.ExtractDocLinks, Syncer.MergePendingLinks | Merge link candidates in the active run. |
+| A-L07 | extensions/lark/syncread/urls.go | TokenFromURL, MessageFingerprint | Preserve URL tokens and message fingerprints. |
 | A-L07 | extensions/lark/syncalgo/limiter.go | FamilyRates, Bucket.Reserve, Backoff | Compute per-family debt and retry delays. |
 | A-L07 | extensions/lark/syncalgo/internal/wire/links.go | LinkStatus.Valid, ObjectType.Valid | Identify known retry states and cloud object types without discarding newer cursor values. |
 | A-L07 | extensions/lark/syncalgo/linked_queue.go | ExternalLinks, MergePendingLinks, ParsePendingLinksState, MarshalPendingLinksState, AuthEpoch, LinkRetryDelay | Merge historical links and preserve the queue format and authorization epoch. |
@@ -358,8 +360,14 @@ the node's confirmation path for suspected outbound writes.
 | A-L07 | extensions/lark/syncalgo/markdown.go | DocxBlock.UnmarshalJSON, mdWriter.String, RenderDocx, MarkdownTable, RecordsTable, Bound | Decode rich blocks and render bounded Markdown. |
 | A-L07 | extensions/lark/syncalgo/urls.go | TokenFromURL, DocLinkFromURL, TrimLinkURL, MessageFingerprint | Recognize cloud links and match messages across readers. |
 | A-L07 | extensions/lark/syncalgo/names_progress.go | ParseNamesProgress, Tried, Mark, ScanFor, KeepScan, EncodeNamesProgress | Resume member pages and expire old lookup misses. |
-| B-L03 | larksync/larksync.go | NewSyncer, Syncer.Run | Read one binding from its existing cursors. |
-| B-L04 | larksync/larksync.go | Syncer.ResolveUserNames, Syncer.ResolveNamesWithFallback, Syncer.Media | Resolve names and attachments within the same grant. |
+| B-L03 | extensions/lark/syncread/syncread.go | NewSyncer, Syncer.Run | Read one binding from its existing cursors. |
+| B-L03 | extensions/lark/syncread/types.go | Decide, MergeSources, MovedCursors, IsScopeGap | The rules a caller saves a run's result by. |
+| B-L03 | extensions/lark/syncread/internal/wire/types.go | Decide, MergeSources, CanonicalSignals, Error.Error, Error.Transient | Keep the same rules and values as the hub's contract. |
+| B-L03 | extensions/lark/syncread/syncreadtest/syncreadtest.go | NewClock, Clock.Now, Clock.Advance, Clock.Set, NewOpen, Open.Handle, Open.Handler, Open.SetStep, Open.Data, f.Handle(path), Open.Count, Open.AuthHeaders, WriteData, WriteCode, EmptyDocs, DocxDoc, MsgTime, Secs | Used by tests only. |
+| B-L03 | larksync/reader.go | NewSyncer, Syncer.Run, indexAdapter.Lookup, indexAdapter.Put | Hand the run the hub's index and token, and keep the hub's error kinds. |
+| B-L04 | larksync/reader.go | Syncer.ResolveUserNames, Syncer.ResolveNamesWithFallback, Syncer.Media | Resolve names and attachments through the shared reader. |
+| A-L07 | larksync/reader.go | Syncer.ExtractDocLinks, Syncer.MergePendingLinks, TokenFromURL, MessageFingerprint | Pass the shared link and fingerprint rules on to the sync and the knowledge base. |
+| B-L04 | extensions/lark/syncread/syncread.go | Syncer.ResolveUserNames, Syncer.ResolveNamesWithFallback, Syncer.Media | Resolve names and attachments within the same grant. |
 | B-L05 | larksync/service.go | NewService, Service.PrimaryTier | Share the primary bot and expose its access tier. |
 | B-L05 | larksync/service_store.go | runStagingIndex.Lookup, runStagingIndex.Put, runStagingIndex.Stage | Stage index changes until the run commits. |
 | B-L05 | larksync/service_connector.go | Service.Connector, syncConnector.ID, syncConnector.Name, syncConnector.Manifest, syncConnector.Changes, syncConnector.ArchiveMedia | Publish one archive connector for committed rows. |

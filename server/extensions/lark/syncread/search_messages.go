@@ -1,4 +1,4 @@
-package larksync
+package syncread
 
 import (
 	"context"
@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/larksyncwire"
+	"github.com/nwverse/persona/server/extensions/lark/syncread/internal/wire"
 )
 
 // Message search bounds. POST /open-apis/search/v2/message gives at most 100 distinct messages of one time window,
@@ -184,8 +184,8 @@ func (r *run) searchMessages(ctx context.Context, ms messageSearch) (done bool, 
 			return stop(nil)
 		}
 		if !whole && prog.addDense(to) {
-			r.errs = append(r.errs, larksyncwire.ResourceError{
-				Resource: ms.resource + ":dense", Kind: larksyncwire.ErrKindUnreadable,
+			r.errs = append(r.errs, wire.ResourceError{
+				Resource: ms.resource + ":dense", Kind: wire.ErrKindUnreadable,
 				Detail: fmt.Sprintf("%s: the second at %s holds %d messages or more, the most the platform gives; the rest of it was not searched",
 					ms.op, time.Unix(to, 0).UTC().Format(time.RFC3339), searchHitsLimit),
 			})
@@ -249,7 +249,7 @@ func (r *run) searchWindow(ctx context.Context, ms messageSearch, from, to int64
 func (r *run) unreadHits(ctx context.Context, ids []string, entries ...string) ([]string, error) {
 	var keys []string
 	for _, id := range ids {
-		if key := larksyncwire.KeyMessage + id; r.msgs[key] == nil {
+		if key := wire.KeyMessage + id; r.msgs[key] == nil {
 			keys = append(keys, key)
 		}
 	}
@@ -259,12 +259,12 @@ func (r *run) unreadHits(ctx context.Context, ids []string, entries ...string) (
 	var out []string
 	for _, key := range keys {
 		known := r.known[key]
-		if known.ok && slices.ContainsFunc(known.rec.Sources, func(s larksyncwire.SourceRef) bool {
-			return s.Channel == larksyncwire.ConnectorID && s.Binding == r.b.Key && slices.Contains(entries, s.Entry)
+		if known.ok && slices.ContainsFunc(known.rec.Sources, func(s wire.SourceRef) bool {
+			return s.Channel == wire.ConnectorID && s.Binding == r.b.Key && slices.Contains(entries, s.Entry)
 		}) {
 			continue
 		}
-		out = append(out, strings.TrimPrefix(key, larksyncwire.KeyMessage))
+		out = append(out, strings.TrimPrefix(key, wire.KeyMessage))
 	}
 	return out, nil
 }
@@ -281,7 +281,7 @@ func (r *run) readP2PDiscovery(ctx context.Context) error {
 // results), then runs the general message search for anything else the chat list does not reach (such as a chat the
 // owner left). Best effort: a failure keeps the windows searched before it and fails nothing but the search.
 func (r *run) readSearch(ctx context.Context) error {
-	if r.b.Tier != larksyncwire.TierFull || r.overBudget() {
+	if r.b.Tier != wire.TierFull || r.overBudget() {
 		return nil
 	}
 	ok, err := r.discoverP2PChats(ctx)
@@ -299,11 +299,11 @@ func (r *run) readSearch(ctx context.Context) error {
 // takeSearchHits reads one window's hits of the general search. Nothing of a window that fails or runs out of budget
 // is kept: it is asked for again.
 func (r *run) takeSearchHits(ctx context.Context, ids []string, firstPass bool) (bool, error) {
-	unread, err := r.unreadHits(ctx, ids, larksyncwire.EntryChat, larksyncwire.EntrySearch)
+	unread, err := r.unreadHits(ctx, ids, wire.EntryChat, wire.EntrySearch)
 	if err != nil {
 		return false, err
 	}
-	var found []larksyncwire.Message
+	var found []wire.Message
 	extraURLs := map[string][]string{}
 	for _, id := range unread {
 		if r.overBudget() {
@@ -321,17 +321,17 @@ func (r *run) takeSearchHits(ctx context.Context, ids []string, firstPass bool) 
 		}
 	}
 	for _, id := range ids { // hits already read through a chat: only the search source is added
-		if st := r.msgs[larksyncwire.KeyMessage+id]; st != nil {
-			r.addMessage(searchResource, st.msg, larksyncwire.EntrySearch)
+		if st := r.msgs[wire.KeyMessage+id]; st != nil {
+			r.addMessage(searchResource, st.msg, wire.EntrySearch)
 		}
 	}
 	r.nameSenders(ctx, found)
 	for _, m := range found {
-		r.addMessage(searchResource, m, larksyncwire.EntrySearch)
+		r.addMessage(searchResource, m, wire.EntrySearch)
 		backfill := firstPass && !m.At.IsZero() && r.start.Sub(m.At) > recentLinkWindow
-		r.findMessageLeads(searchResource, larksyncwire.EntryMessage, m.Text, m.At, backfill)
+		r.findMessageLeads(searchResource, wire.EntryMessage, m.Text, m.At, backfill)
 		for _, u := range extraURLs[m.ID] {
-			r.findMessageLeads(searchResource, larksyncwire.EntryMessage, u, m.At, backfill)
+			r.findMessageLeads(searchResource, wire.EntryMessage, u, m.At, backfill)
 		}
 	}
 	return true, nil
@@ -343,7 +343,7 @@ func (r *run) takeSearchHits(ctx context.Context, ids []string, firstPass bool) 
 // future runs sync it incrementally without relying on search.
 // ok is true when discovery finished normally and general readSearch may proceed.
 func (r *run) discoverP2PChats(ctx context.Context) (bool, error) {
-	if r.b.Tier != larksyncwire.TierFull || r.overBudget() {
+	if r.b.Tier != wire.TierFull || r.overBudget() {
 		return false, nil
 	}
 	r.loadP2PChats()
@@ -356,12 +356,12 @@ func (r *run) discoverP2PChats(ctx context.Context) (bool, error) {
 
 // takeP2PHits finds the chats of one window's hits and reads those this run has not read.
 func (r *run) takeP2PHits(ctx context.Context, ids []string) (bool, error) {
-	unread, err := r.unreadHits(ctx, ids, larksyncwire.EntryChat) // stored through its chat: that chat is known
+	unread, err := r.unreadHits(ctx, ids, wire.EntryChat) // stored through its chat: that chat is known
 	if err != nil {
 		return false, err
 	}
 	for _, id := range unread {
-		if r.p2pHits[id] || r.msgs[larksyncwire.KeyMessage+id] != nil {
+		if r.p2pHits[id] || r.msgs[wire.KeyMessage+id] != nil {
 			continue // looked at in another window, or read through readChat since
 		}
 		if r.overBudget() {

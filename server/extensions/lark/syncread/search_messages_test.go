@@ -1,8 +1,7 @@
-package larksync
+package syncread
 
 import (
 	"cmp"
-	"context"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -14,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/connectorwire"
-	"github.com/nwverse/persona/server/internal/larksyncwire"
+	"github.com/nwverse/persona/server/extensions/lark/syncread/internal/wire"
+	"github.com/nwverse/persona/server/extensions/lark/syncread/syncreadtest"
 )
 
 // searchedMsg is one message the fake platform holds.
@@ -29,7 +28,7 @@ type searchedMsg struct {
 // window gives at most 100 distinct messages. Past them it says has_more=false, or with refuses set it repeats hits for
 // two more pages and refuses the fifth.
 type fakeSearch struct {
-	f       *fakeOpen
+	f       *syncreadtest.Open
 	msgs    []searchedMsg
 	refuses bool
 	// fail, when set, may answer a request itself (true: it did).
@@ -39,12 +38,12 @@ type fakeSearch struct {
 	windows map[bool][][2]int64 // first pages asked for, by p2p
 }
 
-func newFakeSearch(f *fakeOpen, msgs ...searchedMsg) *fakeSearch {
+func newFakeSearch(f *syncreadtest.Open, msgs ...searchedMsg) *fakeSearch {
 	fs := &fakeSearch{f: f, msgs: msgs, windows: map[bool][][2]int64{}}
-	emptyDocs(f)
-	f.data("/open-apis/im/v1/chats", map[string]any{"items": []any{}})
-	f.handle("/open-apis/search/v2/message", fs.search)
-	f.handle("/open-apis/im/v1/messages", func(w http.ResponseWriter, r *http.Request) {
+	syncreadtest.EmptyDocs(f)
+	f.Data("/open-apis/im/v1/chats", map[string]any{"items": []any{}})
+	f.Handle("/open-apis/search/v2/message", fs.search)
+	f.Handle("/open-apis/im/v1/messages", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		from, to := parseUnix(q.Get("start_time")), parseUnix(q.Get("end_time"))
 		var items []any
@@ -53,10 +52,10 @@ func newFakeSearch(f *fakeOpen, msgs ...searchedMsg) *fakeSearch {
 				items = append(items, textMsg(m.id, m.chat, "ou_peer", "text of "+m.id, m.at))
 			}
 		}
-		writeData(w, map[string]any{"items": items})
+		syncreadtest.WriteData(w, map[string]any{"items": items})
 	})
 	for _, m := range msgs {
-		f.data("/open-apis/im/v1/messages/"+m.id, map[string]any{"items": []any{textMsg(m.id, m.chat, "ou_peer", "text of "+m.id, m.at)}})
+		f.Data("/open-apis/im/v1/messages/"+m.id, map[string]any{"items": []any{textMsg(m.id, m.chat, "ou_peer", "text of "+m.id, m.at)}})
 	}
 	return fs
 }
@@ -95,11 +94,11 @@ func (fs *fakeSearch) search(w http.ResponseWriter, r *http.Request) {
 	case pageNo < 2:
 		next := (pageNo + 1) * 50
 		hasMore := next < len(hits) || more && fs.refuses
-		writeData(w, map[string]any{"items": ids(pageNo*50, next), "has_more": hasMore, "page_token": strconv.Itoa(pageNo + 1)})
+		syncreadtest.WriteData(w, map[string]any{"items": ids(pageNo*50, next), "has_more": hasMore, "page_token": strconv.Itoa(pageNo + 1)})
 	case pageNo < 4:
-		writeData(w, map[string]any{"items": ids(0, 50), "has_more": true, "page_token": strconv.Itoa(pageNo + 1)})
+		syncreadtest.WriteData(w, map[string]any{"items": ids(0, 50), "has_more": true, "page_token": strconv.Itoa(pageNo + 1)})
 	default:
-		writeCode(w, http.StatusBadRequest, codeSearchRefused, "invalid param")
+		syncreadtest.WriteCode(w, http.StatusBadRequest, codeSearchRefused, "invalid param")
 	}
 }
 
@@ -114,23 +113,23 @@ func (fs *fakeSearch) asked(p2p bool) [][2]int64 {
 type syncRuns struct {
 	t       *testing.T
 	s       *testSyncer
-	b       larksyncwire.Binding
+	b       wire.Binding
 	cursors map[string]string
 	idx     *memIndex
 	stored  map[string]int // how often each message was handed over
 }
 
-func newSyncRuns(t *testing.T, f *fakeOpen, s *testSyncer) *syncRuns {
-	return &syncRuns{t: t, s: s, b: binding(f, "primary~a1", larksyncwire.TierFull), cursors: map[string]string{}, idx: newMemIndex(), stored: map[string]int{}}
+func newSyncRuns(t *testing.T, f *syncreadtest.Open, s *testSyncer) *syncRuns {
+	return &syncRuns{t: t, s: s, b: binding(f, "primary~a1", wire.TierFull), cursors: map[string]string{}, idx: newMemIndex(), stored: map[string]int{}}
 }
 
-func (sr *syncRuns) run() larksyncwire.Result {
+func (sr *syncRuns) run() wire.Result {
 	sr.t.Helper()
 	res, err := sr.s.Run(sr.t.Context(), sr.b, staticToken("tok"), maps.Clone(sr.cursors), sr.idx)
 	if err != nil {
 		sr.t.Fatal(err)
 	}
-	maps.Copy(sr.cursors, movedCursors(res))
+	maps.Copy(sr.cursors, MovedCursors(res))
 	for _, m := range res.Messages {
 		sr.stored[m.ID]++
 	}
@@ -163,13 +162,13 @@ func spread(chat string, p2p bool, n int, newest time.Time, span time.Duration) 
 func TestMessageSearchSplitsWindowsPastThePlatformLimit(t *testing.T) {
 	for _, refuses := range []bool{false, true} {
 		t.Run(fmt.Sprintf("refuses=%v", refuses), func(t *testing.T) {
-			clk := &fakeClock{t: testNow}
-			f := newFakeOpen(t, clk)
+			clk := syncreadtest.NewClock()
+			f := syncreadtest.NewOpen(t, clk)
 			msgs := slices.Concat(
-				spread("oc_busy", true, 450, testNow.Add(-time.Minute), 20*time.Hour),
-				spread("oc_quiet", true, 1, testNow.Add(-19*time.Hour), 0),
-				spread("oc_old", true, 1, testNow.Add(-47*time.Hour), 0),
-				spread("oc_left", false, 320, testNow.Add(-2*time.Hour), 3*time.Hour),
+				spread("oc_busy", true, 450, syncreadtest.Now.Add(-time.Minute), 20*time.Hour),
+				spread("oc_quiet", true, 1, syncreadtest.Now.Add(-19*time.Hour), 0),
+				spread("oc_old", true, 1, syncreadtest.Now.Add(-47*time.Hour), 0),
+				spread("oc_left", false, 320, syncreadtest.Now.Add(-2*time.Hour), 3*time.Hour),
 			)
 			fs := newFakeSearch(f, msgs...)
 			fs.refuses = refuses
@@ -180,8 +179,8 @@ func TestMessageSearchSplitsWindowsPastThePlatformLimit(t *testing.T) {
 			}
 			sr.wantEachOnce(msgs)
 			for _, resource := range []string{p2pSearchResource, searchResource} {
-				if got := res.Cursors[resource]; got != secs(testNow) {
-					t.Errorf("%s cursor = %q, want the plain %q", resource, got, secs(testNow))
+				if got := res.Cursors[resource]; got != syncreadtest.Secs(syncreadtest.Now) {
+					t.Errorf("%s cursor = %q, want the plain %q", resource, got, syncreadtest.Secs(syncreadtest.Now))
 				}
 			}
 			for _, step := range []string{searchResource, generalSearchErrors} {
@@ -189,7 +188,7 @@ func TestMessageSearchSplitsWindowsPastThePlatformLimit(t *testing.T) {
 					t.Errorf("completed = %v, want %s in it", res.Completed, step)
 				}
 			}
-			if got := fs.asked(true)[0]; got != [2]int64{testNow.Add(-24 * time.Hour).Unix(), testNow.Unix()} {
+			if got := fs.asked(true)[0]; got != [2]int64{syncreadtest.Now.Add(-24 * time.Hour).Unix(), syncreadtest.Now.Unix()} {
 				t.Errorf("first window = %v, want the newest day", got)
 			}
 		})
@@ -199,17 +198,17 @@ func TestMessageSearchSplitsWindowsPastThePlatformLimit(t *testing.T) {
 // A search stopped by the budget saves the windows it finished: every further run goes on behind them, finds what is
 // new first, and nothing is lost or handed over twice.
 func TestMessageSearchResumesUnfinishedWindows(t *testing.T) {
-	clk := &fakeClock{t: testNow}
-	f := newFakeOpen(t, clk)
+	clk := syncreadtest.NewClock()
+	f := syncreadtest.NewOpen(t, clk)
 	msgs := slices.Concat(
-		spread("oc_busy", true, 300, testNow.Add(-time.Minute), 30*time.Hour),
-		spread("oc_old", true, 2, testNow.Add(-46*time.Hour), time.Hour),
-		spread("oc_left", false, 240, testNow.Add(-time.Hour), 40*time.Hour),
+		spread("oc_busy", true, 300, syncreadtest.Now.Add(-time.Minute), 30*time.Hour),
+		spread("oc_old", true, 2, syncreadtest.Now.Add(-46*time.Hour), time.Hour),
+		spread("oc_left", false, 240, syncreadtest.Now.Add(-time.Hour), 40*time.Hour),
 	)
 	fs := newFakeSearch(f, msgs...)
 	sr := newSyncRuns(t, f, newTestSyncer(t, clk))
 	sr.b.Budget = 2 * time.Minute
-	f.step = 2 * time.Second
+	f.SetStep(2 * time.Second)
 
 	res := sr.run()
 	if !res.Partial || slices.Contains(res.Completed, generalSearchErrors) {
@@ -220,8 +219,8 @@ func TestMessageSearchResumesUnfinishedWindows(t *testing.T) {
 		if runs > 60 {
 			t.Fatalf("still partial after %d runs: p2p %s general %s", runs, sr.cursors[p2pSearchResource], sr.cursors[searchResource])
 		}
-		clk.advance(15 * time.Minute)
-		before, start := len(fs.asked(true)), clk.now().Unix()
+		clk.Advance(15 * time.Minute)
+		before, start := len(fs.asked(true)), clk.Now().Unix()
 		res = sr.run()
 		if len(res.Errors) != 0 {
 			t.Fatalf("run %d: errors %+v", runs, res.Errors)
@@ -241,8 +240,8 @@ func TestMessageSearchResumesUnfinishedWindows(t *testing.T) {
 	// Caught up: the next run asks for the minutes since, and nothing older.
 	before := len(fs.asked(true))
 	from := parseUnix(sr.cursors[p2pSearchResource]) - 300
-	f.step = 0
-	clk.advance(15 * time.Minute)
+	f.SetStep(0)
+	clk.Advance(15 * time.Minute)
 	sr.run()
 	if asked := fs.asked(true)[before:]; len(asked) != 1 || asked[0][0] != from {
 		t.Errorf("caught-up run asked for %v, want one window from %d", asked, from)
@@ -254,19 +253,19 @@ func TestMessageSearchResumesUnfinishedWindows(t *testing.T) {
 func TestMessageSearchFailureKeepsFinishedWindows(t *testing.T) {
 	for _, p2p := range []bool{true, false} {
 		t.Run(fmt.Sprintf("p2p=%v", p2p), func(t *testing.T) {
-			clk := &fakeClock{t: testNow}
-			f := newFakeOpen(t, clk)
+			clk := syncreadtest.NewClock()
+			f := syncreadtest.NewOpen(t, clk)
 			msgs := slices.Concat(
-				spread("oc_new", p2p, 1, testNow.Add(-time.Hour), 0),
-				spread("oc_old", p2p, 1, testNow.Add(-40*time.Hour), 0),
+				spread("oc_new", p2p, 1, syncreadtest.Now.Add(-time.Hour), 0),
+				spread("oc_old", p2p, 1, syncreadtest.Now.Add(-40*time.Hour), 0),
 			)
 			fs := newFakeSearch(f, msgs...)
-			dayAgo := testNow.Add(-24 * time.Hour).Unix()
+			dayAgo := syncreadtest.Now.Add(-24 * time.Hour).Unix()
 			fs.fail = func(w http.ResponseWriter, asP2P bool, _, to int64) bool {
 				if asP2P != p2p || to > dayAgo {
 					return false
 				}
-				writeCode(w, http.StatusBadRequest, codeSearchRefused, "invalid param") // on a first page: a real failure
+				syncreadtest.WriteCode(w, http.StatusBadRequest, codeSearchRefused, "invalid param") // on a first page: a real failure
 				return true
 			}
 			sr := newSyncRuns(t, f, newTestSyncer(t, clk))
@@ -281,7 +280,7 @@ func TestMessageSearchFailureKeepsFinishedWindows(t *testing.T) {
 			if sr.stored["om_oc_new_0"] != 1 || sr.stored["om_oc_old_0"] != 0 {
 				t.Fatalf("stored = %v, want the newest day's message", sr.stored)
 			}
-			if got := parseSearchProgress(sr.cursors[resource]); len(got.Gaps) != 1 || got.Gaps[0] != [2]int64{testNow.Add(-48 * time.Hour).Unix(), dayAgo} {
+			if got := parseSearchProgress(sr.cursors[resource]); len(got.Gaps) != 1 || got.Gaps[0] != [2]int64{syncreadtest.Now.Add(-48 * time.Hour).Unix(), dayAgo} {
 				t.Fatalf("%s = %q, want the older day left", resource, sr.cursors[resource])
 			}
 
@@ -297,15 +296,15 @@ func TestMessageSearchFailureKeepsFinishedWindows(t *testing.T) {
 
 // Messages on the seconds where windows meet are found, and once.
 func TestMessageSearchWindowBoundaries(t *testing.T) {
-	clk := &fakeClock{t: testNow}
-	f := newFakeOpen(t, clk)
+	clk := syncreadtest.NewClock()
+	f := syncreadtest.NewOpen(t, clk)
 	// A message on every quarter hour puts one on each boundary the halving of a day makes first; the ends of the
 	// backfill are boundaries too.
 	var msgs []searchedMsg
 	for i := range 48*4 + 1 {
-		msgs = append(msgs, searchedMsg{id: fmt.Sprintf("om_q%d", i), chat: "oc_left", at: testNow.Add(-time.Duration(i) * 15 * time.Minute)})
+		msgs = append(msgs, searchedMsg{id: fmt.Sprintf("om_q%d", i), chat: "oc_left", at: syncreadtest.Now.Add(-time.Duration(i) * 15 * time.Minute)})
 	}
-	msgs = append(msgs, spread("oc_noise", false, 400, testNow.Add(-5*time.Hour-time.Second), 2*time.Hour)...)
+	msgs = append(msgs, spread("oc_noise", false, 400, syncreadtest.Now.Add(-5*time.Hour-time.Second), 2*time.Hour)...)
 	fs := newFakeSearch(f, msgs...)
 	sr := newSyncRuns(t, f, newTestSyncer(t, clk))
 	if res := sr.run(); len(res.Errors) != 0 || res.Partial {
@@ -320,18 +319,18 @@ func TestMessageSearchWindowBoundaries(t *testing.T) {
 // A second with more messages than the platform gives cannot be split: what it gives is read, the rest is reported
 // once and kept in the cursor, the older messages are still reached, and no later run asks for it again.
 func TestMessageSearchRecordsASecondPastTheLimit(t *testing.T) {
-	clk := &fakeClock{t: testNow}
-	f := newFakeOpen(t, clk)
-	burst := testNow.Add(-3 * time.Hour)
+	clk := syncreadtest.NewClock()
+	f := syncreadtest.NewOpen(t, clk)
+	burst := syncreadtest.Now.Add(-3 * time.Hour)
 	var msgs []searchedMsg
 	for i := range 130 {
 		msgs = append(msgs, searchedMsg{id: fmt.Sprintf("om_burst_%d", i), chat: "oc_left", at: burst})
 	}
-	older := spread("oc_left2", false, 3, testNow.Add(-30*time.Hour), time.Hour)
+	older := spread("oc_left2", false, 3, syncreadtest.Now.Add(-30*time.Hour), time.Hour)
 	fs := newFakeSearch(f, slices.Concat(msgs, older)...)
 	sr := newSyncRuns(t, f, newTestSyncer(t, clk))
 	res := sr.run()
-	if len(res.Errors) != 1 || res.Errors[0].Kind != larksyncwire.ErrKindUnreadable || res.Errors[0].Resource != searchResource+":dense" ||
+	if len(res.Errors) != 1 || res.Errors[0].Kind != wire.ErrKindUnreadable || res.Errors[0].Resource != searchResource+":dense" ||
 		!strings.Contains(res.Errors[0].Detail, burst.Format(time.RFC3339)) {
 		t.Fatalf("errors = %+v, want the cut-off second reported", res.Errors)
 	}
@@ -344,7 +343,7 @@ func TestMessageSearchRecordsASecondPastTheLimit(t *testing.T) {
 	}
 
 	before := len(fs.asked(false))
-	clk.advance(time.Hour)
+	clk.Advance(time.Hour)
 	res = sr.run()
 	if len(res.Errors) != 0 || res.Partial {
 		t.Errorf("second run: errors %+v partial %v", res.Errors, res.Partial)
@@ -354,7 +353,7 @@ func TestMessageSearchRecordsASecondPastTheLimit(t *testing.T) {
 			t.Errorf("second run asked for %v again", w)
 		}
 	}
-	if got := parseSearchProgress(sr.cursors[searchResource]); !slices.Equal(got.Dense, prog.Dense) || got.To != clk.now().Unix() {
+	if got := parseSearchProgress(sr.cursors[searchResource]); !slices.Equal(got.Dense, prog.Dense) || got.To != clk.Now().Unix() {
 		t.Errorf("second run's cursor = %q, want the record kept and the end moved", sr.cursors[searchResource])
 	}
 }
@@ -409,137 +408,5 @@ func TestSearchProgress(t *testing.T) {
 	p.searched(from, to)
 	if from, to = p.window(); from != 86399 || to != 86399 {
 		t.Errorf("next window = [%d, %d]", from, to)
-	}
-}
-
-// A recorded failure ends when the step that failed was read to its end, also in a run that ran out of budget
-// elsewhere, and never before.
-func TestLarkSyncFailureEndsWithItsStep(t *testing.T) {
-	now := testNow
-	type step struct {
-		im, partial bool
-		failed      []string
-		completed   []string
-	}
-	partialIM := func(completed ...string) step { return step{im: true, partial: true, completed: completed} }
-	for _, tc := range []struct {
-		name                  string
-		steps                 []step
-		incremental, full     connectorwire.SyncState
-		incrementalF, fullF   []string
-		legacyIncrementalFail bool
-	}{
-		{name: "the failed step completes in a partial run",
-			steps:       []step{{im: true, failed: []string{"search"}}, partialIM("im", "search")},
-			incremental: connectorwire.SyncHealthy},
-		{name: "a partial run that did not reach it keeps the failure",
-			steps:       []step{{im: true, failed: []string{"search"}}, partialIM("im", "im:oc_1")},
-			incremental: connectorwire.SyncPartial, incrementalF: []string{"search"}},
-		{name: "one of two failed steps is not enough",
-			steps:       []step{{im: true, failed: []string{"search", "im:oc_1"}}, partialIM("search")},
-			incremental: connectorwire.SyncPartial, incrementalF: []string{"im:oc_1"}},
-		{name: "steps completed in different runs add up",
-			steps:       []step{{im: true, failed: []string{"search", "im:oc_1"}}, partialIM("search"), partialIM("im:oc_1")},
-			incremental: connectorwire.SyncHealthy},
-		{name: "a step that fails while another completes goes on",
-			steps:       []step{{im: true, failed: []string{"search"}}, {im: true, partial: true, failed: []string{"im:oc_1"}, completed: []string{"search"}}},
-			incremental: connectorwire.SyncPartial, incrementalF: []string{"im:oc_1"}},
-		{name: "a failed run is over once a run is committed",
-			steps:       []step{{im: true, failed: []string{stepRun}}, partialIM(stepRun)},
-			incremental: connectorwire.SyncHealthy},
-		{name: "a run that read everything ends any failure",
-			steps:       []step{{im: true, failed: []string{"search"}}, {im: true}},
-			incremental: connectorwire.SyncHealthy},
-		{name: "an earlier build's failure ends only with everything read", legacyIncrementalFail: true,
-			steps:       []step{partialIM("im", "search")},
-			incremental: connectorwire.SyncPartial, incrementalF: []string{stepUnknown}},
-		{name: "and then it does", legacyIncrementalFail: true,
-			steps:       []step{partialIM("im", "search"), {im: true}},
-			incremental: connectorwire.SyncHealthy},
-		{name: "a chat run says nothing about the full run's failure",
-			steps: []step{{failed: []string{"search"}}, partialIM("search")},
-			full:  connectorwire.SyncPartial, fullF: []string{"search"}},
-		{name: "a partial full run ends both when both steps completed",
-			steps:       []step{{im: true, failed: []string{"search"}}, {failed: []string{"search", generalSearchErrors}}, {partial: true, completed: []string{"search", generalSearchErrors}}},
-			incremental: connectorwire.SyncHealthy, full: connectorwire.SyncHealthy},
-		{name: "a partial full run ends only the failure it disproves",
-			steps:       []step{{im: true, failed: []string{"search"}}, {failed: []string{"search", generalSearchErrors}}, {partial: true, completed: []string{"search"}}},
-			incremental: connectorwire.SyncHealthy, full: connectorwire.SyncPartial, fullF: []string{generalSearchErrors}},
-		{name: "a partial run without a failure before it stays unobserved",
-			steps: []step{partialIM("im", "search")}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var b syncBinding
-			if tc.legacyIncrementalFail {
-				b.IncrementalSync = connectorwire.SyncHealth{}.Observe(now.Add(-time.Hour), imEvery, connectorwire.SyncReadFailed)
-			}
-			for i, s := range tc.steps {
-				o := runOutcome{at: now.Add(time.Duration(i) * 15 * time.Minute), partial: s.partial, failed: s.failed, completed: s.completed}
-				if len(s.failed) > 0 {
-					o.code = connectorwire.SyncReadFailed
-				}
-				b.observe(s.im, true, o)
-			}
-			if b.IncrementalSync.State != tc.incremental || !slices.Equal(b.IncrementalFailed, tc.incrementalF) {
-				t.Errorf("chat runs: %q %v, want %q %v", b.IncrementalSync.State, b.IncrementalFailed, tc.incremental, tc.incrementalF)
-			}
-			if b.FullSync.State != tc.full || !slices.Equal(b.FullFailed, tc.fullF) {
-				t.Errorf("full runs: %q %v, want %q %v", b.FullSync.State, b.FullFailed, tc.full, tc.fullF)
-			}
-		})
-	}
-}
-
-// The same through whole runs: a partial chat run ends the recorded failure only once it read the failed step to its
-// end, and a full run that stops on its budget does not hold the chat runs up while it works through a backlog.
-func TestLarkSyncPartialRunsEndFailuresAndKeepChatRunsOnTime(t *testing.T) {
-	w := newServiceWorld(t)
-	ctx := t.Context()
-	w.addSyncBot(t, "bsync", "cli_sync", larksyncwire.TierFull)
-	key, acc := w.adopt(t, "bsync", "ou_full", "acc-full", "ref-full", 24*time.Hour)
-	if _, err := w.svc.change(ctx, func(st *syncState) error {
-		st.binding(key).Tier = larksyncwire.TierFull
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	var next larksyncwire.Result
-	var mode string
-	w.script("bsync", acc, func(_ context.Context, b larksyncwire.Binding, _ func(context.Context) (string, error), _ map[string]string, _ larksyncwire.Index) (larksyncwire.Result, error) {
-		mode = b.Mode
-		return next, nil
-	})
-	run := func(wantMode string, res larksyncwire.Result) syncBinding {
-		t.Helper()
-		mode, next = "none", res
-		w.svc.tickOnce(ctx)
-		if mode != wantMode {
-			t.Fatalf("ran mode %q, want %q", mode, wantMode)
-		}
-		return w.binding(t, key)
-	}
-
-	b := run(larksyncwire.ModeFull, larksyncwire.Result{Partial: true, Cursors: map[string]string{searchResource: `{"to":9,"gaps":[[1,5]]}`}})
-	if !b.NextRunAt.Equal(w.now().Add(partialNext)) || !b.NextIMRunAt.Equal(w.now().Add(imEvery)) {
-		t.Fatalf("after a partial full run: next full %v, next chat run %v", b.NextRunAt.Sub(w.now()), b.NextIMRunAt.Sub(w.now()))
-	}
-
-	w.advance(imEvery)
-	b = run(larksyncwire.ModeIM, larksyncwire.Result{Partial: true, Cursors: map[string]string{"im:oc_1": "1"},
-		Errors: []larksyncwire.ResourceError{{Resource: searchResource, Kind: larksyncwire.ErrKindOther, Detail: "invalid param"}}})
-	if !b.IncrementalSync.ActiveFailure() || !slices.Equal(b.IncrementalFailed, []string{searchResource}) {
-		t.Fatalf("after the failure: %+v %v", b.IncrementalSync, b.IncrementalFailed)
-	}
-
-	w.advance(imEvery)
-	b = run(larksyncwire.ModeIM, larksyncwire.Result{Partial: true, Cursors: map[string]string{"im:oc_1": "2"}, Completed: []string{larksyncwire.ResIM, "im:oc_1"}})
-	if !b.IncrementalSync.ActiveFailure() {
-		t.Fatalf("a run that did not finish the search ended its failure: %+v", b.IncrementalSync)
-	}
-
-	w.advance(imEvery)
-	b = run(larksyncwire.ModeIM, larksyncwire.Result{Partial: true, Cursors: map[string]string{"im:oc_1": "3"}, Completed: []string{searchResource}})
-	if b.IncrementalSync.State != connectorwire.SyncHealthy || len(b.IncrementalFailed) != 0 {
-		t.Fatalf("the finished search left its failure: %+v %v", b.IncrementalSync, b.IncrementalFailed)
 	}
 }

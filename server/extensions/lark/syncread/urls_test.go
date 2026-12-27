@@ -1,9 +1,10 @@
-package larksync
+package syncread
 
 import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"github.com/nwverse/persona/server/extensions/lark/syncread/syncreadtest"
 	"strconv"
 	"testing"
 	"time"
@@ -141,7 +142,7 @@ func TestAttachmentRefRoundTrip(t *testing.T) {
 }
 
 func TestBackoffAndRetryWait(t *testing.T) {
-	s := NewSyncer(nil, func() time.Time { return testNow })
+	s := NewSyncer(nil, func() time.Time { return syncreadtest.Now })
 	s.jitter = func(time.Duration) time.Duration { return 0 }
 	for n, want := range []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 16 * time.Second, 32 * time.Second, time.Minute, time.Minute} {
 		if got := s.backoff(n, 0); got != want {
@@ -161,8 +162,8 @@ func TestBackoffAndRetryWait(t *testing.T) {
 
 // The limiter waits out a family's debt through the sleeper and never makes one family wait for another.
 func TestLimiterPerFamily(t *testing.T) {
-	clk := &fakeClock{t: testNow}
-	l := newLimiter(clk.now)
+	clk := syncreadtest.NewClock()
+	l := newLimiter(clk.Now)
 	l.rates = map[string]float64{famSearch: 1, famIM: 5}
 	if d := l.reserve(famSearch); d != 0 {
 		t.Fatalf("first search waits %v", d)
@@ -175,7 +176,7 @@ func TestLimiterPerFamily(t *testing.T) {
 			t.Fatalf("im request %d waits %v while search is limited", i, d)
 		}
 	}
-	clk.advance(2 * time.Second)
+	clk.Advance(2 * time.Second)
 	if d := l.reserve(famSearch); d != 0 {
 		t.Fatalf("search after the refill waits %v", d)
 	}
@@ -194,15 +195,15 @@ func TestLimiterPerFamily(t *testing.T) {
 // A limiter has the real rates unless unthrottledEnv is "1" (the extension manager's tests), which lifts every
 // family's.
 func TestLimiterUnthrottledOnlyByTheTestSwitch(t *testing.T) {
-	clk := &fakeClock{t: testNow}
+	clk := syncreadtest.NewClock()
 	for _, v := range []string{"", "0", "true"} {
 		t.Setenv(unthrottledEnv, v)
-		if l := newLimiter(clk.now); l.reserve(famSearch) != 0 || l.reserve(famSearch) != time.Second {
+		if l := newLimiter(clk.Now); l.reserve(famSearch) != 0 || l.reserve(famSearch) != time.Second {
 			t.Fatalf("%s=%q: a second message search in the same instant does not wait 1 s", unthrottledEnv, v)
 		}
 	}
 	t.Setenv(unthrottledEnv, "1")
-	l := newLimiter(clk.now)
+	l := newLimiter(clk.Now)
 	for fam := range familyRates {
 		for i := range 100 {
 			if d := l.reserve(fam); d != 0 {

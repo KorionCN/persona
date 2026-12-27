@@ -1,4 +1,4 @@
-package larksync
+package syncread
 
 import (
 	"context"
@@ -7,7 +7,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/larksyncwire"
+	"github.com/nwverse/persona/server/extensions/lark/syncread/internal/wire"
 )
 
 // Expiring before reservation costs nothing. Once a request has reserved a
@@ -39,7 +39,7 @@ func TestLinkedQueueReplay(t *testing.T) {
 	const before = `{"auth_epoch":"a","items":[{"token":"d","obj_type":"docx","alias":"w","status":"forbidden","retry_after":42,"attempts":1},{"token":"s","obj_type":"sheet","message_at":1}]}`
 	const after = `{"auth_epoch":"a","items":[{"token":"s","obj_type":"sheet","message_at":1},{"token":"d","obj_type":"docx","alias":"w","status":"forbidden","retry_after":42,"attempts":1},{"token":"b","obj_type":"doc","message_at":99,"backfill":true}]}`
 	s := NewSyncer(nil, nil)
-	add := []larksyncwire.PendingLinkCandidate{
+	add := []wire.PendingLinkCandidate{
 		{Token: "w", ObjType: "wiki"},
 		{Token: "b", ObjType: "doc", MessageAt: time.Unix(99, 0)},
 	}

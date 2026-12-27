@@ -1,4 +1,4 @@
-package larksync
+package syncread
 
 import (
 	"time"

@@ -1,3 +1,8 @@
+// Package larksync is the hub's built-in sync of what the owner's Lark accounts can read (docs/extensions/bots.md
+// "Reading as you: daily sync"): authorization, schedule, routes, the runs' commits and the knowledge-base connector. What a
+// run reads comes from the reader it shares with the Lark extension (server/extensions/lark/syncread), through reader.go.
+//
+//persona:layer application
 package larksync
 
 import (

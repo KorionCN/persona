@@ -1,4 +1,4 @@
-package larksync
+package syncread
 
 import (
 	"cmp"
@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/extensions/lark/formats"
-	"github.com/nwverse/persona/server/internal/larksyncwire"
+	"github.com/nwverse/persona/server/extensions/lark/syncread/internal/wire"
 )
 
 // IM reading bounds.
@@ -25,11 +25,11 @@ const (
 	imChatThreadsMost = 20              // threads read per chat per ModeIM run
 	p2pChatsMost      = 2000            // remembered single chats per binding
 	messageOverlap    = 5 * time.Minute // re-read before a chat's cursor: messages that landed late
-	searchResource    = larksyncwire.ResSearch
-	p2pSearchResource = larksyncwire.ResSearch + ":p2p"
+	searchResource    = wire.ResSearch
+	p2pSearchResource = wire.ResSearch + ":p2p"
 	// generalSearchErrors names the general message search's failures; single-chat discovery's are under searchResource.
-	generalSearchErrors = larksyncwire.ResSearch + ":general"
-	chatResourceStem    = larksyncwire.ResIM + ":"
+	generalSearchErrors = wire.ResSearch + ":general"
+	chatResourceStem    = wire.ResIM + ":"
 	threadCursorStem    = "im_thread:"
 	p2pChatsResource    = chatResourceStem + "p2p_chats"
 	imRoundRobinCursor  = chatResourceStem + "rr"
@@ -83,16 +83,16 @@ type page struct {
 // group chats. Chats are ordered oldest-cursor-first, and in ModeIM rotated past the last chat that stopped on budget
 // (im:rr) so no chat is starved behind a busy backlog. The documents tier does not read chats at all.
 func (r *run) readIM(ctx context.Context) error {
-	if r.b.Tier != larksyncwire.TierFull {
+	if r.b.Tier != wire.TierFull {
 		return nil
 	}
 	r.loadP2PChats()
 	defer r.saveP2PChats()
 	listed, err := r.listChats(ctx)
 	if err != nil {
-		return r.settle(ctx, larksyncwire.ResIM, err)
+		return r.settle(ctx, wire.ResIM, err)
 	}
-	r.complete(larksyncwire.ResIM)
+	r.complete(wire.ResIM)
 	seenListed := map[string]bool{}
 	all := make([]chatInfo, 0, len(listed)+len(r.p2pChats))
 	for _, c := range listed {
@@ -128,7 +128,7 @@ func (r *run) readIM(ctx context.Context) error {
 			return err
 		}
 	}
-	if r.b.Mode == larksyncwire.ModeIM {
+	if r.b.Mode == wire.ModeIM {
 		if stoppedOnBudget && lastChat != "" {
 			r.moveCursor(imRoundRobinCursor, lastChat)
 		} else if !stoppedOnBudget && r.cursors[imRoundRobinCursor] != "" && r.cursors[imRoundRobinCursor] != "-" {
@@ -150,7 +150,7 @@ func (r *run) orderChats(chats []chatInfo) []chatInfo {
 		cj := parseUnix(r.cursors[chatResourceStem+out[j].id])
 		return ci < cj
 	})
-	if r.b.Mode == larksyncwire.ModeIM {
+	if r.b.Mode == wire.ModeIM {
 		if rr := r.cursors[imRoundRobinCursor]; rr != "" && rr != "-" {
 			for i, c := range out {
 				if c.id == rr {
@@ -216,7 +216,7 @@ func (r *run) readChat(ctx context.Context, c chatInfo) error {
 	maxPages := chatPagesMost
 	maxThreads := 0
 	maxThreadPages := threadPagesMost
-	if r.b.Mode == larksyncwire.ModeIM {
+	if r.b.Mode == wire.ModeIM {
 		maxPages = imChatPagesMost
 		maxThreads = imChatThreadsMost
 		maxThreadPages = imThreadPagesMost
@@ -224,7 +224,7 @@ func (r *run) readChat(ctx context.Context, c chatInfo) error {
 
 	seen := map[string]bool{}
 	seenThreads := map[string]bool{}
-	var committedMsgs []larksyncwire.Message
+	var committedMsgs []wire.Message
 	var committedThreadCursors []threadCursorMove
 	extraURLs := map[string][]string{}
 	var committedLast int64 // newest create_time (ms) of fully committed chat items
@@ -253,7 +253,7 @@ func (r *run) readChat(ctx context.Context, c chatInfo) error {
 		var threadRootKeys []string
 		for _, am := range items {
 			if am.MessageID != "" && !am.Deleted && am.ThreadID != "" {
-				threadRootKeys = append(threadRootKeys, larksyncwire.KeyMessage+am.MessageID)
+				threadRootKeys = append(threadRootKeys, wire.KeyMessage+am.MessageID)
 			}
 		}
 		hasUnseenThreads := false
@@ -269,7 +269,7 @@ func (r *run) readChat(ctx context.Context, c chatInfo) error {
 			}
 		}
 
-		var pageMsgs []larksyncwire.Message
+		var pageMsgs []wire.Message
 		var pageThreadCursors []threadCursorMove
 		var pageLast int64
 		stoppedMidPage := false
@@ -282,7 +282,7 @@ func (r *run) readChat(ctx context.Context, c chatInfo) error {
 			if am.ThreadID != "" && !seenThreads[am.ThreadID] {
 				thCur := r.cursors[threadCursorStem+am.ThreadID]
 				resumingThread := thCur != "" && thCur != "done"
-				knownOverlap := !resumingThread && old > 0 && itemTime <= old && r.known[larksyncwire.KeyMessage+am.MessageID].ok
+				knownOverlap := !resumingThread && old > 0 && itemTime <= old && r.known[wire.KeyMessage+am.MessageID].ok
 				if knownOverlap && hasUnseenThreads {
 					seenThreads[am.ThreadID] = true
 				} else {
@@ -393,11 +393,11 @@ func (r *run) readChat(ctx context.Context, c chatInfo) error {
 		r.recordP2PChat(c.id, c.name)
 	}
 	for _, m := range committedMsgs {
-		r.addMessage(resource, m, larksyncwire.EntryChat)
+		r.addMessage(resource, m, wire.EntryChat)
 		backfill := old == 0 && !m.At.IsZero() && r.start.Sub(m.At) > recentLinkWindow
-		r.findMessageLeads(resource, larksyncwire.EntryMessage, m.Text, m.At, backfill)
+		r.findMessageLeads(resource, wire.EntryMessage, m.Text, m.At, backfill)
 		for _, u := range extraURLs[m.ID] {
-			r.findMessageLeads(resource, larksyncwire.EntryMessage, u, m.At, backfill)
+			r.findMessageLeads(resource, wire.EntryMessage, u, m.At, backfill)
 		}
 	}
 	cursor := max(committedLast, old)
@@ -427,7 +427,7 @@ type threadCursorMove struct {
 // when a previous run stopped partway through the thread. It returns any pending im_thread:<th> cursor update for
 // readChat to apply once the chat's messages are committed, so a later chat/thread failure never persists a moved
 // thread cursor for discarded replies.
-func (r *run) readThread(ctx context.Context, c chatInfo, th string, chatFrom, end int64, maxPages int, seen map[string]bool) ([]larksyncwire.Message, map[string][]string, threadCursorMove, bool, error) {
+func (r *run) readThread(ctx context.Context, c chatInfo, th string, chatFrom, end int64, maxPages int, seen map[string]bool) ([]wire.Message, map[string][]string, threadCursorMove, bool, error) {
 	thRes := threadCursorStem + th
 	thCur := r.cursors[thRes]
 	thOld := int64(0)
@@ -440,7 +440,7 @@ func (r *run) readThread(ctx context.Context, c chatInfo, th string, chatFrom, e
 			thFrom = resumed
 		}
 	}
-	var msgs []larksyncwire.Message
+	var msgs []wire.Message
 	var extra map[string][]string
 	var thLast int64
 	incomplete := false
@@ -514,7 +514,7 @@ func (r *run) listMessages(ctx context.Context, containerType, id string, from, 
 }
 
 // message turns an API message of chat c into the sync's Message.
-func (r *run) message(am apiMessage, c chatInfo) larksyncwire.Message {
+func (r *run) message(am apiMessage, c chatInfo) wire.Message {
 	if am.Sender.ID != "" && am.Sender.SenderType != "" {
 		r.senderTypes[am.Sender.ID] = am.Sender.SenderType
 	}
@@ -527,7 +527,7 @@ func (r *run) message(am apiMessage, c chatInfo) larksyncwire.Message {
 	if chatID == "" {
 		chatID = c.id
 	}
-	return larksyncwire.Message{
+	return wire.Message{
 		ID:       am.MessageID,
 		ChatID:   chatID,
 		ChatName: c.name,
@@ -550,7 +550,7 @@ func (r *run) fetchRawMessage(ctx context.Context, id string) (apiMessage, bool,
 	}
 	err := r.sess.getJSON(ctx, request{family: famIM, op: "get message", path: "/open-apis/im/v1/messages/" + pathEsc(id), query: map[string]string{"user_id_type": "open_id"}}, &data)
 	if err != nil {
-		if e := asSyncError(err); e != nil && (e.Kind == larksyncwire.ErrKindOther || e.Kind == larksyncwire.ErrKindUnreadable) {
+		if e := asSyncError(err); e != nil && (e.Kind == wire.ErrKindOther || e.Kind == wire.ErrKindUnreadable) {
 			return apiMessage{}, false, nil
 		}
 		return apiMessage{}, false, err
@@ -565,10 +565,10 @@ func (r *run) fetchRawMessage(ctx context.Context, id string) (apiMessage, bool,
 
 // fetchMessageWithURLs reads one message by id and any URLs embedded in interactive card action fields. ok is false
 // for one that cannot be read (deleted, or no longer visible to the owner): it is skipped, not a failure.
-func (r *run) fetchMessageWithURLs(ctx context.Context, id string) (larksyncwire.Message, []string, bool, error) {
+func (r *run) fetchMessageWithURLs(ctx context.Context, id string) (wire.Message, []string, bool, error) {
 	am, ok, err := r.fetchRawMessage(ctx, id)
 	if err != nil || !ok || am.Deleted {
-		return larksyncwire.Message{}, nil, false, err
+		return wire.Message{}, nil, false, err
 	}
 	c := r.chats[am.ChatID]
 	if c.id == "" {
@@ -724,7 +724,7 @@ func (r *run) fetchP2PChatName(ctx context.Context, chatID string) string {
 
 // messageText is a message's plain text by its type, and its attachments (Ref holds the bare file or image key; the
 // caller makes it a full Ref).
-func messageText(am apiMessage) (string, []larksyncwire.Attachment) {
+func messageText(am apiMessage) (string, []wire.Attachment) {
 	var c map[string]any
 	_ = json.Unmarshal([]byte(am.Body.Content), &c)
 	str := func(k string) string { s, _ := c[k].(string); return s }
@@ -756,16 +756,16 @@ func messageText(am apiMessage) (string, []larksyncwire.Attachment) {
 	return "[" + am.MsgType + "]", nil
 }
 
-func attachment(key, name, kind string) []larksyncwire.Attachment {
+func attachment(key, name, kind string) []wire.Attachment {
 	if key == "" {
 		return nil
 	}
-	return []larksyncwire.Attachment{{Ref: key, Name: name, Kind: kind}}
+	return []wire.Attachment{{Ref: key, Name: name, Kind: kind}}
 }
 
 // postText flattens a rich-text post: its title, then each paragraph's text, links and mentions; its images and
 // videos become attachments. A post read back may be wrapped in a language ("zh_cn": {…}).
-func postText(c map[string]any) (string, []larksyncwire.Attachment) {
+func postText(c map[string]any) (string, []wire.Attachment) {
 	if _, ok := c["content"]; !ok {
 		for _, k := range sortedKeys(c) {
 			if inner, ok := c[k].(map[string]any); ok {
@@ -777,7 +777,7 @@ func postText(c map[string]any) (string, []larksyncwire.Attachment) {
 		}
 	}
 	var lines []string
-	var files []larksyncwire.Attachment
+	var files []wire.Attachment
 	if t, _ := c["title"].(string); strings.TrimSpace(t) != "" {
 		lines = append(lines, t)
 	}
@@ -847,7 +847,7 @@ func sortedKeys[V any](m map[string]V) []string   { return slices.Sorted(maps.Ke
 // lookups (still checking message-carried names); a missing contact scope stops contact/v3 lookups for the rest of
 // the run while exposing sender_names as scope_missing, and a missing chat-members scope silently disables only the
 // chat-members fallback.
-func (r *run) nameSenders(ctx context.Context, msgs []larksyncwire.Message) {
+func (r *run) nameSenders(ctx context.Context, msgs []wire.Message) {
 	for i := range msgs {
 		m := &msgs[i]
 		if m.SenderName != "" {
@@ -952,20 +952,20 @@ func (r *run) readChatMembers(ctx context.Context, chatID, want string) map[stri
 // nameBook is the binding's name book (members.go), read from its cursor on first use.
 func (r *run) nameBook() *nameBook {
 	if r.book == nil {
-		r.book = parseNameBook(r.cursors[larksyncwire.SenderNamesCursor])
+		r.book = parseNameBook(r.cursors[wire.SenderNamesCursor])
 	}
 	return r.book
 }
 
 // saveNameBook keeps what the run learned in the name book: the senders it named and the users messages mentioned.
 func (r *run) saveNameBook() {
-	if r.b.Tier != larksyncwire.TierFull {
+	if r.b.Tier != wire.TierFull {
 		return
 	}
 	b := r.nameBook()
 	b.learnAll(r.msgNames, r.s.now())
-	if raw := b.encode(); raw != "" && raw != r.cursors[larksyncwire.SenderNamesCursor] {
-		r.moveCursor(larksyncwire.SenderNamesCursor, raw)
+	if raw := b.encode(); raw != "" && raw != r.cursors[wire.SenderNamesCursor] {
+		r.moveCursor(wire.SenderNamesCursor, raw)
 	}
 }
 
@@ -1067,7 +1067,7 @@ func (r *run) senderName(ctx context.Context, openID string) string {
 	err := r.sess.getJSON(ctx, request{family: famIM, op: "user name", path: "/open-apis/contact/v3/users/" + pathEsc(openID),
 		query: map[string]string{"user_id_type": "open_id"}}, &data)
 	if err != nil {
-		if e := asSyncError(err); e != nil && e.Kind == larksyncwire.ErrKindScope {
+		if e := asSyncError(err); e != nil && e.Kind == wire.ErrKindScope {
 			r.namesOff = true
 			// Keep readable messages and their cursors; expose the missing name permission separately.
 			r.fail("sender_names", err)

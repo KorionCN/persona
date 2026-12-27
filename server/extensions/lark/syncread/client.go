@@ -1,4 +1,4 @@
-package larksync
+package syncread
 
 import (
 	"bytes"
@@ -13,8 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/botcard"
-	"github.com/nwverse/persona/server/internal/larksyncwire"
+	"github.com/nwverse/persona/server/extensions/lark/syncread/internal/wire"
 )
 
 // Open-platform answer codes the readers act on.
@@ -122,18 +121,18 @@ func (ss *session) exchange(ctx context.Context, rq request, limit int64, raw bo
 			if e := asSyncError(err); e != nil {
 				return answer{}, e
 			}
-			return answer{}, &larksyncwire.Error{Kind: larksyncwire.ErrKindAuth, Op: "token", Msg: err.Error()}
+			return answer{}, &wire.Error{Kind: wire.ErrKindAuth, Op: "token", Msg: err.Error()}
 		}
 		a, err := ss.once(ctx, method, rq.url(ss.base), payload, tok, limit)
-		var fail *larksyncwire.Error
+		var fail *wire.Error
 		switch {
 		case err != nil && ctx.Err() != nil:
 			return answer{}, ctx.Err()
 		case err != nil:
-			if errors.Is(err, botcard.ErrTooLarge) {
+			if errors.Is(err, ErrTooLarge) {
 				return answer{}, err
 			}
-			fail = &larksyncwire.Error{Kind: larksyncwire.ErrKindTransient, Op: rq.op, Msg: err.Error()}
+			fail = &wire.Error{Kind: wire.ErrKindTransient, Op: rq.op, Msg: err.Error()}
 		default:
 			fail = classify(rq.op, a, raw, out)
 		}
@@ -143,15 +142,15 @@ func (ss *session) exchange(ctx context.Context, rq request, limit int64, raw bo
 		var retries *int
 		maxRetries := 0
 		switch fail.Kind {
-		case larksyncwire.ErrKindAuth:
+		case wire.ErrKindAuth:
 			if !retriedToken {
 				retriedToken = true
 				continue // the token func refreshes; one more try with what it gives
 			}
 			return answer{}, fail
-		case larksyncwire.ErrKindRateLimited:
+		case wire.ErrKindRateLimited:
 			retries, maxRetries = &limited, maxLimitedRetries
-		case larksyncwire.ErrKindTransient:
+		case wire.ErrKindTransient:
 			retries, maxRetries = &transient, maxTransientRetries
 		default:
 			return answer{}, fail
@@ -170,7 +169,7 @@ func (ss *session) exchange(ctx context.Context, rq request, limit int64, raw bo
 	}
 }
 
-// once makes one HTTP request and reads its answer, at most limit bytes (botcard.ErrTooLarge beyond).
+// once makes one HTTP request and reads its answer, at most limit bytes (ErrTooLarge beyond).
 func (ss *session) once(ctx context.Context, method, u string, payload []byte, tok string, limit int64) (answer, error) {
 	var body io.Reader
 	if payload != nil {
@@ -190,7 +189,7 @@ func (ss *session) once(ctx context.Context, method, u string, payload []byte, t
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusOK && resp.ContentLength > limit {
-		return answer{}, fmt.Errorf("%w: larger than %d bytes", botcard.ErrTooLarge, limit)
+		return answer{}, fmt.Errorf("%w: larger than %d bytes", ErrTooLarge, limit)
 	}
 	b, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
@@ -198,7 +197,7 @@ func (ss *session) once(ctx context.Context, method, u string, payload []byte, t
 	}
 	if int64(len(b)) > limit {
 		if resp.StatusCode == http.StatusOK {
-			return answer{}, fmt.Errorf("%w: larger than %d bytes", botcard.ErrTooLarge, limit)
+			return answer{}, fmt.Errorf("%w: larger than %d bytes", ErrTooLarge, limit)
 		}
 		b = b[:limit]
 	}
@@ -206,7 +205,7 @@ func (ss *session) once(ctx context.Context, method, u string, payload []byte, t
 }
 
 // classify is a's failure, or nil when a is a success (and then out holds its data).
-func classify(op string, a answer, raw bool, out any) *larksyncwire.Error {
+func classify(op string, a answer, raw bool, out any) *wire.Error {
 	var env struct {
 		Code  int             `json:"code"`
 		Msg   string          `json:"msg"`
@@ -218,7 +217,7 @@ func classify(op string, a answer, raw bool, out any) *larksyncwire.Error {
 	}
 	jerr := json.Unmarshal(a.body, &env)
 	after := retryWait(a.header, a.status, env.Code)
-	fail := func(kind string) *larksyncwire.Error {
+	fail := func(kind string) *wire.Error {
 		msg := env.Msg
 		if msg == "" {
 			msg = "HTTP " + strconv.Itoa(a.status)
@@ -226,31 +225,31 @@ func classify(op string, a answer, raw bool, out any) *larksyncwire.Error {
 		if extra := errorEnvelopeDetail(env.Error); extra != "" && !strings.Contains(msg, extra) {
 			msg += " (" + extra + ")"
 		}
-		return &larksyncwire.Error{Kind: kind, Op: op, Code: env.Code, HTTPStatus: a.status, Msg: msg, RetryAfter: after}
+		return &wire.Error{Kind: kind, Op: op, Code: env.Code, HTTPStatus: a.status, Msg: msg, RetryAfter: after}
 	}
 	switch {
 	case a.status == http.StatusUnauthorized || tokenGoneCodes[env.Code]:
-		return fail(larksyncwire.ErrKindAuth)
+		return fail(wire.ErrKindAuth)
 	case a.status == http.StatusTooManyRequests || env.Code == codeRateLimited || env.Code == codeChatRateLimited || env.Code == codeDriveDownloadRateLimited:
-		return fail(larksyncwire.ErrKindRateLimited)
+		return fail(wire.ErrKindRateLimited)
 	case a.status >= 500:
-		return fail(larksyncwire.ErrKindTransient)
+		return fail(wire.ErrKindTransient)
 	case scopeCodes[env.Code]:
-		return fail(larksyncwire.ErrKindScope)
+		return fail(wire.ErrKindScope)
 	case env.Code == codeChatUnreadable:
-		return fail(larksyncwire.ErrKindUnreadable)
+		return fail(wire.ErrKindUnreadable)
 	case jerr != nil:
-		e := fail(larksyncwire.ErrKindOther)
+		e := fail(wire.ErrKindOther)
 		e.Msg = "HTTP " + strconv.Itoa(a.status) + ": not JSON"
 		return e
 	case env.Code != 0 || a.status < 200 || a.status >= 300:
-		return fail(larksyncwire.ErrKindOther)
+		return fail(wire.ErrKindOther)
 	}
 	if out == nil || len(env.Data) == 0 || string(env.Data) == "null" {
 		return nil
 	}
 	if err := json.Unmarshal(env.Data, out); err != nil {
-		return &larksyncwire.Error{Kind: larksyncwire.ErrKindOther, Op: op, Msg: "decode: " + err.Error()}
+		return &wire.Error{Kind: wire.ErrKindOther, Op: op, Msg: "decode: " + err.Error()}
 	}
 	return nil
 }

@@ -892,3 +892,8 @@ func TestDeleteSyncBotDuringRunRevokesBindingAndDropsCursors(t *testing.T) {
 		t.Fatalf("revoked bot run left cursors behind: %v", got)
 	}
 }
+
+// sheetsScopeRefused is the platform's answer to a sheets read without a sheets scope (code 99991679).
+const sheetsScopeRefused = "scope Unauthorized. You do not have permission to perform the requested operation on the resource. " +
+	"Please request user re-authorization and try again. required one of these privileges under the user identity: " +
+	"[sheets:spreadsheet, drive:drive, sheets:spreadsheet:readonly]"

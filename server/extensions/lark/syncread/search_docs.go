@@ -1,4 +1,4 @@
-package larksync
+package syncread
 
 import (
 	"context"
@@ -8,8 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/kbwire"
-	"github.com/nwverse/persona/server/internal/larksyncwire"
+	"github.com/nwverse/persona/server/extensions/lark/syncread/internal/wire"
 )
 
 // Document and minutes search bounds.
@@ -283,7 +282,7 @@ func (r *run) runWindowedSearch(ctx context.Context, spec windowedSearchSpec) er
 // pass records explicit telemetry (LastHits, WindowsChecked, ZeroRuns) in the cursor.
 func (r *run) readDocSearch(ctx context.Context) error {
 	return r.runWindowedSearch(ctx, windowedSearchSpec{
-		resource:      larksyncwire.ResDocSearch,
+		resource:      wire.ResDocSearch,
 		ownerPhases:   2,
 		backfillPages: docSearchPagesMost,
 		incPages:      docSearchIncPages,
@@ -345,7 +344,7 @@ func (r *run) searchDocsWindow(ctx context.Context, phase int, start, end int64,
 // Phase 0 (open_time) tags documents as viewed (plus authored when owner_id/creator_id matches the binding owner);
 // phase 1 (creator_ids=[owner] + create_time) tags documents as authored.
 func (r *run) searchHits(ctx context.Context, phase int, units []searchUnit) (int64, error) {
-	const resource, entry = larksyncwire.ResDocSearch, larksyncwire.EntryDocSearch
+	const resource, entry = wire.ResDocSearch, wire.EntryDocSearch
 	var newest int64
 	for _, u := range units {
 		if r.overBudget() {
@@ -375,14 +374,14 @@ func (r *run) searchHits(ctx context.Context, phase int, units []searchUnit) (in
 		}
 		var sigs []string
 		if phase == 1 {
-			sigs = []string{kbwire.SignalAuthored}
+			sigs = []string{wire.SignalAuthored}
 		} else {
-			sigs = []string{kbwire.SignalViewed}
+			sigs = []string{wire.SignalViewed}
 			if r.isOwner(m.OwnerID) || r.isOwner(m.CreatorID) {
-				sigs = append(sigs, kbwire.SignalAuthored)
+				sigs = append(sigs, wire.SignalAuthored)
 			}
 		}
-		sigs = kbwire.CanonicalSignals(sigs)
+		sigs = wire.CanonicalSignals(sigs)
 		var err error
 		switch {
 		case typ == "minutes":
@@ -406,7 +405,7 @@ func (r *run) searchHits(ctx context.Context, phase int, units []searchUnit) (in
 // (code 1061004 and the like) is passed over: the documents in it they can read are search hits of their own, and
 // one such folder must not fail the whole search every run.
 func (r *run) walkSharedFolder(ctx context.Context, folder string, signals []string) error {
-	w := &driveWalk{resource: larksyncwire.ResDocSearch, entry: larksyncwire.EntryDocSearch, signals: kbwire.CanonicalSignals(signals)}
+	w := &driveWalk{resource: wire.ResDocSearch, entry: wire.EntryDocSearch, signals: wire.CanonicalSignals(signals)}
 	if err := r.walkFolder(ctx, w, folder, driveDepthMost-sharedFolderDepth+1); err != nil && passing(err) {
 		return err
 	}
@@ -416,7 +415,7 @@ func (r *run) walkSharedFolder(ctx context.Context, folder string, signals []str
 // searchWikiHit reads the document behind a wiki node search found: the node is resolved to its obj_token (one call,
 // cached for the run), so it is the same document the wiki walk or a message link reads.
 func (r *run) searchWikiHit(ctx context.Context, node, u, title string, signals []string) error {
-	const resource, entry = larksyncwire.ResDocSearch, larksyncwire.EntryDocSearch
+	const resource, entry = wire.ResDocSearch, wire.EntryDocSearch
 	info, ok := r.wikiNodes[node]
 	if !ok {
 		var data struct {
@@ -461,7 +460,7 @@ func (r *run) searchWikiHit(ctx context.Context, node, u, title string, signals 
 	}
 	sigs := slices.Clone(signals)
 	if info.personal || r.isOwner(info.owner) || r.isOwner(info.creator) {
-		sigs = append(sigs, kbwire.SignalAuthored)
+		sigs = append(sigs, wire.SignalAuthored)
 	}
 	return r.consider(ctx, resource, entry, docCandidate{
 		objToken: info.objToken,
@@ -470,7 +469,7 @@ func (r *run) searchWikiHit(ctx context.Context, node, u, title string, signals 
 		url:      u,
 		alias:    node,
 		edited:   info.edited,
-		signals:  kbwire.CanonicalSignals(sigs),
+		signals:  wire.CanonicalSignals(sigs),
 	})
 }
 
@@ -514,11 +513,11 @@ type minuteSearchProgress = docSearchProgress
 // minutes cost only an index lookup). Other listing failures keep the cursor where it was; a 0-hit pass records
 // explicit diagnostic counts in the cursor.
 func (r *run) readMinuteSearch(ctx context.Context) error {
-	const resource = larksyncwire.ResMinuteSearch
+	const resource = wire.ResMinuteSearch
 	readHits := func(items []minuteHit) (bool, error) {
 		keys := make([]string, 0, len(items))
 		for _, it := range items {
-			keys = append(keys, larksyncwire.KeyMinute+it.token)
+			keys = append(keys, wire.KeyMinute+it.token)
 		}
 		if err := r.lookup(ctx, keys...); err != nil {
 			return false, err
@@ -527,7 +526,7 @@ func (r *run) readMinuteSearch(ctx context.Context) error {
 			if r.overBudget() {
 				return true, nil
 			}
-			if err := r.readMinute(ctx, resource, keys[i], minuteLead{token: it.token, url: it.url, resource: resource, entry: larksyncwire.EntryMinuteSearch}); err != nil {
+			if err := r.readMinute(ctx, resource, keys[i], minuteLead{token: it.token, url: it.url, resource: resource, entry: wire.EntryMinuteSearch}); err != nil {
 				return false, err
 			}
 		}
@@ -602,7 +601,7 @@ func (r *run) searchMinutesWindow(ctx context.Context, phase int, start, end int
 // limit, transient, and unrelated parameter errors keep their normal handling.
 func isStalePageTokenError(err error) bool {
 	e := asSyncError(err)
-	if e == nil || e.Kind != larksyncwire.ErrKindOther {
+	if e == nil || e.Kind != wire.ErrKindOther {
 		return false
 	}
 	msg := strings.ToLower(e.Msg)
