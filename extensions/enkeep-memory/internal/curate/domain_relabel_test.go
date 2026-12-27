@@ -199,3 +199,39 @@ func TestRelabelStoreDomainsBidirectionalHotColdIdempotentAndRollback(t *testing
 		t.Fatalf("j-cold-dirty not restored: %+v", e)
 	}
 }
+
+func TestCollectDirtySourceIDsUnmasksNestedNonWorkMembers(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	// Parent has its own cat:health masking a nested member with domain=life;
+	// single-pass collection must gather BOTH parent and nested member so pass 2 is 0-change idempotent.
+	st.S.Entries["m-life"] = &entry.Entry{
+		ID: "m-life", Facet: entry.World, Grain: entry.Action, Status: entry.Stable,
+		Domain: entry.Life, Text: "work note wrongly labeled life", First: "2026-12-20", Last: "2026-12-20",
+	}
+	st.S.Entries["p-parent"] = &entry.Entry{
+		ID: "p-parent", Facet: entry.World, Grain: entry.Action, Status: entry.Stable,
+		Domain: entry.Work, Categories: []entry.Category{{Name: entry.CatHealth, By: entry.ByModel}},
+		Members: []string{"m-life"},
+		Text:    "work parent with masked member", First: "2026-12-20", Last: "2026-12-20",
+	}
+	if err := st.Save(); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	fm := &fakeRelabelModel{verdicts: map[string]relabelDecision{
+		"p-parent": {Verdict: entry.Work, Reason: "work"},
+		"m-life":   {Verdict: entry.Work, Reason: "work"},
+	}}
+	opts := DomainRelabelOptions{Direction: "both", MarkComplete: true, Model: fm}
+	r1, _, err := RelabelStoreDomains(context.Background(), st, opts)
+	if err != nil || r1.TotalChanges != 2 {
+		t.Fatalf("pass 1 want 2 changes, got %+v err=%v", r1, err)
+	}
+	r2, _, err := RelabelStoreDomains(context.Background(), st, opts)
+	if err != nil || r2.TotalChanges != 0 || r2.Applied {
+		t.Fatalf("pass 2 want strict 0-change idempotency, got %+v err=%v", r2, err)
+	}
+}

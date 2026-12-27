@@ -577,7 +577,8 @@ func collectDirtySourceIDs(st *store.State, explicit map[string]string, derivedB
 		return nil, err
 	}
 
-	// Trace every seed down through member/merged_into chains to leaf non-work sources.
+	// Trace every seed down through member/merged_into chains to ALL non-work source entries,
+	// including nested non-work members masked beneath a parent's own higher-tier label (e.g. cat:health or legacy_health_text).
 	visited := make(map[string]bool, len(seeds))
 	var walk func(id string)
 	walk = func(id string) {
@@ -591,17 +592,18 @@ func collectDirtySourceIDs(st *store.State, explicit map[string]string, derivedB
 			return
 		}
 		r := info.Reason
-		if strings.HasPrefix(r, "member:") || strings.HasPrefix(r, "merged_into:") || strings.HasPrefix(r, "dangling_") {
-			gn := graph[id]
+		isPropagated := strings.HasPrefix(r, "member:") || strings.HasPrefix(r, "merged_into:") || strings.HasPrefix(r, "dangling_")
+		if !isPropagated {
+			sources[id] = true
+		}
+		if gn, hasGraph := graph[id]; hasGraph {
 			if gn.mergedInto != "" {
 				walk(gn.mergedInto)
 			}
 			for _, m := range gn.members {
 				walk(m)
 			}
-			return
 		}
-		sources[id] = true
 	}
 	for id := range seeds {
 		walk(id)
