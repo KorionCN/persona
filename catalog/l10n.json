@@ -3202,5 +3202,29 @@
         "サーバー"
       ]
     }
+  },
+  "cloud-kibotos": {
+    "en": {
+      "name": "Kibotos",
+      "description": "Puts your Kibotos workspaces on the computers' page: lists them, shows whether each is running and when Kibotos stops it, and starts and stops them. Kibotos is paid, so nothing is created from here.",
+      "tags": [
+        "Cloud Hosts",
+        "Cloud",
+        "Sandbox",
+        "Kibotos",
+        "Servers"
+      ]
+    },
+    "ja": {
+      "name": "Kibotos",
+      "description": "Kibotos のワークスペースをコンピューターページにまとめます。一覧表示、稼働状況と自動停止時刻の確認、起動と停止ができます。Kibotos は有料のため、ここからは作成しません。",
+      "tags": [
+        "クラウドホスト",
+        "クラウド",
+        "サンドボックス",
+        "Kibotos",
+        "サーバー"
+      ]
+    }
   }
 }

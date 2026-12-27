@@ -209,6 +209,24 @@ and [the pricing page](https://instabox.sh/pricing):
 - **Known limit.** An account with more than 500 sandboxes gets no new one from here.
 - **Not used.** `deleteAfterSeconds` (at most 24 hours from creation): a new sandbox is kept until it is deleted.
 
+## Kibotos (`cloud-kibotos`)
+
+Lists the workspaces of each API key and starts, stops and force-stops them. Checked on 2026-12-27 against
+[the pricing page](https://kibo.to/pricing), [the API reference](https://docs.kibo.to/en/docs/api/), the
+[lifecycle](https://docs.kibo.to/en/docs/docs/lifecycle/) and [timeouts](https://docs.kibo.to/en/docs/docs/timeouts/)
+pages and the [OpenAPI description](https://api.kibo.to/v1/openapi.json):
+
+- **Paid.** No free compute and no credit; only the first 10 GiB of a workspace's root disk is not charged. The one
+  offer says `paid` and is blocked with a link to Kibotos's dashboard: nothing is created from here, by the assistant
+  or by a person. The API has no call that reports usage or quota, so no amount is shown.
+- **Start and stop.** A start names how long the workspace runs (a setting, an hour by default), since Kibotos stops
+  a started workspace after an hour when the start says nothing. Force stop is Kibotos's stop "at once", after which
+  recent writes may be lost. The hub's request id is the `Idempotency-Key`.
+- **States.** `failed` and a status the adapter does not know are unknown, with Kibotos's own word; Kibotos starts a
+  workspace from `stopped` or `failed`.
+- **API key.** An organization key with the `workspaces` scope, read and write, for the zones in use.
+- **Not found on the vendor's site.** A terms of service page, and whether sign-up needs a payment card.
+
 ## A sandbox as a worker
 
 A sandbox is a computer someone else runs. Treat it as untrusted: it gets work, never the keys to anything else.
