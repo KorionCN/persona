@@ -65,13 +65,6 @@ type ReplayMonthReport struct {
 	ProjectionsOut []*UnitProjection `json:"-"`
 }
 
-func archiveBaseKey(key string) string {
-	if idx := strings.Index(key, "#part="); idx >= 0 {
-		return key[:idx]
-	}
-	return key
-}
-
 // ReplayArchiveMonth re-projects and re-settles every archived answer of one YYYY-MM
 // month with zero model calls. A missing month is not an error and yields an empty report.
 func ReplayArchiveMonth(ctx context.Context, hs *Store, month string, opts ReplayOptions) (*ReplayMonthReport, error) {
@@ -140,7 +133,7 @@ func ReplayArchiveMonth(ctx context.Context, hs *Store, month string, opts Repla
 	idxByBase := map[string]int{}
 	err = arch.StreamMonth(month, func(e RawEntry) error {
 		rep.RawEntries++
-		base := archiveBaseKey(e.Key)
+		base := ArchiveBaseKey(e.Key)
 		if base == "" {
 			base = e.Chat + "\x00" + e.Day
 		}

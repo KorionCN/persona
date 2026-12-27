@@ -89,3 +89,39 @@ func TestWindowMultiDayEvidenceDatesAndSupply(t *testing.T) {
 		t.Fatalf("unexpected supplied evidence: %+v", supplied)
 	}
 }
+
+// TestWindowSupplyRejectsNonAdjacentDaysAndAllowsAdjacentDay specifically pins
+// the 1-day adjacency boundary in verify.Supply (M7): a detail on an adjacent
+// day (+1d) may be borrowed, while a detail two days away (+2d) must be rejected.
+func TestWindowSupplyRejectsNonAdjacentDaysAndAllowsAdjacentDay(t *testing.T) {
+	w := &Window{
+		Chat: "chats/synth-dm",
+		Day:  "2025-04-01",
+		Kind: "dm",
+		All: map[int]norm.Line{
+			1: norm.Parse(1, "09:00 Me: Planning the ZephyrGrid migration schedule."),
+			2: norm.Parse(2, "09:10 Alice: Confirmed NimbusProxy rollout for morning."),
+			3: norm.Parse(3, "09:20 Alice: Finalized CobaltRelay cutover plan."),
+		},
+		Shown: map[int]bool{1: true, 2: true, 3: true},
+		LineDay: map[int]string{
+			1: "2025-04-01",
+			2: "2025-04-02", // adjacent (+1 day)
+			3: "2025-04-03", // non-adjacent (+2 days)
+		},
+	}
+	ev, rej, _ := w.Item(schema.Item{
+		Claim:      "Planning the ZephyrGrid migration schedule.",
+		Confidence: "high",
+		Evidence:   []schema.Evidence{{N: 1, Quote: "Planning the ZephyrGrid migration schedule", Speaker: "Me"}},
+	})
+	if rej != "" {
+		t.Fatalf("unexpected reject: %s", rej)
+	}
+	if _, srej := w.Supply("ZephyrGrid migration schedule: NimbusProxy", ev); srej != "" {
+		t.Fatalf("adjacent day (+1d) Supply must succeed, got %q", srej)
+	}
+	if _, srej := w.Supply("ZephyrGrid migration schedule: CobaltRelay", ev); srej != DetailNotInEvidence {
+		t.Fatalf("M7: non-adjacent day (+2d) Supply must return %q, got %q", DetailNotInEvidence, srej)
+	}
+}

@@ -92,7 +92,18 @@ const maxEvidence = 60
 // overlapTwin is a live action of the same facet (and person) citing one of the same lines of the same unit and day
 // with nearly the same text: what two overlapping parts of one long unit both saw (dailyOverlapTokens).
 func overlapTwin(s *store.State, e *entry.Entry) *entry.Entry {
-	if e.Grain != entry.Action || s.EntryEvidenceCount(e) == 0 {
+	return overlapTwinWithOptions(nil, s, e, false)
+}
+
+// historyObserveTargetBlocked reports whether a history-era sighting must not
+// revive or modify old: deleted, non-live (retired/wrong/superseded), or truly
+// user-owned (user-edited, pinned, self-report, onboarding).
+func historyObserveTargetBlocked(old *entry.Entry) bool {
+	return old != nil && (old.Deleted || !old.Live() || entry.IsTrueUserOwned(old))
+}
+
+func overlapTwinWithOptions(st *store.Store, s *store.State, e *entry.Entry, includeInactiveAndCold bool) *entry.Entry {
+	if s == nil || e == nil || e.Grain != entry.Action {
 		return nil
 	}
 	type at struct {
@@ -112,10 +123,12 @@ func overlapTwin(s *store.State, e *entry.Entry) *entry.Entry {
 	if len(lines) == 0 && len(quotes) == 0 {
 		return nil
 	}
-	for _, id := range sortedKeys(s.Entries) {
-		o := s.Entries[id]
-		if o.Grain != entry.Action || o.Facet != e.Facet || o.Person != e.Person || o.Deleted || !o.Live() {
-			continue
+	matches := func(o *entry.Entry) bool {
+		if o == nil || o.Grain != entry.Action || o.Facet != e.Facet || o.Person != e.Person {
+			return false
+		}
+		if !includeInactiveAndCold && (o.Deleted || !o.Live()) {
+			return false
 		}
 		oEv := s.EntryEvidence(o)
 		sameLine := slices.ContainsFunc(oEv, func(x entry.Evidence) bool { return lines[at{x.Ref, x.Day, x.N}] })
@@ -123,10 +136,29 @@ func overlapTwin(s *store.State, e *entry.Entry) *entry.Entry {
 			return quotes[quoteEventKey(x.Day, x.Ref, s.QuoteOf(x))]
 		})
 		if !sameLine && !sameQuote {
-			continue
+			return false
 		}
-		if norm.Jaccard(o.Text, e.Text) >= overlapSame || (sameQuote && norm.Q(o.Choice) != "" && norm.Q(o.Choice) == norm.Q(e.Choice)) {
+		return norm.Jaccard(o.Text, e.Text) >= overlapSame || (sameQuote && norm.Q(o.Choice) != "" && norm.Q(o.Choice) == norm.Q(e.Choice))
+	}
+	for _, id := range sortedKeys(s.Entries) {
+		o := s.Entries[id]
+		if matches(o) {
 			return o
+		}
+	}
+	if includeInactiveAndCold && st != nil && st.HasColdTier() && !st.ColdLoaded() {
+		var found *entry.Entry
+		_ = s.StreamColdEntries(true, func(o *entry.Entry) error {
+			if found != nil {
+				return nil
+			}
+			if matches(o) {
+				found = o
+			}
+			return nil
+		})
+		if found != nil {
+			return found
 		}
 	}
 	return nil
@@ -294,10 +326,10 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 	old := s.Entries[id]
 	if old == nil && c.St.HasColdTier() && !c.St.ColdLoaded() {
 		if coldOld, ok, err := c.St.LookupColdOnly(id); err == nil && ok && coldOld != nil {
-			if coldOld.Deleted || (!coldOld.Live() && (allHistory || !isExpiredRetired(coldOld))) {
+			if allHistory && historyObserveTargetBlocked(coldOld) {
 				return ""
 			}
-			if allHistory && coldOld.User != nil && strings.TrimSpace(coldOld.User.Text) != "" {
+			if coldOld.Deleted || (!coldOld.Live() && !isExpiredRetired(coldOld)) {
 				return ""
 			}
 			if checkLiveDelta && c.isTombstonedByLiveDelta(coldOld, id) {
@@ -309,14 +341,14 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 		}
 	}
 	if old != nil {
+		if allHistory && historyObserveTargetBlocked(old) {
+			return ""
+		}
 		if old.Deleted || !old.Live() {
 			if !allHistory && isExpiredRetired(old) && (!checkLiveDelta || !c.isTombstonedByLiveDelta(old, id)) {
 				old = c.mutateEntry(id)
 				c.recordExpiredRetiredSightingWithOpts(old, e, now, run, opts)
 			}
-			return ""
-		}
-		if allHistory && old.User != nil && strings.TrimSpace(old.User.Text) != "" {
 			return ""
 		}
 		if checkLiveDelta && c.isTombstonedByLiveDelta(old, id) {
@@ -329,12 +361,16 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 		c.recordObservedForClaimsReread(id, e.Evidence)
 		return id
 	}
-	if old := overlapTwin(s, e); old != nil {
-		if allHistory && old.User != nil && strings.TrimSpace(old.User.Text) != "" {
+	if old := overlapTwinWithOptions(c.St, s, e, allHistory); old != nil {
+		if allHistory && historyObserveTargetBlocked(old) {
 			return ""
 		}
 		if checkLiveDelta && c.isTombstonedByLiveDelta(old, old.ID) {
 			return ""
+		}
+		if s.Entries[old.ID] == nil {
+			store.InternEntry(old)
+			c.putNewEntry(old)
 		}
 		// The same observation from the next part of a long unit (daily/16 parts overlap): one more sighting of it.
 		old = c.mutateEntry(old.ID)
@@ -367,13 +403,13 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 		e.ValidFrom = e.First // a relation holds from when it was first seen until newer evidence says otherwise
 	}
 	e.Scopes, e.ScopeDefaulted = accumulateScopesForMode(c.applicabilityMergeMode(), ScopeParty{}, scopePartyOfInState(c.St.S, e))
-	if !allHistory {
-		rawObs := initNewEntryClaimsWithOpts(e, opts)
-		if c.fastObsSink != nil && len(rawObs) > 0 {
-			c.fastObsSink[id] = append(c.fastObsSink[id], rawObs...)
-		}
+	rawObs := initNewEntryClaimsWithOpts(e, opts)
+	if c.fastObsSink != nil && len(rawObs) > 0 {
+		c.fastObsSink[id] = append(c.fastObsSink[id], rawObs...)
 	}
-	entry.AccumulateObservedProvenance(e, e.Evidence, c.quoteHintLookup())
+	if !allHistory {
+		entry.AccumulateObservedProvenance(e, e.Evidence, c.quoteHintLookup())
+	}
 	recountOwn(e)
 	e.Updated = now
 	c.putNewEntry(e)
@@ -595,19 +631,22 @@ func mergeSighting(old, e *entry.Entry, day string, hints entry.SessionHintLooku
 	}
 	// Persist ObservedSceneTypes and ObservedUserWeeks monotonically BEFORE trimEvidence(maxEvidence=60)
 	// so old high-frequency rules never lose cross-week/cross-scene provenance when older evidence lines rotate out.
-	entry.AccumulateObservedProvenance(old, e.Evidence, hints)
-	for _, sc := range e.ObservedSceneTypes {
-		if sc != "" && !slices.Contains(old.ObservedSceneTypes, sc) {
-			old.ObservedSceneTypes = append(old.ObservedSceneTypes, sc)
+	// Historical backfill sightings never contribute to live cross-week or cross-scene provenance.
+	if !newAllHistory {
+		entry.AccumulateObservedProvenance(old, e.Evidence, hints)
+		for _, sc := range e.ObservedSceneTypes {
+			if sc != "" && !slices.Contains(old.ObservedSceneTypes, sc) {
+				old.ObservedSceneTypes = append(old.ObservedSceneTypes, sc)
+			}
 		}
-	}
-	sort.Strings(old.ObservedSceneTypes)
-	for _, wk := range e.ObservedUserWeeks {
-		if wk != "" && !slices.Contains(old.ObservedUserWeeks, wk) {
-			old.ObservedUserWeeks = append(old.ObservedUserWeeks, wk)
+		sort.Strings(old.ObservedSceneTypes)
+		for _, wk := range e.ObservedUserWeeks {
+			if wk != "" && !slices.Contains(old.ObservedUserWeeks, wk) {
+				old.ObservedUserWeeks = append(old.ObservedUserWeeks, wk)
+			}
 		}
+		sort.Strings(old.ObservedUserWeeks)
 	}
-	sort.Strings(old.ObservedUserWeeks)
 	old.Evidence = trimEvidence(old.Evidence)
 	old.MergeCategories(e)              // what a sighting carries, the entry carries (0.2.0-beta.40)
 	old.MergeLeverage(e.Leverage)       // the wider reach, the longer horizon, the first principle (daily/17)
@@ -631,12 +670,46 @@ func mergeSighting(old, e *entry.Entry, day string, hints entry.SessionHintLooku
 	recountOwn(old)
 }
 
-// trimEvidence keeps the newest maxEvidence lines (Count remembers the sightings whose lines went).
+// trimEvidence keeps up to maxEvidence rows. When mixed-era entries overflow,
+// oldest era=history rows are evicted first so historical backfill never
+// pushes newer daily/live evidence out of the window.
 func trimEvidence(ev []entry.Evidence) []entry.Evidence {
 	if len(ev) <= maxEvidence {
 		return ev
 	}
-	return slices.Clone(ev[len(ev)-maxEvidence:])
+	excess := len(ev) - maxEvidence
+	var histIdx []int
+	for i, row := range ev {
+		if row.Era == entry.EraHistory {
+			histIdx = append(histIdx, i)
+		}
+	}
+	drop := make(map[int]bool, min(excess, len(histIdx)))
+	if len(histIdx) > 0 {
+		sort.Slice(histIdx, func(a, b int) bool {
+			ea, eb := ev[histIdx[a]], ev[histIdx[b]]
+			if ea.Day != eb.Day {
+				return ea.Day < eb.Day
+			}
+			if ea.N != eb.N {
+				return ea.N < eb.N
+			}
+			return histIdx[a] < histIdx[b]
+		})
+		for i := 0; i < len(histIdx) && i < excess; i++ {
+			drop[histIdx[i]] = true
+		}
+	}
+	kept := make([]entry.Evidence, 0, len(ev)-len(drop))
+	for i, row := range ev {
+		if !drop[i] {
+			kept = append(kept, row)
+		}
+	}
+	if len(kept) <= maxEvidence {
+		return kept
+	}
+	return slices.Clone(kept[len(kept)-maxEvidence:])
 }
 
 // occurrences are the distinct (unit, day) of an entry's own evidence.

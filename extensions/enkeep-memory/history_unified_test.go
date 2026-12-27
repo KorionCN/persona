@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/history"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/kbsrc"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/memsrc"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
@@ -157,9 +158,65 @@ func TestAppHistoryUnifiedPipelineEndToEnd(t *testing.T) {
 			worldE.Status, worldE.Count, obsE.Status, obsE.Count)
 	}
 
-	// Verify hot-tier recall prefixes the all-history World fact with its historical date.
+	// Verify recallSourceFromEntryWithLookup carries HistoricalDay separately (keeping
+	// body text pure for scoring/dedup/truncation) and SelectRecall attaches the
+	// historical prefix at render time.
 	src := recallSourceFromEntryWithLookup(st.S, worldE, nil, nil)
-	if !strings.HasPrefix(src.Text, "[Historical record 2025-05-01 (past context, not current state)] ") {
-		t.Fatalf("all-history world recall text missing historical prefix: %q", src.Text)
+	if src.HistoricalDay != "2025-05-01" {
+		t.Fatalf("all-history world recall source HistoricalDay = %q, want 2025-05-01", src.HistoricalDay)
+	}
+	if strings.HasPrefix(src.Text, "[Historical record") {
+		t.Fatalf("recall source Text must stay pure body text before selection/dedup, got %q", src.Text)
+	}
+	idx := memsrc.BuildRecallIndex([]memsrc.RecallSource{src}, memsrc.DefaultRecallIndexOptions())
+	recRes := memsrc.SelectRecall(memsrc.RecallRequest{
+		Trigger:             memsrc.RecallTriggerTurnOpen,
+		Domain:              "life",
+		IsOwnerPrivateSpace: true,
+		Query:               "orchard drip controller zone 2",
+		Kinds:               []string{memsrc.RecallKindEntityFact},
+	}, idx, nil, now)
+	if len(recRes.Items) != 1 || !strings.HasPrefix(recRes.Items[0].Text, "[Historical record 2025-05-01 (past context, not current state)] ") {
+		t.Fatalf("rendered recall item missing historical prefix: %+v", recRes.Items)
+	}
+
+	// Simulate mid-write crash: state.json already has the committed entries, while
+	// extract-done & queue ack were lost before completion -> re-enqueueing and
+	// re-running RunHistoryExecute must be completely idempotent (same 2 entries,
+	// identical evidence row counts, 0 duplicates).
+	evBefore := make(map[string]int, len(st.S.Entries))
+	for id, e := range st.S.Entries {
+		evBefore[id] = len(e.Evidence)
+	}
+	st.Unlock()
+	if err := os.Remove(filepath.Join(st.Dir, history.DirName, "extract-done.jsonl")); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	hs2, err := history.Open(st.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, day := range []string{"2025-05-01", "2025-05-02"} {
+		if _, _, err := hs2.TypedQueue().EnqueueSuperseding(history.QueueItem{
+			Chat: "dm-orchard", Day: day, Fingerprint: "fp-rerun-" + day, Era: history.EraHistory, Source: "openwechat", Batch: "e2e-rerun",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rep2, err := a.RunHistoryExecute(t.Context())
+	if err != nil {
+		t.Fatalf("rerun RunHistoryExecute: %v", err)
+	}
+	if rep2.Processed != 2 || rep2.Acked != 2 {
+		t.Fatalf("rerun counts mismatch: %+v", rep2)
+	}
+	st.Lock()
+	if len(st.S.Entries) != 2 {
+		t.Fatalf("mid-crash rerun duplicated entries: got %d, want 2", len(st.S.Entries))
+	}
+	for id, e := range st.S.Entries {
+		if len(e.Evidence) != evBefore[id] {
+			t.Fatalf("mid-crash rerun altered evidence count on %s: got %d, want %d (%+v)", id, len(e.Evidence), evBefore[id], e.Evidence)
+		}
 	}
 }

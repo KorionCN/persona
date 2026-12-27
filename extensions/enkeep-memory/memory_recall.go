@@ -1140,13 +1140,9 @@ func recallSourceFromEntryWithLookup(st *store.State, e *entry.Entry, entityName
 			}
 		}
 	}
+	historicalDay := ""
 	if e.Facet == entry.World && bodyText != "" && st.EntryAllHistoryEvidence(e) {
-		if day := strings.TrimSpace(firstNonEmptyStr(e.Last, e.First)); day != "" {
-			prefix := "[Historical record " + day + " (past context, not current state)] "
-			if !strings.HasPrefix(bodyText, "[Historical record ") {
-				bodyText = prefix + bodyText
-			}
-		}
+		historicalDay = strings.TrimSpace(firstNonEmptyStr(e.Last, e.First))
 	}
 	var cats []string
 	for _, c := range e.Categories {
@@ -1161,35 +1157,36 @@ func recallSourceFromEntryWithLookup(st *store.State, e *entry.Entry, entityName
 	dom := memsrc.RecallPrivacyToWireDomain(e.Domain, cls)
 
 	src := memsrc.RecallSource{
-		ID:           e.ID,
-		Facet:        string(e.Facet),
-		MemoryClass:  string(e.MemoryClassV06),
-		Text:         bodyText,
-		Situation:    e.Situation,
-		Choice:       e.Choice,
-		Fix:          e.Fix,
-		Pitfall:      e.Pitfall,
-		Object:       e.Object,
-		Domain:       dom,
-		OriginSpace:  e.OriginSpace,
-		TaskType:     e.TaskType,
-		TaskHint:     e.TaskHint,
-		WorkflowKind: e.WorkflowKind,
-		Steps:        e.Steps,
-		AntiPatterns: e.AntiPatterns,
-		LineageKey:   e.LedgerRef,
-		SourceRef:    e.OriginVersion,
-		UpdatedAt:    e.Updated,
-		LastDay:      e.Last,
-		FirstDay:     e.First,
-		ActiveDays:   e.ActiveDays,
-		Sessions:     e.Sessions,
-		Count:        e.Count,
-		Origin:       string(e.Origin),
-		Flags:        e.Flags,
-		Rejected:     !e.Live(),
-		Durable:      e.Status == entry.Stable && !e.Inferred && !e.ReportedOnly,
-		CounterCount: len(e.Counters),
+		ID:            e.ID,
+		Facet:         string(e.Facet),
+		MemoryClass:   string(e.MemoryClassV06),
+		Text:          bodyText,
+		Situation:     e.Situation,
+		Choice:        e.Choice,
+		Fix:           e.Fix,
+		Pitfall:       e.Pitfall,
+		Object:        e.Object,
+		Domain:        dom,
+		OriginSpace:   e.OriginSpace,
+		TaskType:      e.TaskType,
+		TaskHint:      e.TaskHint,
+		WorkflowKind:  e.WorkflowKind,
+		Steps:         e.Steps,
+		AntiPatterns:  e.AntiPatterns,
+		LineageKey:    e.LedgerRef,
+		SourceRef:     e.OriginVersion,
+		UpdatedAt:     e.Updated,
+		LastDay:       e.Last,
+		FirstDay:      e.First,
+		ActiveDays:    e.ActiveDays,
+		Sessions:      e.Sessions,
+		Count:         e.Count,
+		Origin:        string(e.Origin),
+		Flags:         e.Flags,
+		Rejected:      !e.Live(),
+		Durable:       e.Status == entry.Stable && !e.Inferred && !e.ReportedOnly,
+		CounterCount:  len(e.Counters),
+		HistoricalDay: historicalDay,
 	}
 	// Prefer the v0.6 class; fall back to the legacy MemoryClass only when the
 	// v0.6 field is absent. The condition must test the projected value, not

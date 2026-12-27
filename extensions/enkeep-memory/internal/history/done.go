@@ -13,6 +13,28 @@ import (
 // daily extraction pipeline. Legacy rows omit this field and decode empty.
 const HistoryInputVersion = "curate-v1"
 
+// Explicit per-day extraction outcome states. Legacy done markers without an
+// explicit outcome decode empty and are treated as OutcomeComplete when they
+// carry no SkippedRanges.
+const (
+	OutcomeComplete = "complete"
+	OutcomePartial  = "partial"
+	OutcomeFailed   = "failed"
+)
+
+// archivePartDelimiter is the single canonical separator between a base archive
+// key and its chunk part suffix across archive writes, done markers, and replay.
+const archivePartDelimiter = "#p="
+
+// SkippedLineRange records a contiguous original KB line range [Start, End]
+// within a single day that could not be extracted after bounded line splitting,
+// together with its terminal cause ("refused" or "unreadable").
+type SkippedLineRange struct {
+	Start int    `json:"start"`
+	End   int    `json:"end"`
+	Cause string `json:"cause"`
+}
+
 // ExtractDoneRecord is one durable "extraction complete" marker in
 // history/extract-done.jsonl. It is deliberately separate from the queue
 // lifecycle (queue.jsonl enqueued/acked/skipped = collection/scheduling
@@ -67,6 +89,26 @@ type ExtractDoneRecord struct {
 	// InputVersion identifies the input assembly format ("curate-v1" for the
 	// shared daily pipeline; empty for legacy pre-unification rows).
 	InputVersion string `json:"input_version,omitempty"`
+	// Outcome explicitly distinguishes complete vs partial extraction results.
+	// Empty decodes as OutcomeComplete unless SkippedRanges is non-empty.
+	Outcome string `json:"outcome,omitempty"`
+	// SkippedRanges records original KB line ranges skipped due to refusal or
+	// unreadable model replies during single-day bounded splitting.
+	SkippedRanges []SkippedLineRange `json:"skipped_ranges,omitempty"`
+}
+
+// EffectiveOutcome returns the normalized outcome state for r.
+func (r ExtractDoneRecord) EffectiveOutcome() string {
+	switch strings.TrimSpace(r.Outcome) {
+	case OutcomePartial:
+		return OutcomePartial
+	case OutcomeFailed:
+		return OutcomeFailed
+	}
+	if len(r.SkippedRanges) > 0 {
+		return OutcomePartial
+	}
+	return OutcomeComplete
 }
 
 // ExtractDoneStore is the append-only extraction-done log with a folded
@@ -262,5 +304,41 @@ func ArchivePartKey(baseKey, part string) string {
 	if p == "" {
 		return baseKey
 	}
-	return baseKey + "#p=" + p
+	return baseKey + archivePartDelimiter + p
+}
+
+// ParseArchivePartKey splits a RawEntry.Key written by ArchivePartKey back into
+// its base archive key and part suffix. Keys without a part suffix return
+// (key, "", false).
+func ParseArchivePartKey(key string) (baseKey, part string, hasPart bool) {
+	idx := strings.Index(key, archivePartDelimiter)
+	if idx < 0 {
+		return key, "", false
+	}
+	return key[:idx], key[idx+len(archivePartDelimiter):], true
+}
+
+// ArchiveBaseKey returns the base unit/batch archive key with any chunk part
+// suffix removed.
+func ArchiveBaseKey(key string) string {
+	base, _, _ := ParseArchivePartKey(key)
+	return base
+}
+
+// PartialRecords returns all latest ExtractDoneRecords whose effective outcome
+// is OutcomePartial, sorted by key for deterministic operator reporting.
+func (d *ExtractDoneStore) PartialRecords() ([]ExtractDoneRecord, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if err := d.loadLocked(); err != nil {
+		return nil, err
+	}
+	var out []ExtractDoneRecord
+	for _, rec := range d.cache {
+		if rec.EffectiveOutcome() == OutcomePartial {
+			out = append(out, rec)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
+	return out, nil
 }

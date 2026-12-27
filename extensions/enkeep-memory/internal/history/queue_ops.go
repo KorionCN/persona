@@ -35,10 +35,6 @@ const SkipReasonCurrentEra = "current_era_online_lane"
 // rezone) so it is processed once.
 const SkipReasonDayNotFound = "day_not_found"
 
-// SkipReasonStructuralAdmission marks a pending item filtered out by structural
-// admission (bot chat, group with no owner speech, or short fragment).
-const SkipReasonStructuralAdmission = "structural_admission"
-
 // SkipReasonUnreadableExhausted marks a single-day item whose model output remained
 // unreadable or unparseable after bounded bisect and line-level split retries.
 const SkipReasonUnreadableExhausted = "unreadable_exhausted"

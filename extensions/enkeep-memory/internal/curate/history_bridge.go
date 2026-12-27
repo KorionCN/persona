@@ -42,13 +42,6 @@ func NewHistoryBridge(c *Curator) *HistoryBridge {
 	return &HistoryBridge{c: c}
 }
 
-// OwnerNames returns the resolved owner name list (excluding generic words) for
-// structural admission and verification.
-func (b *HistoryBridge) OwnerNames(ctx context.Context) []string {
-	owner, _ := b.ownerAndKnown(ctx)
-	return append([]string(nil), owner...)
-}
-
 func (b *HistoryBridge) ownerAndKnown(ctx context.Context) ([]string, *known) {
 	b.mu.Lock()
 	if b.cachedReady {
@@ -175,7 +168,9 @@ func (b *HistoryBridge) buildComposite(ctx context.Context, chat string, days []
 
 	// Structural tier: DMs are TierOwn; groups with owner speech are TierEngaged;
 	// groups without owner speech stay TierBackground so stranger lines cannot
-	// produce self-attributed observations or decisions.
+	// produce self-attributed observations or decisions. Only lines resolved to
+	// WhoSelf with RoleUser (matching observe.go:own) count as owner speech; never
+	// match display names or literal "me" fallbacks.
 	tier := triage.TierOwn
 	if strings.EqualFold(strings.TrimSpace(u.Meta.Kind), "group") {
 		tier = triage.TierBackground
@@ -183,7 +178,7 @@ func (b *HistoryBridge) buildComposite(ctx context.Context, chat string, days []
 			if !shown[l.N] {
 				continue
 			}
-			if u.Who[l.N] == entry.WhoSelf || l.Speaker == norm.Me || strings.EqualFold(l.Speaker, "me") {
+			if u.Who[l.N] == entry.WhoSelf && voice.Role(l, u.Meta.Kind) == voice.RoleUser {
 				tier = triage.TierEngaged
 				break
 			}
@@ -277,14 +272,12 @@ func (b *HistoryBridge) ExtractBatch(ctx context.Context, req history.BatchExtra
 		maxSplitDepth = maxRefusalDepth
 	}
 
-	callPart := func(pd triage.Decision, partName string) (string, error) {
+	callPart := func(pd triage.Decision) (string, error) {
 		mr, _ := buildDigestRequest(snap, comp.u, pd, owner, k)
-		// Respect chat-ID privacy blanking when configured keywords match the chat ID.
-		userJSON := mr.User
 		creq := history.ContractRequest{
 			Step:      "daily",
 			System:    mr.System,
-			UserJSON:  userJSON,
+			UserJSON:  mr.User,
 			Schema:    mr.Schema,
 			MaxTokens: mr.MaxTokens,
 			Multiple:  multiCall,
@@ -327,7 +320,7 @@ func (b *HistoryBridge) ExtractBatch(ctx context.Context, req history.BatchExtra
 
 	for _, pt := range parts {
 		if !singleDay {
-			raw, err := callPart(pt.d, pt.part)
+			raw, err := callPart(pt.d)
 			if err != nil {
 				return res, err
 			}
@@ -337,8 +330,9 @@ func (b *HistoryBridge) ExtractBatch(ctx context.Context, req history.BatchExtra
 			continue
 		}
 
-		// Single-day batch: run bounded line-level SplitOn on unreadable output,
-		// skip immediately on content-policy refusal, and never retry infinitely.
+		// Single-day batch: run bounded line-level SplitOn on content-isolatable
+		// errors (refused / unreadable), record skipped original line ranges so
+		// partial completions are explicit and queryable, and never retry infinitely.
 		lines := shownLines(pt.d)
 		first := true
 		anyRefused := false
@@ -355,14 +349,17 @@ func (b *HistoryBridge) ExtractBatch(ctx context.Context, req history.BatchExtra
 				}
 				partName = formatLinePartRange(ns)
 			}
-			raw, err := callPart(pd, partName)
+			raw, err := callPart(pd)
 			if err != nil {
 				return err
 			}
 			return appendProjected(partName, pd, raw)
-		}, func(_ []int, cause string, outcome model.SplitOutcome, _ error) {
+		}, func(ns []int, cause string, outcome model.SplitOutcome, _ error) {
 			if outcome != model.SplitOutcomeSkipped {
 				return
+			}
+			if rng, ok := skippedOrigLineRange(ns, comp.lineOrigN, cause); ok {
+				res.SkippedRanges = append(res.SkippedRanges, rng)
 			}
 			if cause == model.SplitCauseUnreadable {
 				anyUnreadableSkipped = true
@@ -499,8 +496,13 @@ func (b *HistoryBridge) projectAnswer(comp historyComposite, shown map[int]bool,
 		}
 	}
 
-	// 2. Observations -> Entries (exact daily checkObservation + v2 envelope).
+	// 2. Observations -> Entries (exact daily checkObservation + v2 envelope +
+	// single primary domain unification & quote-event twin dedup, mirroring ingestObservations).
 	nonReal := 0
+	checked := make([]observation, len(out.Observations))
+	origDomain := make([]string, len(out.Observations))
+	eventCands := map[string][]*entry.Entry{}
+	st := b.c.state()
 	for i, o := range out.Observations {
 		var nv extractObsNorm
 		if i < len(v2) {
@@ -524,25 +526,105 @@ func (b *HistoryBridge) projectAnswer(comp historyComposite, shown map[int]bool,
 		}
 		applyExtractV2(r.e, nv)
 		r.e.ScopeDefaulted = scopeDefaultedAtBirth(effectivePrompt, o.Scope, r.e.Scopes)
+		checked[i] = r
+		origDomain[i] = r.e.Domain
+		for _, ek := range entryQuoteEventKeys(st, r.e) {
+			eventCands[ek] = append(eventCands[ek], r.e)
+		}
+	}
+
+	// Enforce single primary domain per (day, ref, norm.Q(quote)) across existing
+	// state (every day covered by the composite batch) and this batch.
+	primaryByEvent := map[string]string{}
+	seenDays := map[string]bool{}
+	for _, day := range comp.lineDay {
+		if day == "" || seenDays[day] {
+			continue
+		}
+		seenDays[day] = true
+		for ek, pd := range existingPrimaryDomainsForUnit(st, day, u.Ref) {
+			primaryByEvent[ek] = pd
+		}
+	}
+	if len(seenDays) == 0 && u.Day != "" {
+		primaryByEvent = existingPrimaryDomainsForUnit(st, u.Day, u.Ref)
+	}
+	eventConflicted := map[string]bool{}
+	for ek, cands := range eventCands {
+		seenDom := map[string]bool{}
+		for _, cand := range cands {
+			seenDom[cand.Domain] = true
+		}
+		if prev, exists := primaryByEvent[ek]; exists {
+			seenDom[prev] = true
+		} else {
+			primaryByEvent[ek] = resolvePrimaryDomainForEvent(u, cands)
+		}
+		if len(seenDom) >= 2 {
+			eventConflicted[ek] = true
+		}
+	}
+
+	keptByEvent := map[string][]*entry.Entry{}
+	for i := range out.Observations {
+		r := checked[i]
+		if r.rej != "" || r.e == nil {
+			continue
+		}
+		eks := entryQuoteEventKeys(st, r.e)
+		conflicted := false
+		for _, ek := range eks {
+			if pd := primaryByEvent[ek]; pd != "" && r.e.Domain != pd {
+				r.e.Domain = pd
+			}
+			if eventConflicted[ek] {
+				conflicted = true
+			}
+		}
+		dup := false
+		for _, ek := range eks {
+			for _, prev := range keptByEvent[ek] {
+				if sameQuoteEventTwin(prev, r.e, conflicted || origDomain[i] != prev.Domain) {
+					dup = true
+					break
+				}
+			}
+			if dup {
+				break
+			}
+		}
+		if dup {
+			continue
+		}
+		for _, ek := range eks {
+			keptByEvent[ek] = append(keptByEvent[ek], r.e)
+		}
 		stampHistoryEntry(r.e, effectivePrompt, "", nowRFC)
 		projected = append(projected, r.e)
 	}
 	return projected, len(out.Observations), factsKept, nonReal, nil
 }
 
-func factGateWithLang(it schema.Item, owner []string, lang string) (string, []string) {
-	if slices.ContainsFunc([]string{it.Claim, it.Impact, it.About, it.ImpactObject}, verify.Secret) {
-		return verify.SecretFound, nil
+func skippedOrigLineRange(ns []int, lineOrigN map[int]int, cause string) (history.SkippedLineRange, bool) {
+	if len(ns) == 0 {
+		return history.SkippedLineRange{}, false
 	}
-	texts := []string{it.Claim, it.Impact}
-	cats, ok := categoriesForFacet(entry.World, it.Sensitive, texts...)
-	if !ok {
-		return verify.Schema, nil
+	minOrig, maxOrig := 0, 0
+	for _, n := range ns {
+		orig := n
+		if lineOrigN != nil {
+			if mapped := lineOrigN[n]; mapped > 0 {
+				orig = mapped
+			}
+		}
+		if minOrig == 0 || orig < minOrig {
+			minOrig = orig
+		}
+		if orig > maxOrig {
+			maxOrig = orig
+		}
 	}
-	if strings.TrimSpace(it.Sensitive) == "" {
-		cats = slices.DeleteFunc(cats, func(n string) bool { return n == entry.CatFinance })
-	}
-	return wordingCheck(factFields(&it), lang, owner), cats
+	return history.SkippedLineRange{Start: minOrig, End: maxOrig, Cause: cause}, true
 }
 
 func historyOriginVersion(promptVersion string) string {
@@ -592,66 +674,6 @@ func stampHistoryEntry(e *entry.Entry, promptVersion, itemWhen, nowRFC string) {
 			e.Vt = &entry.ValidTime{F: minDay, P: "day", B: "observed"}
 		}
 	}
-}
-
-// HistoryObserveAction classifies what Curator.Observe would do for a history entry
-// without mutating state ("add", "merge", or "skip") so dry-run replay reports exact
-// counts before any write occurs. Call with the store lock held (or on an offline store).
-type HistoryObserveAction string
-
-const (
-	HistoryObserveAdd   HistoryObserveAction = "add"
-	HistoryObserveMerge HistoryObserveAction = "merge"
-	HistoryObserveSkip  HistoryObserveAction = "skip"
-)
-
-func (c *Curator) ClassifyHistoryObserve(e *entry.Entry) (HistoryObserveAction, string) {
-	if c == nil || c.St == nil || c.St.S == nil || e == nil {
-		return HistoryObserveSkip, ""
-	}
-	s := c.St.S
-	if tombstoned(s, e.Facet, e.Text, e.Person) {
-		return HistoryObserveSkip, ""
-	}
-	if blockedUntrustedAgentAuthority(s, e) {
-		return HistoryObserveSkip, ""
-	}
-	grain := e.Grain
-	if grain == "" {
-		grain = entry.Action
-	}
-	id := EntryID(e.Facet, grain, e.Text, e.Person)
-	if c.isTombstonedByLiveDelta(e, id) {
-		return HistoryObserveSkip, ""
-	}
-	old := s.Entries[id]
-	if old == nil && c.St.HasColdTier() && !c.St.ColdLoaded() {
-		if coldOld, ok, err := c.St.LookupColdOnly(id); err == nil && ok && coldOld != nil {
-			old = coldOld
-		}
-	}
-	if old != nil {
-		if old.Deleted || !old.Live() {
-			return HistoryObserveSkip, ""
-		}
-		if old.User != nil && strings.TrimSpace(old.User.Text) != "" {
-			return HistoryObserveSkip, ""
-		}
-		if c.isTombstonedByLiveDelta(old, id) {
-			return HistoryObserveSkip, ""
-		}
-		return HistoryObserveMerge, id
-	}
-	if twin := overlapTwin(s, e); twin != nil {
-		if twin.User != nil && strings.TrimSpace(twin.User.Text) != "" {
-			return HistoryObserveSkip, ""
-		}
-		if c.isTombstonedByLiveDelta(twin, twin.ID) {
-			return HistoryObserveSkip, ""
-		}
-		return HistoryObserveMerge, twin.ID
-	}
-	return HistoryObserveAdd, id
 }
 
 func formatLinePartRange(ns []int) string {

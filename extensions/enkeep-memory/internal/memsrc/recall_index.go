@@ -68,6 +68,10 @@ type RecallSource struct {
 	// HasOrdinaryUserEvidence reports whether at least one direct owner
 	// evidence row comes from a non-noise session.
 	HasOrdinaryUserEvidence bool
+	// HistoricalDay is set for all-history World entries so the recall output
+	// layer can attach a historical date prefix after scoring, dedup, and body
+	// truncation without shrinking body budget or polluting bigram similarity.
+	HistoricalDay string
 }
 
 // RecallIndexOptions tunes the bounded projection.
@@ -831,18 +835,19 @@ func projectOther(s RecallSource, kind string) (RecallItem, string, bool) {
 		hint = strings.TrimSpace(firstNonEmpty(s.Choice, s.Situation))
 	}
 	it := RecallItem{
-		ID:         s.ID,
-		Text:       truncateBytes(text, RecallMaxItemTextBytes),
-		Status:     "active",
-		Domain:     dom,
-		Kind:       kind,
-		SubKind:    s.WorkflowKind,
-		TaskType:   tt,
-		LineageKey: firstNonEmpty(s.LineageKey, s.ID),
-		SourceRef:  s.SourceRef,
-		UpdatedAt:  firstNonEmpty(s.UpdatedAt, s.LastDay),
-		Verified:   confirmed,
-		Rank:       otherProjectionRank(s, kind, confirmed, multiScene),
+		ID:            s.ID,
+		Text:          truncateBytes(text, RecallMaxItemTextBytes),
+		Status:        "active",
+		Domain:        dom,
+		Kind:          kind,
+		SubKind:       s.WorkflowKind,
+		TaskType:      tt,
+		LineageKey:    firstNonEmpty(s.LineageKey, s.ID),
+		SourceRef:     s.SourceRef,
+		UpdatedAt:     firstNonEmpty(s.UpdatedAt, s.LastDay),
+		Verified:      confirmed,
+		Rank:          otherProjectionRank(s, kind, confirmed, multiScene),
+		HistoricalDay: strings.TrimSpace(s.HistoricalDay),
 		Triggers: &RecallTriggers{
 			TaskTypes: taskTypes,
 			Entities:  entities,

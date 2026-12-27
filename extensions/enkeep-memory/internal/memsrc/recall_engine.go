@@ -406,6 +406,7 @@ func SelectRecallWithFilter(req RecallRequest, idx *RecallIndex, filterHot func(
 		candidates = filterInjected(candidates, req, injected, tr)
 		candidates = dedupRecallItems(candidates, tr)
 		items := arbitrateRecallBudget(candidates, recallTotalCap(RecallTriggerMissRetry, req.MaxBytes), 0, req.TensionActive, false, tr)
+		items = annotateHistoricalRecallItems(items)
 		resp.Items = items
 		resp.TotalBytes = sumRenderBytes(items)
 		tr.Selected = len(items)
@@ -449,6 +450,7 @@ func SelectRecallWithFilter(req RecallRequest, idx *RecallIndex, filterHot func(
 	if trigger == RecallTriggerToolError {
 		items = capToolErrorItems(items)
 	}
+	items = annotateHistoricalRecallItems(items)
 
 	resp.Items = items
 	resp.TotalBytes = sumRenderBytes(items)
@@ -1293,7 +1295,30 @@ func mergeRecallWinner(keep, drop RecallItem) RecallItem {
 	if keep.DoInstead == "" {
 		keep.DoInstead = drop.DoInstead
 	}
+	if keep.HistoricalDay == "" {
+		keep.HistoricalDay = drop.HistoricalDay
+	}
 	return keep
+}
+
+// annotateHistoricalRecallItems prepends the historical date prefix to selected
+// all-history World items right before model delivery, after scoring, dedup,
+// and body truncation have already run on pure body text.
+func annotateHistoricalRecallItems(items []RecallItem) []RecallItem {
+	for i := range items {
+		day := strings.TrimSpace(items[i].HistoricalDay)
+		if day == "" || strings.TrimSpace(items[i].Text) == "" {
+			continue
+		}
+		prefix := "[Historical record " + day + " (past context, not current state)] "
+		if !strings.HasPrefix(items[i].Text, "[Historical record ") {
+			items[i].Text = prefix + items[i].Text
+		}
+		if items[i].ExpandBody != "" && !strings.HasPrefix(items[i].ExpandBody, "[Historical record ") {
+			items[i].ExpandBody = prefix + items[i].ExpandBody
+		}
+	}
+	return items
 }
 
 // recallKindPriority decides which duplicate survives. Execution steps win

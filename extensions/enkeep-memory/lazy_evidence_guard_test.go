@@ -59,10 +59,6 @@ func TestNoDirectLazyEvidenceAccess(t *testing.T) {
 		"history_cli.go": {
 			"runHistoryPurge": "offline history purge CLI operates on eagerly loaded entries",
 		},
-		// Offline misattributed audit CLI opens stores with LazyEvidence=false and trims Evidence on mixed entries.
-		"history_ops_cli.go": {
-			"replaceEntryEvidenceOffline": "offline history-audit-misattributed CLI updates eagerly loaded entry evidence",
-		},
 		// History commit stages freshly synthesized entries before they enter State.
 		"history_wiring.go": {
 			"CommitHistoryUnit": "validates freshly produced history entries prior to store insertion",

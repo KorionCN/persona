@@ -3,6 +3,7 @@ package curate
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -13,6 +14,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/history"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/kbsrc"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/model"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
@@ -581,5 +583,417 @@ func TestHistoryObserveProtectsLiveDeletedAndUserEdited(t *testing.T) {
 	}
 	if gotEdit != "" || len(st.S.Entries[editID].Evidence) != 1 || st.S.Entries[editID].User.Text != "User customized text" {
 		t.Fatalf("user-edited entry was mutated: id=%q ev=%d user=%+v", gotEdit, len(st.S.Entries[editID].Evidence), st.S.Entries[editID].User)
+	}
+}
+
+// TestHistoryObserveGuardsExpiredRetiredColdTierAndOverlapTwin covers:
+//   - M3: expired-retired entry (Status=Retired + ValidTo) is NOT resurrected or modified.
+//   - M4: cold-tier expired-retired and user-owned (User.Text, Pinned, SelfReport) entries
+//     are NOT modified or promoted into hot state.
+//   - M9: overlapTwin matching a user-owned (hot or cold) or retired entry is blocked.
+//   - History merge does NOT pollute ObservedUserWeeks / ObservedSceneTypes.
+//   - New all-history entries unconditionally initialize Claims.
+//   - trimEvidence evicts oldest EraHistory rows first before newer daily evidence.
+func TestHistoryObserveGuardsExpiredRetiredColdTierAndOverlapTwin(t *testing.T) {
+	t.Setenv("ENKEEP_COLD_TIER", "on")
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &Curator{St: st, Lang: "en"}
+
+	makeHist := func(facet entry.Facet, text, ref, day string, n int) *entry.Entry {
+		e := &entry.Entry{
+			Facet:  facet,
+			Grain:  entry.Action,
+			Kind:   entry.KindState,
+			Text:   text,
+			Status: entry.Candidate,
+			Origin: entry.Behavior,
+			Evidence: []entry.Evidence{{
+				Source: entry.SrcChat, Ref: ref, Day: day, N: n,
+				Quote: text, Who: entry.WhoSelf, Role: "user", Era: entry.EraHistory,
+			}},
+		}
+		stampHistoryEntry(e, "daily/21", day, "2026-12-26T00:00:00Z")
+		return e
+	}
+
+	// M3: hot expired-retired entry (ValidTo set so isExpiredRetired == true).
+	expHotText := "Used legacy irrigation manifold before spring retrofit."
+	expHotID := EntryID(entry.World, entry.Action, expHotText, "")
+	expHot := &entry.Entry{
+		ID: expHotID, Facet: entry.World, Grain: entry.Action, Text: expHotText,
+		Status: entry.Retired, ValidFrom: "2024-01-01", ValidTo: "2025-03-01",
+		First: "2024-01-01", Last: "2025-03-01",
+		Evidence: []entry.Evidence{{Source: entry.SrcChat, Ref: "chats/dm-live", Day: "2024-01-01", N: 1, Who: entry.WhoSelf, Role: "user"}},
+	}
+
+	// M4: cold-tier expired-retired entry (Retier moves old Retired entries to cold).
+	expColdText := "Cold expired retired irrigation manifold note."
+	expColdID := EntryID(entry.World, entry.Action, expColdText, "")
+	expCold := &entry.Entry{
+		ID: expColdID, Facet: entry.World, Grain: entry.Action, Text: expColdText,
+		Status: entry.Retired, ValidFrom: "2024-01-01", ValidTo: "2024-06-01",
+		First: "2024-01-01", Last: "2024-06-01",
+		Evidence: []entry.Evidence{{Source: entry.SrcChat, Ref: "chats/dm-cold-1", Day: "2024-01-01", N: 1, Who: entry.WhoSelf, Role: "user"}},
+	}
+
+	// M9: hot user-owned entry (Pinned / SelfReport) that matches via overlapTwin
+	// (slightly different text with Jaccard >= 0.6 citing the same ref/day/n).
+	twinOwnedText := "Always inspect greenhouse roof latch before autumn storms arrive."
+	twinOwnedID := EntryID(entry.Workflow, entry.Action, twinOwnedText, "")
+	twinOwned := &entry.Entry{
+		ID: twinOwnedID, Facet: entry.Workflow, Grain: entry.Action, Text: twinOwnedText,
+		Status: entry.Stable, Origin: entry.SelfReport, Pinned: true,
+		Count: 1, First: "2024-04-01", Last: "2026-11-30",
+		Evidence: []entry.Evidence{{Source: entry.SrcChat, Ref: "chats/dm-twin", Day: "2024-04-01", N: 5, Quote: twinOwnedText, Who: entry.WhoSelf, Role: "user"}},
+	}
+
+	// Live entry to check provenance isolation (history merge must NOT pollute ObservedUserWeeks/ObservedSceneTypes).
+	provText := "Reviews greenhouse telemetry logs every morning before watering."
+	provID := EntryID(entry.Workflow, entry.Action, provText, "")
+	provLive := &entry.Entry{
+		ID: provID, Facet: entry.Workflow, Grain: entry.Action, Text: provText,
+		Status: entry.Stable, Origin: entry.Behavior, Count: 1,
+		First: "2026-11-20", Last: "2026-11-30",
+		ObservedUserWeeks:  []string{"2026-W48"},
+		ObservedSceneTypes: []string{"dm"},
+		Evidence:           []entry.Evidence{{Source: entry.SrcChat, Ref: "chats/dm-prov", Day: "2026-11-30", N: 1, Who: entry.WhoSelf, Role: "user"}},
+	}
+
+	st.Lock()
+	st.S.ActiveDays = []string{"2024-01-01", "2026-12-02"}
+	for _, e := range []*entry.Entry{expCold, twinOwned, provLive} {
+		st.S.Entries[e.ID] = e
+	}
+	if err := st.Save(); err != nil {
+		st.Unlock()
+		t.Fatal(err)
+	}
+	if err := st.Retier("2026-12-02"); err != nil {
+		st.Unlock()
+		t.Fatal(err)
+	}
+	// Put M3 entry directly in hot map after retier so we test BOTH hot (M3) and cold (M4).
+	st.S.Entries[expHotID] = expHot
+	if !st.HasColdTier() || st.ColdLoaded() {
+		st.Unlock()
+		t.Fatalf("expected unloaded cold tier, got has=%v loaded=%v", st.HasColdTier(), st.ColdLoaded())
+	}
+	if st.S.Entries[expColdID] != nil {
+		st.Unlock()
+		t.Fatalf("expected expCold evicted from hot map into cold tier")
+	}
+
+	// 1. M3: hot expired-retired blocked (no resurrection, no evidence added).
+	if got := c.Observe(makeHist(entry.World, expHotText, "chats/dm-old", "2024-01-05", 1), "hist-m3"); got != "" {
+		st.Unlock()
+		t.Fatalf("M3: hot expired-retired entry returned %q, want empty", got)
+	}
+	if st.S.Entries[expHotID].Status != entry.Retired || len(st.S.Entries[expHotID].Evidence) != 1 {
+		st.Unlock()
+		t.Fatalf("M3: hot expired-retired entry was mutated: status=%s ev=%d", st.S.Entries[expHotID].Status, len(st.S.Entries[expHotID].Evidence))
+	}
+
+	// 2. M4: cold expired-retired blocked without promoting into hot map.
+	if got := c.Observe(makeHist(entry.World, expColdText, "chats/dm-old", "2024-01-06", 1), "hist-m4-ret"); got != "" {
+		st.Unlock()
+		t.Fatalf("M4: cold expired-retired returned %q, want empty", got)
+	}
+	if st.S.Entries[expColdID] != nil {
+		st.Unlock()
+		t.Fatalf("M4: cold expired-retired was promoted into hot map")
+	}
+
+	// 3. M9: overlapTwin with slightly different text on same (ref, day, n) targeting pinned/self-report entry is blocked.
+	twinHist := makeHist(entry.Workflow, "Always inspect greenhouse roof latch before autumn storms begin.", "chats/dm-twin", "2024-04-01", 5)
+	if twinHist.ID == twinOwnedID {
+		st.Unlock()
+		t.Fatal("test setup: twinHist must have distinct EntryID so it exercises overlapTwin")
+	}
+	if got := c.Observe(twinHist, "hist-m9"); got != "" {
+		st.Unlock()
+		t.Fatalf("M9: overlapTwin on user-owned entry returned %q, want empty", got)
+	}
+	if len(st.S.Entries[twinOwnedID].Evidence) != 1 || st.S.Entries[twinHist.ID] != nil {
+		st.Unlock()
+		t.Fatalf("M9: overlapTwin mutated owned entry (ev=%d) or inserted duplicate (%v)", len(st.S.Entries[twinOwnedID].Evidence), st.S.Entries[twinHist.ID] != nil)
+	}
+
+	// 4. Provenance isolation: history merge into live entry does NOT add weeks or scenes.
+	provHist := makeHist(entry.Workflow, provText, "chats/grp-hist", "2024-05-01", 2)
+	provHist.ObservedUserWeeks = []string{"2024-W18"}
+	provHist.ObservedSceneTypes = []string{"group"}
+	if got := c.Observe(provHist, "hist-prov"); got != provID {
+		st.Unlock()
+		t.Fatalf("live provenance merge returned %q, want %q", got, provID)
+	}
+	if !reflect.DeepEqual(st.S.Entries[provID].ObservedUserWeeks, []string{"2026-W48"}) ||
+		!reflect.DeepEqual(st.S.Entries[provID].ObservedSceneTypes, []string{"dm"}) {
+		st.Unlock()
+		t.Fatalf("history merge polluted provenance: weeks=%v scenes=%v",
+			st.S.Entries[provID].ObservedUserWeeks, st.S.Entries[provID].ObservedSceneTypes)
+	}
+
+	// 5. Unconditional Claims initialization on brand-new all-history entry.
+	freshHist := makeHist(entry.Workflow, "Checks cold frame vents every Tuesday morning.", "chats/dm-fresh", "2024-07-02", 1)
+	freshID := c.Observe(freshHist, "hist-claims")
+	if freshID == "" || st.S.Entries[freshID] == nil || st.S.Entries[freshID].Claims == nil {
+		st.Unlock()
+		t.Fatalf("new all-history entry must initialize Claims unconditionally: id=%q entry=%+v", freshID, st.S.Entries[freshID])
+	}
+	st.Unlock()
+
+	// 6. trimEvidence drops oldest EraHistory rows before newer daily rows.
+	var mixed []entry.Evidence
+	for i := 1; i <= 50; i++ {
+		mixed = append(mixed, entry.Evidence{
+			Source: entry.SrcChat, Ref: "chats/dm-daily", Day: "2026-11-01", N: i, Era: "",
+		})
+	}
+	for i := 1; i <= 20; i++ {
+		mixed = append(mixed, entry.Evidence{
+			Source: entry.SrcChat, Ref: "chats/dm-hist", Day: "2024-01-" + fmt.Sprintf("%02d", i), N: i, Era: entry.EraHistory,
+		})
+	}
+	trimmed := trimEvidence(mixed)
+	if len(trimmed) != maxEvidence {
+		t.Fatalf("trimEvidence len = %d, want %d", len(trimmed), maxEvidence)
+	}
+	dailyKept, histKept := 0, 0
+	for _, ev := range trimmed {
+		if ev.Era == entry.EraHistory {
+			histKept++
+			if ev.Day <= "2024-01-10" {
+				t.Fatalf("trimEvidence failed to drop oldest history row first: kept %+v", ev)
+			}
+		} else {
+			dailyKept++
+		}
+	}
+	if dailyKept != 50 || histKept != 10 {
+		t.Fatalf("trimEvidence kept daily=%d hist=%d, want 50/10", dailyKept, histKept)
+	}
+}
+
+// TestHistoryBridgeGroupSameNameStrangerNotOwnerAndDomainTwinParity verifies:
+//   - A group message whose speaker matches the owner's display name ("Alex Rivera")
+//     or literal "me" stays TierBackground and produces zero facts/observations.
+//   - Work+life split observations citing the exact same (day, ref, quote) unify
+//     domain and collapse into one entry through the shared daily helpers.
+func TestHistoryBridgeGroupSameNameStrangerNotOwnerAndDomainTwinParity(t *testing.T) {
+	kbDir := t.TempDir()
+	writeFile := func(rel, body string) {
+		t.Helper()
+		p := filepath.Join(kbDir, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile("owner.json", `{"name":"Alex Rivera"}`)
+	writeFile("chats/grp-stranger/meta.json", `{"source":"openwechat","kind":"group","name":"Town Gardeners","messages":2}`)
+	writeFile("chats/dm-parity/meta.json", `{"source":"openwechat","kind":"dm","name":"Morgan Lin","messages":1}`)
+
+	fx, err := kbsrc.LoadFixture(kbDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &Curator{Src: fx, St: st, Lang: "en"}
+	bridge := NewHistoryBridge(c)
+
+	// 1. Group with same-name stranger ("Alex Rivera") and literal "me" -> TierBackground (no facts or self obs).
+	strangerDay := history.KBDay{
+		Day: "2025-04-01",
+		Messages: []history.KBMessage{
+			{N: 1, Text: "09:00 Alex Rivera: I always start my morning with pour-over coffee before watering."},
+			{N: 2, Text: "09:05 me: The north gate lock was replaced with a brass padlock on 2025-04-01."},
+		},
+	}
+	strangerAns := `{
+	  "summary": [],
+	  "facts": [{
+	    "kind": "status",
+	    "claim": "The north gate lock was replaced with a brass padlock on 2025-04-01.",
+	    "about": "north gate lock",
+	    "when": "2025-04-01",
+	    "domain": "life",
+	    "confidence": "high",
+	    "moment": "kb_lookup",
+	    "impact": "Use brass padlock key for north gate access.",
+	    "impact_object": "north gate lock",
+	    "evidence": [{"n": 2, "quote": "The north gate lock was replaced with a brass padlock on 2025-04-01"}]
+	  }],
+	  "observations": [{
+	    "facet": "persona",
+	    "type": "habit",
+	    "text": "Starts every morning with pour-over coffee before watering.",
+	    "domain": "life",
+	    "kind": "trait",
+	    "ctx": "real",
+	    "confidence": "high",
+	    "impact": {"moment": "kb_lookup", "action": "Assume morning pour-over coffee routine.", "object": "coffee"},
+	    "evidence": [{"n": 1, "quote": "always start my morning with pour-over coffee before watering"}]
+	  }]
+	}`
+	resStranger, err := bridge.ExtractBatch(t.Context(), history.BatchExtractRequest{
+		Chat: "grp-stranger", Language: "en", NowRFC: "2026-12-26T00:00:00Z",
+		Days: []history.BatchDayInput{{Item: history.QueueItem{Chat: "grp-stranger", Day: "2025-04-01", Fingerprint: "fp-s"}, Day: strangerDay}},
+		Call: func(context.Context, history.ContractRequest) (string, error) { return strangerAns, nil },
+	})
+	if err != nil {
+		t.Fatalf("stranger group ExtractBatch: %v", err)
+	}
+	if len(resStranger.Entries) != 0 || resStranger.Facts != 0 {
+		t.Fatalf("same-name stranger group must stay TierBackground with 0 entries/facts, got entries=%d facts=%d", len(resStranger.Entries), resStranger.Facts)
+	}
+
+	// 2. Work+life split observations citing the exact same (day, ref, quote) unify domain & dedup via daily helpers.
+	parityDay := history.KBDay{
+		Day: "2025-04-02",
+		Messages: []history.KBMessage{
+			{N: 1, Text: "09:00 " + norm.Me + ": I always run automated checks before tagging any build release."},
+		},
+	}
+	parityAns := `{
+	  "summary": [],
+	  "facts": [],
+	  "observations": [
+	    {
+	      "facet": "workflow",
+	      "type": "rule",
+	      "text": "Always run automated checks before tagging any build release.",
+	      "choice": "run automated checks before tagging",
+	      "domain": "work",
+	      "kind": "rule",
+	      "ctx": "real",
+	      "confidence": "high",
+	      "impact": {"moment": "kb_lookup", "action": "Run automated checks before tagging.", "object": "build release"},
+	      "evidence": [{"n": 1, "quote": "always run automated checks before tagging any build release"}]
+	    },
+	    {
+	      "facet": "workflow",
+	      "type": "rule",
+	      "text": "Always run automated checks before tagging any build release.",
+	      "choice": "run automated checks before tagging",
+	      "domain": "life",
+	      "kind": "rule",
+	      "ctx": "real",
+	      "confidence": "high",
+	      "impact": {"moment": "kb_lookup", "action": "Run automated checks before tagging.", "object": "build release"},
+	      "evidence": [{"n": 1, "quote": "always run automated checks before tagging any build release"}]
+	    }
+	  ]
+	}`
+	resParity, err := bridge.ExtractBatch(t.Context(), history.BatchExtractRequest{
+		Chat: "dm-parity", Language: "en", NowRFC: "2026-12-26T00:00:00Z",
+		Days: []history.BatchDayInput{{Item: history.QueueItem{Chat: "dm-parity", Day: "2025-04-02", Fingerprint: "fp-p"}, Day: parityDay}},
+		Call: func(context.Context, history.ContractRequest) (string, error) { return parityAns, nil },
+	})
+	if err != nil {
+		t.Fatalf("parity ExtractBatch: %v", err)
+	}
+	if len(resParity.Entries) != 1 {
+		t.Fatalf("work+life split twins on same quote must collapse to 1 entry, got %d", len(resParity.Entries))
+	}
+}
+
+// TestHistoryBridgeSingleDayPartialSplitRecordsSkippedRanges verifies that when
+// a single day hits a refusal on one half of its lines during bounded SplitOn,
+// the surviving half is extracted with a #p=-compatible Part name and the
+// skipped half is recorded in SkippedRanges with its original KB line range.
+func TestHistoryBridgeSingleDayPartialSplitRecordsSkippedRanges(t *testing.T) {
+	kbDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(kbDir, "chats", "dm-split"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(kbDir, "owner.json"), []byte(`{"name":"Alex Rivera"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(kbDir, "chats", "dm-split", "meta.json"), []byte(`{"source":"openwechat","kind":"dm","name":"Morgan Lin","messages":6}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fx, err := kbsrc.LoadFixture(kbDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bridge := NewHistoryBridge(&Curator{Src: fx, St: st, Lang: "en"})
+
+	// Build 10 lines (original line numbers 10..19) so SplitOn (MinBatch=4, MaxDepth=2)
+	// splits into [10..14] (clean, extracted) and [15..19] (poisoned with unreadable output -> skipped).
+	day := history.KBDay{
+		Day: "2025-04-06",
+		Messages: []history.KBMessage{
+			{N: 10, Text: "09:00 " + norm.Me + ": The cedar cistern filter cartridge was replaced on 2025-04-06."},
+			{N: 11, Text: "09:05 Morgan Lin: Great, noted for spring maintenance."},
+			{N: 12, Text: "09:10 " + norm.Me + ": Also verified bed 2 drip pressure gauge."},
+			{N: 13, Text: "09:15 Morgan Lin: Sounds good."},
+			{N: 14, Text: "09:20 " + norm.Me + ": Morning watering timer checked."},
+			{N: 15, Text: "09:25 Morgan Lin: Checking afternoon humidity."},
+			{N: 16, Text: "09:30 " + norm.Me + ": Greenhouse louvers opened."},
+			{N: 17, Text: "09:35 Morgan Lin: Temperature stable."},
+			{N: 18, Text: "09:40 " + norm.Me + ": UNREADABLE-THIS-LINE synthetic trigger."},
+			{N: 19, Text: "09:45 Morgan Lin: Wrapping up morning inspection."},
+		},
+	}
+	cleanAns := `{
+	  "summary": [],
+	  "facts": [{
+	    "kind": "status",
+	    "claim": "The cedar cistern filter cartridge was replaced on 2025-04-06.",
+	    "about": "cedar cistern",
+	    "when": "2025-04-06",
+	    "domain": "life",
+	    "confidence": "high",
+	    "moment": "kb_lookup",
+	    "impact": "Skip replacing cedar cistern filter cartridge until autumn.",
+	    "impact_object": "cedar cistern",
+	    "evidence": [{"n": 1, "quote": "The cedar cistern filter cartridge was replaced on 2025-04-06"}]
+	  }],
+	  "observations": []
+	}`
+	res, err := bridge.ExtractBatch(t.Context(), history.BatchExtractRequest{
+		Chat: "dm-split", Language: "en", NowRFC: "2026-12-26T00:00:00Z",
+		MaxLineSplitDepth: 2,
+		Days:              []history.BatchDayInput{{Item: history.QueueItem{Chat: "dm-split", Day: "2025-04-06", Fingerprint: "fp-split"}, Day: day}},
+		Call: func(_ context.Context, creq history.ContractRequest) (string, error) {
+			if strings.Contains(creq.UserJSON, "UNREADABLE-THIS-LINE") {
+				return "", &model.UnreadableOutputError{Message: "synthetic unreadable"}
+			}
+			if strings.Contains(creq.UserJSON, "cedar cistern filter cartridge") {
+				return cleanAns, nil
+			}
+			return `{"summary":[],"facts":[],"observations":[]}`, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("ExtractBatch: %v", err)
+	}
+	if len(res.Parts) == 0 || len(res.Entries) != 1 {
+		t.Fatalf("expected surviving chunk + 1 fact, got parts=%d entries=%d", len(res.Parts), len(res.Entries))
+	}
+	if len(res.SkippedRanges) == 0 {
+		t.Fatalf("expected non-empty SkippedRanges for unreadable sub-range, got none")
+	}
+	foundOrig18 := false
+	for _, r := range res.SkippedRanges {
+		if r.Start <= 18 && 18 <= r.End && r.Cause == model.SplitCauseUnreadable {
+			foundOrig18 = true
+		}
+	}
+	if !foundOrig18 {
+		t.Fatalf("SkippedRanges must map composite line back to original N=18 with cause=%q, got %+v", model.SplitCauseUnreadable, res.SkippedRanges)
 	}
 }

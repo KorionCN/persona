@@ -33,7 +33,7 @@ func seedSplitApp(t *testing.T, a *app, st *store.Store) {
 	a.c.OnPublish = a.onPublish
 	st.Lock()
 	for i := 1; i <= 6; i++ {
-		st.PutNewEntry(&entry.Entry{
+		e := &entry.Entry{
 			ID:    fmt.Sprintf("entry-%03d", i),
 			Facet: entry.Workflow,
 			Grain: entry.Action,
@@ -42,7 +42,11 @@ func seedSplitApp(t *testing.T, a *app, st *store.Store) {
 				{Source: "S1", Ref: "chat/chat-alpha", Day: "2026-11-01", N: i, Role: "user", Quote: "sample line one"},
 				{Source: "S1", Ref: "chat/chat-alpha", Day: "2026-11-02", N: i, Role: "user", Quote: "sample line two"},
 			},
-		})
+		}
+		// Warm claimsMarkerWritten during seedSplitApp's initial Save so detached saves
+		// exercise the unlocked path when history/daily commits claims-bearing entries.
+		e.Claims = entry.NewClaims()
+		st.PutNewEntry(e)
 	}
 	if err := st.Save(); err != nil {
 		st.Unlock()

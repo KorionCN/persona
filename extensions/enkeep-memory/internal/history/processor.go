@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/schema"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/voice"
 )
 
 // Structural admission defaults (purely structural: chat kind, owner participation,
@@ -30,7 +31,6 @@ type StructuralAdmissionConfig struct {
 	Disabled      bool
 	MinDMBytes    int
 	MinGroupBytes int
-	OwnerNames    []string
 }
 
 func (c StructuralAdmissionConfig) effectiveMinBytes(kind string) int {
@@ -46,30 +46,44 @@ func (c StructuralAdmissionConfig) effectiveMinBytes(kind string) int {
 	return DefaultMinAdmissionBytesDM
 }
 
-func isStructuralOwnerSpeaker(speaker string, ownerNames []string) bool {
-	s := strings.TrimSpace(speaker)
-	if s == "" {
+// isOwnerSpokenLine reports whether a KB line is genuinely spoken by the owner.
+// Only the KB self-speaker role (norm.Me after voice.Relabel, excluding ghost/agent
+// drafts and never matching display names or literal "me") counts as owner speech.
+func isOwnerSpokenLine(m KBMessage, kind string) bool {
+	l := voice.Relabel(norm.Parse(m.N, m.Text))
+	if strings.TrimSpace(l.Body) == "" {
 		return false
 	}
-	if s == norm.Me || strings.EqualFold(s, "me") || s == "我自己" { // i18n-ignore: exact KB self-speaker label
-		return true
-	}
-	q := norm.Q(s)
-	if q == "" {
-		return false
-	}
-	for _, o := range ownerNames {
-		if oq := norm.Q(o); oq != "" && oq == q {
-			return true
-		}
-	}
-	return false
+	return voice.Role(l, kind) == voice.RoleUser
 }
 
-// AdmitDayStructural evaluates whether one chat-day should enter model extraction
-// using only structural signals: chat kind (dm/group/bot), presence of at least one
-// owner-spoken line in groups, and total visible message body length.
-func AdmitDayStructural(kind string, day KBDay, cfg StructuralAdmissionConfig) (admit bool, reason string) {
+// AdmitDayStructuralPrePack evaluates per-day structural rules that must run
+// before multi-day packing: bot chats and zero-owner groups are always excluded
+// individually so non-owner group days never pack with other days. Short-fragment
+// byte thresholds are evaluated on the packed batch by AdmitBatchStructural.
+func AdmitDayStructuralPrePack(kind string, day KBDay, cfg StructuralAdmissionConfig) (admit bool, reason string) {
+	if cfg.Disabled {
+		return true, ""
+	}
+	k := strings.ToLower(strings.TrimSpace(kind))
+	if k == "bot" {
+		return false, "structural:bot_chat"
+	}
+	if k == "group" {
+		for _, m := range day.Messages {
+			if isOwnerSpokenLine(m, k) {
+				return true, ""
+			}
+		}
+		return false, "structural:group_no_owner_speech"
+	}
+	return true, ""
+}
+
+// AdmitBatchStructural evaluates whether a packed batch of 1..m same-chat days
+// should enter model extraction using only structural signals: chat kind, owner
+// participation in groups, and aggregate visible body length across the batch.
+func AdmitBatchStructural(kind string, days []KBDay, cfg StructuralAdmissionConfig) (admit bool, reason string) {
 	if cfg.Disabled {
 		return true, ""
 	}
@@ -79,15 +93,17 @@ func AdmitDayStructural(kind string, day KBDay, cfg StructuralAdmissionConfig) (
 	}
 	bodyBytes := 0
 	ownerSpoke := false
-	for _, m := range day.Messages {
-		l := norm.Parse(m.N, m.Text)
-		body := strings.TrimSpace(l.Body)
-		if body == "" {
-			continue
-		}
-		bodyBytes += len(body)
-		if isStructuralOwnerSpeaker(l.Speaker, cfg.OwnerNames) {
-			ownerSpoke = true
+	for _, day := range days {
+		for _, m := range day.Messages {
+			l := voice.Relabel(norm.Parse(m.N, m.Text))
+			body := strings.TrimSpace(l.Body)
+			if body == "" {
+				continue
+			}
+			bodyBytes += len(body)
+			if voice.Role(l, k) == voice.RoleUser {
+				ownerSpoke = true
+			}
 		}
 	}
 	if k == "group" && !ownerSpoke {
@@ -97,6 +113,12 @@ func AdmitDayStructural(kind string, day KBDay, cfg StructuralAdmissionConfig) (
 		return false, "structural:short_fragment"
 	}
 	return true, ""
+}
+
+// AdmitDayStructural evaluates whether a single chat-day meets all structural
+// admission checks (equivalent to AdmitBatchStructural on a 1-day batch).
+func AdmitDayStructural(kind string, day KBDay, cfg StructuralAdmissionConfig) (admit bool, reason string) {
+	return AdmitBatchStructural(kind, []KBDay{day}, cfg)
 }
 
 // EstimateDayBodyTokens estimates the body token weight of one day's messages
@@ -179,8 +201,9 @@ func PackChatDays(days []PackedDay, targetBodyTokens, maxSpanDays int) []PackedB
 				continue
 			}
 			if len(cur.Days) > 0 {
+				sameMonth := monthOfDay(cur.Days[0].Ranked.Item.Day) == monthOfDay(d.Ranked.Item.Day)
 				spanOK := daySpanDays(cur.Days[0].Ranked.Item.Day, d.Ranked.Item.Day) <= maxSpanDays
-				if !spanOK || curTokens+d.Tokens > targetBodyTokens {
+				if !sameMonth || !spanOK || curTokens+d.Tokens > targetBodyTokens {
 					flush()
 				}
 			}
@@ -190,6 +213,14 @@ func PackChatDays(days []PackedDay, targetBodyTokens, maxSpanDays int) []PackedB
 		flush()
 	}
 	return out
+}
+
+func monthOfDay(day string) string {
+	d := strings.TrimSpace(day)
+	if len(d) >= 7 {
+		return d[:7]
+	}
+	return d
 }
 
 func daySpanDays(startDay, endDay string) int {
@@ -255,6 +286,7 @@ type BatchExtractResult struct {
 	Refused             bool
 	UnreadableExhausted bool
 	SkipReason          string
+	SkippedRanges       []SkippedLineRange
 }
 
 // BatchProcessor is the narrow port implemented by internal/curate (history_bridge.go)

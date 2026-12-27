@@ -401,110 +401,29 @@ func runHistoryPurge(stateDir string, dryRun bool) (*historyPurgeReport, error) 
 	return rep, nil
 }
 
-// historyReplayUndoRecord stores the exact pre-write mapping written before
-// history-replay -apply mutates state.json so -undo can restore state in one step.
-type historyReplayUndoRecord struct {
-	Command         string                  `json:"command"`
-	CreatedAt       string                  `json:"created_at"`
-	Months          []string                `json:"months"`
-	AddedIDs        []string                `json:"added_ids,omitempty"`
-	PreviousEntries map[string]*entry.Entry `json:"previous_entries,omitempty"`
-}
-
 // historyReplayReport is the history-replay JSON document.
 type historyReplayReport struct {
-	Command      string                       `json:"command"`
-	DryRun       bool                         `json:"dry_run"`
-	Applied      bool                         `json:"applied,omitempty"`
-	Undone       bool                         `json:"undone,omitempty"`
-	Month        string                       `json:"month,omitempty"`
-	Months       []string                     `json:"months,omitempty"`
-	AsOf         string                       `json:"as_of,omitempty"`
-	WillAdd      int                          `json:"will_add"`
-	WillMerge    int                          `json:"will_merge"`
-	WillSkip     int                          `json:"will_skip"`
-	Added        int                          `json:"added,omitempty"`
-	Merged       int                          `json:"merged,omitempty"`
-	Skipped      int                          `json:"skipped,omitempty"`
-	Restored     int                          `json:"restored,omitempty"`
-	RemovedAdded int                          `json:"removed_added,omitempty"`
-	UndoFile     string                       `json:"undo_file,omitempty"`
-	Report       *history.ReplayMonthReport   `json:"report,omitempty"`
-	MonthReports []*history.ReplayMonthReport `json:"month_reports,omitempty"`
-	Note         string                       `json:"note,omitempty"`
+	Command string                     `json:"command"`
+	DryRun  bool                       `json:"dry_run"`
+	Month   string                     `json:"month"`
+	AsOf    string                     `json:"as_of,omitempty"`
+	Report  *history.ReplayMonthReport `json:"report"`
+	Note    string                     `json:"note,omitempty"`
 }
 
-type historyReplayCLIOptions struct {
-	StateDir  string
-	KBDir     string
-	Month     string
-	AllMonths bool
-	AsOf      string
-	Language  string
-	Apply     bool
-	UndoFile  string
-	UndoOut   string
-}
-
-func cloneEntryJSON(e *entry.Entry) (*entry.Entry, error) {
-	if e == nil {
-		return nil, nil
-	}
-	b, err := json.Marshal(e)
-	if err != nil {
-		return nil, err
-	}
-	var cp entry.Entry
-	if err := json.Unmarshal(b, &cp); err != nil {
-		return nil, err
-	}
-	return &cp, nil
-}
-
-func writeJSONFileAtomic(path string, v any) error {
-	b, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
-		return err
-	}
-	b = append(b, '\n')
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
-}
-
-func checkOfflineMutationGuards(st *store.Store, cmd string) error {
-	if pending, _ := st.LiveDelta().PendingUpTo(); len(pending) > 0 {
-		return fmt.Errorf("refusing %s: %d pending event(s) in live-delta.jsonl; drain pending live-delta events first", cmd, len(pending))
-	}
-	if len(st.S.ClaimsReread) > 0 || len(st.S.ClaimsRereadBackups) > 0 {
-		return fmt.Errorf("refusing %s: authoritative claims re-read state is non-empty (claims_reread=%d, claims_reread_backups=%d); complete or resume the daily pass first", cmd, len(st.S.ClaimsReread), len(st.S.ClaimsRereadBackups))
-	}
-	return nil
-}
-
-// historyReplayCmd: enkeep-memory history-replay -state <data dir> [-kb <kb dir>] (-month YYYY-MM | -all-months | -undo FILE) [-apply] [-undo-out FILE] [-as-of YYYY-MM-DD]
+// historyReplayCmd: enkeep-memory history-replay -state <data dir> -month YYYY-MM [-dry-run] [-as-of YYYY-MM-DD]
 //
-// Re-verifies and re-projects archived raw answers with ZERO model calls. Dry-run is
-// the default: it prints exact will_add / will_merge / will_skip counts without writing
-// state.json. With -apply it persists verified entries via Curator.Observe and writes a
-// pre-write undo mapping so -undo restores state.json in one step.
+// Re-projects and re-settles every archived raw answer of one month with ZERO model
+// calls (reusing the archived extraction answers as input). It never writes state;
+// the structured counts let an operator verify a rule/settlement change before a
+// pilot recommit. -dry-run is accepted for CLI consistency; replay is read-only by
+// design.
 func historyReplayCmd(args []string) error {
 	fs := flag.NewFlagSet("history-replay", flag.ContinueOnError)
 	stateDir := fs.String("state", "", "extension data directory containing the history/ sidecar")
-	kbDir := fs.String("kb", "", "KB data directory for daily citation verification (optional; defaults to <state>/kb if present)")
 	month := fs.String("month", "", "archive month to replay, YYYY-MM")
-	allMonths := fs.Bool("all-months", false, "replay every archived month in chronological order")
 	asOf := fs.String("as-of", "", "deterministic settlement day YYYY-MM-DD (default: the engine epoch default)")
-	lang := fs.String("lang", "en", "contract language for wording checks (default: en)")
-	dryRun := fs.Bool("dry-run", false, "preview add/merge/skip counts without writing state (default)")
-	apply := fs.Bool("apply", false, "apply verified replay entries to state.json and write an undo file")
-	undoFile := fs.String("undo", "", "restore state.json from a pre-write replay undo file")
-	undoOut := fs.String("undo-out", "", "path to write the pre-write undo file when -apply is set")
+	dryRun := fs.Bool("dry-run", false, "accepted for consistency; replay is always read-only")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -512,26 +431,9 @@ func historyReplayCmd(args []string) error {
 	if dir == "" {
 		return fmt.Errorf("-state is required (the extension data directory)")
 	}
-	if *apply && *dryRun {
-		return fmt.Errorf("-apply and -dry-run are mutually exclusive")
-	}
-	if strings.TrimSpace(*undoFile) != "" {
-		if *apply || strings.TrimSpace(*month) != "" || *allMonths {
-			return fmt.Errorf("-undo cannot be combined with -apply, -month, or -all-months")
-		}
-		rep, err := runHistoryReplayUndo(dir, strings.TrimSpace(*undoFile))
-		if err != nil {
-			return err
-		}
-		return printHistoryJSON(rep)
-	}
 	m := strings.TrimSpace(*month)
-	if !*allMonths {
-		if !historyCLIMonthRe.MatchString(m) {
-			return fmt.Errorf("-month must be YYYY-MM (or pass -all-months), got %q", *month)
-		}
-	} else if m != "" {
-		return fmt.Errorf("-month and -all-months are mutually exclusive")
+	if !historyCLIMonthRe.MatchString(m) {
+		return fmt.Errorf("-month must be YYYY-MM, got %q", *month)
 	}
 	asOfDay := strings.TrimSpace(*asOf)
 	if asOfDay != "" {
@@ -539,16 +441,7 @@ func historyReplayCmd(args []string) error {
 			return fmt.Errorf("-as-of must be YYYY-MM-DD: %w", err)
 		}
 	}
-	rep, err := runHistoryReplayOpts(historyReplayCLIOptions{
-		StateDir:  dir,
-		KBDir:     strings.TrimSpace(*kbDir),
-		Month:     m,
-		AllMonths: *allMonths,
-		AsOf:      asOfDay,
-		Language:  strings.TrimSpace(*lang),
-		Apply:     *apply,
-		UndoOut:   strings.TrimSpace(*undoOut),
-	})
+	rep, err := runHistoryReplay(dir, m, asOfDay, *dryRun)
 	if err != nil {
 		return err
 	}
@@ -556,255 +449,45 @@ func historyReplayCmd(args []string) error {
 }
 
 func runHistoryReplay(stateDir, month, asOf string, dryRun bool) (*historyReplayReport, error) {
-	return runHistoryReplayOpts(historyReplayCLIOptions{
-		StateDir: stateDir,
-		Month:    month,
-		AsOf:     asOf,
-		Language: "en",
-		Apply:    false,
-	})
-}
-
-func runHistoryReplayOpts(opts historyReplayCLIOptions) (*historyReplayReport, error) {
-	dir := strings.TrimSpace(opts.StateDir)
+	dir := strings.TrimSpace(stateDir)
 	hs, err := history.Open(dir)
 	if err != nil {
 		return nil, fmt.Errorf("open history sidecar: %w", err)
 	}
 	st, err := store.Open(dir)
 	if err != nil {
-		return nil, fmt.Errorf("open state: %w", err)
+		return nil, fmt.Errorf("open state for slot population: %w", err)
 	}
-	if opts.Apply {
-		if err := checkOfflineMutationGuards(st, "history-replay -apply"); err != nil {
-			return nil, err
-		}
-	}
-
-	months := []string{}
-	if opts.AllMonths {
-		arch, aerr := hs.RawArchive()
-		if aerr != nil {
-			return nil, fmt.Errorf("open raw archive: %w", aerr)
-		}
-		ms, merr := arch.Months()
-		if merr != nil {
-			return nil, fmt.Errorf("list archive months: %w", merr)
-		}
-		months = ms
-	} else {
-		months = []string{opts.Month}
-	}
-
-	var src kbsrc.Source
-	var kbReader history.KBReader
-	effectiveKB := strings.TrimSpace(opts.KBDir)
-	if effectiveKB == "" {
-		candidate := filepath.Join(dir, "kb")
-		if info, serr := os.Stat(candidate); serr == nil && info.IsDir() {
-			effectiveKB = candidate
-		}
-	}
-	if effectiveKB != "" {
-		fx, ferr := kbsrc.LoadFixture(effectiveKB)
+	var (
+		src      kbsrc.Source
+		kbReader history.KBReader
+	)
+	kbPath := filepath.Join(dir, "kb")
+	if fi, serr := os.Stat(kbPath); serr == nil && fi.IsDir() {
+		fx, ferr := kbsrc.LoadFixture(kbPath)
 		if ferr != nil {
-			return nil, fmt.Errorf("load kb dir %s: %w", effectiveKB, ferr)
+			return nil, fmt.Errorf("load kb fixture %s: %w", kbPath, ferr)
 		}
 		src = fx
 		kbReader = history.NewKBSourceAdapter(fx)
 	}
-	lang := strings.TrimSpace(opts.Language)
-	if lang == "" {
-		lang = "en"
-	}
-	cur := &curate.Curator{St: st, Src: src, Lang: lang}
-	bridge := curate.NewHistoryBridge(cur)
-	pop := historySlotPopulation{st: st}
-
-	monthReports := make([]*history.ReplayMonthReport, 0, len(months))
-	var allEntries []*entry.Entry
-	for _, m := range months {
-		r, rerr := history.ReplayArchiveMonth(context.Background(), hs, m, history.ReplayOptions{
-			AsOf:       opts.AsOf,
-			Language:   lang,
-			KB:         kbReader,
-			Processor:  bridge,
-			Population: pop,
-		})
-		if rerr != nil {
-			return nil, fmt.Errorf("replay month %s: %w", m, rerr)
-		}
-		monthReports = append(monthReports, r)
-		for _, p := range r.ProjectionsOut {
-			allEntries = append(allEntries, p.Entries...)
-		}
-	}
-
-	out := &historyReplayReport{
-		Command: "history-replay",
-		DryRun:  !opts.Apply,
-		Applied: opts.Apply,
-		Month:   opts.Month,
-		Months:  months,
-		AsOf:    opts.AsOf,
-	}
-	if len(monthReports) == 1 {
-		out.Report = monthReports[0]
-	} else if len(monthReports) > 1 {
-		out.MonthReports = monthReports
-	}
-
-	if !opts.Apply {
-		simulatedNew := map[string]bool{}
-		for _, e := range allEntries {
-			act, id := cur.ClassifyHistoryObserve(e)
-			switch act {
-			case curate.HistoryObserveAdd:
-				if simulatedNew[id] {
-					out.WillMerge++
-				} else {
-					simulatedNew[id] = true
-					out.WillAdd++
-				}
-			case curate.HistoryObserveMerge:
-				out.WillMerge++
-			default:
-				out.WillSkip++
-			}
-		}
-		out.Note = "zero-model dry-run replay; state.json was not modified (pass -apply to write with an undo mapping)"
-		return out, nil
-	}
-
-	undo := historyReplayUndoRecord{
-		Command:         "history-replay",
-		CreatedAt:       time.Now().UTC().Format(time.RFC3339),
-		Months:          months,
-		PreviousEntries: map[string]*entry.Entry{},
-	}
-	addedSet := map[string]bool{}
-	dirtyIDs := map[string]bool{}
-
-	st.Lock()
-	for _, e := range allEntries {
-		act, targetID := cur.ClassifyHistoryObserve(e)
-		switch act {
-		case curate.HistoryObserveSkip:
-			out.WillSkip++
-			out.Skipped++
-			continue
-		case curate.HistoryObserveAdd:
-			out.WillAdd++
-		case curate.HistoryObserveMerge:
-			out.WillMerge++
-			if !addedSet[targetID] {
-				if _, saved := undo.PreviousEntries[targetID]; !saved {
-					if prev := st.S.Entries[targetID]; prev != nil {
-						cp, cerr := cloneEntryJSON(prev)
-						if cerr != nil {
-							st.Unlock()
-							return nil, fmt.Errorf("snapshot pre-replay entry %s: %w", targetID, cerr)
-						}
-						undo.PreviousEntries[targetID] = cp
-					}
-				}
-			}
-		}
-		observedID := cur.Observe(e, "history-replay")
-		if observedID == "" {
-			out.Skipped++
-			continue
-		}
-		dirtyIDs[observedID] = true
-		if act == curate.HistoryObserveAdd && !addedSet[observedID] {
-			if _, hadPrev := undo.PreviousEntries[observedID]; !hadPrev {
-				addedSet[observedID] = true
-				undo.AddedIDs = append(undo.AddedIDs, observedID)
-			}
-			out.Added++
-		} else {
-			out.Merged++
-		}
-	}
-	slices.Sort(undo.AddedIDs)
-	dirtySlice := make([]string, 0, len(dirtyIDs))
-	for id := range dirtyIDs {
-		dirtySlice = append(dirtySlice, id)
-	}
-	slices.Sort(dirtySlice)
-	st.MarkColdDirty(dirtySlice...)
-	st.Unlock()
-
-	undoPath := strings.TrimSpace(opts.UndoOut)
-	if undoPath == "" {
-		stamp := time.Now().UTC().Format("20060102T150405Z")
-		undoPath = hs.Path("replay-undo-" + stamp + ".json")
-	}
-	if err := writeJSONFileAtomic(undoPath, undo); err != nil {
-		return nil, fmt.Errorf("write replay undo file %s: %w", undoPath, err)
-	}
-	if err := st.Save(); err != nil {
-		return nil, fmt.Errorf("save replayed state: %w", err)
-	}
-	out.UndoFile = undoPath
-	out.Note = "zero-model replay applied via Curator.Observe; restore pre-write state with history-replay -state <dir> -undo <undo_file>"
-	return out, nil
-}
-
-func runHistoryReplayUndo(stateDir, undoPath string) (*historyReplayReport, error) {
-	dir := strings.TrimSpace(stateDir)
-	b, err := os.ReadFile(undoPath)
+	cur := &curate.Curator{Src: src, St: st, Cfg: curate.Defaults(), Lang: "en"}
+	rep, err := history.ReplayArchiveMonth(context.Background(), hs, month, history.ReplayOptions{
+		AsOf:       asOf,
+		Population: historySlotPopulation{st: st},
+		KB:         kbReader,
+		Processor:  curate.NewHistoryBridge(cur),
+		Language:   "en",
+	})
 	if err != nil {
-		return nil, fmt.Errorf("read undo file: %w", err)
-	}
-	var undo historyReplayUndoRecord
-	if err := json.Unmarshal(b, &undo); err != nil {
-		return nil, fmt.Errorf("decode undo file: %w", err)
-	}
-	st, err := store.Open(dir)
-	if err != nil {
-		return nil, fmt.Errorf("open state: %w", err)
-	}
-	if err := checkOfflineMutationGuards(st, "history-replay -undo"); err != nil {
-		return nil, err
-	}
-
-	dirty := make([]string, 0, len(undo.AddedIDs)+len(undo.PreviousEntries))
-	removed := 0
-	restored := 0
-	st.Lock()
-	for _, id := range undo.AddedIDs {
-		if _, ok := st.S.Entries[id]; ok {
-			delete(st.S.Entries, id)
-			removed++
-			dirty = append(dirty, id)
-		}
-	}
-	for id, prev := range undo.PreviousEntries {
-		cp, cerr := cloneEntryJSON(prev)
-		if cerr != nil {
-			st.Unlock()
-			return nil, fmt.Errorf("clone restored entry %s: %w", id, cerr)
-		}
-		st.S.Entries[id] = cp
-		restored++
-		dirty = append(dirty, id)
-	}
-	slices.Sort(dirty)
-	st.MarkColdDirty(dirty...)
-	st.Unlock()
-
-	if err := st.Save(); err != nil {
-		return nil, fmt.Errorf("save restored state: %w", err)
+		return nil, fmt.Errorf("replay month %s: %w", month, err)
 	}
 	return &historyReplayReport{
-		Command:      "history-replay",
-		DryRun:       false,
-		Undone:       true,
-		Months:       undo.Months,
-		Restored:     restored,
-		RemovedAdded: removed,
-		UndoFile:     undoPath,
-		Note:         "restored pre-replay state.json from undo file",
+		Command: "history-replay",
+		DryRun:  dryRun,
+		Month:   month,
+		AsOf:    asOf,
+		Report:  rep,
+		Note:    "zero-model read-only re-settlement; no state was written",
 	}, nil
 }

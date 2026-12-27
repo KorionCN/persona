@@ -187,22 +187,24 @@ type ExecDeps struct {
 
 // UnitOutcome is the per-unit result recorded in ExecReport.
 type UnitOutcome struct {
-	Chat        string `json:"chat"`
-	Day         string `json:"day"`
-	Fingerprint string `json:"fingerprint"`
-	Key         string `json:"key"`
-	Tier        int    `json:"tier"`
-	Status      string `json:"status"` // processed | replayed | shadow | yielded | error | skipped
-	Replayed    bool   `json:"replayed,omitempty"`
-	ModelCalls  int    `json:"model_calls"`
-	Entries     int    `json:"entries"`
-	Facts       int    `json:"facts,omitempty"`
-	Slots       int    `json:"slots"`
-	Current     int    `json:"current_values"`
-	Historical  int    `json:"historical_values"`
-	Acked       bool   `json:"acked"`
-	Reason      string `json:"reason,omitempty"`
-	Error       string `json:"error,omitempty"`
+	Chat          string             `json:"chat"`
+	Day           string             `json:"day"`
+	Fingerprint   string             `json:"fingerprint"`
+	Key           string             `json:"key"`
+	Tier          int                `json:"tier"`
+	Status        string             `json:"status"`            // processed | partial | replayed | shadow | yielded | error | skipped
+	Outcome       string             `json:"outcome,omitempty"` // complete | partial | failed
+	SkippedRanges []SkippedLineRange `json:"skipped_ranges,omitempty"`
+	Replayed      bool               `json:"replayed,omitempty"`
+	ModelCalls    int                `json:"model_calls"`
+	Entries       int                `json:"entries"`
+	Facts         int                `json:"facts,omitempty"`
+	Slots         int                `json:"slots"`
+	Current       int                `json:"current_values"`
+	Historical    int                `json:"historical_values"`
+	Acked         bool               `json:"acked"`
+	Reason        string             `json:"reason,omitempty"`
+	Error         string             `json:"error,omitempty"`
 }
 
 // ExecReport is the structured, deterministic outcome of one executor round.
@@ -230,6 +232,7 @@ type ExecReport struct {
 	BatchesPacked           int `json:"batches_packed,omitempty"`
 	BisectRetries           int `json:"bisect_retries,omitempty"`
 	Processed               int `json:"processed"`
+	Partial                 int `json:"partial,omitempty"`
 	Committed               int `json:"committed"`
 	Shadow                  int `json:"shadow"`
 	Replayed                int `json:"replayed"`
@@ -341,22 +344,55 @@ func min(a, b int) int {
 }
 
 type execJob struct {
-	replay    *replayBatchJob
-	fresh     *PackedBatch
-	immediate []UnitOutcome
+	replay *replayBatchJob
+	fresh  *PackedBatch
 }
 
 type replayBatchJob struct {
-	chat        string
-	month       string
-	archiveKey  string
-	batchDays   []string
-	parts       []BatchPartOutput
-	items       []RankedQueueItem
-	doneRecs    map[string]ExtractDoneRecord // QueueKey -> ExtractDoneRecord
-	dayByDate   map[string]KBDay
-	privacy     InputPrivacy
-	answerBytes int
+	chat          string
+	month         string
+	archiveKey    string
+	batchDays     []string
+	parts         []BatchPartOutput
+	items         []RankedQueueItem
+	doneRecs      map[string]ExtractDoneRecord // QueueKey -> ExtractDoneRecord
+	dayByDate     map[string]KBDay
+	privacy       InputPrivacy
+	answerBytes   int
+	skippedRanges []SkippedLineRange
+}
+
+// isContentIsolatableError reports whether err is caused by batch content or
+// input size (refusal, unreadable model output, or context/input length overflow)
+// so date-bisection can isolate the offending day. Transient failures (429/rate
+// limit, 5xx, network errors, timeouts, ErrUnavailable, ErrPaused, context
+// cancellation) return false so the batch stops without bisecting and stays pending.
+func isContentIsolatableError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if _, ok := model.SplitCauseOf(err); ok {
+		return true
+	}
+	if errors.Is(err, model.ErrUnavailable) || errors.Is(err, model.ErrPaused) ||
+		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"context_length_exceeded",
+		"context length exceeded",
+		"maximum context length",
+		"prompt is too long",
+		"input is too long",
+		"too many tokens",
+		"token limit",
+	} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
 }
 
 // RunExecute runs one history executor round.
@@ -404,6 +440,7 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 			SkippedByPrivacy:        rep.SkippedByPrivacy,
 			SkippedUnsafeArchive:    rep.SkippedUnsafeArchive,
 			Processed:               rep.Processed,
+			Partial:                 rep.Partial,
 			Replayed:                rep.Replayed,
 			ModelCalls:              rep.ModelCalls,
 			Committed:               int(committedUnits.Load()),
@@ -661,14 +698,15 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 				}
 			}
 		}
-		// Structural admission prevents bot chats, zero-owner groups, and short
-		// fragments from entering model extraction. Already-archived items remain
-		// eligible for zero-model replay.
+		// Per-day structural pre-filter excludes bot chats and zero-owner groups
+		// immediately so zero-owner group days never pack with other days. Short-
+		// fragment byte thresholds are applied after same-chat multi-day packing so
+		// consecutive short DM days can combine before checking the threshold.
 		if !cfg.Admission.Disabled {
 			hasDone, _ := done.Has(key)
 			if !hasDone {
 				kind := chatNames.kind(ctx, it.Chat)
-				if admit, reason := AdmitDayStructural(kind, KBDay{Day: it.Day, Messages: messages}, cfg.Admission); !admit {
+				if admit, reason := AdmitDayStructuralPrePack(kind, KBDay{Day: it.Day, Messages: messages}, cfg.Admission); !admit {
 					if serr := queue.Skip(it, reason); serr != nil {
 						addError("skip structurally excluded item %s: %v", key, serr)
 					}
@@ -801,16 +839,17 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 					batchDays = []string{it.Day}
 				}
 				job := &replayBatchJob{
-					chat:        it.Chat,
-					month:       existingRec.Month,
-					archiveKey:  existingRec.ArchiveKey,
-					batchDays:   batchDays,
-					parts:       parts,
-					items:       []RankedQueueItem{r},
-					doneRecs:    map[string]ExtractDoneRecord{key: existingRec},
-					dayByDate:   map[string]KBDay{it.Day: day},
-					privacy:     privacy,
-					answerBytes: answerBytes,
+					chat:          it.Chat,
+					month:         existingRec.Month,
+					archiveKey:    existingRec.ArchiveKey,
+					batchDays:     batchDays,
+					parts:         parts,
+					items:         []RankedQueueItem{r},
+					doneRecs:      map[string]ExtractDoneRecord{key: existingRec},
+					dayByDate:     map[string]KBDay{it.Day: day},
+					privacy:       privacy,
+					answerBytes:   answerBytes,
+					skippedRanges: append([]SkippedLineRange(nil), existingRec.SkippedRanges...),
 				}
 				replayByKey[replayGroupKey] = job
 				replayOrder = append(replayOrder, job)
@@ -829,7 +868,34 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 		})
 	}
 
-	packedBatches := PackChatDays(freshDays, cfg.PackTargetBodyTokens, cfg.PackMaxSpanDays)
+	rawPackedBatches := PackChatDays(freshDays, cfg.PackTargetBodyTokens, cfg.PackMaxSpanDays)
+	packedBatches := make([]PackedBatch, 0, len(rawPackedBatches))
+	for _, b := range rawPackedBatches {
+		if !cfg.Admission.Disabled {
+			kind := chatNames.kind(ctx, b.Chat)
+			kbDays := make([]KBDay, len(b.Days))
+			for i, d := range b.Days {
+				kbDays[i] = d.Day
+			}
+			if admit, reason := AdmitBatchStructural(kind, kbDays, cfg.Admission); !admit {
+				for _, d := range b.Days {
+					it := d.Ranked.Item
+					key := QueueKey(it.Chat, it.Day, it.Fingerprint)
+					if serr := queue.Skip(it, reason); serr != nil {
+						addError("skip structurally excluded batch item %s: %v", key, serr)
+					}
+					rep.SkippedStructural++
+					preOutcomes = append(preOutcomes, UnitOutcome{
+						Chat: it.Chat, Day: it.Day, Fingerprint: it.Fingerprint,
+						Key: key, Tier: int(d.Ranked.Tier),
+						Status: "skipped", Reason: reason,
+					})
+				}
+				continue
+			}
+		}
+		packedBatches = append(packedBatches, b)
+	}
 	rep.BatchesPacked = len(packedBatches)
 
 	jobsList := make([]execJob, 0, len(replayOrder)+len(packedBatches))
@@ -960,7 +1026,7 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 			out[i] = UnitOutcome{
 				Chat: it.Chat, Day: it.Day, Fingerprint: it.Fingerprint,
 				Key: QueueKey(it.Chat, it.Day, it.Fingerprint), Tier: int(r.Tier),
-				Status: "error", Error: errMsg,
+				Status: "error", Outcome: OutcomeFailed, Error: errMsg,
 			}
 		}
 		return out
@@ -977,6 +1043,7 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 		partKeys []string,
 		donePrompt string,
 		doneRecs map[string]ExtractDoneRecord,
+		skippedRanges []SkippedLineRange,
 		nowRFCUnit string,
 	) []UnitOutcome {
 		if cfg.Population != nil && !popIdxLoaded {
@@ -995,6 +1062,27 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 		for _, sr := range p.SlotResults {
 			cur += len(sr.Decision.Current)
 			hist += len(sr.Decision.Historical)
+		}
+
+		// Commit to store BEFORE appending ExtractDoneRecord so a sink failure
+		// never marks an uncommitted unit as done. Because Curator.Observe is
+		// idempotent on EntryID and evidence coordinates, a crash between commit
+		// and done-marker write replays safely on the next round.
+		if cfg.Mode != ModeShadow {
+			if cfg.Sink == nil {
+				return makeErrorOutcomes(items, "history executor: sink not configured for "+string(cfg.Mode)+" mode")
+			}
+			if cerr := cfg.Sink.CommitHistoryUnit(ctx, p, cfg.Mode); cerr != nil {
+				return makeErrorOutcomes(items, "commit unit: "+cerr.Error())
+			}
+			if popIdxLoaded {
+				popIdx.appendEntries(p.Entries)
+			}
+		}
+
+		outcomeState := OutcomeComplete
+		if len(skippedRanges) > 0 {
+			outcomeState = OutcomePartial
 		}
 
 		// Write one per-day ExtractDoneRecord for each day in the batch so single-day
@@ -1024,8 +1112,12 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 				bd = batchDays
 			}
 			var pk []string
-			if len(partKeys) > 1 {
+			if len(partKeys) > 1 || (len(partKeys) == 1 && partKeys[0] != baseArchiveKey) {
 				pk = partKeys
+			}
+			inputVersion := HistoryInputVersion
+			if replayed {
+				inputVersion = existingRec.InputVersion
 			}
 			doneRec := ExtractDoneRecord{
 				Key: key, Chat: it.Chat, Day: it.Day, Fingerprint: it.Fingerprint,
@@ -1034,13 +1126,12 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 				Observations: p.Observations, Facts: p.Facts, NonRealFiltered: p.NonRealFiltered,
 				Entries: len(p.Entries), Slots: len(p.SlotResults),
 				ModelCalls: mc, Replayed: replayed,
-				PrivacyGuard: guardForMarker,
-				BatchDays:    bd,
-				Parts:        pk,
-				InputVersion: HistoryInputVersion,
-			}
-			if replayed && existingRec.InputVersion != "" {
-				doneRec.InputVersion = existingRec.InputVersion
+				PrivacyGuard:  guardForMarker,
+				BatchDays:     bd,
+				Parts:         pk,
+				InputVersion:  inputVersion,
+				Outcome:       outcomeState,
+				SkippedRanges: skippedRanges,
 			}
 			if derr := done.Append(doneRec); derr != nil {
 				return makeErrorOutcomes(items, "write done marker: "+derr.Error())
@@ -1055,7 +1146,8 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 				oc := UnitOutcome{
 					Chat: it.Chat, Day: it.Day, Fingerprint: it.Fingerprint,
 					Key: QueueKey(it.Chat, it.Day, it.Fingerprint), Tier: int(r.Tier),
-					Status: status, Replayed: replayed,
+					Status: status, Outcome: outcomeState,
+					SkippedRanges: skippedRanges, Replayed: replayed,
 				}
 				if i == 0 {
 					oc.Entries = len(p.Entries)
@@ -1075,15 +1167,6 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 		if cfg.Mode == ModeShadow {
 			return buildOutcomes("shadow")
 		}
-		if cfg.Sink == nil {
-			return makeErrorOutcomes(items, "history executor: sink not configured for "+string(cfg.Mode)+" mode")
-		}
-		if cerr := cfg.Sink.CommitHistoryUnit(ctx, p, cfg.Mode); cerr != nil {
-			return makeErrorOutcomes(items, "commit unit: "+cerr.Error())
-		}
-		if popIdxLoaded {
-			popIdx.appendEntries(p.Entries)
-		}
 		for _, r := range items {
 			it := r.Item
 			committedKeys[QueueKey(it.Chat, it.Day, it.Fingerprint)] = true
@@ -1092,6 +1175,9 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 		}
 		if ferr := flushCheckpointLocked(false, "periodic batch"); ferr != nil {
 			checkpointErr = ferr
+		}
+		if outcomeState == OutcomePartial {
+			return buildOutcomes("partial")
 		}
 		if replayed {
 			return buildOutcomes("replayed")
@@ -1191,7 +1277,7 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 		return settleAndCommitLocked(
 			rj.items, p, true, 0,
 			rj.month, rj.archiveKey, rj.batchDays, partKeys,
-			donePrompt, rj.doneRecs, nowRFCUnit,
+			donePrompt, rj.doneRecs, rj.skippedRanges, nowRFCUnit,
 		)
 	}
 
@@ -1243,14 +1329,20 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 			},
 		})
 		if err != nil {
-			// Bounded date-bisect retry for multi-day batches: halving len(subDays)
-			// strictly terminates in at most len(subDays)-1 splits down to single days.
-			if len(subDays) > 1 && ctx.Err() == nil {
-				bisectRetries.Add(1)
-				mid := len(subDays) / 2
-				left := runFreshBatch(chat, subDays[:mid])
-				right := runFreshBatch(chat, subDays[mid:])
-				return append(left, right...)
+			// Bounded date-bisect retry for multi-day batches ONLY on content-
+			// isolatable errors (refusal, unreadable output, or context/input too
+			// long). Transient failures (rate limit/429, 5xx, network, timeout,
+			// ErrUnavailable) stop the batch immediately without bisecting and
+			// leave all days pending for a later round.
+			if len(subDays) > 1 {
+				if ctx.Err() == nil && isContentIsolatableError(err) {
+					bisectRetries.Add(1)
+					mid := len(subDays) / 2
+					left := runFreshBatch(chat, subDays[:mid])
+					right := runFreshBatch(chat, subDays[mid:])
+					return append(left, right...)
+				}
+				return makeErrorOutcomes(items, err.Error())
 			}
 			// Single-day terminal handling: refusal or exhausted unreadable skips
 			// cleanly without infinite retries.
@@ -1290,6 +1382,7 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 				return []UnitOutcome{oc}
 			}
 			oc.Status = "error"
+			oc.Outcome = OutcomeFailed
 			oc.Error = err.Error()
 			return []UnitOutcome{oc}
 		}
@@ -1415,7 +1508,7 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 		return settleAndCommitLocked(
 			items, p, false, batchCalls,
 			archiveMonth, baseArchiveKey, batchDays, partKeys,
-			donePrompt, nil, nowRFCUnit,
+			donePrompt, nil, res.SkippedRanges, nowRFCUnit,
 		)
 	}
 
@@ -1442,8 +1535,6 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 						res = processReplayJob(job.replay)
 					case job.fresh != nil:
 						res = runFreshBatch(job.fresh.Chat, job.fresh.Days)
-					default:
-						res = job.immediate
 					}
 					outMu.Lock()
 					outcomes = append(outcomes, res...)
@@ -1476,6 +1567,7 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 		oc.Acked = ackedKeys[oc.Key]
 		if committedKeys[oc.Key] && !oc.Acked && oc.Status != "error" && oc.Status != "yielded" {
 			oc.Status = "error"
+			oc.Outcome = OutcomeFailed
 			if checkpointErr != nil {
 				oc.Error = "checkpoint not durable: " + checkpointErr.Error()
 			} else {
@@ -1490,11 +1582,16 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 		switch oc.Status {
 		case "processed":
 			rep.Processed++
+		case "partial":
+			rep.Partial++
 		case "replayed":
 			rep.Replayed++
 			rep.Processed++
 		case "shadow":
 			rep.Shadow++
+			if oc.Outcome == OutcomePartial {
+				rep.Partial++
+			}
 		case "yielded":
 			if rep.YieldReason == "" {
 				rep.YieldReason = oc.Reason
@@ -1605,29 +1702,6 @@ func loadArchivedParts(store *Store, rec ExtractDoneRecord, validate func(string
 		totalBytes += len(chosen.Text)
 	}
 	return parts, totalBytes, nil
-}
-
-// loadArchivedAnswer streams one month archive and returns the last parseable
-// RawEntry matching archiveKey. Kept as a focused helper for single-key callers/tests.
-func loadArchivedAnswer(store *Store, month, key string) (RawEntry, error) {
-	arch, err := store.RawArchive()
-	if err != nil {
-		return RawEntry{}, err
-	}
-	var matched []RawEntry
-	err = arch.StreamMonth(month, func(e RawEntry) error {
-		if e.Key == key {
-			matched = append(matched, e)
-		}
-		return nil
-	})
-	if err != nil {
-		return RawEntry{}, err
-	}
-	if len(matched) == 0 {
-		return RawEntry{}, fmt.Errorf("archived answer key %q not found in %s", key, month)
-	}
-	return selectLastValidRawEntry(matched, nil)
 }
 
 func archiveProvenance(ctx context.Context, deps ExecDeps, it QueueItem, day KBDay) *schema.Provenance {

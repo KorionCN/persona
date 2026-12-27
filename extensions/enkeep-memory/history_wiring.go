@@ -595,15 +595,13 @@ func (a *app) RunHistoryExecute(ctx context.Context) (*history.ExecReport, error
 		PrivacyKeywords: append([]string(nil), cur.PrivateKeywords...),
 		BlockChats:      append([]string(nil), cur.BlockChats...),
 		BlockSenders:    append([]string(nil), cur.BlockSenders...),
-		Admission: history.StructuralAdmissionConfig{
-			OwnerNames: bridge.OwnerNames(ctx),
-		},
-		Corrections: corrections,
-		Aliases:     nil,
-		Processor:   bridge,
-		Sink:        sink,
-		Population:  population,
-		Model:       caller,
+		Admission:       history.StructuralAdmissionConfig{},
+		Corrections:     corrections,
+		Aliases:         nil,
+		Processor:       bridge,
+		Sink:            sink,
+		Population:      population,
+		Model:           caller,
 		Logf: func(format string, args ...any) {
 			log.Printf("enkeep-memory history: "+format, args...)
 		},

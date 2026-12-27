@@ -145,6 +145,10 @@ func dailyParts(u *Unit, d triage.Decision) []struct {
 // one (or none), its wording in the target language (rewritten once already: fixWording). It returns the rejection
 // and the categories, which tag the entry (Payload-First: only the fact's own words, never raw quotes).
 func (c *Curator) factGate(it schema.Item, ev []store.Evidence, owner []string) (string, []string) {
+	return factGateWithLang(it, owner, c.language())
+}
+
+func factGateWithLang(it schema.Item, owner []string, lang string) (string, []string) {
 	if slices.ContainsFunc([]string{it.Claim, it.Impact, it.About, it.ImpactObject}, verify.Secret) {
 		return verify.SecretFound, nil
 	}
@@ -157,7 +161,7 @@ func (c *Curator) factGate(it schema.Item, ev []store.Evidence, owner []string) 
 		// A money notice the model did not label: itemGate drops it as ever (PRIVATE_FINANCE).
 		cats = slices.DeleteFunc(cats, func(n string) bool { return n == entry.CatFinance })
 	}
-	return wordingCheck(factFields(&it), c.language(), owner), cats
+	return wordingCheck(factFields(&it), lang, owner), cats
 }
 
 // parseTypedEntityRef parses a case-insensitive KB entity reference using either "/" or ":"

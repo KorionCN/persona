@@ -3,15 +3,19 @@ package history
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/model"
 )
 
 // TestStructuralAdmissionExcludesBotsZeroOwnerGroupsAndShortFragments verifies
-// purely structural pre-filtering (chat kind, owner speech in groups, visible body
-// length) with zero keyword lists or chat special-cases.
+// purely structural pre-filtering (chat kind, owner speech in groups via RoleUser
+// only—never display name or "me"—and visible body length) with zero keyword lists.
 func TestStructuralAdmissionExcludesBotsZeroOwnerGroupsAndShortFragments(t *testing.T) {
 	hs, err := Open(t.TempDir())
 	if err != nil {
@@ -20,9 +24,11 @@ func TestStructuralAdmissionExcludesBotsZeroOwnerGroupsAndShortFragments(t *test
 	kb := newFakeKB()
 	q := hs.TypedQueue()
 
-	longOwner := "09:00 Alex Rivera: We finished tuning the greenhouse ventilation louvers and verified the morning watering timer across all four cedar benches before noon."
+	longOwner := "09:00 我: We finished tuning the greenhouse ventilation louvers and verified the morning watering timer across all four cedar benches before noon."
+	longSameNameStranger := "09:02 Alex Rivera: We finished tuning the greenhouse ventilation louvers and verified the morning watering timer across all four cedar benches before noon."
+	longLiteralMe := "09:03 me: Posting the weekly schedule notes with room assignments, lab hours, and equipment checkout rules for the full building."
 	longStranger := "09:05 Jordan Lee: Posting the automated neighborhood newsletter digest with weekly recycling hours, street sweeping schedules, and park notices."
-	shortLine := "09:00 Alex Rivera: ok thanks"
+	shortLine := "09:00 我: ok thanks"
 
 	addChat := func(id, kind, day string, lines []string) QueueItem {
 		lastAt, _ := time.Parse("2006-01-02T15:04:05Z", day+"T10:00:00Z")
@@ -40,6 +46,7 @@ func TestStructuralAdmissionExcludesBotsZeroOwnerGroupsAndShortFragments(t *test
 
 	addChat("bot-alerts", "bot", "2025-04-01", []string{longOwner, longStranger})
 	addChat("grp-no-owner", "group", "2025-04-02", []string{longStranger, longStranger})
+	addChat("grp-same-name-stranger", "group", "2025-04-02", []string{longSameNameStranger, longLiteralMe})
 	addChat("grp-with-owner", "group", "2025-04-03", []string{longStranger, longOwner})
 	addChat("dm-short", "dm", "2025-04-04", []string{shortLine})
 	addChat("dm-ok", "dm", "2025-04-05", []string{longOwner})
@@ -53,14 +60,13 @@ func TestStructuralAdmissionExcludesBotsZeroOwnerGroupsAndShortFragments(t *test
 	cfg.Model = caller
 	cfg.Sink = sink
 	cfg.Processor = newTestBatchProcessor()
-	cfg.Admission.OwnerNames = []string{"Alex Rivera"}
 
 	rep, err := RunExecute(context.Background(), ExecDeps{Store: hs, KB: kb, Queue: q, Config: cfg})
 	if err != nil {
 		t.Fatalf("RunExecute: %v", err)
 	}
-	if rep.SkippedStructural != 3 {
-		t.Fatalf("SkippedStructural = %d, want 3 (bot + zero-owner group + short dm); rep=%+v", rep.SkippedStructural, rep)
+	if rep.SkippedStructural != 4 {
+		t.Fatalf("SkippedStructural = %d, want 4 (bot + zero-owner group + same-name stranger group + short dm); rep=%+v", rep.SkippedStructural, rep)
 	}
 	if rep.ModelCalls != 2 || caller.calls.Load() != 2 {
 		t.Fatalf("ModelCalls = %d/%d, want 2 (grp-with-owner + dm-ok)", rep.ModelCalls, caller.calls.Load())
@@ -243,6 +249,13 @@ func TestMultiDayDateBisectRetryAndBoundedSingleDaySkip(t *testing.T) {
 	if pending, _ := q.Pending(); len(pending) != 0 {
 		t.Fatalf("pending queue must be empty after bisect + skip, got %d", len(pending))
 	}
+	// M5: unreadable single day MUST NOT write an ExtractDoneRecord; only the 3 good days get done markers.
+	if has, _ := hs.ExtractDone().Has(QueueKey("chat-bisect", "2025-04-03", "fp-3")); has {
+		t.Fatal("M5: unreadable single day 2025-04-03 must NOT write an ExtractDoneRecord")
+	}
+	if dc, _ := hs.ExtractDone().Count(); dc != 3 {
+		t.Fatalf("ExtractDone count = %d, want 3 (only the 3 good days)", dc)
+	}
 }
 
 // TestMissingDaySkipIsNotPermanentAndReappearanceProcessesOnce verifies Supervisor
@@ -377,5 +390,423 @@ func TestPackChatDaysRespectsTokenAndSpanCaps(t *testing.T) {
 	}
 	if len(batches[0].Days) != 2 || len(batches[1].Days) != 1 || len(batches[2].Days) != 1 || len(batches[3].Days) != 1 {
 		t.Fatalf("unexpected batch sizes: %d, %d, %d, %d", len(batches[0].Days), len(batches[1].Days), len(batches[2].Days), len(batches[3].Days))
+	}
+}
+
+// TestPackChatDaysSplitsAcrossMonthBoundary verifies that consecutive calendar
+// days crossing a YYYY-MM boundary never merge into one batch, so every day's
+// archive stays in its own monthly gzip file.
+func TestPackChatDaysSplitsAcrossMonthBoundary(t *testing.T) {
+	mk := func(day string) PackedDay {
+		return PackedDay{
+			Ranked: RankedQueueItem{Item: QueueItem{Chat: "chat-month", Day: day, Fingerprint: "fp-" + day}},
+			Tokens: 200,
+		}
+	}
+	batches := PackChatDays([]PackedDay{
+		mk("2025-01-30"),
+		mk("2025-01-31"),
+		mk("2025-02-01"),
+		mk("2025-02-02"),
+	}, 8000, 90)
+	if len(batches) != 2 {
+		t.Fatalf("cross-month days must split into 2 batches, got %d", len(batches))
+	}
+	if len(batches[0].Days) != 2 || batches[0].Days[0].Ranked.Item.Day != "2025-01-30" || batches[0].Days[1].Ranked.Item.Day != "2025-01-31" {
+		t.Fatalf("january batch mismatch: %+v", batches[0].Days)
+	}
+	if len(batches[1].Days) != 2 || batches[1].Days[0].Ranked.Item.Day != "2025-02-01" || batches[1].Days[1].Ranked.Item.Day != "2025-02-02" {
+		t.Fatalf("february batch mismatch: %+v", batches[1].Days)
+	}
+}
+
+// TestConsecutiveShortDMDaysAdmittedAfterPacking verifies that short DM days
+// below DefaultMinAdmissionBytesDM individually are packed first and admitted
+// when their combined batch body bytes reach the threshold, while lone short DM
+// days and zero-owner group days are still excluded.
+func TestConsecutiveShortDMDaysAdmittedAfterPacking(t *testing.T) {
+	hs, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	kb := newFakeKB()
+	q := hs.TypedQueue()
+
+	addDay := func(chat, kind, day, line string) {
+		lastAt, _ := time.Parse("2006-01-02T15:04:05Z", day+"T10:00:00Z")
+		kb.mu.Lock()
+		kb.metas[chat] = KBMeta{ID: chat, Name: chat, Kind: kind, Source: "synth-im", Messages: 1, LastAt: lastAt}
+		kb.chats = append(kb.chats, KBChat{ID: chat, Source: "synth-im", Updated: lastAt})
+		kb.mu.Unlock()
+		kb.addDay(chat, day, []string{line}, "")
+		if _, err := q.EnqueueIfNew(QueueItem{Chat: chat, Day: day, Fingerprint: "fp-" + chat + "-" + day, Era: EraHistory, Source: "synth-im", Batch: "short-dm"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 3 consecutive short DM days (~55 bytes each -> 165 bytes packed >= 120 threshold).
+	addDay("dm-packed", "dm", "2025-04-01", "09:00 我: Checked greenhouse north vent sensor reading today.")
+	addDay("dm-packed", "dm", "2025-04-02", "09:00 我: Checked greenhouse south vent sensor reading today.")
+	addDay("dm-packed", "dm", "2025-04-03", "09:00 我: Checked greenhouse center bench watering valve today.")
+	// 1 lone short DM day (~55 bytes < 120 threshold -> skipped after packing).
+	addDay("dm-lone-short", "dm", "2025-04-04", "09:00 我: Checked greenhouse north vent sensor reading today.")
+	// Zero-owner group with 2 long days -> still excluded pre-pack.
+	addDay("grp-no-owner", "group", "2025-04-01", "09:00 Jordan: Posting a very long neighborhood digest with recycling schedules, park notices, and street cleaning timetables.")
+	addDay("grp-no-owner", "group", "2025-04-02", "09:00 Jordan: Posting another long neighborhood digest with library hours, road work alerts, and community meeting dates.")
+
+	caller := &fakeCaller{answer: `{"facts":[],"observations":[]}`}
+	sink := &memorySink{}
+	cfg := DefaultExecConfig()
+	cfg.Mode = ModePilot
+	cfg.Now = fixedClock()
+	cfg.MemorySample = func() int64 { return 100 }
+	cfg.Model = caller
+	cfg.Sink = sink
+	cfg.Processor = newTestBatchProcessor()
+
+	rep, err := RunExecute(context.Background(), ExecDeps{Store: hs, KB: kb, Queue: q, Config: cfg})
+	if err != nil {
+		t.Fatalf("RunExecute: %v", err)
+	}
+	if rep.BatchesPacked != 1 || rep.ModelCalls != 1 || caller.calls.Load() != 1 {
+		t.Fatalf("3 short DM days must pack into 1 admitted batch / 1 model call: rep=%+v calls=%d", rep, caller.calls.Load())
+	}
+	if rep.Processed != 3 || rep.Acked != 3 {
+		t.Fatalf("Processed/Acked = %d/%d, want 3/3", rep.Processed, rep.Acked)
+	}
+	if rep.SkippedStructural != 3 {
+		t.Fatalf("SkippedStructural = %d, want 3 (1 lone short DM + 2 zero-owner group days); rep=%+v", rep.SkippedStructural, rep)
+	}
+}
+
+type transientErrorCaller struct {
+	err   error
+	calls atomic.Int32
+}
+
+func (c *transientErrorCaller) CallContract(_ context.Context, _ ContractRequest) (string, error) {
+	c.calls.Add(1)
+	return "", c.err
+}
+
+// TestTransientRateLimitErrorDoesNotBisect verifies that transient infrastructure
+// errors (429/rate limit, 5xx, network timeout, ErrUnavailable) stop a multi-day
+// batch immediately without triggering date bisection, leaving all days pending.
+func TestTransientRateLimitErrorDoesNotBisect(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{name: "http_429_rate_limit", err: errors.New("429 rate_limit_error: upstream capacity busy")},
+		{name: "http_503_server_error", err: errors.New("503 service unavailable")},
+		{name: "model_unavailable", err: model.ErrUnavailable},
+		{name: "network_timeout", err: errors.New("dial tcp: i/o timeout")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hs, err := Open(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			kb := newFakeKB()
+			q := hs.TypedQueue()
+			for i, d := range []string{"2025-04-01", "2025-04-02", "2025-04-03", "2025-04-04"} {
+				kb.addDay("chat-rl", d, []string{
+					"09:00 我: Detailed greenhouse journal note for " + d + " covering temperature readings, louver positions, and morning watering duration.",
+				}, "")
+				if _, err := q.EnqueueIfNew(QueueItem{Chat: "chat-rl", Day: d, Fingerprint: "fp-" + string(rune('1'+i)), Era: EraHistory, Batch: "rl"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			caller := &transientErrorCaller{err: tc.err}
+			cfg := DefaultExecConfig()
+			cfg.Mode = ModePilot
+			cfg.Now = fixedClock()
+			cfg.MemorySample = func() int64 { return 100 }
+			cfg.Model = caller
+			cfg.Sink = &memorySink{}
+			cfg.Processor = newTestBatchProcessor()
+
+			rep, err := RunExecute(context.Background(), ExecDeps{Store: hs, KB: kb, Queue: q, Config: cfg})
+			if err != nil {
+				t.Fatalf("RunExecute: %v", err)
+			}
+			if rep.BisectRetries != 0 {
+				t.Fatalf("%s: transient error must NOT trigger bisect, got BisectRetries=%d", tc.name, rep.BisectRetries)
+			}
+			if caller.calls.Load() != 1 {
+				t.Fatalf("%s: expected exactly 1 model call (no bisect fan-out), got %d", tc.name, caller.calls.Load())
+			}
+			if pending, _ := q.PendingCount(); pending != 4 {
+				t.Fatalf("%s: all 4 days must stay pending, got %d", tc.name, pending)
+			}
+			if dc, _ := hs.ExtractDone().Count(); dc != 0 {
+				t.Fatalf("%s: transient failure must not write done markers, got %d", tc.name, dc)
+			}
+			for _, oc := range rep.Outcomes {
+				if oc.Status != "error" || oc.Outcome != OutcomeFailed {
+					t.Fatalf("%s: unexpected outcome %+v, want status=error outcome=failed", tc.name, oc)
+				}
+			}
+		})
+	}
+}
+
+type failingCommitSink struct {
+	memorySink
+	commitErr error
+}
+
+func (s *failingCommitSink) CommitHistoryUnit(ctx context.Context, p *UnitProjection, mode RunMode) error {
+	if s.commitErr != nil {
+		return s.commitErr
+	}
+	return s.memorySink.CommitHistoryUnit(ctx, p, mode)
+}
+
+// TestSinkCommitBeforeDoneMarkerAndMidCrashIdempotency verifies that a sink
+// commit failure never writes an ExtractDoneRecord, and that retrying after a
+// failure succeeds cleanly without losing the day.
+func TestSinkCommitBeforeDoneMarkerAndMidCrashIdempotency(t *testing.T) {
+	hs, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	kb := newFakeKB()
+	q := hs.TypedQueue()
+	kb.addDay("chat-crash", "2025-04-01", []string{
+		"09:00 我: Detailed greenhouse journal note covering north bench soil temperature, cedar frame inspection, louver alignment, and the complete morning watering schedule across all four beds.",
+	}, "")
+	it := QueueItem{Chat: "chat-crash", Day: "2025-04-01", Fingerprint: "fp-1", Era: EraHistory, Batch: "crash"}
+	if _, err := q.EnqueueIfNew(it); err != nil {
+		t.Fatal(err)
+	}
+
+	sink := &failingCommitSink{commitErr: errors.New("synthetic store write failure")}
+	cfg := DefaultExecConfig()
+	cfg.Mode = ModePilot
+	cfg.Now = fixedClock()
+	cfg.MemorySample = func() int64 { return 100 }
+	cfg.Model = &fakeCaller{answer: synthEduAnswer}
+	cfg.Sink = sink
+	cfg.Processor = newTestBatchProcessor()
+
+	rep1, err := RunExecute(context.Background(), ExecDeps{Store: hs, KB: kb, Queue: q, Config: cfg})
+	if err != nil {
+		t.Fatalf("first RunExecute: %v", err)
+	}
+	if rep1.DoneMarked != 0 || rep1.Committed != 0 || rep1.Acked != 0 {
+		t.Fatalf("failed commit must NOT write done marker or ack: rep=%+v", rep1)
+	}
+	if dc, _ := hs.ExtractDone().Count(); dc != 0 {
+		t.Fatalf("extract-done count after failed commit = %d, want 0", dc)
+	}
+	if pending, _ := q.PendingCount(); pending != 1 {
+		t.Fatalf("pending count after failed commit = %d, want 1", pending)
+	}
+
+	// Retry once sink is healthy: commits, writes done marker, and acks cleanly.
+	sink.commitErr = nil
+	rep2, err := RunExecute(context.Background(), ExecDeps{Store: hs, KB: kb, Queue: q, Config: cfg})
+	if err != nil {
+		t.Fatalf("retry RunExecute: %v", err)
+	}
+	if rep2.Committed != 1 || rep2.DoneMarked != 1 || rep2.Acked != 1 {
+		t.Fatalf("retry after sink recovery failed: rep=%+v", rep2)
+	}
+	if pending, _ := q.PendingCount(); pending != 0 {
+		t.Fatalf("pending count after retry = %d, want 0", pending)
+	}
+}
+
+type partialDayProcessor struct {
+	testBatchProcessor
+}
+
+func (p partialDayProcessor) ExtractBatch(_ context.Context, req BatchExtractRequest) (*BatchExtractResult, error) {
+	// Simulate single-day bounded SplitOn: lines 1..20 survived in one chunk,
+	// while lines 21..40 were skipped due to refusal.
+	raw := `{"facts":[{"kind":"fact","claim":"Bench 1 repaired on 2025-04-05.","when":"2025-04-05","evidence":[{"n":1,"quote":"Bench 1 repaired","speaker":"我"}]}],"observations":[]}`
+	return &BatchExtractResult{
+		Parts: []BatchPartOutput{
+			{Part: "1-20", Prompt: "daily/21", Text: raw},
+		},
+		Entries: []*entry.Entry{
+			{
+				ID:    "partial-fact-1",
+				Facet: entry.World,
+				Grain: entry.Action,
+				Text:  "Bench 1 repaired on 2025-04-05.",
+				Evidence: []entry.Evidence{
+					{Source: "S1", Ref: "chats/" + req.Chat, Day: req.Days[0].Item.Day, N: 1, Era: entry.EraHistory, Quote: "Bench 1 repaired"},
+				},
+			},
+		},
+		Facts:      1,
+		ModelCalls: 2,
+		SkippedRanges: []SkippedLineRange{
+			{Start: 21, End: 40, Cause: model.SplitCauseRefused},
+		},
+	}, nil
+}
+
+// TestPartialDayCompletionRecordedCountedAndReplayed verifies that a single day
+// with both surviving chunks and skipped line ranges is recorded explicitly as
+// OutcomePartial (never silently complete), stores #p= part keys even for 1
+// surviving chunk, is queryable via PartialRecords(), and replays via ReplayArchiveMonth.
+func TestPartialDayCompletionRecordedCountedAndReplayed(t *testing.T) {
+	hs, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	kb := newFakeKB()
+	q := hs.TypedQueue()
+	kb.addDay("chat-partial", "2025-04-05", []string{
+		"09:00 我: Bench 1 repaired and calibrated along with greenhouse soil temperature sensors, louver hinges, and the complete morning irrigation timers across all beds.",
+	}, "")
+	it := QueueItem{Chat: "chat-partial", Day: "2025-04-05", Fingerprint: "fp-part", Era: EraHistory, Batch: "partial"}
+	if _, err := q.EnqueueIfNew(it); err != nil {
+		t.Fatal(err)
+	}
+
+	sink := &memorySink{}
+	cfg := DefaultExecConfig()
+	cfg.Mode = ModePilot
+	cfg.Now = fixedClock()
+	cfg.MemorySample = func() int64 { return 100 }
+	cfg.Model = &fakeCaller{answer: `{}`}
+	cfg.Sink = sink
+	cfg.Processor = partialDayProcessor{}
+
+	rep, err := RunExecute(context.Background(), ExecDeps{Store: hs, KB: kb, Queue: q, Config: cfg})
+	if err != nil {
+		t.Fatalf("RunExecute: %v", err)
+	}
+	if rep.Partial != 1 || rep.Processed != 0 || rep.Acked != 1 {
+		t.Fatalf("partial day must increment Partial (not Processed) and ack: rep=%+v", rep)
+	}
+	if len(rep.Outcomes) != 1 || rep.Outcomes[0].Status != "partial" || rep.Outcomes[0].Outcome != OutcomePartial || len(rep.Outcomes[0].SkippedRanges) != 1 {
+		t.Fatalf("unexpected partial outcome: %+v", rep.Outcomes)
+	}
+	if pending, _ := q.PendingCount(); pending != 0 {
+		t.Fatalf("partial day must not retry infinitely: pending=%d", pending)
+	}
+
+	// Done marker records OutcomePartial, SkippedRanges, and the single surviving #p= part key.
+	partials, err := hs.ExtractDone().PartialRecords()
+	if err != nil {
+		t.Fatalf("PartialRecords: %v", err)
+	}
+	if len(partials) != 1 {
+		t.Fatalf("PartialRecords len = %d, want 1", len(partials))
+	}
+	rec := partials[0]
+	if rec.EffectiveOutcome() != OutcomePartial || len(rec.SkippedRanges) != 1 || rec.SkippedRanges[0].Start != 21 || rec.SkippedRanges[0].End != 40 || rec.SkippedRanges[0].Cause != model.SplitCauseRefused {
+		t.Fatalf("unexpected partial ExtractDoneRecord: %+v", rec)
+	}
+	wantPartKey := ArchivePartKey(rec.ArchiveKey, "1-20")
+	if len(rec.Parts) != 1 || rec.Parts[0] != wantPartKey {
+		t.Fatalf("single surviving chunk with Part!=\"\" must record Parts=[%q], got %v", wantPartKey, rec.Parts)
+	}
+	// Single archive-key implementation: ParseArchivePartKey and ArchiveBaseKey round-trip.
+	base, part, hasPart := ParseArchivePartKey(wantPartKey)
+	if !hasPart || base != rec.ArchiveKey || part != "1-20" || ArchiveBaseKey(wantPartKey) != rec.ArchiveKey {
+		t.Fatalf("ParseArchivePartKey(%q) = (%q, %q, %v)", wantPartKey, base, part, hasPart)
+	}
+
+	// ReplayArchiveMonth groups #p= records under their base key cleanly.
+	rrep, err := ReplayArchiveMonth(context.Background(), hs, "2025-04", ReplayOptions{
+		AsOf:      "2026-12-05",
+		KB:        kb,
+		Processor: newTestBatchProcessor(),
+	})
+	if err != nil {
+		t.Fatalf("ReplayArchiveMonth: %v", err)
+	}
+	if rrep.RawEntries != 1 || rrep.Projections != 1 || rrep.Entries != 1 {
+		t.Fatalf("ReplayArchiveMonth failed to group #p= part archive: %+v", rrep)
+	}
+}
+
+// TestReplayArchiveMonthGroupsMultiPartHashPAndPreservesLegacyInputVersion
+// verifies two archive invariants:
+//  1. Multiple #p= parts for one day group into a single ReplayArchiveMonth projection.
+//  2. Replaying a legacy shadow marker with InputVersion=="" preserves InputVersion==""
+//     when appending the pilot ExtractDoneRecord.
+func TestReplayArchiveMonthGroupsMultiPartHashPAndPreservesLegacyInputVersion(t *testing.T) {
+	hs, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	kb := newFakeKB()
+	q := hs.TypedQueue()
+	kb.addDay("chat-mp", "2025-04-10", []string{
+		"09:00 我: Part one greenhouse update about north bench.",
+		"10:00 我: Part two greenhouse update about south bench.",
+	}, "")
+	it := QueueItem{Chat: "chat-mp", Day: "2025-04-10", Fingerprint: "fp-mp", Era: EraHistory, Batch: "mp"}
+	if _, err := q.EnqueueIfNew(it); err != nil {
+		t.Fatal(err)
+	}
+
+	baseKey := ArchiveKeyFor(it.Chat, it.Day, it.Fingerprint)
+	pk1 := ArchivePartKey(baseKey, "1/2")
+	pk2 := ArchivePartKey(baseKey, "2/2")
+	arch, err := hs.RawArchive()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ans1 := `{"facts":[{"kind":"fact","claim":"North bench checked.","when":"2025-04-10","evidence":[{"n":1,"quote":"Part one greenhouse update","speaker":"我"}]}],"observations":[]}`
+	ans2 := `{"facts":[{"kind":"fact","claim":"South bench checked.","when":"2025-04-10","evidence":[{"n":2,"quote":"Part two greenhouse update","speaker":"我"}]}],"observations":[]}`
+	if err := arch.Append("2025-04", RawEntry{Key: pk1, Chat: it.Chat, Day: it.Day, Part: "1/2", At: "2025-04-10T12:00:00Z", Step: "daily", Prompt: "daily/19", Text: ans1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := arch.Append("2025-04", RawEntry{Key: pk2, Chat: it.Chat, Day: it.Day, Part: "2/2", At: "2025-04-10T12:00:01Z", Step: "daily", Prompt: "daily/19", Text: ans2}); err != nil {
+		t.Fatal(err)
+	}
+	// Legacy shadow marker with empty InputVersion="".
+	if err := hs.ExtractDone().Append(ExtractDoneRecord{
+		Key: QueueKey(it.Chat, it.Day, it.Fingerprint), Chat: it.Chat, Day: it.Day,
+		Fingerprint: it.Fingerprint, Mode: string(ModeShadow), Prompt: "daily/19",
+		At: "2025-04-10T12:00:02Z", Month: "2025-04", ArchiveKey: baseKey,
+		Parts: []string{pk1, pk2}, InputVersion: "",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. ReplayArchiveMonth must merge pk1 and pk2 into 1 projection with 2 entries.
+	rrep, err := ReplayArchiveMonth(context.Background(), hs, "2025-04", ReplayOptions{
+		AsOf:      "2026-12-05",
+		KB:        kb,
+		Processor: newTestBatchProcessor(),
+	})
+	if err != nil {
+		t.Fatalf("ReplayArchiveMonth: %v", err)
+	}
+	if rrep.RawEntries != 2 || rrep.Projections != 1 || rrep.Entries != 2 {
+		t.Fatalf("multi-part #p= archive must replay as 1 projection with 2 entries, got %+v", rrep)
+	}
+
+	// 2. Pilot zero-model replay preserves empty InputVersion="".
+	cfg := DefaultExecConfig()
+	cfg.Mode = ModePilot
+	cfg.Now = fixedClock()
+	cfg.MemorySample = func() int64 { return 100 }
+	cfg.Model = &fakeCaller{failIfCalled: true}
+	cfg.Sink = &memorySink{}
+	cfg.Processor = newTestBatchProcessor()
+	erep, err := RunExecute(context.Background(), ExecDeps{Store: hs, KB: kb, Queue: q, Config: cfg})
+	if err != nil {
+		t.Fatalf("pilot replay RunExecute: %v", err)
+	}
+	if erep.ModelCalls != 0 || erep.Replayed != 1 || erep.Acked != 1 {
+		t.Fatalf("unexpected pilot replay report: %+v", erep)
+	}
+	latest, ok, err := hs.ExtractDone().Latest(it.Chat, it.Day, it.Fingerprint)
+	if err != nil || !ok {
+		t.Fatalf("Latest done record: ok=%v err=%v", ok, err)
+	}
+	if latest.Mode != string(ModePilot) || latest.InputVersion != "" {
+		t.Fatalf("legacy replay must preserve empty InputVersion=\"\", got mode=%q input_version=%q", latest.Mode, latest.InputVersion)
 	}
 }

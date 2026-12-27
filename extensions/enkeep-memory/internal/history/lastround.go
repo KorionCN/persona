@@ -29,6 +29,7 @@ type LastRoundSummary struct {
 	SkippedByPrivacy        int    `json:"skipped_by_privacy,omitempty"`
 	SkippedUnsafeArchive    int    `json:"skipped_unsafe_archive,omitempty"`
 	Processed               int    `json:"processed"`
+	Partial                 int    `json:"partial,omitempty"`
 	Replayed                int    `json:"replayed"`
 	ModelCalls              int    `json:"model_calls"`
 	Committed               int    `json:"committed"`
