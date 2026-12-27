@@ -4163,6 +4163,17 @@ input's acceptance or refusal settles them. A late preparation failure cannot re
 `in_doubt`; reconciliation continues from the activated state. The existing history loop and session-list changes wake
 queued items after a restart.
 
+A person's switch of one busy conversation (`convswitch/queued.go`; protocol.md "Queuing a switch behind the current
+work") is a batch of one item marked `user_queued`. Queuing adopts the conversation at once, so a message sent while the
+switch waits has the durable input queue to wait in; its payload names the switch (`after_switch`). `drainLogicalInput`
+sends nothing while such an item is pending and its operation has not activated, whatever turn just ended. When the
+item fails, the pass first sets every queued input aside (`WithholdConversationInputs`, shown as unsent with Retry) and
+only then saves the item as refused: a pass that cannot do the first keeps the item, and so the hold. An input that was
+queued in the instant of the failure is recognized by its `after_switch` when it is claimed. The item compares the
+conversation's epoch, not its earlier execution: the person chose the target. A pick on the current connection made
+after it replaces it. The start and the cancel of one operation exclude each other in the book, and a pass reads the
+item again right before it starts.
+
 The handoff summary never holds a switch up: `logicalSwitchHandoff` prefers the source engine's own compaction summary
 (Antigravity `CHECKPOINT.content`, Claude Code and Codex transcript compaction summaries, and the durable history
 summary, each capped at 24 KiB of valid UTF-8 through the shared `textfmt.HandoffSummaryMaxBytes` ceiling) before
