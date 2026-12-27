@@ -203,9 +203,9 @@ type RecallItem struct {
 	Verified bool `json:"verified,omitempty"`
 	// Score is the deterministic rule score used before budget arbitration.
 	Score int `json:"score,omitempty"`
-	// HistoricalDay carries the YYYY-MM-DD date of an all-history World entry
-	// internally so scoring, deduplication, and body truncation run on pure body
-	// text before the historical date prefix is attached at render time.
+	// HistoricalDay carries the YYYY-MM-DD date (or HistoricalDayUnknown when dates are
+	// missing) of an all-history entry so the single delivery formatter prepends the
+	// historical date prefix before budget accounting and model output.
 	HistoricalDay string `json:"-"`
 }
 

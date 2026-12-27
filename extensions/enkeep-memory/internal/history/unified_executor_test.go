@@ -90,6 +90,7 @@ func TestMultiDayPackingSharedArchiveAndSingleDayAppendedInvalidation(t *testing
 		t.Fatal(err)
 	}
 	kb := newFakeKB()
+	kb.metas["chat-pack"] = KBMeta{ID: "chat-pack", Kind: "dm"}
 	q := hs.TypedQueue()
 
 	days := []string{"2025-04-01", "2025-04-02", "2025-04-03", "2025-04-04"}
@@ -205,6 +206,7 @@ func TestMultiDayDateBisectRetryAndBoundedSingleDaySkip(t *testing.T) {
 		t.Fatal(err)
 	}
 	kb := newFakeKB()
+	kb.metas["chat-bisect"] = KBMeta{ID: "chat-bisect", Kind: "dm"}
 	q := hs.TypedQueue()
 
 	days := []string{"2025-04-01", "2025-04-02", "2025-04-03", "2025-04-04"}
@@ -693,16 +695,48 @@ func TestPartialDayCompletionRecordedCountedAndReplayed(t *testing.T) {
 	}
 
 	// Done marker records OutcomePartial, SkippedRanges, and the single surviving #p= part key.
-	partials, err := hs.ExtractDone().PartialRecords()
-	if err != nil {
-		t.Fatalf("PartialRecords: %v", err)
+	rec, ok, err := hs.ExtractDone().Latest(it.Chat, it.Day, it.Fingerprint)
+	if err != nil || !ok {
+		t.Fatalf("ExtractDone.Latest: ok=%v err=%v", ok, err)
 	}
-	if len(partials) != 1 {
-		t.Fatalf("PartialRecords len = %d, want 1", len(partials))
-	}
-	rec := partials[0]
 	if rec.EffectiveOutcome() != OutcomePartial || len(rec.SkippedRanges) != 1 || rec.SkippedRanges[0].Start != 21 || rec.SkippedRanges[0].End != 40 || rec.SkippedRanges[0].Cause != model.SplitCauseRefused {
 		t.Fatalf("unexpected partial ExtractDoneRecord: %+v", rec)
+	}
+	// N7: legacy record with empty Outcome and non-empty SkippedRanges must decode as OutcomePartial.
+	legacyPartial := ExtractDoneRecord{
+		Key:           "k-legacy",
+		SkippedRanges: []SkippedLineRange{{Start: 5, End: 10, Cause: model.SplitCauseRefused}},
+	}
+	if got := legacyPartial.EffectiveOutcome(); got != OutcomePartial {
+		t.Fatalf("N7: empty Outcome with SkippedRanges decoded as %q, want %q", got, OutcomePartial)
+	}
+	// Also verify replaying a partial unit increments rep.Replayed cleanly.
+	hsReplay, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	qReplay := hsReplay.TypedQueue()
+	if _, err := qReplay.EnqueueIfNew(it); err != nil {
+		t.Fatal(err)
+	}
+	// Seed shadow-mode partial archive + done marker, then replay in pilot mode.
+	cfgShadow := cfg
+	cfgShadow.Mode = ModeShadow
+	cfgShadow.Sink = nil
+	if _, err := RunExecute(context.Background(), ExecDeps{Store: hsReplay, KB: kb, Queue: qReplay, Config: cfgShadow}); err != nil {
+		t.Fatalf("shadow partial run: %v", err)
+	}
+	cfgPilotReplay := cfg
+	cfgPilotReplay.Mode = ModePilot
+	cfgPilotReplay.Sink = &memorySink{}
+	cfgPilotReplay.Model = &fakeCaller{err: errors.New("replay must not call model")}
+	cfgPilotReplay.Processor = newTestBatchProcessor()
+	repReplay, err := RunExecute(context.Background(), ExecDeps{Store: hsReplay, KB: kb, Queue: qReplay, Config: cfgPilotReplay})
+	if err != nil {
+		t.Fatalf("pilot replay of partial unit: %v", err)
+	}
+	if repReplay.Replayed != 1 || repReplay.Partial != 1 || repReplay.ModelCalls != 0 {
+		t.Fatalf("replayed partial unit must count Replayed=1 Partial=1 ModelCalls=0, got %+v", repReplay)
 	}
 	wantPartKey := ArchivePartKey(rec.ArchiveKey, "1-20")
 	if len(rec.Parts) != 1 || rec.Parts[0] != wantPartKey {
@@ -809,4 +843,362 @@ func TestReplayArchiveMonthGroupsMultiPartHashPAndPreservesLegacyInputVersion(t 
 	if latest.Mode != string(ModePilot) || latest.InputVersion != "" {
 		t.Fatalf("legacy replay must preserve empty InputVersion=\"\", got mode=%q input_version=%q", latest.Mode, latest.InputVersion)
 	}
+}
+
+// TestHistoryExecutorInputErrorGateway400AbortsAndN2BisectAnd429StopsRound verifies:
+//   - N2: typed *model.InputError (HTTP 413) triggers multi-day bisection without
+//     English substring matching.
+//   - Supp 1: when gateway returns HTTP 400 (*model.InputError) on EVERY request
+//     (zero round successes), the round stops cleanly with 0 days terminated (all
+//     remain pending in queue).
+//   - Rate limit: HTTP 429 (*model.RateLimitError) or model.ErrPaused stops the
+//     entire round immediately so later chats make 0 model calls and stay pending.
+func TestHistoryExecutorInputErrorGateway400AbortsAndN2BisectAnd429StopsRound(t *testing.T) {
+	longLine := "09:00 我: Completed seasonal greenhouse louver hinge adjustment, bench moisture probe calibration, and winter water manifold inspection across all sections."
+
+	t.Run("N2_typed_413_input_error_bisects_multiday_batch", func(t *testing.T) {
+		hs, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		kb := newFakeKB()
+		kb.metas["dm-bisect"] = KBMeta{ID: "dm-bisect", Kind: "dm"}
+		q := hs.TypedQueue()
+		for _, day := range []string{"2025-04-01", "2025-04-02"} {
+			kb.addDay("dm-bisect", day, []string{"09:00 我: Day " + day + " " + longLine[11:]}, "")
+			if _, err := q.EnqueueIfNew(QueueItem{Chat: "dm-bisect", Day: day, Fingerprint: "fp-" + day, Era: EraHistory}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cfg := DefaultExecConfig()
+		cfg.Mode = ModePilot
+		cfg.Now = fixedClock()
+		cfg.MemorySample = func() int64 { return 100 }
+		cfg.Sink = &memorySink{}
+		cfg.Processor = newTestBatchProcessor()
+		cfg.Model = &funcCaller{fn: func(_ context.Context, req ContractRequest) (string, error) {
+			if strings.Contains(req.UserJSON, "2025-04-01") && strings.Contains(req.UserJSON, "2025-04-02") {
+				return "", &model.InputError{StatusCode: 413, Message: "payload oversized"}
+			}
+			return `{"facts":[{"kind":"fact","claim":"Bench inspected.","when":"2025-04-01","evidence":[{"n":1,"quote":"Completed seasonal greenhouse","speaker":"我"}]}],"observations":[]}`, nil
+		}}
+
+		rep, err := RunExecute(context.Background(), ExecDeps{Store: hs, KB: kb, Queue: q, Config: cfg})
+		if err != nil {
+			t.Fatalf("RunExecute: %v", err)
+		}
+		if rep.BisectRetries < 1 || rep.Processed != 2 || rep.Acked != 2 {
+			t.Fatalf("N2: typed 413 InputError must bisect multi-day batch and process both days, got %+v", rep)
+		}
+	})
+
+	t.Run("Supp1_gateway_all_400_aborts_round_with_zero_terminated_days", func(t *testing.T) {
+		hs, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		kb := newFakeKB()
+		kb.metas["dm-400"] = KBMeta{ID: "dm-400", Kind: "dm"}
+		kb.metas["dm-400-b"] = KBMeta{ID: "dm-400-b", Kind: "dm"}
+		q := hs.TypedQueue()
+		for _, day := range []string{"2025-04-01", "2025-04-02", "2025-04-03"} {
+			kb.addDay("dm-400", day, []string{longLine}, "")
+			if _, err := q.EnqueueIfNew(QueueItem{Chat: "dm-400", Day: day, Fingerprint: "fp-" + day, Era: EraHistory}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		kb.addDay("dm-400-b", "2025-04-01", []string{longLine}, "")
+		if _, err := q.EnqueueIfNew(QueueItem{Chat: "dm-400-b", Day: "2025-04-01", Fingerprint: "fp-b", Era: EraHistory}); err != nil {
+			t.Fatal(err)
+		}
+		calledChats := map[string]int{}
+		cfg := DefaultExecConfig()
+		cfg.Mode = ModePilot
+		cfg.MaxConcurrency = 1
+		cfg.Now = fixedClock()
+		cfg.MemorySample = func() int64 { return 100 }
+		cfg.Sink = &memorySink{}
+		cfg.Processor = newTestBatchProcessor()
+		cfg.Model = &funcCaller{fn: func(_ context.Context, req ContractRequest) (string, error) {
+			calledChats[req.Chat]++
+			return "", &model.InputError{StatusCode: 400, Message: "gateway bad request"}
+		}}
+
+		rep, err := RunExecute(context.Background(), ExecDeps{Store: hs, KB: kb, Queue: q, Config: cfg})
+		if err != nil {
+			t.Fatalf("RunExecute: %v", err)
+		}
+		pending, err := q.PendingCount()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pending != 4 || rep.Acked != 0 || rep.SkippedUnreadable != 0 || rep.SkippedByRefusal != 0 || rep.DoneMarked != 0 {
+			t.Fatalf("Supp 1: all-400 gateway must terminate 0 days and leave all 4 pending, got pending=%d rep=%+v", pending, rep)
+		}
+		if len(calledChats) != 1 {
+			t.Fatalf("Supp 1: all-400 gateway with 0 successes must abort round before touching later chats, calledChats=%v", calledChats)
+		}
+	})
+
+	t.Run("rate_limit_429_immediately_stops_remaining_batches", func(t *testing.T) {
+		hs, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		kb := newFakeKB()
+		q := hs.TypedQueue()
+		for _, chat := range []string{"dm-rl-1", "dm-rl-2", "dm-rl-3"} {
+			kb.metas[chat] = KBMeta{ID: chat, Kind: "dm"}
+			kb.addDay(chat, "2025-04-01", []string{longLine}, "")
+			if _, err := q.EnqueueIfNew(QueueItem{Chat: chat, Day: "2025-04-01", Fingerprint: "fp-" + chat, Era: EraHistory}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		calls := 0
+		cfg := DefaultExecConfig()
+		cfg.Mode = ModePilot
+		cfg.MaxConcurrency = 1
+		cfg.Now = fixedClock()
+		cfg.MemorySample = func() int64 { return 100 }
+		cfg.Sink = &memorySink{}
+		cfg.Processor = newTestBatchProcessor()
+		cfg.Model = &funcCaller{fn: func(context.Context, ContractRequest) (string, error) {
+			calls++
+			return "", &model.RateLimitError{StatusCode: 429, Message: "rate limit exceeded"}
+		}}
+
+		rep, err := RunExecute(context.Background(), ExecDeps{Store: hs, KB: kb, Queue: q, Config: cfg})
+		if err != nil {
+			t.Fatalf("RunExecute: %v", err)
+		}
+		if calls != 1 {
+			t.Fatalf("HTTP 429 must immediately stop the round after 1 call, got %d calls (rep=%+v)", calls, rep)
+		}
+		if pending, _ := q.PendingCount(); pending != 3 {
+			t.Fatalf("all 3 chats must stay pending after 429 stop, got %d", pending)
+		}
+	})
+}
+
+type funcCaller struct {
+	fn func(context.Context, ContractRequest) (string, error)
+}
+
+func (f *funcCaller) CallContract(ctx context.Context, req ContractRequest) (string, error) {
+	return f.fn(ctx, req)
+}
+
+// TestHistoryExecutorMetadataFailClosedRecordingsAndStarvationRotation verifies Fix 3, Supp 4, and Supp 5:
+//   - Transient GetChatMeta errors do NOT process or Skip; they increment ExcludedByChatMetaError
+//     and rotate behind healthy chats on the next round so healthy chats behind them are reached.
+//   - ErrKBChatNotFound treats the chat as "group" (zero-owner skipped, not stuck forever).
+//   - recordings/ sources bypass chats/<id> metadata and process cleanly.
+func TestHistoryExecutorMetadataFailClosedRecordingsAndStarvationRotation(t *testing.T) {
+	hs, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	kb := newFakeKB()
+	q := hs.TypedQueue()
+	longOwner := "09:00 我: Finished calibrating the north greenhouse misting nozzles, cedar drainage troughs, and morning valve schedules for the spring planting."
+	longStranger := "09:00 Stranger: Neighborhood newsletter broadcast announcing community recycling schedules, street sweeping hours, and public park concert dates."
+
+	// 2 chats with persistent transient metadata errors placed FIRST in queue (filling RankScanLimit=2).
+	for _, bad := range []string{"chat-bad-1", "chat-bad-2"} {
+		kb.getErr[bad] = errors.New("transient kb meta io timeout")
+		kb.addDay(bad, "2025-04-01", []string{longStranger}, "")
+		if _, err := q.EnqueueIfNew(QueueItem{Chat: bad, Day: "2025-04-01", Fingerprint: "fp-" + bad, Era: EraHistory}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 1 chat with ErrKBChatNotFound and stranger-only lines -> treated as group -> skipped (not stuck!).
+	kb.addDay("chat-missing-meta", "2025-04-01", []string{longStranger}, "")
+	if _, err := q.EnqueueIfNew(QueueItem{Chat: "chat-missing-meta", Day: "2025-04-01", Fingerprint: "fp-mm", Era: EraHistory}); err != nil {
+		t.Fatal(err)
+	}
+	// 1 recording source (no chats/<id> metadata; GetChatMeta would return ErrKBChatNotFound if called!).
+	kb.addDay("recordings/rec-hist-1", "2025-04-01", []string{longOwner}, "")
+	if _, err := q.EnqueueIfNew(QueueItem{Chat: "recordings/rec-hist-1", Day: "2025-04-01", Fingerprint: "fp-rec", Era: EraHistory, Source: "recordings"}); err != nil {
+		t.Fatal(err)
+	}
+	// 1 healthy DM placed AFTER the failing chats.
+	kb.metas["dm-healthy"] = KBMeta{ID: "dm-healthy", Kind: "dm"}
+	kb.addDay("dm-healthy", "2025-04-01", []string{longOwner}, "")
+	if _, err := q.EnqueueIfNew(QueueItem{Chat: "dm-healthy", Day: "2025-04-01", Fingerprint: "fp-ok", Era: EraHistory}); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := DefaultExecConfig()
+	cfg.Mode = ModePilot
+	cfg.RankScanLimit = 2
+	cfg.Now = fixedClock()
+	cfg.MemorySample = func() int64 { return 100 }
+	cfg.Sink = &memorySink{}
+	cfg.Processor = newTestBatchProcessor()
+	cfg.Model = &fakeCaller{answer: `{"facts":[{"kind":"fact","claim":"Misting nozzles calibrated.","when":"2025-04-01","evidence":[{"n":1,"quote":"Finished calibrating the north greenhouse","speaker":"我"}]}],"observations":[]}`}
+
+	// Round 1: window hits chat-bad-1 and chat-bad-2 -> excluded with ExcludedByChatMetaError=2, NOT skipped!
+	rep1, err := RunExecute(context.Background(), ExecDeps{Store: hs, KB: kb, Queue: q, Config: cfg})
+	if err != nil {
+		t.Fatalf("Round 1: %v", err)
+	}
+	if rep1.ExcludedByChatMetaError != 2 || rep1.Processed != 0 || rep1.SkippedStructural != 0 {
+		t.Fatalf("Round 1 must fail closed on transient meta errors without skipping: %+v", rep1)
+	}
+
+	// Round 2 & 3: deferred bad chats rotate behind healthy chats so missing-meta, recordings/, and dm-healthy all complete!
+	totalProcessed := 0
+	totalStructSkipped := 0
+	for round := 2; round <= 3; round++ {
+		rep, err := RunExecute(context.Background(), ExecDeps{Store: hs, KB: kb, Queue: q, Config: cfg})
+		if err != nil {
+			t.Fatalf("Round %d: %v", round, err)
+		}
+		totalProcessed += rep.Processed
+		totalStructSkipped += rep.SkippedStructural
+	}
+	if totalProcessed != 2 || totalStructSkipped != 1 {
+		t.Fatalf("Supp 4+5: expected recordings/ + dm-healthy processed (2) and missing-meta zero-owner skipped (1), got processed=%d structSkipped=%d", totalProcessed, totalStructSkipped)
+	}
+	// Only the 2 transient-error chats should remain pending in queue.
+	if pending, _ := q.PendingCount(); pending != 2 {
+		t.Fatalf("only 2 transient-error chats should remain pending, got %d", pending)
+	}
+}
+
+// TestHistoryExecutorPackBeforeCapAndShortDMFourConditions verifies Fix 5 and Supp 6:
+//   - Fix 5: packing runs BEFORE MaxUnitsPerRun so 3 consecutive short DM days (55B each = 165B >= 120B)
+//     pack into 1 whole batch even when MaxUnitsPerRun=2 (never split and permanently skipped).
+//   - Supp 6a: short DM in the current unfinished calendar month stays pending (never skipped).
+//   - Supp 6b: short tail in a finished month with an earlier full batch folds into the preceding batch.
+//   - Supp 6c: short DM in a finished month with all days scanned and total <120B skips cleanly.
+func TestHistoryExecutorPackBeforeCapAndShortDMFourConditions(t *testing.T) {
+	shortLine := "09:00 我: Checked south greenhouse bench louver angle today." // ~50B body
+	okAns := `{"facts":[{"kind":"fact","claim":"Louver checked.","when":"2025-04-01","evidence":[{"n":1,"quote":"Checked south greenhouse","speaker":"我"}]}],"observations":[]}`
+
+	t.Run("Fix5_pack_before_cap_preserves_3_short_dm_days_under_cap_2", func(t *testing.T) {
+		hs, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		kb := newFakeKB()
+		kb.metas["dm-pack3"] = KBMeta{ID: "dm-pack3", Kind: "dm"}
+		q := hs.TypedQueue()
+		for _, day := range []string{"2025-04-01", "2025-04-02", "2025-04-03"} {
+			kb.addDay("dm-pack3", day, []string{shortLine}, "")
+			if _, err := q.EnqueueIfNew(QueueItem{Chat: "dm-pack3", Day: day, Fingerprint: "fp-" + day, Era: EraHistory}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cfg := DefaultExecConfig()
+		cfg.Mode = ModePilot
+		cfg.MaxUnitsPerRun = 2
+		cfg.Now = fixedClock()
+		cfg.MemorySample = func() int64 { return 100 }
+		cfg.Sink = &memorySink{}
+		cfg.Processor = newTestBatchProcessor()
+		cfg.Model = &fakeCaller{answer: okAns}
+
+		rep, err := RunExecute(context.Background(), ExecDeps{Store: hs, KB: kb, Queue: q, Config: cfg})
+		if err != nil {
+			t.Fatalf("RunExecute: %v", err)
+		}
+		if rep.BatchesPacked != 1 || rep.Processed != 3 || rep.SkippedStructural != 0 {
+			t.Fatalf("Fix 5: 3 short DM days must pack into 1 batch before cap=2, got %+v", rep)
+		}
+	})
+
+	t.Run("Supp6a_current_unfinished_month_short_dm_not_terminated", func(t *testing.T) {
+		hs, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		kb := newFakeKB()
+		kb.metas["dm-cur"] = KBMeta{ID: "dm-cur", Kind: "dm"}
+		q := hs.TypedQueue()
+		// fixedClock() is 2026-12-05 -> 2026-12 is the current unfinished month.
+		kb.addDay("dm-cur", "2026-12-03", []string{shortLine}, "")
+		if _, err := q.EnqueueIfNew(QueueItem{Chat: "dm-cur", Day: "2026-12-03", Fingerprint: "fp-cur", Era: EraHistory}); err != nil {
+			t.Fatal(err)
+		}
+		cfg := DefaultExecConfig()
+		cfg.Mode = ModePilot
+		cfg.Now = fixedClock()
+		cfg.MemorySample = func() int64 { return 100 }
+		cfg.Sink = &memorySink{}
+		cfg.Processor = newTestBatchProcessor()
+		cfg.Model = &fakeCaller{failIfCalled: true}
+
+		rep, err := RunExecute(context.Background(), ExecDeps{Store: hs, KB: kb, Queue: q, Config: cfg})
+		if err != nil {
+			t.Fatalf("RunExecute: %v", err)
+		}
+		if pending, _ := q.PendingCount(); pending != 1 || rep.SkippedStructural != 0 {
+			t.Fatalf("Supp 6a: unfinished-month short DM must stay pending and never skip, got pending=%d rep=%+v", pending, rep)
+		}
+	})
+
+	t.Run("Supp6b_short_tail_merges_into_preceding_same_month_batch", func(t *testing.T) {
+		hs, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		kb := newFakeKB()
+		kb.metas["dm-tail"] = KBMeta{ID: "dm-tail", Kind: "dm"}
+		q := hs.TypedQueue()
+		longDay := "09:00 我: " + strings.Repeat("Recorded seasonal greenhouse louver calibration notes across cedar beds one through four. ", 3)
+		kb.addDay("dm-tail", "2025-04-01", []string{longDay}, "")
+		kb.addDay("dm-tail", "2025-04-20", []string{shortLine}, "")
+		if _, err := q.EnqueueIfNew(QueueItem{Chat: "dm-tail", Day: "2025-04-01", Fingerprint: "fp-d1", Era: EraHistory}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := q.EnqueueIfNew(QueueItem{Chat: "dm-tail", Day: "2025-04-20", Fingerprint: "fp-d2", Era: EraHistory}); err != nil {
+			t.Fatal(err)
+		}
+		cfg := DefaultExecConfig()
+		cfg.Mode = ModePilot
+		cfg.PackMaxSpanDays = 7 // Forces PackChatDays to split 04-01 and 04-20 into 2 batches; short tail must fold back into batch 1!
+		cfg.Now = fixedClock()
+		cfg.MemorySample = func() int64 { return 100 }
+		cfg.Sink = &memorySink{}
+		cfg.Processor = newTestBatchProcessor()
+		cfg.Model = &fakeCaller{answer: okAns}
+
+		rep, err := RunExecute(context.Background(), ExecDeps{Store: hs, KB: kb, Queue: q, Config: cfg})
+		if err != nil {
+			t.Fatalf("RunExecute: %v", err)
+		}
+		if rep.BatchesPacked != 1 || rep.Processed != 2 || rep.SkippedStructural != 0 {
+			t.Fatalf("Supp 6b: short tail must fold into preceding same-month batch instead of skipping, got %+v", rep)
+		}
+	})
+
+	t.Run("Supp6c_finished_month_complete_short_dm_skips_cleanly", func(t *testing.T) {
+		hs, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		kb := newFakeKB()
+		kb.metas["dm-tiny"] = KBMeta{ID: "dm-tiny", Kind: "dm"}
+		q := hs.TypedQueue()
+		kb.addDay("dm-tiny", "2025-04-10", []string{shortLine}, "")
+		if _, err := q.EnqueueIfNew(QueueItem{Chat: "dm-tiny", Day: "2025-04-10", Fingerprint: "fp-tiny", Era: EraHistory}); err != nil {
+			t.Fatal(err)
+		}
+		cfg := DefaultExecConfig()
+		cfg.Mode = ModePilot
+		cfg.Now = fixedClock()
+		cfg.MemorySample = func() int64 { return 100 }
+		cfg.Sink = &memorySink{}
+		cfg.Processor = newTestBatchProcessor()
+		cfg.Model = &fakeCaller{failIfCalled: true}
+
+		rep, err := RunExecute(context.Background(), ExecDeps{Store: hs, KB: kb, Queue: q, Config: cfg})
+		if err != nil {
+			t.Fatalf("RunExecute: %v", err)
+		}
+		if pending, _ := q.PendingCount(); pending != 0 || rep.SkippedStructural != 1 {
+			t.Fatalf("Supp 6c: finished-month single short DM with all days seen must skip cleanly, got pending=%d rep=%+v", pending, rep)
+		}
+	})
 }

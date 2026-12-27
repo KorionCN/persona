@@ -209,6 +209,8 @@ type claimObserveOpts struct {
 	deltaOnly       bool
 	authEpochs      map[string]uint64
 	baseForgetEpoch uint64
+	coldIdx         *ColdHistoryIndex
+	coldFetched     map[string]*entry.Entry
 }
 
 // initNewEntryClaims populates e.Claims for a newly created entry carrying

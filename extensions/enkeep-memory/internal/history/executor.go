@@ -350,6 +350,7 @@ type execJob struct {
 
 type replayBatchJob struct {
 	chat          string
+	chatMeta      KBMeta
 	month         string
 	archiveKey    string
 	batchDays     []string
@@ -362,37 +363,89 @@ type replayBatchJob struct {
 	skippedRanges []SkippedLineRange
 }
 
-// isContentIsolatableError reports whether err is caused by batch content or
-// input size (refusal, unreadable model output, or context/input length overflow)
-// so date-bisection can isolate the offending day. Transient failures (429/rate
-// limit, 5xx, network errors, timeouts, ErrUnavailable, ErrPaused, context
-// cancellation) return false so the batch stops without bisecting and stays pending.
+type dayDispositionKind int
+
+const (
+	dispComplete dayDispositionKind = iota + 1
+	dispPartial
+	dispRefused
+	dispUnreadable
+	dispMissingDay
+	dispStructuralSkip
+	dispPrivacySkip
+	dispPriorRefusalAck
+)
+
+// isContentIsolatableError reports whether err is a typed content/input error
+// (refusal, unreadable output, or HTTP 400/413/422 / invalid_params InputError)
+// classified in internal/model. Never matches English prose substrings.
 func isContentIsolatableError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if _, ok := model.SplitCauseOf(err); ok {
-		return true
+	_, ok := model.SplitCauseOf(err)
+	return ok
+}
+
+// isRoundAbortRateLimitError reports whether err is a rate-limit or hub-pause error
+// (HTTP 429 or model_paused) that must immediately stop the rest of the round.
+func isRoundAbortRateLimitError(err error) bool {
+	return errors.Is(err, model.ErrPaused) || errors.Is(err, model.ErrRateLimited)
+}
+
+func chatMonthKey(chat, day string) string {
+	return chat + "\x00" + monthOfDay(day)
+}
+
+// selectWholeChatMonthWindow selects whole (chat, month) groups from eligible so
+// same-chat same-month days are evaluated together. Chats deferred by transient
+// errors in a prior round are rotated behind healthy chats so bad metadata/read
+// errors never starve healthy chats behind them.
+func selectWholeChatMonthWindow(eligible []QueueItem, limit int, st *Store) (window []QueueItem, completeChatMonth map[string]bool) {
+	if len(eligible) == 0 {
+		return nil, map[string]bool{}
 	}
-	if errors.Is(err, model.ErrUnavailable) || errors.Is(err, model.ErrPaused) ||
-		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return false
+	ordered := make([]QueueItem, len(eligible))
+	copy(ordered, eligible)
+	if st != nil {
+		sort.SliceStable(ordered, func(i, j int) bool {
+			di := st.deferredChatOrder(ordered[i].Chat)
+			dj := st.deferredChatOrder(ordered[j].Chat)
+			return di < dj
+		})
 	}
-	msg := strings.ToLower(err.Error())
-	for _, needle := range []string{
-		"context_length_exceeded",
-		"context length exceeded",
-		"maximum context length",
-		"prompt is too long",
-		"input is too long",
-		"too many tokens",
-		"token limit",
-	} {
-		if strings.Contains(msg, needle) {
-			return true
+	type cmGroup struct {
+		key   string
+		items []QueueItem
+	}
+	var groups []cmGroup
+	byKey := make(map[string]int)
+	for _, it := range ordered {
+		k := chatMonthKey(it.Chat, it.Day)
+		idx, ok := byKey[k]
+		if !ok {
+			idx = len(groups)
+			byKey[k] = idx
+			groups = append(groups, cmGroup{key: k})
 		}
+		groups[idx].items = append(groups[idx].items, it)
 	}
-	return false
+	completeChatMonth = make(map[string]bool, len(groups))
+	if limit <= 0 || len(ordered) <= limit {
+		for _, g := range groups {
+			completeChatMonth[g.key] = true
+		}
+		return ordered, completeChatMonth
+	}
+	window = make([]QueueItem, 0, limit)
+	for _, g := range groups {
+		if len(window) > 0 && len(window)+len(g.items) > limit {
+			break
+		}
+		window = append(window, g.items...)
+		completeChatMonth[g.key] = true
+	}
+	return window, completeChatMonth
 }
 
 // RunExecute runs one history executor round.
@@ -423,7 +476,23 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 		logf("history executor: %s", msg)
 	}
 	var committedUnits atomic.Int64
+	roundDeferredChats := map[string]bool{}
+	var roundDeferredMu sync.Mutex
+	markDeferredChat := func(chat string) {
+		if chat == "" {
+			return
+		}
+		roundDeferredMu.Lock()
+		roundDeferredChats[chat] = true
+		roundDeferredMu.Unlock()
+	}
 	finish := func() *ExecReport {
+		if len(roundDeferredChats) > 0 {
+			deps.Store.recordDeferredChats(roundDeferredChats)
+		}
+		if r, ok := cfg.Sink.(interface{ ResetHistoryRoundCache() }); ok {
+			r.ResetHistoryRoundCache()
+		}
 		rep.FinishedAt = cfg.Now().UTC().Format(time.RFC3339Nano)
 		summary := LastRoundSummary{
 			StartedAt:               rep.StartedAt,
@@ -564,6 +633,85 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 	rep.ExcludedBySource = excludedBySource
 
 	chatNames := newChatNameResolver(deps.KB)
+	// Single terminal-write choke point for every day disposition that prevents
+	// a day from being processed again (Skip, Ack, ExtractDone, RefusalSkip,
+	// PrivacySkip, DayFP.Clear). Callers hold commitMu when invoked concurrently.
+	var (
+		commitMu        sync.Mutex
+		ackedKeys       = map[string]bool{}
+		doneMarked      atomic.Int64
+		refusalSkips    atomic.Int64
+		unreadableSkips atomic.Int64
+	)
+	finalizeDayDisposition := func(it QueueItem, kind dayDispositionKind, reason, ts string, doneRec *ExtractDoneRecord) error {
+		key := QueueKey(it.Chat, it.Day, it.Fingerprint)
+		switch kind {
+		case dispPriorRefusalAck:
+			if err := queue.Ack(it); err != nil {
+				addError("ack previously refused queue item %s: %v", key, err)
+				return err
+			}
+			ackedKeys[key] = true
+		case dispPrivacySkip:
+			if guardID == "" {
+				return nil
+			}
+			if err := privacySkipStore.Append(PrivacySkipRecord{
+				Key: key, Guard: guardID, Reason: reason, At: ts,
+			}); err != nil {
+				addError("write privacy skip marker: %v", err)
+				return err
+			}
+		case dispMissingDay:
+			if err := queue.Skip(it, SkipReasonDayNotFound); err != nil {
+				addError("skip missing day %s/%s: %v", it.Chat, it.Day, err)
+				return err
+			}
+			// Clear dayfp so reappearance (e.g. timezone rezone, even with the same
+			// content fingerprint) re-enqueues and processes the day once.
+			if err := fpCache.Clear(it.Chat, it.Day, cfg.Now()); err != nil {
+				addError("clear dayfp for missing day %s/%s: %v", it.Chat, it.Day, err)
+				return err
+			}
+		case dispStructuralSkip:
+			if err := queue.Skip(it, reason); err != nil {
+				addError("skip structurally excluded item %s: %v", key, err)
+				return err
+			}
+		case dispRefused:
+			refusalSkips.Add(1)
+			if err := refusalSkipStore.Append(RefusalSkipRecord{
+				Key: key, Reason: skipReasonModelRefused, At: ts,
+			}); err != nil {
+				addError("write refusal skip marker %s: %v", key, err)
+			}
+			if err := queue.Ack(it); err != nil {
+				addError("ack refused queue item %s: %v", key, err)
+				return err
+			}
+			ackedKeys[key] = true
+		case dispUnreadable:
+			unreadableSkips.Add(1)
+			if err := queue.Skip(it, SkipReasonUnreadableExhausted); err != nil {
+				addError("skip unreadable queue item %s: %v", key, err)
+				return err
+			}
+		case dispComplete, dispPartial:
+			if doneRec != nil {
+				if err := done.Append(*doneRec); err != nil {
+					return err
+				}
+				doneMarked.Add(1)
+			} else {
+				if err := queue.Ack(it); err != nil {
+					return fmt.Errorf("ack queue item: %w", err)
+				}
+				ackedKeys[key] = true
+			}
+		}
+		return nil
+	}
+
 	scoped, excludedByBlockedChat, excludedByChatMetaError := filterBlockedChats(ctx, scoped, cfg.BlockChats, chatNames)
 	rep.ExcludedByBlockedChat = excludedByBlockedChat
 	rep.ExcludedByChatMetaError = excludedByChatMetaError
@@ -596,9 +744,7 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 			key := QueueKey(it.Chat, it.Day, it.Fingerprint)
 			if refusalSkipStore.Has(key) {
 				rep.SkippedByRefusal++
-				if aerr := queue.Ack(it); aerr != nil {
-					addError("ack previously refused queue item %s: %v", key, aerr)
-				}
+				_ = finalizeDayDisposition(it, dispPriorRefusalAck, "", nowRFC, nil)
 				continue
 			}
 			kept = append(kept, it)
@@ -613,7 +759,7 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 			has, herr := done.Has(QueueKey(it.Chat, it.Day, it.Fingerprint))
 			if herr != nil {
 				addError("done filter %s: %v", it.Chat, herr)
-				filtered = append(filtered, it)
+				markDeferredChat(it.Chat)
 				continue
 			}
 			if !has {
@@ -623,100 +769,116 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 		eligible = filtered
 	}
 
-	// Planning scan: bounded window, releasing each day immediately after scoring.
-	scanWindow := eligible
-	if len(scanWindow) > cfg.RankScanLimit {
-		scanWindow = scanWindow[:cfg.RankScanLimit]
-	}
+	// Planning scan: select whole (chat, month) groups so same-month days are evaluated
+	// together; previously deferred chats rotate behind healthy chats so bad metadata
+	// never starves later chats.
+	scanWindow, completeChatMonth := selectWholeChatMonthWindow(eligible, cfg.RankScanLimit, deps.Store)
 	rep.Scanned = len(scanWindow)
-	signals := make(map[string]QueuePrioritySignal, len(scanWindow))
+
 	inputPrivacy := InputPrivacy{
 		Keywords:     cfg.PrivacyKeywords,
 		BlockSenders: cfg.BlockSenders,
 	}
-	policySkipped := make(map[string]bool)
+	var validator func(string) error
+	if cfg.Processor != nil {
+		validator = cfg.Processor.ValidateRawAnswer
+	}
+
+	type scannedEntry struct {
+		item    QueueItem
+		key     string
+		day     KBDay
+		meta    KBMeta
+		privacy InputPrivacy
+		signal  QueuePrioritySignal
+		hasDone bool
+		doneRec ExtractDoneRecord
+	}
+
+	var scanned []scannedEntry
+	incompleteChatMonth := map[string]bool{}
 	scanPrivacySkips := 0
 	scanUnsafeArchiveSkips := 0
 	scanDayNotFoundSkips := 0
 	scanStructuralSkips := 0
-	recordSkip := func(it QueueItem, reason string) {
-		if guardID == "" {
-			return
-		}
-		if werr := privacySkipStore.Append(PrivacySkipRecord{
-			Key: QueueKey(it.Chat, it.Day, it.Fingerprint), Guard: guardID,
-			Reason: reason, At: nowRFC,
-		}); werr != nil {
-			addError("write privacy skip marker: %v", werr)
-		}
-	}
-	skipMissingDay := func(it QueueItem) {
-		if serr := queue.Skip(it, SkipReasonDayNotFound); serr != nil {
-			addError("skip missing day %s/%s: %v", it.Chat, it.Day, serr)
-		}
-		// Clear dayfp so reappearance (e.g. timezone rezone, even with the same
-		// content fingerprint) re-enqueues and processes the day once.
-		if cerr := fpCache.Clear(it.Chat, it.Day, cfg.Now()); cerr != nil {
-			addError("clear dayfp for missing day %s/%s: %v", it.Chat, it.Day, cerr)
-		}
-	}
 
 	for _, it := range scanWindow {
 		key := QueueKey(it.Chat, it.Day, it.Fingerprint)
+		cmKey := chatMonthKey(it.Chat, it.Day)
+
 		day, derr := deps.KB.ReadDay(ctx, it.Chat, it.Day)
 		if derr != nil {
 			if errors.Is(derr, ErrDayNotFound) {
-				skipMissingDay(it)
-				policySkipped[key] = true
+				_ = finalizeDayDisposition(it, dispMissingDay, SkipReasonDayNotFound, nowRFC, nil)
 				scanDayNotFoundSkips++
 				continue
 			}
-			addError("scan day for priority %s/%s: %v", it.Chat, it.Day, derr)
-			signals[key] = QueuePrioritySignal{}
+			incompleteChatMonth[cmKey] = true
+			markDeferredChat(it.Chat)
+			addError("scan day %s/%s: %v", it.Chat, it.Day, derr)
 			continue
 		}
-		messages := day.Messages
-		if inputPrivacy.contentActive() {
-			var removedLines int
-			messages, removedLines = inputPrivacy.filterMessages(messages)
-			if !dayHasVisibleText(messages) {
-				recordSkip(it, skipReasonPrivacyNoVisibleLines)
-				policySkipped[key] = true
+
+		privacy := inputPrivacy
+		removedLines := 0
+		if privacy.contentActive() {
+			day.Messages, removedLines = privacy.filterMessages(day.Messages)
+			if !dayHasVisibleText(day.Messages) {
+				_ = finalizeDayDisposition(it, dispPrivacySkip, skipReasonPrivacyNoVisibleLines, nowRFC, nil)
 				scanPrivacySkips++
 				continue
 			}
-			chatPrivate, _ := inputPrivacy.privateChatIdentity(it.Chat)
-			if removedLines > 0 || chatPrivate {
-				rec, has, lerr := done.Latest(it.Chat, it.Day, it.Fingerprint)
-				if lerr != nil {
-					addError("done lookup during privacy scan %s: %v", key, lerr)
-				} else if has && rec.PrivacyGuard != guardID {
-					recordSkip(it, skipReasonUnsafeArchivedAnswer)
-					policySkipped[key] = true
-					scanUnsafeArchiveSkips++
-					continue
-				}
+		}
+
+		existingRec, hadDone, lerr := done.Latest(it.Chat, it.Day, it.Fingerprint)
+		if lerr != nil {
+			incompleteChatMonth[cmKey] = true
+			markDeferredChat(it.Chat)
+			addError("done lookup %s: %v", key, lerr)
+			continue
+		}
+
+		if privacy.contentActive() && hadDone {
+			chatPrivate, _ := privacy.privateChatIdentity(it.Chat)
+			if existingRec.PrivacyGuard != guardID && (removedLines > 0 || chatPrivate) {
+				_ = finalizeDayDisposition(it, dispPrivacySkip, skipReasonUnsafeArchivedAnswer, nowRFC, nil)
+				scanUnsafeArchiveSkips++
+				continue
 			}
 		}
-		// Per-day structural pre-filter excludes bot chats and zero-owner groups
-		// immediately so zero-owner group days never pack with other days. Short-
-		// fragment byte thresholds are applied after same-chat multi-day packing so
-		// consecutive short DM days can combine before checking the threshold.
-		if !cfg.Admission.Disabled {
-			hasDone, _ := done.Has(key)
-			if !hasDone {
-				kind := chatNames.kind(ctx, it.Chat)
-				if admit, reason := AdmitDayStructuralPrePack(kind, KBDay{Day: it.Day, Messages: messages}, cfg.Admission); !admit {
-					if serr := queue.Skip(it, reason); serr != nil {
-						addError("skip structurally excluded item %s: %v", key, serr)
-					}
-					policySkipped[key] = true
-					scanStructuralSkips++
+
+		// Read chat metadata once per chat per round ONLY when structural admission is
+		// active for a fresh unit (skipping zero-model replays and admission-disabled
+		// runs so lazy privacy/empty-list runs do zero unnecessary metadata reads).
+		// recordings/ bypass chats/<id>; ErrKBChatNotFound normalizes fail-closed to
+		// "group"; transient errors leave the item pending and rotate the chat behind
+		// healthy chats on the next round.
+		var meta KBMeta
+		if !cfg.Admission.Disabled && !hadDone {
+			resolvedMeta, merr := chatNames.resolveMeta(ctx, it.Chat)
+			if merr != nil {
+				if errors.Is(merr, ErrKBChatNotFound) {
+					resolvedMeta = KBMeta{ID: it.Chat, Kind: "group", Source: it.Source}
+				} else {
+					rep.ExcludedByChatMetaError++
+					incompleteChatMonth[cmKey] = true
+					markDeferredChat(it.Chat)
+					addError("chat metadata unavailable for %s: %v", it.Chat, merr)
 					continue
 				}
+			} else {
+				deps.Store.clearDeferredChat(it.Chat)
+			}
+			resolvedMeta.Kind = NormalizeHistoryChatKind(it.Chat, resolvedMeta.Kind)
+			meta = resolvedMeta
+			if admit, reason := AdmitDayStructuralPrePack(meta.Kind, day, cfg.Admission); !admit {
+				_ = finalizeDayDisposition(it, dispStructuralSkip, reason, nowRFC, nil)
+				scanStructuralSkips++
+				continue
 			}
 		}
-		text := strings.Join(CanonicalDayLines(messages), "\n")
+
+		text := strings.Join(CanonicalDayLines(day.Messages), "\n")
 		sig := ScanEventSignals(text)
 		ps := QueuePrioritySignal{
 			CorrectionConflict: ScanCorrectionConflict(text),
@@ -725,131 +887,81 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 		if cfg.VacantSlots != nil {
 			ps.CoreSlotVacancy = UnitCoreVacancy(text, cfg.VacantSlots())
 		}
-		signals[key] = ps
+		scanned = append(scanned, scannedEntry{
+			item:    it,
+			key:     key,
+			day:     day,
+			meta:    meta,
+			privacy: privacy,
+			signal:  ps,
+			hasDone: hadDone,
+			doneRec: existingRec,
+		})
 	}
 
-	rankWindow := scanWindow
-	if len(policySkipped) > 0 {
-		rankWindow = make([]QueueItem, 0, len(scanWindow)-len(policySkipped))
-		for _, it := range scanWindow {
-			if !policySkipped[QueueKey(it.Chat, it.Day, it.Fingerprint)] {
-				rankWindow = append(rankWindow, it)
-			}
-		}
-	}
-	signalFn := func(it QueueItem) QueuePrioritySignal {
-		if s, ok := signals[QueueKey(it.Chat, it.Day, it.Fingerprint)]; ok {
-			return s
-		}
-		return QueuePrioritySignal{}
-	}
-	ranked := RankQueueDetailed(rankWindow, signalFn, cfg.EventPriorityEnabled)
 	rep.SkippedByPrivacy += scanPrivacySkips
 	rep.SkippedUnsafeArchive += scanUnsafeArchiveSkips
 	rep.SkippedDayNotFound += scanDayNotFoundSkips
 	rep.SkippedStructural += scanStructuralSkips
-	if len(ranked) > cfg.MaxUnitsPerRun {
-		ranked = ranked[:cfg.MaxUnitsPerRun]
-	}
-	rep.Planned = len(ranked)
-	if len(ranked) == 0 {
+
+	if len(scanned) == 0 {
 		return finish(), nil
 	}
 
-	// Partition planned units into zero-model replay jobs and fresh same-chat packed
-	// batches. Each planned day (<= MaxUnitsPerRun) is loaded once here.
-	var validator func(string) error
-	if cfg.Processor != nil {
-		validator = cfg.Processor.ValidateRawAnswer
+	scanItems := make([]QueueItem, len(scanned))
+	scanByKey := make(map[string]scannedEntry, len(scanned))
+	for i, se := range scanned {
+		scanItems[i] = se.item
+		scanByKey[se.key] = se
 	}
+	signalFn := func(it QueueItem) QueuePrioritySignal {
+		if se, ok := scanByKey[QueueKey(it.Chat, it.Day, it.Fingerprint)]; ok {
+			return se.signal
+		}
+		return QueuePrioritySignal{}
+	}
+	rankedAll := RankQueueDetailed(scanItems, signalFn, cfg.EventPriorityEnabled)
+
+	// Partition ranked scanned days into replay jobs and fresh days BEFORE applying
+	// MaxUnitsPerRun so same-chat same-month days pack into whole batches first and
+	// are never split apart by a per-day cap.
 	var (
 		replayOrder []*replayBatchJob
 		replayByKey = map[string]*replayBatchJob{}
 		freshDays   []PackedDay
 		preOutcomes []UnitOutcome
 	)
-	for _, r := range ranked {
+	for _, r := range rankedAll {
 		it := r.Item
 		key := QueueKey(it.Chat, it.Day, it.Fingerprint)
-		oc := UnitOutcome{
-			Chat: it.Chat, Day: it.Day, Fingerprint: it.Fingerprint,
-			Key: key, Tier: int(r.Tier),
-		}
-		day, derr := deps.KB.ReadDay(ctx, it.Chat, it.Day)
-		if derr != nil {
-			if errors.Is(derr, ErrDayNotFound) {
-				skipMissingDay(it)
-				rep.SkippedDayNotFound++
-				oc.Status = "skipped"
-				oc.Reason = SkipReasonDayNotFound
-				preOutcomes = append(preOutcomes, oc)
-				continue
-			}
-			oc.Status = "error"
-			oc.Error = derr.Error()
-			preOutcomes = append(preOutcomes, oc)
-			continue
-		}
-		privacy := inputPrivacy
-		removedLines := 0
-		if privacy.contentActive() {
-			day.Messages, removedLines = privacy.filterMessages(day.Messages)
-			if !dayHasVisibleText(day.Messages) {
-				recordSkip(it, skipReasonPrivacyNoVisibleLines)
-				rep.SkippedByPrivacy++
-				oc.Status = "skipped"
-				oc.Reason = skipReasonPrivacyNoVisibleLines
-				preOutcomes = append(preOutcomes, oc)
-				continue
-			}
-		}
-
-		var existingRec ExtractDoneRecord
-		hadDone := false
-		if rec, has, lerr := done.Latest(it.Chat, it.Day, it.Fingerprint); lerr != nil {
-			addError("done lookup %s: %v", key, lerr)
-		} else if has {
-			existingRec, hadDone = rec, true
-		}
-
-		if privacy.contentActive() && hadDone {
-			chatPrivate, _ := privacy.privateChatIdentity(it.Chat)
-			if existingRec.PrivacyGuard != guardID && (removedLines > 0 || chatPrivate) {
-				recordSkip(it, skipReasonUnsafeArchivedAnswer)
-				rep.SkippedUnsafeArchive++
-				oc.Status = "skipped"
-				oc.Reason = skipReasonUnsafeArchivedAnswer
-				preOutcomes = append(preOutcomes, oc)
-				continue
-			}
-		}
-
-		if hadDone {
-			replayGroupKey := existingRec.Month + "\x00" + existingRec.ArchiveKey
+		se := scanByKey[key]
+		if se.hasDone {
+			replayGroupKey := se.doneRec.Month + "\x00" + se.doneRec.ArchiveKey
 			if existingJob, ok := replayByKey[replayGroupKey]; ok {
 				existingJob.items = append(existingJob.items, r)
-				existingJob.doneRecs[key] = existingRec
-				existingJob.dayByDate[it.Day] = day
+				existingJob.doneRecs[key] = se.doneRec
+				existingJob.dayByDate[it.Day] = se.day
 				continue
 			}
-			parts, answerBytes, aerr := loadArchivedParts(deps.Store, existingRec, validator)
+			parts, answerBytes, aerr := loadArchivedParts(deps.Store, se.doneRec, validator)
 			if aerr == nil && len(parts) > 0 {
-				batchDays := append([]string(nil), existingRec.BatchDays...)
+				batchDays := append([]string(nil), se.doneRec.BatchDays...)
 				if len(batchDays) == 0 {
 					batchDays = []string{it.Day}
 				}
 				job := &replayBatchJob{
 					chat:          it.Chat,
-					month:         existingRec.Month,
-					archiveKey:    existingRec.ArchiveKey,
+					chatMeta:      se.meta,
+					month:         se.doneRec.Month,
+					archiveKey:    se.doneRec.ArchiveKey,
 					batchDays:     batchDays,
 					parts:         parts,
 					items:         []RankedQueueItem{r},
-					doneRecs:      map[string]ExtractDoneRecord{key: existingRec},
-					dayByDate:     map[string]KBDay{it.Day: day},
-					privacy:       privacy,
+					doneRecs:      map[string]ExtractDoneRecord{key: se.doneRec},
+					dayByDate:     map[string]KBDay{it.Day: se.day},
+					privacy:       se.privacy,
 					answerBytes:   answerBytes,
-					skippedRanges: append([]SkippedLineRange(nil), existingRec.SkippedRanges...),
+					skippedRanges: append([]SkippedLineRange(nil), se.doneRec.SkippedRanges...),
 				}
 				replayByKey[replayGroupKey] = job
 				replayOrder = append(replayOrder, job)
@@ -858,32 +970,70 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 				addError("archive replay %s: %v", key, aerr)
 			}
 		}
-
-		// Fresh day: queue for same-chat multi-day packing (1 day is a 1-day batch).
 		freshDays = append(freshDays, PackedDay{
-			Ranked:  r,
-			Day:     day,
-			Privacy: privacy,
-			Tokens:  EstimateDayBodyTokens(day),
+			Ranked:   r,
+			Day:      se.day,
+			Privacy:  se.privacy,
+			Tokens:   EstimateDayBodyTokens(se.day),
+			ChatMeta: se.meta,
 		})
 	}
 
-	rawPackedBatches := PackChatDays(freshDays, cfg.PackTargetBodyTokens, cfg.PackMaxSpanDays)
-	packedBatches := make([]PackedBatch, 0, len(rawPackedBatches))
-	for _, b := range rawPackedBatches {
-		if !cfg.Admission.Disabled {
-			kind := chatNames.kind(ctx, b.Chat)
+	// Pack same-chat same-month days BEFORE capping by MaxUnitsPerRun.
+	// If a (chat, month) already formed an earlier batch and ends with a short trailing
+	// batch (< minBytes), fold that short tail into the preceding same-(chat,month) batch
+	// instead of rejecting it standalone.
+	rawPacked := PackChatDays(freshDays, cfg.PackTargetBodyTokens, cfg.PackMaxSpanDays)
+	if !cfg.Admission.Disabled && len(rawPacked) > 1 {
+		merged := make([]PackedBatch, 0, len(rawPacked))
+		for _, b := range rawPacked {
+			if len(merged) > 0 && len(b.Days) > 0 {
+				prev := &merged[len(merged)-1]
+				if prev.Chat == b.Chat && monthOfDay(prev.Days[0].Ranked.Item.Day) == monthOfDay(b.Days[0].Ranked.Item.Day) {
+					kbDays := make([]KBDay, len(b.Days))
+					for i, d := range b.Days {
+						kbDays[i] = d.Day
+					}
+					if admit, reason := AdmitBatchStructural(b.ChatMeta.Kind, kbDays, cfg.Admission); !admit && reason == "structural:short_fragment" {
+						prev.Days = append(prev.Days, b.Days...)
+						continue
+					}
+				}
+			}
+			merged = append(merged, b)
+		}
+		rawPacked = merged
+	}
+
+	// Evaluate batch structural admission. A short DM fragment is ONLY terminated when:
+	//  (1) all pending days of (chat, month) were scanned without read/meta error,
+	//  (2) the calendar month has ended (month < currentMonth),
+	//  (3) no preceding batch in that (chat, month) absorbed it as a tail, and
+	//  (4) combined bytes still fall below threshold.
+	// Otherwise short fragments stay pending in the queue (and do not consume MaxUnitsPerRun).
+	currentMonth := cfg.Now().Format("2006-01")
+	admittedBatches := make([]PackedBatch, 0, len(rawPacked))
+	for _, b := range rawPacked {
+		if !cfg.Admission.Disabled && len(b.Days) > 0 {
 			kbDays := make([]KBDay, len(b.Days))
 			for i, d := range b.Days {
 				kbDays[i] = d.Day
 			}
-			if admit, reason := AdmitBatchStructural(kind, kbDays, cfg.Admission); !admit {
+			if admit, reason := AdmitBatchStructural(b.ChatMeta.Kind, kbDays, cfg.Admission); !admit {
+				if reason == "structural:short_fragment" {
+					month := monthOfDay(b.Days[0].Ranked.Item.Day)
+					cmKey := chatMonthKey(b.Chat, b.Days[0].Ranked.Item.Day)
+					monthEnded := month != "" && month < currentMonth
+					allSeen := completeChatMonth[cmKey] && !incompleteChatMonth[cmKey]
+					if !monthEnded || !allSeen {
+						// Leave pending in queue; do not Skip and do not consume round budget.
+						continue
+					}
+				}
 				for _, d := range b.Days {
 					it := d.Ranked.Item
 					key := QueueKey(it.Chat, it.Day, it.Fingerprint)
-					if serr := queue.Skip(it, reason); serr != nil {
-						addError("skip structurally excluded batch item %s: %v", key, serr)
-					}
+					_ = finalizeDayDisposition(it, dispStructuralSkip, reason, nowRFC, nil)
 					rep.SkippedStructural++
 					preOutcomes = append(preOutcomes, UnitOutcome{
 						Chat: it.Chat, Day: it.Day, Fingerprint: it.Fingerprint,
@@ -894,35 +1044,79 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 				continue
 			}
 		}
-		packedBatches = append(packedBatches, b)
+		admittedBatches = append(admittedBatches, b)
 	}
-	rep.BatchesPacked = len(packedBatches)
 
-	jobsList := make([]execJob, 0, len(replayOrder)+len(packedBatches))
-	for _, rj := range replayOrder {
-		jobsList = append(jobsList, execJob{replay: rj})
+	// Build prioritized whole-unit job list and apply MaxUnitsPerRun at whole-batch
+	// boundaries (never splitting a packed batch; the first job is always admitted
+	// even if a single batch exceeds MaxUnitsPerRun to avoid starvation).
+	type prioritizedJob struct {
+		job  execJob
+		rank int
+		days int
 	}
-	for i := range packedBatches {
-		b := packedBatches[i]
-		jobsList = append(jobsList, execJob{fresh: &b})
+	rankIndex := make(map[string]int, len(rankedAll))
+	for i, r := range rankedAll {
+		rankIndex[QueueKey(r.Item.Chat, r.Item.Day, r.Item.Fingerprint)] = i
+	}
+	bestRank := func(items []RankedQueueItem) int {
+		best := len(rankedAll)
+		for _, r := range items {
+			if idx, ok := rankIndex[QueueKey(r.Item.Chat, r.Item.Day, r.Item.Fingerprint)]; ok && idx < best {
+				best = idx
+			}
+		}
+		return best
+	}
+	var allJobs []prioritizedJob
+	for _, rj := range replayOrder {
+		allJobs = append(allJobs, prioritizedJob{job: execJob{replay: rj}, rank: bestRank(rj.items), days: len(rj.items)})
+	}
+	for i := range admittedBatches {
+		b := admittedBatches[i]
+		rItems := make([]RankedQueueItem, len(b.Days))
+		for j, d := range b.Days {
+			rItems[j] = d.Ranked
+		}
+		allJobs = append(allJobs, prioritizedJob{job: execJob{fresh: &b}, rank: bestRank(rItems), days: len(b.Days)})
+	}
+	sort.SliceStable(allJobs, func(i, j int) bool { return allJobs[i].rank < allJobs[j].rank })
+
+	jobsList := make([]execJob, 0, len(allJobs))
+	plannedDays := 0
+	packedCount := 0
+	for _, pj := range allJobs {
+		if len(jobsList) > 0 && plannedDays+pj.days > cfg.MaxUnitsPerRun {
+			continue
+		}
+		jobsList = append(jobsList, pj.job)
+		plannedDays += pj.days
+		if pj.job.fresh != nil {
+			packedCount++
+		}
+		if plannedDays >= cfg.MaxUnitsPerRun {
+			break
+		}
+	}
+	rep.Planned = plannedDays
+	rep.BatchesPacked = packedCount
+	if len(jobsList) == 0 && len(preOutcomes) == 0 {
+		return finish(), nil
 	}
 
 	gate := NewModelGate(cfg.MaxConcurrency, cfg.MaxRPM, cfg.Now, cfg.Sleep)
 	var modelCalls atomic.Int64
 	var archived atomic.Int64
-	var doneMarked atomic.Int64
-	var refusalSkips atomic.Int64
-	var unreadableSkips atomic.Int64
 	var bisectRetries atomic.Int64
 	var memPeak atomic.Int64
 	var memYields atomic.Int64
+	var roundSucceeded atomic.Bool
+	var roundAbortStop atomic.Bool
 	memPeak.Store(rep.MemoryPeakMiB)
 
-	var commitMu sync.Mutex
 	var (
 		pendingAcks           []QueueItem
 		committedKeys         = map[string]bool{}
-		ackedKeys             = map[string]bool{}
 		lastCheckpointAttempt = cfg.Now()
 		checkpointErr         error
 		checkpointStop        atomic.Bool
@@ -934,11 +1128,10 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 
 	ackPendingLocked = func() error {
 		for i, it := range pendingAcks {
-			if err := queue.Ack(it); err != nil {
+			if err := finalizeDayDisposition(it, dispComplete, "", "", nil); err != nil {
 				pendingAcks = pendingAcks[i:]
-				return fmt.Errorf("ack queue item: %w", err)
+				return err
 			}
-			ackedKeys[QueueKey(it.Chat, it.Day, it.Fingerprint)] = true
 		}
 		pendingAcks = nil
 		return nil
@@ -1133,10 +1326,13 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 				Outcome:       outcomeState,
 				SkippedRanges: skippedRanges,
 			}
-			if derr := done.Append(doneRec); derr != nil {
+			dispKind := dispComplete
+			if outcomeState == OutcomePartial {
+				dispKind = dispPartial
+			}
+			if derr := finalizeDayDisposition(it, dispKind, "", nowRFCUnit, &doneRec); derr != nil {
 				return makeErrorOutcomes(items, "write done marker: "+derr.Error())
 			}
-			doneMarked.Add(1)
 		}
 
 		buildOutcomes := func(status string) []UnitOutcome {
@@ -1226,6 +1422,7 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 
 		res, err := cfg.Processor.ReplayBatch(ctx, BatchReplayRequest{
 			Chat:     rj.chat,
+			ChatMeta: rj.chatMeta,
 			Days:     dayInputs,
 			Parts:    rj.parts,
 			Language: cfg.Language,
@@ -1287,6 +1484,9 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 		for i, d := range subDays {
 			items[i] = d.Ranked
 		}
+		if roundAbortStop.Load() {
+			return nil
+		}
 		if yOut, stopped := checkYield(items); stopped {
 			return yOut
 		}
@@ -1298,9 +1498,22 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 		}
 
 		nowRFCUnit := cfg.Now().UTC().Format(time.RFC3339Nano)
+		chatMeta := subDays[0].ChatMeta
 		privacy := subDays[0].Privacy
+		if len(cfg.PrivacyKeywords) > 0 && chatMeta.Name == "" {
+			if resolvedMeta, merr := chatNames.resolveMeta(ctx, chat); merr == nil {
+				chatMeta.Name = resolvedMeta.Name
+				if chatMeta.Kind == "" {
+					chatMeta.Kind = NormalizeHistoryChatKind(chat, resolvedMeta.Kind)
+				}
+			} else if !errors.Is(merr, ErrKBChatNotFound) {
+				rep.ExcludedByChatMetaError++
+				markDeferredChat(chat)
+				return makeErrorOutcomes(items, "chat metadata unavailable: "+merr.Error())
+			}
+		}
 		if len(cfg.PrivacyKeywords) > 0 {
-			privacy.DisplayName = chatNames.name(ctx, chat)
+			privacy.DisplayName = chatMeta.Name
 		}
 		dayInputs := make([]BatchDayInput, len(subDays))
 		for i, d := range subDays {
@@ -1310,13 +1523,18 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 		batchCalls := 0
 		res, err := cfg.Processor.ExtractBatch(ctx, BatchExtractRequest{
 			Chat:              chat,
+			ChatMeta:          chatMeta,
 			Days:              dayInputs,
 			Language:          cfg.Language,
 			NowRFC:            nowRFCUnit,
-			Multiple:          len(ranked) >= 2,
+			Multiple:          plannedDays >= 2,
 			Privacy:           privacy,
 			MaxLineSplitDepth: cfg.MaxLineSplitDepth,
+			RoundHasSuccess:   roundSucceeded.Load,
 			Call: func(callCtx context.Context, creq ContractRequest) (string, error) {
+				if roundAbortStop.Load() {
+					return "", model.ErrRateLimited
+				}
 				release, gerr := gate.Acquire(callCtx)
 				if gerr != nil {
 					return "", gerr
@@ -1325,27 +1543,35 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 				release()
 				modelCalls.Add(1)
 				batchCalls++
+				if merr == nil {
+					roundSucceeded.Store(true)
+				}
 				return ans, merr
 			},
 		})
 		if err != nil {
-			// Bounded date-bisect retry for multi-day batches ONLY on content-
-			// isolatable errors (refusal, unreadable output, or context/input too
-			// long). Transient failures (rate limit/429, 5xx, network, timeout,
-			// ErrUnavailable) stop the batch immediately without bisecting and
-			// leave all days pending for a later round.
+			// Rate-limit (HTTP 429) or hub-paused errors stop the entire round immediately
+			// and leave remaining units pending in the queue without bisecting.
+			if isRoundAbortRateLimitError(err) {
+				roundAbortStop.Store(true)
+				return makeErrorOutcomes(items, err.Error())
+			}
+			// Bounded date-bisect retry for multi-day batches ONLY on typed content/input
+			// errors (refusal, unreadable output, or HTTP 400/413/422 / invalid_params).
 			if len(subDays) > 1 {
 				if ctx.Err() == nil && isContentIsolatableError(err) {
 					bisectRetries.Add(1)
 					mid := len(subDays) / 2
 					left := runFreshBatch(chat, subDays[:mid])
+					if roundAbortStop.Load() {
+						return left
+					}
 					right := runFreshBatch(chat, subDays[mid:])
 					return append(left, right...)
 				}
 				return makeErrorOutcomes(items, err.Error())
 			}
-			// Single-day terminal handling: refusal or exhausted unreadable skips
-			// cleanly without infinite retries.
+			// Single-day terminal handling via finalizeDayDisposition.
 			it := subDays[0].Ranked.Item
 			oc := UnitOutcome{
 				Chat: it.Chat, Day: it.Day, Fingerprint: it.Fingerprint,
@@ -1355,31 +1581,23 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 			if errors.Is(err, model.ErrRefused) {
 				oc.Status = "skipped"
 				oc.Reason = skipReasonModelRefused
-				refusalSkips.Add(1)
-				if werr := refusalSkipStore.Append(RefusalSkipRecord{
-					Key: oc.Key, Reason: skipReasonModelRefused, At: nowRFCUnit,
-				}); werr != nil {
-					addError("write refusal skip marker %s: %v", oc.Key, werr)
-				}
 				commitMu.Lock()
-				if aerr := queue.Ack(it); aerr != nil {
-					addError("ack refused queue item %s: %v", oc.Key, aerr)
-				} else {
-					ackedKeys[oc.Key] = true
-				}
+				_ = finalizeDayDisposition(it, dispRefused, skipReasonModelRefused, nowRFCUnit, nil)
 				commitMu.Unlock()
 				return []UnitOutcome{oc}
 			}
 			if errors.Is(err, model.ErrUnreadableOutput) {
 				oc.Status = "skipped"
 				oc.Reason = SkipReasonUnreadableExhausted
-				unreadableSkips.Add(1)
 				commitMu.Lock()
-				if serr := queue.Skip(it, SkipReasonUnreadableExhausted); serr != nil {
-					addError("skip unreadable queue item %s: %v", oc.Key, serr)
-				}
+				_ = finalizeDayDisposition(it, dispUnreadable, SkipReasonUnreadableExhausted, nowRFCUnit, nil)
 				commitMu.Unlock()
 				return []UnitOutcome{oc}
+			}
+			if errors.Is(err, model.ErrInputRejected) && !roundSucceeded.Load() {
+				// Zero calls succeeded in this round: likely a broken gateway or bad config.
+				// Abort the round immediately without terminating any day.
+				roundAbortStop.Store(true)
 			}
 			oc.Status = "error"
 			oc.Outcome = OutcomeFailed
@@ -1387,40 +1605,25 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 			return []UnitOutcome{oc}
 		}
 
-		if res.Refused && len(subDays) == 1 {
-			it := subDays[0].Ranked.Item
-			oc := UnitOutcome{
-				Chat: it.Chat, Day: it.Day, Fingerprint: it.Fingerprint,
-				Key: QueueKey(it.Chat, it.Day, it.Fingerprint), Tier: int(subDays[0].Ranked.Tier),
-				Status: "skipped", Reason: skipReasonModelRefused, ModelCalls: batchCalls,
-			}
-			refusalSkips.Add(1)
-			if werr := refusalSkipStore.Append(RefusalSkipRecord{
-				Key: oc.Key, Reason: skipReasonModelRefused, At: nowRFCUnit,
-			}); werr != nil {
-				addError("write refusal skip marker %s: %v", oc.Key, werr)
-			}
-			commitMu.Lock()
-			if aerr := queue.Ack(it); aerr != nil {
-				addError("ack refused queue item %s: %v", oc.Key, aerr)
-			} else {
-				ackedKeys[oc.Key] = true
-			}
-			commitMu.Unlock()
-			return []UnitOutcome{oc}
+		if len(subDays) == 1 && res.InputRejected && !roundSucceeded.Load() {
+			roundAbortStop.Store(true)
+			return makeErrorOutcomes(items, "input error aborted round with zero prior successes")
 		}
-		if res.UnreadableExhausted && len(subDays) == 1 {
+		if len(subDays) == 1 && (res.Refused || res.UnreadableExhausted || res.InputRejected) {
 			it := subDays[0].Ranked.Item
+			disp := dispUnreadable
+			reason := SkipReasonUnreadableExhausted
+			if res.Refused {
+				disp = dispRefused
+				reason = skipReasonModelRefused
+			}
 			oc := UnitOutcome{
 				Chat: it.Chat, Day: it.Day, Fingerprint: it.Fingerprint,
 				Key: QueueKey(it.Chat, it.Day, it.Fingerprint), Tier: int(subDays[0].Ranked.Tier),
-				Status: "skipped", Reason: SkipReasonUnreadableExhausted, ModelCalls: batchCalls,
+				Status: "skipped", Reason: reason, ModelCalls: batchCalls,
 			}
-			unreadableSkips.Add(1)
 			commitMu.Lock()
-			if serr := queue.Skip(it, SkipReasonUnreadableExhausted); serr != nil {
-				addError("skip unreadable queue item %s: %v", oc.Key, serr)
-			}
+			_ = finalizeDayDisposition(it, disp, reason, nowRFCUnit, nil)
 			commitMu.Unlock()
 			return []UnitOutcome{oc}
 		}
@@ -1517,7 +1720,7 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 	if workers > len(jobsList) {
 		workers = len(jobsList)
 	}
-	outcomes := make([]UnitOutcome, 0, len(ranked))
+	outcomes := make([]UnitOutcome, 0, plannedDays+len(preOutcomes))
 	outcomes = append(outcomes, preOutcomes...)
 
 	if workers > 0 {
@@ -1544,7 +1747,7 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 		}
 	dispatch:
 		for _, job := range jobsList {
-			if ys.stopped() || checkpointStop.Load() {
+			if ys.stopped() || checkpointStop.Load() || roundAbortStop.Load() {
 				break
 			}
 			select {
@@ -1560,7 +1763,10 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 	// Round-end / cancellation / exit checkpoint.
 	commitMu.Lock()
 	if len(pendingAcks) > 0 {
-		_ = flushCheckpointLocked(true, "round end")
+		if ferr := flushCheckpointLocked(true, "round end"); ferr != nil {
+			checkpointErr = ferr
+			addError("round-end checkpoint flush: %v", ferr)
+		}
 	}
 	for i := range outcomes {
 		oc := &outcomes[i]
@@ -1584,6 +1790,9 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 			rep.Processed++
 		case "partial":
 			rep.Partial++
+			if oc.Replayed {
+				rep.Replayed++
+			}
 		case "replayed":
 			rep.Replayed++
 			rep.Processed++

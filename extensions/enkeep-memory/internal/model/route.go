@@ -453,6 +453,39 @@ func (rt *Route) finishUnanswered(
 	case ReasonUnavailable, ReasonNotOffered:
 		return Response{}, fmt.Errorf("%w: %s", ErrUnavailable, fallbackMsg)
 	}
+	var rawData json.RawMessage
+	var rawCode string
+	var extErr *ext.Error
+	if errors.As(rawErr, &extErr) {
+		rawData = extErr.Data
+		rawCode = extErr.Code
+	}
+	// Check per-attempt status codes first: any 429 rate limit stops immediately;
+	// if all failing candidates rejected the input (400/413/422/invalid_params), surface *InputError.
+	var anyInput *InputError
+	allInputOrNotOffered := len(attempts) > 0
+	for _, a := range attempts {
+		if typed := ClassifyUpstreamError(a.Code, a.Message, nil, attemptedModels(attempts)); typed != nil {
+			if _, isRL := typed.(*RateLimitError); isRL {
+				return Response{}, typed
+			}
+			if ie, isIn := typed.(*InputError); isIn {
+				if anyInput == nil {
+					anyInput = ie
+				}
+				continue
+			}
+		}
+		if a.Reason != ReasonNotOffered {
+			allInputOrNotOffered = false
+		}
+	}
+	if allInputOrNotOffered && anyInput != nil {
+		return Response{}, anyInput
+	}
+	if typed := ClassifyUpstreamError(rawCode, fallbackMsg, rawData, attemptedModels(attempts)); typed != nil {
+		return Response{}, typed
+	}
 	return Response{}, rawErr
 }
 

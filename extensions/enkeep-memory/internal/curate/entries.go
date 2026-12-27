@@ -2,10 +2,13 @@ package curate
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
@@ -92,7 +95,7 @@ const maxEvidence = 60
 // overlapTwin is a live action of the same facet (and person) citing one of the same lines of the same unit and day
 // with nearly the same text: what two overlapping parts of one long unit both saw (dailyOverlapTokens).
 func overlapTwin(s *store.State, e *entry.Entry) *entry.Entry {
-	return overlapTwinWithOptions(nil, s, e, false)
+	return overlapTwinWithOptions(s, e, false)
 }
 
 // historyObserveTargetBlocked reports whether a history-era sighting must not
@@ -102,36 +105,211 @@ func historyObserveTargetBlocked(old *entry.Entry) bool {
 	return old != nil && (old.Deleted || !old.Live() || entry.IsTrueUserOwned(old))
 }
 
-func overlapTwinWithOptions(st *store.Store, s *store.State, e *entry.Entry, includeInactiveAndCold bool) *entry.Entry {
+type coldEvCoord struct {
+	ref, day string
+	n        int
+}
+
+type coldTwinStub struct {
+	ID      string
+	Facet   entry.Facet
+	Person  string
+	Text    string
+	Choice  string
+	Blocked bool
+}
+
+// ColdHistoryIndex is a compact, read-only index built outside Store.Lock() from one
+// streaming pass over the unloaded cold tier. It is shared across all batches in a
+// history executor round and rebuilt automatically whenever Store.ColdGen() advances.
+// Entries subsequently faulted into hot memory (s.Entries) are always checked under
+// Store.Lock() first and override any stub in this index.
+type ColdHistoryIndex struct {
+	mu      sync.Mutex
+	gen     uint64
+	built   bool
+	byID    map[string]bool // id -> blocked (true) or live/revivable (false)
+	byLine  map[coldEvCoord][]coldTwinStub
+	byQuote map[string][]coldTwinStub
+}
+
+// NewColdHistoryIndex creates an empty round-scoped cold index.
+func NewColdHistoryIndex() *ColdHistoryIndex {
+	return &ColdHistoryIndex{}
+}
+
+// ColdIndexBuildStats summarizes one lock-free cold-tier index build for diagnostics/tests.
+type ColdIndexBuildStats struct {
+	Rebuilt     bool
+	ColdEntries int
+	Gen         uint64
+}
+
+// EnsureBuilt builds or refreshes idx outside st.Lock() when the cold tier is unloaded
+// and Store.ColdGen() has changed since the last build. Returns the generation matching
+// the index so callers can verify st.ColdGen() == gen under st.Lock().
+func (idx *ColdHistoryIndex) EnsureBuilt(st *store.Store) (uint64, ColdIndexBuildStats, error) {
+	if idx == nil || st == nil {
+		return 0, ColdIndexBuildStats{}, nil
+	}
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	for attempt := 0; attempt < 3; attempt++ {
+		st.Lock()
+		cs, gen, loaded := st.ColdSnapshotLocked()
+		st.Unlock()
+		if cs == nil || loaded {
+			idx.gen = gen
+			idx.built = true
+			idx.byID = nil
+			idx.byLine = nil
+			idx.byQuote = nil
+			return gen, ColdIndexBuildStats{Gen: gen}, nil
+		}
+		if idx.built && idx.gen == gen {
+			return gen, ColdIndexBuildStats{Gen: gen}, nil
+		}
+		byID := make(map[string]bool)
+		byLine := make(map[coldEvCoord][]coldTwinStub)
+		byQuote := make(map[string][]coldTwinStub)
+		count := 0
+		var nilState *store.State
+		err := cs.StreamEntries(func(o *entry.Entry) error {
+			if o == nil || o.ID == "" {
+				return nil
+			}
+			count++
+			blocked := historyObserveTargetBlocked(o)
+			byID[o.ID] = blocked
+			oEv := nilState.EntryEvidence(o)
+			if o.Grain != entry.Action || len(oEv) == 0 {
+				return nil
+			}
+			stub := coldTwinStub{
+				ID:      o.ID,
+				Facet:   o.Facet,
+				Person:  o.Person,
+				Text:    o.Text,
+				Choice:  o.Choice,
+				Blocked: blocked,
+			}
+			seenLine := make(map[coldEvCoord]bool, len(oEv))
+			seenQuote := make(map[string]bool, len(oEv))
+			for _, x := range oEv {
+				if x.N > 0 {
+					c := coldEvCoord{x.Ref, x.Day, x.N}
+					if !seenLine[c] {
+						seenLine[c] = true
+						byLine[c] = append(byLine[c], stub)
+					}
+				}
+				if qk := quoteEventKey(x.Day, x.Ref, x.Quote); qk != "" {
+					if !seenQuote[qk] {
+						seenQuote[qk] = true
+						byQuote[qk] = append(byQuote[qk], stub)
+					}
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			// Concurrent Retier may remove old segment files while streaming; retry if gen moved.
+			if errors.Is(err, os.ErrNotExist) && st.ColdGen() != gen {
+				continue
+			}
+			return 0, ColdIndexBuildStats{}, err
+		}
+		if st.ColdGen() != gen {
+			continue
+		}
+		idx.gen = gen
+		idx.built = true
+		idx.byID = byID
+		idx.byLine = byLine
+		idx.byQuote = byQuote
+		return gen, ColdIndexBuildStats{Rebuilt: true, ColdEntries: count, Gen: gen}, nil
+	}
+	return 0, ColdIndexBuildStats{}, errors.New("cold history index: concurrent cold-tier retier exhausted retries")
+}
+
+// lookupColdIDLocked checks whether id exists in the cold index (skipping any entry
+// already hot in s.Entries). Returns (exists, blocked).
+func (idx *ColdHistoryIndex) lookupColdIDLocked(s *store.State, id string) (bool, bool) {
+	if idx == nil || !idx.built || len(idx.byID) == 0 || s.Entries[id] != nil {
+		return false, false
+	}
+	blocked, ok := idx.byID[id]
+	return ok, blocked
+}
+
+// matchColdTwinLocked finds a matching cold overlapTwin stub for e, skipping IDs
+// already present in hot s.Entries (hot always wins after FaultIn/edits).
+func (idx *ColdHistoryIndex) matchColdTwinLocked(s *store.State, e *entry.Entry, lines map[coldEvCoord]bool, quotes map[string]bool) (coldTwinStub, bool) {
+	if idx == nil || !idx.built || (len(idx.byLine) == 0 && len(idx.byQuote) == 0) {
+		return coldTwinStub{}, false
+	}
+	var best coldTwinStub
+	hasBest := false
+	consider := func(st coldTwinStub, sameQuote bool) {
+		if st.Facet != e.Facet || st.Person != e.Person || s.Entries[st.ID] != nil {
+			return
+		}
+		if norm.Jaccard(st.Text, e.Text) < overlapSame && !(sameQuote && norm.Q(st.Choice) != "" && norm.Q(st.Choice) == norm.Q(e.Choice)) {
+			return
+		}
+		if !hasBest || st.ID < best.ID {
+			best = st
+			hasBest = true
+		}
+	}
+	for c := range lines {
+		for _, st := range idx.byLine[c] {
+			consider(st, false)
+		}
+	}
+	for qk := range quotes {
+		for _, st := range idx.byQuote[qk] {
+			consider(st, true)
+		}
+	}
+	return best, hasBest
+}
+
+func overlapTwinWithOptions(s *store.State, e *entry.Entry, includeInactive bool) *entry.Entry {
 	if s == nil || e == nil || e.Grain != entry.Action {
 		return nil
 	}
-	type at struct {
-		ref, day string
-		n        int
+	lines, quotes := entryOverlapKeys(s, e)
+	if len(lines) == 0 && len(quotes) == 0 {
+		return nil
 	}
-	lines := map[at]bool{}
+	return overlapTwinHotLocked(s, e, lines, quotes, includeInactive)
+}
+
+func entryOverlapKeys(s *store.State, e *entry.Entry) (map[coldEvCoord]bool, map[string]bool) {
+	lines := map[coldEvCoord]bool{}
 	quotes := map[string]bool{}
 	for _, x := range s.EntryEvidence(e) {
 		if x.N > 0 {
-			lines[at{x.Ref, x.Day, x.N}] = true
+			lines[coldEvCoord{x.Ref, x.Day, x.N}] = true
 		}
 		if k := quoteEventKey(x.Day, x.Ref, s.QuoteOf(x)); k != "" {
 			quotes[k] = true
 		}
 	}
-	if len(lines) == 0 && len(quotes) == 0 {
-		return nil
-	}
+	return lines, quotes
+}
+
+func overlapTwinHotLocked(s *store.State, e *entry.Entry, lines map[coldEvCoord]bool, quotes map[string]bool, includeInactive bool) *entry.Entry {
 	matches := func(o *entry.Entry) bool {
 		if o == nil || o.Grain != entry.Action || o.Facet != e.Facet || o.Person != e.Person {
 			return false
 		}
-		if !includeInactiveAndCold && (o.Deleted || !o.Live()) {
+		if !includeInactive && (o.Deleted || !o.Live()) {
 			return false
 		}
 		oEv := s.EntryEvidence(o)
-		sameLine := slices.ContainsFunc(oEv, func(x entry.Evidence) bool { return lines[at{x.Ref, x.Day, x.N}] })
+		sameLine := slices.ContainsFunc(oEv, func(x entry.Evidence) bool { return lines[coldEvCoord{x.Ref, x.Day, x.N}] })
 		sameQuote := len(quotes) > 0 && slices.ContainsFunc(oEv, func(x entry.Evidence) bool {
 			return quotes[quoteEventKey(x.Day, x.Ref, s.QuoteOf(x))]
 		})
@@ -144,21 +322,6 @@ func overlapTwinWithOptions(st *store.Store, s *store.State, e *entry.Entry, inc
 		o := s.Entries[id]
 		if matches(o) {
 			return o
-		}
-	}
-	if includeInactiveAndCold && st != nil && st.HasColdTier() && !st.ColdLoaded() {
-		var found *entry.Entry
-		_ = s.StreamColdEntries(true, func(o *entry.Entry) error {
-			if found != nil {
-				return nil
-			}
-			if matches(o) {
-				found = o
-			}
-			return nil
-		})
-		if found != nil {
-			return found
 		}
 	}
 	return nil
@@ -272,11 +435,132 @@ func (c *Curator) Observe(e *entry.Entry, run string) string {
 	return c.observePrimaryLocked(e, run, true)
 }
 
+// ObserveHistoryBatch commits a batch of history-era entries using a lock-free
+// ColdHistoryIndex (built/refreshed outside Store.Lock() and validated against
+// Store.ColdGen() inside Store.Lock()) so cold-tier deduplication never scans
+// cold segments while holding Store.Lock(). If a concurrent Retier advances
+// ColdGen between index build and lock acquisition, the lock is released and the
+// index is rebuilt (up to 3 attempts) before committing.
+//
+// Callers must NOT hold c.St.Lock() when calling ObserveHistoryBatch.
+func (c *Curator) ObserveHistoryBatch(entries []*entry.Entry, run string, coldIdx *ColdHistoryIndex, afterCommitLocked func(committed []*entry.Entry) error) ([]string, error) {
+	if c == nil || c.St == nil || len(entries) == 0 {
+		return nil, nil
+	}
+	if coldIdx == nil {
+		coldIdx = NewColdHistoryIndex()
+	}
+	for attempt := 0; attempt < 3; attempt++ {
+		gen, _, err := coldIdx.EnsureBuilt(c.St)
+		if err != nil {
+			return nil, fmt.Errorf("prepare cold history index: %w", err)
+		}
+		// Pre-collect any live (non-blocked) cold IDs that this batch will need to fault in
+		// so we read them outside Store.Lock() as well if needed, or verify gen under lock.
+		c.St.Lock()
+		if c.St.HasColdTier() && !c.St.ColdLoaded() && c.St.ColdGen() != gen {
+			c.St.Unlock()
+			continue
+		}
+		// Identify any non-blocked cold IDs referenced by this batch so we can fetch them
+		// outside Store.Lock() (0 cold disk I/O while holding Store.Lock()).
+		var needCold map[string]bool
+		if c.St.HasColdTier() && !c.St.ColdLoaded() {
+			s := c.St.S
+			for _, e := range entries {
+				if e == nil {
+					continue
+				}
+				grain := e.Grain
+				if grain == "" {
+					grain = entry.Action
+				}
+				id := EntryID(e.Facet, grain, e.Text, e.Person)
+				if s.Entries[id] == nil {
+					if exists, blocked := coldIdx.lookupColdIDLocked(s, id); exists && !blocked {
+						if needCold == nil {
+							needCold = map[string]bool{}
+						}
+						needCold[id] = true
+					}
+				}
+				if s.EntryAllHistoryEvidence(e) && grain == entry.Action {
+					lines, quotes := entryOverlapKeys(s, e)
+					if len(lines) > 0 || len(quotes) > 0 {
+						if stub, ok := coldIdx.matchColdTwinLocked(s, e, lines, quotes); ok && !stub.Blocked {
+							if needCold == nil {
+								needCold = map[string]bool{}
+							}
+							needCold[stub.ID] = true
+						}
+					}
+				}
+			}
+		}
+		var coldFetched map[string]*entry.Entry
+		if len(needCold) > 0 {
+			cs, snapGen, loaded := c.St.ColdSnapshotLocked()
+			c.St.Unlock()
+			if cs != nil && !loaded {
+				fetched := make(map[string]*entry.Entry, len(needCold))
+				ferr := cs.StreamEntries(func(o *entry.Entry) error {
+					if o != nil && needCold[o.ID] {
+						fetched[o.ID] = o
+						if len(fetched) == len(needCold) {
+							return store.ErrStopStream
+						}
+					}
+					return nil
+				})
+				if ferr != nil {
+					if errors.Is(ferr, os.ErrNotExist) && c.St.ColdGen() != snapGen {
+						continue
+					}
+					return nil, fmt.Errorf("fetch live cold history targets: %w", ferr)
+				}
+				coldFetched = fetched
+			}
+			c.St.Lock()
+			if c.St.HasColdTier() && !c.St.ColdLoaded() && c.St.ColdGen() != gen {
+				c.St.Unlock()
+				continue
+			}
+		}
+
+		// Commit the entire batch under Store.Lock() using pure in-memory lookups (hot + coldIdx + coldFetched).
+		var ids []string
+		var committed []*entry.Entry
+		batchOpts := claimObserveOpts{coldIdx: coldIdx, coldFetched: coldFetched}
+		for _, e := range entries {
+			if e == nil {
+				continue
+			}
+			id := c.observePrimaryWithClaimsLocked(e, run, true, batchOpts)
+			if id == "" {
+				continue
+			}
+			ids = append(ids, id)
+			if cur := c.St.S.Entries[id]; cur != nil {
+				committed = append(committed, cur)
+			}
+		}
+		var hookErr error
+		if afterCommitLocked != nil {
+			hookErr = afterCommitLocked(committed)
+		}
+		c.St.Unlock()
+		return ids, hookErr
+	}
+	return nil, errors.New("observe history batch: concurrent cold-tier retier exhausted retries")
+}
+
 func (c *Curator) observePrimaryLocked(e *entry.Entry, run string, checkLiveDelta bool) string {
 	return c.observePrimaryWithClaimsLocked(e, run, checkLiveDelta, claimObserveOpts{})
 }
 
 func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, checkLiveDelta bool, opts claimObserveOpts) string {
+	coldIdx := opts.coldIdx
+	coldFetched := opts.coldFetched
 	s := c.St.S
 	if tombstoned(s, e.Facet, e.Text, e.Person) {
 		return ""
@@ -325,7 +609,29 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 	day := maxDay
 	old := s.Entries[id]
 	if old == nil && c.St.HasColdTier() && !c.St.ColdLoaded() {
-		if coldOld, ok, err := c.St.LookupColdOnly(id); err == nil && ok && coldOld != nil {
+		if coldIdx != nil {
+			if exists, blocked := coldIdx.lookupColdIDLocked(s, id); exists {
+				if allHistory && blocked {
+					return ""
+				}
+				if coldOld := coldFetched[id]; coldOld != nil {
+					if allHistory && historyObserveTargetBlocked(coldOld) {
+						return ""
+					}
+					if coldOld.Deleted || (!coldOld.Live() && !isExpiredRetired(coldOld)) {
+						return ""
+					}
+					if checkLiveDelta && c.isTombstonedByLiveDelta(coldOld, id) {
+						return ""
+					}
+					store.InternEntry(coldOld)
+					c.putNewEntry(coldOld)
+					old = coldOld
+				} else if blocked {
+					return ""
+				}
+			}
+		} else if coldOld, ok, err := c.St.LookupColdOnly(id); err == nil && ok && coldOld != nil {
 			if allHistory && historyObserveTargetBlocked(coldOld) {
 				return ""
 			}
@@ -361,16 +667,12 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 		c.recordObservedForClaimsReread(id, e.Evidence)
 		return id
 	}
-	if old := overlapTwinWithOptions(c.St, s, e, allHistory); old != nil {
+	if old := overlapTwinWithOptions(s, e, allHistory); old != nil {
 		if allHistory && historyObserveTargetBlocked(old) {
 			return ""
 		}
 		if checkLiveDelta && c.isTombstonedByLiveDelta(old, old.ID) {
 			return ""
-		}
-		if s.Entries[old.ID] == nil {
-			store.InternEntry(old)
-			c.putNewEntry(old)
 		}
 		// The same observation from the next part of a long unit (daily/16 parts overlap): one more sighting of it.
 		old = c.mutateEntry(old.ID)
@@ -379,6 +681,32 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 		c.commitPatchAt(entry.EvObserve, old, "", "again (overlapping part)", run, now, patch)
 		c.recordObservedForClaimsReread(old.ID, e.Evidence)
 		return old.ID
+	}
+	if allHistory && coldIdx != nil && c.St.HasColdTier() && !c.St.ColdLoaded() && e.Grain == entry.Action {
+		lines, quotes := entryOverlapKeys(s, e)
+		if len(lines) > 0 || len(quotes) > 0 {
+			if stub, ok := coldIdx.matchColdTwinLocked(s, e, lines, quotes); ok {
+				if stub.Blocked {
+					return ""
+				}
+				if coldOld := coldFetched[stub.ID]; coldOld != nil {
+					if historyObserveTargetBlocked(coldOld) {
+						return ""
+					}
+					if checkLiveDelta && c.isTombstonedByLiveDelta(coldOld, coldOld.ID) {
+						return ""
+					}
+					store.InternEntry(coldOld)
+					c.putNewEntry(coldOld)
+					old = c.mutateEntry(coldOld.ID)
+					patch := c.mergeSightingDeltaForModeWithOpts(old, e, day, false, run, opts)
+					old.Updated = now
+					c.commitPatchAt(entry.EvObserve, old, "", "again (overlapping part)", run, now, patch)
+					c.recordObservedForClaimsReread(old.ID, e.Evidence)
+					return old.ID
+				}
+			}
+		}
 	}
 	e.ID = id
 	if allHistory {

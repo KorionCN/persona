@@ -692,9 +692,6 @@ func (s *Store) ensureColdEntriesIndexLocked(dryRun, force bool) (hasIndex, need
 
 	// Publish updated cold store handle to s and s.S.
 	updatedCold := &segColdStore{dir: s.cold.dir, man: &nextMan}
-	s.cold = updatedCold
-	if s.S != nil {
-		s.S.coldStore = updatedCold
-	}
+	s.setColdLocked(updatedCold)
 	return true, true, true, nil
 }

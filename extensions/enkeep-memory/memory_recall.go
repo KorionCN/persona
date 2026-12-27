@@ -1141,8 +1141,11 @@ func recallSourceFromEntryWithLookup(st *store.State, e *entry.Entry, entityName
 		}
 	}
 	historicalDay := ""
-	if e.Facet == entry.World && bodyText != "" && st.EntryAllHistoryEvidence(e) {
+	if bodyText != "" && st.EntryAllHistoryEvidence(e) {
 		historicalDay = strings.TrimSpace(firstNonEmptyStr(e.Last, e.First))
+		if historicalDay == "" {
+			historicalDay = memsrc.HistoricalDayUnknown
+		}
 	}
 	var cats []string
 	for _, c := range e.Categories {

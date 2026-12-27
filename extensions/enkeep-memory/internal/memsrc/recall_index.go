@@ -68,9 +68,8 @@ type RecallSource struct {
 	// HasOrdinaryUserEvidence reports whether at least one direct owner
 	// evidence row comes from a non-noise session.
 	HasOrdinaryUserEvidence bool
-	// HistoricalDay is set for all-history World entries so the recall output
-	// layer can attach a historical date prefix after scoring, dedup, and body
-	// truncation without shrinking body budget or polluting bigram similarity.
+	// HistoricalDay is set for all-history entries (any facet) so the unified recall
+	// delivery formatter prepends the historical date prefix before budget accounting.
 	HistoricalDay string
 }
 
@@ -583,21 +582,22 @@ func projectWorkflow(s RecallSource, opts RecallIndexOptions) (RecallItem, strin
 		text = truncateBytes(text, RecallMaxItemTextBytes)
 	}
 	it := RecallItem{
-		ID:           s.ID,
-		Text:         text,
-		Status:       "active",
-		Domain:       dom,
-		Kind:         RecallKindWorkflowCard,
-		SubKind:      s.WorkflowKind,
-		TaskType:     tt,
-		Steps:        steps,
-		AntiPatterns: cleanSteps(s.AntiPatterns),
-		LineageKey:   firstNonEmpty(s.LineageKey, s.ID),
-		SourceRef:    s.SourceRef,
-		UpdatedAt:    firstNonEmpty(s.UpdatedAt, s.LastDay),
-		Verified:     confirmed,
-		Rank:         700,
-		TTLPolicy:    "clock_b_durable",
+		ID:            s.ID,
+		Text:          text,
+		Status:        "active",
+		Domain:        dom,
+		Kind:          RecallKindWorkflowCard,
+		SubKind:       s.WorkflowKind,
+		TaskType:      tt,
+		Steps:         steps,
+		AntiPatterns:  cleanSteps(s.AntiPatterns),
+		LineageKey:    firstNonEmpty(s.LineageKey, s.ID),
+		SourceRef:     s.SourceRef,
+		UpdatedAt:     firstNonEmpty(s.UpdatedAt, s.LastDay),
+		Verified:      confirmed,
+		Rank:          700,
+		TTLPolicy:     "clock_b_durable",
+		HistoricalDay: strings.TrimSpace(s.HistoricalDay),
 		Triggers: &RecallTriggers{
 			TaskTypes: []string{tt},
 			TaskHint:  truncateBytes(strings.TrimSpace(s.TaskHint), RecallMaxHintBytes),
@@ -739,18 +739,19 @@ func projectTool(s RecallSource, opts RecallIndexOptions, day string) (RecallIte
 	}
 	do := truncateBytes(fix, RecallToolErrorItemMaxBytes-len(text)-4)
 	it := RecallItem{
-		ID:         s.ID,
-		Text:       text,
-		DoInstead:  do,
-		Status:     "active",
-		Domain:     dom,
-		Kind:       RecallKindToolPitfall,
-		LineageKey: firstNonEmpty(s.LineageKey, s.ID),
-		SourceRef:  s.SourceRef,
-		UpdatedAt:  last,
-		Verified:   confirmed,
-		Rank:       760,
-		TTLPolicy:  "rolling_30d",
+		ID:            s.ID,
+		Text:          text,
+		DoInstead:     do,
+		Status:        "active",
+		Domain:        dom,
+		Kind:          RecallKindToolPitfall,
+		LineageKey:    firstNonEmpty(s.LineageKey, s.ID),
+		SourceRef:     s.SourceRef,
+		UpdatedAt:     last,
+		Verified:      confirmed,
+		Rank:          760,
+		TTLPolicy:     "rolling_30d",
+		HistoricalDay: strings.TrimSpace(s.HistoricalDay),
 		Triggers: &RecallTriggers{
 			ToolScopes: []string{scope},
 			ErrorSigs:  cleanErrorSigs(s.ErrorSigs),
@@ -1060,6 +1061,11 @@ func scopeFamily(scope string) string {
 
 func rankProjection(items []RecallItem) []RecallItem {
 	sort.SliceStable(items, func(i, j int) bool {
+		iHist := strings.TrimSpace(items[i].HistoricalDay) != ""
+		jHist := strings.TrimSpace(items[j].HistoricalDay) != ""
+		if iHist != jHist {
+			return !iHist
+		}
 		if items[i].Verified != items[j].Verified {
 			return items[i].Verified
 		}
@@ -1075,22 +1081,47 @@ func dedupProjectionByLineage(items []RecallItem) ([]RecallItem, int) {
 	if len(items) <= 1 {
 		return items, 0
 	}
-	seenLineage := make(map[string]bool, len(items))
-	seenText := make(map[string]bool, len(items))
+	seenLineage := make(map[string]int, len(items))
+	seenText := make(map[string]int, len(items))
 	out := make([]RecallItem, 0, len(items))
 	dropped := 0
 	for _, it := range items {
 		lk := strings.ToLower(strings.TrimSpace(it.LineageKey))
 		tk := strings.ToLower(strings.TrimSpace(it.Text))
-		if (lk != "" && seenLineage[lk]) || (tk != "" && seenText[tk]) {
+		prior := -1
+		if lk != "" {
+			if idx, ok := seenLineage[lk]; ok {
+				prior = idx
+			}
+		}
+		if prior < 0 && tk != "" {
+			if idx, ok := seenText[tk]; ok {
+				prior = idx
+			}
+		}
+		if prior >= 0 {
+			if preferRecallWinner(it, out[prior]) {
+				out[prior] = mergeRecallWinner(it, out[prior])
+			}
+			if lk != "" {
+				if _, ok := seenLineage[lk]; !ok {
+					seenLineage[lk] = prior
+				}
+			}
+			if tk != "" {
+				if _, ok := seenText[tk]; !ok {
+					seenText[tk] = prior
+				}
+			}
 			dropped++
 			continue
 		}
+		idx := len(out)
 		if lk != "" {
-			seenLineage[lk] = true
+			seenLineage[lk] = idx
 		}
 		if tk != "" {
-			seenText[tk] = true
+			seenText[tk] = idx
 		}
 		out = append(out, it)
 	}

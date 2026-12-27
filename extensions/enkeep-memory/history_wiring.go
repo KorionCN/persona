@@ -238,6 +238,23 @@ type historyStateSink struct {
 	// committed meanwhile (the snapshot does not hold them).
 	flushing  bool
 	lateBytes int64
+	coldIdx   *curate.ColdHistoryIndex
+}
+
+func (s *historyStateSink) ensureColdIndex() *curate.ColdHistoryIndex {
+	if s.coldIdx == nil {
+		s.coldIdx = curate.NewColdHistoryIndex()
+	}
+	return s.coldIdx
+}
+
+// ResetHistoryRoundCache releases the round-scoped ColdHistoryIndex once a history
+// executor round finishes so steady-state RSS drops back to zero between rounds.
+func (s *historyStateSink) ResetHistoryRoundCache() {
+	if s == nil {
+		return
+	}
+	s.coldIdx = nil
 }
 
 func (s *historyStateSink) store() (*store.Store, error) {
@@ -268,12 +285,9 @@ func (s *historyStateSink) CommitHistoryUnit(_ context.Context, p *history.UnitP
 	if p == nil {
 		return nil
 	}
-	st.Lock()
-	defer st.Unlock()
-	s.observeExternalSaveLocked(st)
 	var (
 		commit []*entry.Entry
-		sizes  []int64
+		sizes  = map[string]int64{}
 	)
 	for _, e := range p.Entries {
 		if e == nil || len(e.Evidence) == 0 {
@@ -284,32 +298,62 @@ func (s *historyStateSink) CommitHistoryUnit(_ context.Context, p *history.UnitP
 			return fmt.Errorf("marshal history entry for checkpoint accounting: %w", merr)
 		}
 		commit = append(commit, e)
-		sizes = append(sizes, int64(len(b)))
+		grain := e.Grain
+		if grain == "" {
+			grain = entry.Action
+		}
+		sizes[curate.EntryID(e.Facet, grain, e.Text, e.Person)] = int64(len(b))
 	}
+	if len(commit) == 0 {
+		st.Lock()
+		s.observeExternalSaveLocked(st)
+		st.Unlock()
+		return nil
+	}
+	if s.a != nil && s.a.c != nil {
+		_, err := s.a.c.ObserveHistoryBatch(commit, "history", s.ensureColdIndex(), func(staged []*entry.Entry) error {
+			s.observeExternalSaveLocked(st)
+			for _, cur := range staged {
+				sz := sizes[cur.ID]
+				if sz == 0 {
+					if b, merr := json.Marshal(cur); merr == nil {
+						sz = int64(len(b))
+					}
+				}
+				s.pendingBytes += sz
+				if s.flushing {
+					s.lateBytes += sz
+				}
+				s.needsPublish = true
+			}
+			// Staged durably while the store lock is held (history/staged-entries.jsonl):
+			// a crash before the next checkpoint save does not lose the committed entries,
+			// and skipped/tombstoned/user-edited entries are never staged.
+			if len(staged) > 0 {
+				if serr := st.StageHistoryEntries(staged); serr != nil {
+					return fmt.Errorf("stage history entries: %w", serr)
+				}
+			}
+			return nil
+		})
+		return err
+	}
+	st.Lock()
+	defer st.Unlock()
+	s.observeExternalSaveLocked(st)
 	var staged []*entry.Entry
-	for i, e := range commit {
-		var observedID string
-		if s.a != nil && s.a.c != nil {
-			observedID = s.a.c.Observe(e, "history")
-		} else {
-			st.PutNewEntry(e)
-			observedID = e.ID
-		}
-		if observedID == "" {
-			continue
-		}
-		if cur := st.S.Entries[observedID]; cur != nil {
+	for _, e := range commit {
+		st.PutNewEntry(e)
+		if cur := st.S.Entries[e.ID]; cur != nil {
 			staged = append(staged, cur)
+			sz := sizes[cur.ID]
+			s.pendingBytes += sz
+			if s.flushing {
+				s.lateBytes += sz
+			}
+			s.needsPublish = true
 		}
-		s.pendingBytes += sizes[i]
-		if s.flushing {
-			s.lateBytes += sizes[i]
-		}
-		s.needsPublish = true
 	}
-	// Staged durably while the store lock is held (history/staged-entries.jsonl):
-	// a crash before the next checkpoint save does not lose the committed entries,
-	// and skipped/tombstoned/user-edited entries are never staged.
 	if len(staged) > 0 {
 		if err := st.StageHistoryEntries(staged); err != nil {
 			return fmt.Errorf("stage history entries: %w", err)

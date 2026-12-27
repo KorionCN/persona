@@ -33,17 +33,45 @@ type StructuralAdmissionConfig struct {
 	MinGroupBytes int
 }
 
+// IsRecordingChat reports whether chat refers to a recording source, which has no
+// chats/<id>/meta.json and is always treated as an owner recording channel.
+func IsRecordingChat(chat string) bool {
+	return strings.HasPrefix(strings.TrimSpace(chat), "recordings/")
+}
+
+// NormalizeHistoryChatKind maps a KB chat kind onto the closed history admission/tier
+// vocabulary. Only canonical "dm" (per server/internal/kb/selection_messages.go) and
+// "recording" (for recordings/ sources) stay non-group; "bot" is rejected; empty or
+// unrecognized kinds fail closed to "group" so stranger lines cannot self-attribute.
+func NormalizeHistoryChatKind(chat, kind string) string {
+	if IsRecordingChat(chat) {
+		return "recording"
+	}
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "dm":
+		return "dm"
+	case "bot":
+		return "bot"
+	case "recording":
+		return "recording"
+	default:
+		return "group"
+	}
+}
+
 func (c StructuralAdmissionConfig) effectiveMinBytes(kind string) int {
-	if strings.EqualFold(strings.TrimSpace(kind), "group") {
+	switch NormalizeHistoryChatKind("", kind) {
+	case "dm", "recording":
+		if c.MinDMBytes > 0 {
+			return c.MinDMBytes
+		}
+		return DefaultMinAdmissionBytesDM
+	default:
 		if c.MinGroupBytes > 0 {
 			return c.MinGroupBytes
 		}
 		return DefaultMinAdmissionBytesGroup
 	}
-	if c.MinDMBytes > 0 {
-		return c.MinDMBytes
-	}
-	return DefaultMinAdmissionBytesDM
 }
 
 // isOwnerSpokenLine reports whether a KB line is genuinely spoken by the owner.
@@ -58,14 +86,15 @@ func isOwnerSpokenLine(m KBMessage, kind string) bool {
 }
 
 // AdmitDayStructuralPrePack evaluates per-day structural rules that must run
-// before multi-day packing: bot chats and zero-owner groups are always excluded
-// individually so non-owner group days never pack with other days. Short-fragment
-// byte thresholds are evaluated on the packed batch by AdmitBatchStructural.
+// before multi-day packing: bot chats and zero-owner groups (including empty/unknown
+// kinds normalized fail-closed to "group") are excluded individually so non-owner
+// group days never pack with other days. Short-fragment byte thresholds are evaluated
+// on the packed batch by AdmitBatchStructural.
 func AdmitDayStructuralPrePack(kind string, day KBDay, cfg StructuralAdmissionConfig) (admit bool, reason string) {
 	if cfg.Disabled {
 		return true, ""
 	}
-	k := strings.ToLower(strings.TrimSpace(kind))
+	k := NormalizeHistoryChatKind("", kind)
 	if k == "bot" {
 		return false, "structural:bot_chat"
 	}
@@ -81,13 +110,13 @@ func AdmitDayStructuralPrePack(kind string, day KBDay, cfg StructuralAdmissionCo
 }
 
 // AdmitBatchStructural evaluates whether a packed batch of 1..m same-chat days
-// should enter model extraction using only structural signals: chat kind, owner
-// participation in groups, and aggregate visible body length across the batch.
+// should enter model extraction using only structural signals: normalized chat kind,
+// owner participation in groups, and aggregate visible body length across the batch.
 func AdmitBatchStructural(kind string, days []KBDay, cfg StructuralAdmissionConfig) (admit bool, reason string) {
 	if cfg.Disabled {
 		return true, ""
 	}
-	k := strings.ToLower(strings.TrimSpace(kind))
+	k := NormalizeHistoryChatKind("", kind)
 	if k == "bot" {
 		return false, "structural:bot_chat"
 	}
@@ -134,17 +163,19 @@ func EstimateDayBodyTokens(day KBDay) int {
 
 // PackedDay is one admitted queued day ready for same-chat multi-day packing.
 type PackedDay struct {
-	Ranked  RankedQueueItem
-	Day     KBDay
-	Privacy InputPrivacy
-	Tokens  int
+	Ranked   RankedQueueItem
+	Day      KBDay
+	Privacy  InputPrivacy
+	Tokens   int
+	ChatMeta KBMeta
 }
 
 // PackedBatch is 1..m consecutive days of a single chat sent through the unified
 // extraction pipeline. A single day is simply len(Days) == 1.
 type PackedBatch struct {
-	Chat string
-	Days []PackedDay
+	Chat     string
+	ChatMeta KBMeta
+	Days     []PackedDay
 }
 
 // PackChatDays greedily packs days belonging to the same chat (sorted ascending by
@@ -185,19 +216,20 @@ func PackChatDays(days []PackedDay, targetBodyTokens, maxSpanDays int) []PackedB
 		})
 		var cur PackedBatch
 		cur.Chat = chat
+		cur.ChatMeta = chatDays[0].ChatMeta
 		curTokens := 0
 		flush := func() {
 			if len(cur.Days) == 0 {
 				return
 			}
 			out = append(out, cur)
-			cur = PackedBatch{Chat: chat}
+			cur = PackedBatch{Chat: chat, ChatMeta: chatDays[0].ChatMeta}
 			curTokens = 0
 		}
 		for _, d := range chatDays {
 			if d.Tokens > targetBodyTokens {
 				flush()
-				out = append(out, PackedBatch{Chat: chat, Days: []PackedDay{d}})
+				out = append(out, PackedBatch{Chat: chat, ChatMeta: d.ChatMeta, Days: []PackedDay{d}})
 				continue
 			}
 			if len(cur.Days) > 0 {
@@ -256,6 +288,7 @@ type BatchPartOutput struct {
 // BatchExtractRequest carries one packed chat batch (1..m days) into the shared daily pipeline.
 type BatchExtractRequest struct {
 	Chat              string
+	ChatMeta          KBMeta
 	Days              []BatchDayInput
 	Language          string
 	NowRFC            string
@@ -263,11 +296,17 @@ type BatchExtractRequest struct {
 	Privacy           InputPrivacy
 	Call              BatchCallFunc
 	MaxLineSplitDepth int
+	// RoundHasSuccess reports whether any model call in the current executor round has
+	// already succeeded. When false, a minimum-slice InputError (HTTP 400/413/422 or
+	// invalid_params) returns the error instead of recording a skip so a global gateway
+	// or config error never terminates queued days.
+	RoundHasSuccess func() bool
 }
 
 // BatchReplayRequest re-projects archived raw answers for 1..m days with zero model calls.
 type BatchReplayRequest struct {
 	Chat     string
+	ChatMeta KBMeta
 	Days     []BatchDayInput
 	Parts    []BatchPartOutput
 	Language string
@@ -285,6 +324,7 @@ type BatchExtractResult struct {
 	ModelCalls          int
 	Refused             bool
 	UnreadableExhausted bool
+	InputRejected       bool
 	SkipReason          string
 	SkippedRanges       []SkippedLineRange
 }

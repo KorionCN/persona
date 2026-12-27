@@ -1,10 +1,15 @@
 package model
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
+
+	"github.com/nwverse/persona/sdk/go/wire"
 )
 
 // RefusalError wraps ErrRefused with the candidate models tried before the call failed.
@@ -37,10 +42,45 @@ func (e *UnreadableOutputError) Error() string {
 
 func (e *UnreadableOutputError) Unwrap() error { return ErrUnreadableOutput }
 
+// RateLimitError wraps ErrRateLimited and ErrUnavailable when an upstream returns HTTP 429.
+type RateLimitError struct {
+	StatusCode int
+	Message    string
+	Models     []string
+}
+
+func (e *RateLimitError) Error() string {
+	if e.Message == "" {
+		return ErrRateLimited.Error()
+	}
+	return ErrRateLimited.Error() + ": " + e.Message
+}
+
+func (e *RateLimitError) Unwrap() []error { return []error{ErrRateLimited, ErrUnavailable} }
+
+// InputError wraps ErrInputRejected when an upstream or hub rejects request size/shape
+// (HTTP 413/400/422 or wire invalid_params).
+type InputError struct {
+	StatusCode int
+	Code       string
+	Message    string
+	Models     []string
+}
+
+func (e *InputError) Error() string {
+	if e.Message == "" {
+		return ErrInputRejected.Error()
+	}
+	return ErrInputRejected.Error() + ": " + e.Message
+}
+
+func (e *InputError) Unwrap() error { return ErrInputRejected }
+
 // Split cause names returned by SplitCauseOf.
 const (
 	SplitCauseRefused    = "refused"
 	SplitCauseUnreadable = "unreadable"
+	SplitCauseInput      = "input_rejected"
 )
 
 // SplitCauseOf is the single classification entry point for errors handled by binary-split or skip logic.
@@ -50,9 +90,51 @@ func SplitCauseOf(err error) (string, bool) {
 		return SplitCauseRefused, true
 	case errors.Is(err, ErrUnreadableOutput):
 		return SplitCauseUnreadable, true
+	case errors.Is(err, ErrInputRejected):
+		return SplitCauseInput, true
 	default:
 		return "", false
 	}
+}
+
+var upstreamHTTPStatusRe = regexp.MustCompile(`\bHTTP\s+(\d{3})\b`)
+
+// UpstreamHTTPStatus extracts a structured http_status from error data (forward-compatible
+// with #43766) or falls back to parsing the hub's "HTTP <code>" status tag from msg.
+func UpstreamHTTPStatus(data json.RawMessage, msg string) int {
+	if len(data) > 0 {
+		var payload struct {
+			HTTPStatus int `json:"http_status"`
+		}
+		if json.Unmarshal(data, &payload) == nil && payload.HTTPStatus >= 100 && payload.HTTPStatus <= 599 {
+			return payload.HTTPStatus
+		}
+	}
+	if m := upstreamHTTPStatusRe.FindStringSubmatch(msg); len(m) == 2 {
+		if code, err := strconv.Atoi(m[1]); err == nil && code >= 100 && code <= 599 {
+			return code
+		}
+	}
+	return 0
+}
+
+// ClassifyUpstreamError maps hub/upstream error code + HTTP status into a typed *RateLimitError
+// or *InputError, or nil when the failure is transient/other.
+func ClassifyUpstreamError(code, msg string, data json.RawMessage, models []string) error {
+	status := UpstreamHTTPStatus(data, msg)
+	if status == 429 {
+		return &RateLimitError{StatusCode: 429, Message: msg, Models: slices.Clone(models)}
+	}
+	if code == wire.ModelErrorCodeInvalidParams {
+		return &InputError{StatusCode: status, Code: code, Message: msg, Models: slices.Clone(models)}
+	}
+	if status == 413 || status == 422 || status == 400 {
+		if code == wire.ModelErrorCodeModelUnavailable || strings.Contains(strings.ToLower(msg), "model_not_found") {
+			return nil
+		}
+		return &InputError{StatusCode: status, Code: code, Message: msg, Models: slices.Clone(models)}
+	}
+	return nil
 }
 
 // RefusedModels returns a copy of the candidate models carried by a RefusalError in err's chain.

@@ -3,13 +3,16 @@ package curate
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/history"
@@ -996,4 +999,481 @@ func TestHistoryBridgeSingleDayPartialSplitRecordsSkippedRanges(t *testing.T) {
 	if !foundOrig18 {
 		t.Fatalf("SkippedRanges must map composite line back to original N=18 with cause=%q, got %+v", model.SplitCauseUnreadable, res.SkippedRanges)
 	}
+}
+
+// TestHistoryBridgeMultiDailyPartsFirstPartRefusedKeepsLaterParts verifies Fix 2:
+// when a large single day splits into >=2 dailyParts chunks and parts[0] is completely
+// refused, ExtractBatch does NOT return early and still processes parts[1:].
+func TestHistoryBridgeMultiDailyPartsFirstPartRefusedKeepsLaterParts(t *testing.T) {
+	fx := writeBridgeKB(t, "Alex Rivera", map[string]struct {
+		meta string
+		days map[string]string
+	}{
+		"dm-huge": {meta: `{"source":"synth-im","kind":"dm","name":"Morgan Lin"}`},
+	})
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &Curator{Src: fx, St: st, Cfg: Defaults(), Lang: "en"}
+	bridge := NewHistoryBridge(c)
+
+	// Build enough lines (>12K tokens) so dailyParts splits into >= 2 chunks.
+	msgs := make([]history.KBMessage, 0, 260)
+	filler := strings.Repeat("calibration log entry for greenhouse thermal louver inspection bench ", 4)
+	for i := 1; i <= 259; i++ {
+		tag := "CHUNK-A"
+		if i > 180 {
+			tag = "CHUNK-B"
+		}
+		msgs = append(msgs, history.KBMessage{
+			N:    i,
+			Text: fmt.Sprintf("09:%02d %s: %s #%d %s", i%60, norm.Me, tag, i, filler),
+		})
+	}
+	msgs = append(msgs, history.KBMessage{
+		N:    260,
+		Text: "23:55 " + norm.Me + ": Finalized the south orchard frost-blanket schedule for November.",
+	})
+	day := history.KBDay{Day: "2025-04-08", Messages: msgs}
+
+	part2Ans := `{
+	  "summary": [],
+	  "facts": [{
+	    "kind": "status",
+	    "claim": "Finalized the south orchard frost-blanket schedule for November.",
+	    "about": "south orchard",
+	    "when": "2025-04-08",
+	    "domain": "life",
+	    "confidence": "high",
+	    "moment": "kb_lookup",
+	    "impact": "Use the November frost-blanket schedule for south orchard.",
+	    "impact_object": "south orchard",
+	    "evidence": [{"n": 260, "quote": "Finalized the south orchard frost-blanket schedule for November"}]
+	  }],
+	  "observations": []
+	}`
+
+	partCalls := 0
+	res, err := bridge.ExtractBatch(t.Context(), history.BatchExtractRequest{
+		Chat:              "dm-huge",
+		ChatMeta:          history.KBMeta{ID: "dm-huge", Kind: "dm", Name: "Morgan Lin"},
+		Language:          "en",
+		NowRFC:            "2026-12-26T00:00:00Z",
+		MaxLineSplitDepth: 1,
+		Days:              []history.BatchDayInput{{Item: history.QueueItem{Chat: "dm-huge", Day: "2025-04-08", Fingerprint: "fp-huge"}, Day: day}},
+		Call: func(_ context.Context, creq history.ContractRequest) (string, error) {
+			partCalls++
+			if strings.Contains(creq.UserJSON, "CHUNK-A #1 ") {
+				return "", &model.RefusalError{Message: "synthetic refusal on first part"}
+			}
+			if strings.Contains(creq.UserJSON, "south orchard frost-blanket schedule") {
+				return part2Ans, nil
+			}
+			return `{"summary":[],"facts":[],"observations":[]}`, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("ExtractBatch: %v", err)
+	}
+	if res.Refused {
+		t.Fatalf("day with surviving later dailyParts must NOT be marked fully Refused")
+	}
+	if len(res.Parts) == 0 || len(res.Entries) != 1 {
+		t.Fatalf("expected surviving part2 fact, got parts=%d entries=%d calls=%d", len(res.Parts), len(res.Entries), partCalls)
+	}
+	if len(res.SkippedRanges) == 0 {
+		t.Fatalf("expected SkippedRanges from refused part1, got none")
+	}
+
+	// Supp 1 in HistoryBridge: InputError (HTTP 400) with RoundHasSuccess==false must
+	// return error and record 0 SkippedRanges (never InputRejected); with RoundHasSuccess==true
+	// it records SkippedRanges and sets InputRejected.
+	shortDay := history.KBDay{
+		Day: "2025-04-08",
+		Messages: []history.KBMessage{
+			{N: 1, Text: "09:00 " + norm.Me + ": Checked greenhouse sensor calibration."},
+		},
+	}
+	err400 := &model.InputError{StatusCode: 400, Message: "gateway bad request"}
+	resAbort, abortErr := bridge.ExtractBatch(t.Context(), history.BatchExtractRequest{
+		Chat:            "dm-400",
+		ChatMeta:        history.KBMeta{ID: "dm-400", Kind: "dm", Name: "Morgan Lin"},
+		Language:        "en",
+		NowRFC:          "2026-12-26T00:00:00Z",
+		RoundHasSuccess: func() bool { return false },
+		Days:            []history.BatchDayInput{{Item: history.QueueItem{Chat: "dm-400", Day: "2025-04-08", Fingerprint: "fp-400"}, Day: shortDay}},
+		Call:            func(context.Context, history.ContractRequest) (string, error) { return "", err400 },
+	})
+	if abortErr == nil || !errors.Is(abortErr, model.ErrInputRejected) {
+		t.Fatalf("Supp 1: RoundHasSuccess=false must return ErrInputRejected, got res=%+v err=%v", resAbort, abortErr)
+	}
+	if resAbort != nil && (resAbort.InputRejected || len(resAbort.SkippedRanges) != 0) {
+		t.Fatalf("Supp 1: RoundHasSuccess=false must not record SkippedRanges or InputRejected: %+v", resAbort)
+	}
+	resSkip, skipErr := bridge.ExtractBatch(t.Context(), history.BatchExtractRequest{
+		Chat:            "dm-400",
+		ChatMeta:        history.KBMeta{ID: "dm-400", Kind: "dm", Name: "Morgan Lin"},
+		Language:        "en",
+		NowRFC:          "2026-12-26T00:00:00Z",
+		RoundHasSuccess: func() bool { return true },
+		Days:            []history.BatchDayInput{{Item: history.QueueItem{Chat: "dm-400", Day: "2025-04-08", Fingerprint: "fp-400"}, Day: shortDay}},
+		Call:            func(context.Context, history.ContractRequest) (string, error) { return "", err400 },
+	})
+	if skipErr != nil || !resSkip.InputRejected || len(resSkip.SkippedRanges) == 0 {
+		t.Fatalf("Supp 1: RoundHasSuccess=true should isolate bad slice with SkippedRanges+InputRejected, got res=%+v err=%v", resSkip, skipErr)
+	}
+}
+
+// TestHistoryBridgeEmptyOrUnknownKindFailsClosedAndRecordingsPass verifies Fix 3 + Supp 4:
+//   - Empty or unrecognized ChatMeta.Kind normalizes fail-closed to "group" so stranger
+//     lines cannot self-attribute as TierOwn.
+//   - recordings/ sources bypass chat metadata and stay TierOwn (Kind="recording").
+func TestHistoryBridgeEmptyOrUnknownKindFailsClosedAndRecordingsPass(t *testing.T) {
+	fx := writeBridgeKB(t, "Morgan Lin", map[string]struct {
+		meta string
+		days map[string]string
+	}{})
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &Curator{Src: fx, St: st, Cfg: Defaults(), Lang: "en"}
+	bridge := NewHistoryBridge(c)
+
+	// 1. Empty/unknown kind with stranger message mentioning owner -> must fail closed to "group"
+	// (TierBackground -> 0 entries), whereas canonical "dm" passes as TierOwn (positive control).
+	strangerDay := history.KBDay{
+		Day: "2025-04-09",
+		Messages: []history.KBMessage{
+			{N: 1, Text: "09:00 Alex Rivera: Morgan Lin relocated the cedar workshop to Portland before spring."},
+		},
+	}
+	strangerAns := `{
+	  "summary": [],
+	  "facts": [{
+	    "kind": "status",
+	    "claim": "Relocated the cedar workshop to Portland before spring.",
+	    "about": "cedar workshop",
+	    "when": "2025-04-09",
+	    "domain": "life",
+	    "confidence": "high",
+	    "moment": "kb_lookup",
+	    "impact": "Use Portland shipping destination when ordering bench tools.",
+	    "impact_object": "cedar workshop",
+	    "evidence": [{"n": 1, "quote": "Morgan Lin relocated the cedar workshop to Portland before spring"}]
+	  }],
+	  "observations": []
+	}`
+	// Positive control: canonical "dm" admits the fact as TierOwn.
+	resDM, err := bridge.ExtractBatch(t.Context(), history.BatchExtractRequest{
+		Chat:     "dm-control",
+		ChatMeta: history.KBMeta{ID: "dm-control", Kind: "dm", Name: "Alex Rivera"},
+		Language: "en",
+		NowRFC:   "2026-12-26T00:00:00Z",
+		Days:     []history.BatchDayInput{{Item: history.QueueItem{Chat: "dm-control", Day: "2025-04-09", Fingerprint: "fp-dm"}, Day: strangerDay}},
+		Call:     func(context.Context, history.ContractRequest) (string, error) { return strangerAns, nil },
+	})
+	if err != nil {
+		t.Fatalf("ExtractBatch(kind=dm control): %v", err)
+	}
+	if len(resDM.Entries) != 1 {
+		t.Fatalf("positive control kind=dm must admit 1 entry, got %d", len(resDM.Entries))
+	}
+	// Empty/unknown kinds must normalize fail-closed to "group" -> TierBackground -> 0 entries.
+	for _, kind := range []string{"", "channel", "unknown_kind"} {
+		res, err := bridge.ExtractBatch(t.Context(), history.BatchExtractRequest{
+			Chat:     "grp-unknown",
+			ChatMeta: history.KBMeta{ID: "grp-unknown", Kind: kind, Name: "Unknown Chat"},
+			Language: "en",
+			NowRFC:   "2026-12-26T00:00:00Z",
+			Days:     []history.BatchDayInput{{Item: history.QueueItem{Chat: "grp-unknown", Day: "2025-04-09", Fingerprint: "fp-u"}, Day: strangerDay}},
+			Call:     func(context.Context, history.ContractRequest) (string, error) { return strangerAns, nil },
+		})
+		if err != nil {
+			t.Fatalf("ExtractBatch(kind=%q): %v", kind, err)
+		}
+		if len(res.Entries) != 0 {
+			t.Fatalf("empty/unknown kind=%q must fail closed to group and block stranger self-attribution, got %d entries", kind, len(res.Entries))
+		}
+	}
+
+	// 2. recordings/ source has no chat meta and stays TierOwn ("recording").
+	recDay := history.KBDay{
+		Day: "2025-04-09",
+		Messages: []history.KBMessage{
+			{N: 1, Text: "09:00 " + norm.Me + ": Scheduled service for the greenhouse rainwater pump before May."},
+		},
+	}
+	recAns := `{
+	  "summary": [],
+	  "facts": [{
+	    "kind": "status",
+	    "claim": "Scheduled service for the greenhouse rainwater pump before May.",
+	    "about": "rainwater pump",
+	    "when": "2025-04-09",
+	    "domain": "life",
+	    "confidence": "high",
+	    "moment": "kb_lookup",
+	    "impact": "Check May outdoor water upkeep calendar before ordering spare fittings.",
+	    "impact_object": "rainwater pump",
+	    "evidence": [{"n": 1, "quote": "Scheduled service for the greenhouse rainwater pump before May"}]
+	  }],
+	  "observations": []
+	}`
+	resRec, err := bridge.ExtractBatch(t.Context(), history.BatchExtractRequest{
+		Chat:     "recordings/rec-42",
+		ChatMeta: history.KBMeta{ID: "recordings/rec-42", Kind: "recording", Source: "recordings"},
+		Language: "en",
+		NowRFC:   "2026-12-26T00:00:00Z",
+		Days:     []history.BatchDayInput{{Item: history.QueueItem{Chat: "recordings/rec-42", Day: "2025-04-09", Fingerprint: "fp-rec", Source: "recordings"}, Day: recDay}},
+		Call:     func(context.Context, history.ContractRequest) (string, error) { return recAns, nil },
+	})
+	if err != nil {
+		t.Fatalf("ExtractBatch(recordings): %v", err)
+	}
+	if len(resRec.Entries) != 1 {
+		t.Fatalf("recordings/ source must pass through as TierOwn, got %d entries", len(resRec.Entries))
+	}
+}
+
+// TestObserveHistoryBatchColdIndexN1AndConcurrency verifies Fix 4, N1, and Supp 2:
+//   - N1: reworded history entry citing the same evidence as a cold-tier deleted/retired
+//     entry is blocked via ColdHistoryIndex without scanning cold segments under Store.Lock().
+//   - Supp 2a (hot fault-in path): a user deleting/marking an entry via UserAct (which
+//     FaultsIn to hot s.Entries) AFTER ColdHistoryIndex was built is caught on commit so
+//     the deleted entry is NEVER resurrected.
+//   - Supp 2b (direct cold mutation / Retier path): a concurrent Retier moving a deleted
+//     entry from hot into cold AFTER ColdHistoryIndex was built bumps Store.ColdGen(),
+//     triggering a lock-free index rebuild and blocking resurrection.
+func TestObserveHistoryBatchColdIndexN1AndConcurrency(t *testing.T) {
+	t.Setenv("ENKEEP_COLD_TIER", "on")
+	defer store.SetColdTierMinEntriesForTest(1)()
+
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &Curator{St: st, Lang: "en"}
+
+	// Seed 1: cold retired entry for N1 (same-evidence reworded twin must be blocked).
+	n1OrigText := "Replaced the north greenhouse ventilation gearbox before spring frost arrived."
+	n1OrigID := EntryID(entry.World, entry.Action, n1OrigText, "")
+	n1Orig := &entry.Entry{
+		ID: n1OrigID, Facet: entry.World, Grain: entry.Action, Text: n1OrigText,
+		Status: entry.Retired, ValidFrom: "2024-01-01", ValidTo: "2024-05-01",
+		First: "2024-01-01", Last: "2024-05-01",
+		Evidence: []entry.Evidence{{
+			Source: entry.SrcChat, Ref: "chats/dm-n1", Day: "2024-01-10", N: 4,
+			Quote: n1OrigText, Who: entry.WhoSelf, Role: "user",
+		}},
+	}
+
+	// Seed 2: cold live dormant candidate that a user will UserAct(ActDelete) AFTER index build.
+	delAfterText := "Kept spare copper drip nozzles inside the west garden shed drawer."
+	delAfterID := EntryID(entry.World, entry.Action, delAfterText, "")
+	delAfter := &entry.Entry{
+		ID: delAfterID, Facet: entry.World, Grain: entry.Action, Text: delAfterText,
+		Status: entry.Dormant, First: "2024-02-01", Last: "2024-02-01",
+		Evidence: []entry.Evidence{{
+			Source: entry.SrcChat, Ref: "chats/dm-del", Day: "2024-02-01", N: 2,
+			Quote: delAfterText, Who: entry.WhoSelf, Role: "user",
+		}},
+	}
+
+	st.Lock()
+	st.PutNewEntry(n1Orig)
+	st.PutNewEntry(delAfter)
+	if err := st.Retier("2026-12-26"); err != nil {
+		st.Unlock()
+		t.Fatalf("Retier: %v", err)
+	}
+	if st.S.Entries[n1OrigID] != nil || st.S.Entries[delAfterID] != nil {
+		st.Unlock()
+		t.Fatalf("expected seeded entries to move to cold tier")
+	}
+	st.Unlock()
+
+	coldIdx := NewColdHistoryIndex()
+	gen0, stats0, err := coldIdx.EnsureBuilt(st)
+	if err != nil || !stats0.Rebuilt || stats0.ColdEntries < 2 {
+		t.Fatalf("EnsureBuilt: gen=%d stats=%+v err=%v", gen0, stats0, err)
+	}
+
+	// Prove zero cold streams happen inside Store.Lock() during ObserveHistoryBatch!
+	coldStreams := 0
+	st.S.ColdStreamHook = func() { coldStreams++ }
+
+	makeHist := func(text, ref, day string, n int) *entry.Entry {
+		e := &entry.Entry{
+			Facet: entry.World, Grain: entry.Action, Kind: entry.KindState,
+			Text: text, Status: entry.Candidate, Origin: entry.Behavior,
+			Evidence: []entry.Evidence{{
+				Source: entry.SrcChat, Ref: ref, Day: day, N: n,
+				Quote: text, Who: entry.WhoSelf, Role: "user", Era: entry.EraHistory,
+			}},
+		}
+		stampHistoryEntry(e, "daily/21", day, "2026-12-26T00:00:00Z")
+		return e
+	}
+
+	// N1: reworded history entry citing the exact same (ref, day, n) as cold retired n1Orig.
+	n1Reworded := makeHist("Replaced the north greenhouse ventilation gearbox before spring frost began.", "chats/dm-n1", "2024-01-10", 4)
+	ids, err := c.ObserveHistoryBatch([]*entry.Entry{n1Reworded}, "history", coldIdx, nil)
+	if err != nil {
+		t.Fatalf("ObserveHistoryBatch(N1): %v", err)
+	}
+	if len(ids) != 0 {
+		t.Fatalf("N1: reworded history entry matching cold retired twin must be blocked, got ids=%v", ids)
+	}
+	if coldStreams != 0 {
+		t.Fatalf("ObserveHistoryBatch must not call State.StreamColdEntries under Store.Lock(), got %d calls", coldStreams)
+	}
+
+	// Supp 2a: AFTER coldIdx was built, user deletes delAfter via UserAct (faults into hot s.Entries).
+	st.Lock()
+	if err := c.UserAct(delAfterID, ActDelete, ""); err != nil {
+		st.Unlock()
+		t.Fatalf("UserAct delete: %v", err)
+	}
+	st.Unlock()
+	// Re-observing the same entry (exact ID + reworded twin) using the SAME coldIdx must see hot Deleted!
+	idsDel, err := c.ObserveHistoryBatch([]*entry.Entry{
+		makeHist(delAfterText, "chats/dm-del", "2024-02-01", 2),
+		makeHist("Kept spare copper drip nozzles inside the west garden shed cabinet.", "chats/dm-del", "2024-02-01", 2),
+	}, "history", coldIdx, nil)
+	if err != nil {
+		t.Fatalf("ObserveHistoryBatch(Supp2a): %v", err)
+	}
+	if len(idsDel) != 0 {
+		t.Fatalf("Supp 2a: user-deleted entry faulted into hot after index build must stay blocked, got %v", idsDel)
+	}
+	st.Lock()
+	if !st.S.Entries[delAfterID].Deleted {
+		st.Unlock()
+		t.Fatalf("Supp 2a: deleted entry was resurrected")
+	}
+	st.Unlock()
+
+	// Supp 2b: AFTER coldIdx is built at gen0, another entry is retired and Retier moves it to cold
+	// (advancing ColdGen). ObserveHistoryBatch must detect ColdGen change, rebuild coldIdx, and block it.
+	retireLaterText := "Stored extra cedar mulch bags behind the east compost bin."
+	retireLaterID := EntryID(entry.World, entry.Action, retireLaterText, "")
+	retireLater := &entry.Entry{
+		ID: retireLaterID, Facet: entry.World, Grain: entry.Action, Text: retireLaterText,
+		Status: entry.Retired, ValidFrom: "2024-03-01", ValidTo: "2024-05-01",
+		First: "2024-03-01", Last: "2024-05-01",
+		Evidence: []entry.Evidence{{
+			Source: entry.SrcChat, Ref: "chats/dm-ret2", Day: "2024-03-01", N: 7,
+			Quote: retireLaterText, Who: entry.WhoSelf, Role: "user",
+		}},
+	}
+	st.Lock()
+	st.PutNewEntry(retireLater)
+	if err := st.Retier("2026-12-26"); err != nil {
+		st.Unlock()
+		t.Fatalf("second Retier: %v", err)
+	}
+	if st.S.Entries[retireLaterID] != nil {
+		st.Unlock()
+		t.Fatalf("expected retireLater in cold tier after second Retier")
+	}
+	gen1 := st.ColdGen()
+	st.Unlock()
+	if gen1 <= gen0 {
+		t.Fatalf("second Retier must advance ColdGen: gen0=%d gen1=%d", gen0, gen1)
+	}
+
+	idsRet2, err := c.ObserveHistoryBatch([]*entry.Entry{
+		makeHist("Stored extra cedar mulch bags behind the east compost crate.", "chats/dm-ret2", "2024-03-01", 7),
+	}, "history", coldIdx, nil)
+	if err != nil {
+		t.Fatalf("ObserveHistoryBatch(Supp2b): %v", err)
+	}
+	if len(idsRet2) != 0 {
+		t.Fatalf("Supp 2b: entry moved to cold by concurrent Retier after initial scan must be blocked after ColdGen rebuild, got %v", idsRet2)
+	}
+}
+
+// TestColdHistoryIndex50kMeasuredOverhead measures real-world single-pass build cost,
+// heap allocation, peak live heap delta, and Store.Lock() commit hold time against
+// 50,000 synthetic cold entries with full evidence (opt-in via ENKEEP_BENCH_COLD50K=1
+// so routine unit runs stay fast while CI/verification reports real measurements).
+func TestColdHistoryIndex50kMeasuredOverhead(t *testing.T) {
+	if os.Getenv("ENKEEP_BENCH_COLD50K") != "1" {
+		t.Skip("set ENKEEP_BENCH_COLD50K=1 to run 50k cold-tier scan measurement")
+	}
+	t.Setenv("ENKEEP_COLD_TIER", "on")
+	defer store.SetColdTierMinEntriesForTest(1)()
+
+	const totalCold = 50000
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Lock()
+	for i := 0; i < totalCold; i++ {
+		text := fmt.Sprintf("Synthetic historical greenhouse maintenance fact number %05d on bench sector %d.", i, i%20)
+		id := fmt.Sprintf("e-cold-%05d", i)
+		st.PutNewEntry(&entry.Entry{
+			ID: id, Facet: entry.World, Grain: entry.Action, Text: text,
+			Status: entry.Retired, ValidFrom: "2024-01-01", ValidTo: "2024-06-01",
+			First: "2024-01-01", Last: "2024-06-01",
+			Evidence: []entry.Evidence{{
+				Source: entry.SrcChat, Ref: fmt.Sprintf("chats/dm-%03d", i%200),
+				Day: fmt.Sprintf("2024-%02d-%02d", (i%12)+1, (i%28)+1), N: (i % 50) + 1,
+				Quote: text, Who: entry.WhoSelf, Role: "user", Era: entry.EraHistory,
+			}},
+		})
+	}
+	if err := st.Retier("2026-12-26"); err != nil {
+		st.Unlock()
+		t.Fatalf("Retier 50k: %v", err)
+	}
+	st.Unlock()
+
+	runtime.GC()
+	var mBefore, mAfter runtime.MemStats
+	runtime.ReadMemStats(&mBefore)
+
+	coldIdx := NewColdHistoryIndex()
+	t0 := time.Now()
+	_, stats, err := coldIdx.EnsureBuilt(st)
+	buildDur := time.Since(t0)
+	if err != nil {
+		t.Fatalf("EnsureBuilt 50k: %v", err)
+	}
+
+	runtime.ReadMemStats(&mAfter)
+	allocMB := float64(mAfter.TotalAlloc-mBefore.TotalAlloc) / (1024 * 1024)
+	heapInuseMB := float64(mAfter.HeapAlloc) / (1024 * 1024)
+
+	// Measure Store.Lock() hold time for a typical 25-entry history batch commit using coldIdx.
+	c := &Curator{St: st, Lang: "en"}
+	batch := make([]*entry.Entry, 25)
+	for i := range batch {
+		txt := fmt.Sprintf("Synthetic historical greenhouse maintenance fact number %05d on bench sector %d!", i, i%20)
+		batch[i] = &entry.Entry{
+			Facet: entry.World, Grain: entry.Action, Text: txt,
+			Status: entry.Candidate, Origin: entry.Behavior,
+			Evidence: []entry.Evidence{{
+				Source: entry.SrcChat, Ref: fmt.Sprintf("chats/dm-%03d", i%200),
+				Day: fmt.Sprintf("2024-%02d-%02d", (i%12)+1, (i%28)+1), N: (i % 50) + 1,
+				Quote: txt, Who: entry.WhoSelf, Role: "user", Era: entry.EraHistory,
+			}},
+		}
+	}
+	lockStart := time.Now()
+	ids, err := c.ObserveHistoryBatch(batch, "history", coldIdx, nil)
+	commitDur := time.Since(lockStart)
+	if err != nil {
+		t.Fatalf("ObserveHistoryBatch 50k: %v", err)
+	}
+	if len(ids) != 0 {
+		t.Fatalf("expected all 25 twins matching cold retired entries to be blocked, got %d", len(ids))
+	}
+	t.Logf("COLD50K_MEASURE entries=%d build_ms=%d total_alloc_mb=%.1f heap_alloc_mb=%.1f batch25_commit_us=%d",
+		stats.ColdEntries, buildDur.Milliseconds(), allocMB, heapInuseMB, commitDur.Microseconds())
 }

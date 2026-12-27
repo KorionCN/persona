@@ -101,7 +101,7 @@ func ReplayArchiveMonth(ctx context.Context, hs *Store, month string, opts Repla
 	// marker wins; multi-day batches record all per-day markers by (archiveKey, day).
 	doneByArchiveKey := map[string]ExtractDoneRecord{}
 	doneByArchiveDay := map[string]map[string]ExtractDoneRecord{}
-	_ = hs.ExtractDoneLog().Stream(func(line []byte) error {
+	if err := hs.ExtractDoneLog().Stream(func(line []byte) error {
 		var rec ExtractDoneRecord
 		if err := json.Unmarshal(line, &rec); err != nil {
 			return nil
@@ -114,7 +114,9 @@ func ReplayArchiveMonth(ctx context.Context, hs *Store, month string, opts Repla
 			doneByArchiveDay[rec.ArchiveKey][rec.Day] = rec
 		}
 		return nil
-	})
+	}); err != nil {
+		return rep, err
+	}
 
 	// Collect monthly raw entries grouped by base unit/batch key, preserving
 	// first-appearance order. Within each base key, records are further grouped by

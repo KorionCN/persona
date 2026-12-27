@@ -94,6 +94,12 @@ var ErrRefused = errors.New("model declined to answer")
 // or treating the model as unavailable.
 var ErrUnreadableOutput = errors.New("model reply was unreadable")
 
+// ErrRateLimited: the upstream gateway rejected the request with HTTP 429 (rate limit / capacity exhausted).
+var ErrRateLimited = errors.New("model rate limited")
+
+// ErrInputRejected: the upstream or hub rejected the request as too large or invalid (HTTP 413/400/422 or invalid_params).
+var ErrInputRejected = errors.New("model input rejected")
+
 // refused says whether a model_failed error is a refusal. The hub has no code of its own for it, only the message
 // of its ErrRefused ("ai: the model declined to answer"); the other words are other upstreams' refusals. Not
 // "refused": "connection refused" is a network failure, worth retrying as it is.
@@ -274,6 +280,13 @@ func (h Hub) legacy(ctx context.Context, r Request) (Response, error) {
 		case wire.ModelErrorCodeModelFailed:
 			if refused(e.Message) {
 				return Response{}, &RefusalError{Message: e.Message, Models: []string{"purpose"}}
+			}
+			if typed := ClassifyUpstreamError(e.Code, e.Message, e.Data, []string{"purpose"}); typed != nil {
+				return Response{}, typed
+			}
+		case wire.ModelErrorCodeInvalidParams:
+			if typed := ClassifyUpstreamError(e.Code, e.Message, e.Data, []string{"purpose"}); typed != nil {
+				return Response{}, typed
 			}
 		case wire.ModelErrorCodeInvalidOutput:
 			// The reply did not match the schema after the hub's second try (a model that leaves a field out, say).

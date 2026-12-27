@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sync"
 )
 
 // DirName is the sidecar directory name inside the extension data directory.
@@ -50,6 +51,48 @@ type Store struct {
 	queueLog   *Queue
 	typedQueue *TypedQueue
 	watermarks *WatermarkStore
+
+	// deferredChats tracks chats that hit transient read/metadata errors in an earlier
+	// executor round so subsequent rounds deprioritize them behind healthy chats without
+	// writing any new sidecar file or leaking chat IDs into last-round.json.
+	deferredMu    sync.Mutex
+	deferredChats map[string]uint64
+	deferredSeq   uint64
+}
+
+func (s *Store) recordDeferredChats(chats map[string]bool) {
+	if s == nil {
+		return
+	}
+	s.deferredMu.Lock()
+	defer s.deferredMu.Unlock()
+	if s.deferredChats == nil {
+		s.deferredChats = map[string]uint64{}
+	}
+	s.deferredSeq++
+	seq := s.deferredSeq
+	for chat := range chats {
+		s.deferredChats[chat] = seq
+	}
+}
+
+func (s *Store) clearDeferredChat(chat string) {
+	if s == nil || chat == "" {
+		return
+	}
+	s.deferredMu.Lock()
+	delete(s.deferredChats, chat)
+	s.deferredMu.Unlock()
+}
+
+func (s *Store) deferredChatOrder(chat string) uint64 {
+	if s == nil || chat == "" {
+		return 0
+	}
+	s.deferredMu.Lock()
+	seq := s.deferredChats[chat]
+	s.deferredMu.Unlock()
+	return seq
 }
 
 // Open creates (if needed) the history sidecar root with owner-only permissions and builds

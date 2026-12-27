@@ -81,17 +81,17 @@ func makeSynthAssistantEntry(id, title string, updated time.Time) (wire.KBEntry,
 		"mine":   true,
 	})
 	return wire.KBEntry{
-		Kind:    "chats",
-		ID:      id,
-		Name:    title,
-		Updated: updated,
-		Source:  "persona",
-		Extra:   "assistant",
-	}, wire.KBDetail{
-		Kind: "chats",
-		ID:   id,
-		Meta: meta,
-	}
+			Kind:    "chats",
+			ID:      id,
+			Name:    title,
+			Updated: updated,
+			Source:  "persona",
+			Extra:   "assistant",
+		}, wire.KBDetail{
+			Kind: "chats",
+			ID:   id,
+			Meta: meta,
+		}
 }
 
 func synthRefusedErr(code, msg string) error {

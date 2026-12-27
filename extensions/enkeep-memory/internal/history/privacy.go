@@ -142,8 +142,7 @@ type chatNameResolver struct {
 
 type chatNameEntry struct {
 	once sync.Once
-	name string
-	kind string
+	meta KBMeta
 	err  error
 }
 
@@ -151,7 +150,10 @@ func newChatNameResolver(kb KBReader) *chatNameResolver {
 	return &chatNameResolver{kb: kb, entries: make(map[string]*chatNameEntry)}
 }
 
-func (r *chatNameResolver) resolveMeta(ctx context.Context, chat string) (name, kind string, err error) {
+func (r *chatNameResolver) resolveMeta(ctx context.Context, chat string) (KBMeta, error) {
+	if IsRecordingChat(chat) {
+		return KBMeta{ID: chat, Kind: "recording", Source: "recordings"}, nil
+	}
 	r.mu.Lock()
 	e := r.entries[chat]
 	if e == nil {
@@ -162,27 +164,16 @@ func (r *chatNameResolver) resolveMeta(ctx context.Context, chat string) (name, 
 	e.once.Do(func() {
 		meta, merr := r.kb.GetChatMeta(ctx, chat)
 		if merr == nil {
-			e.name = meta.Name
-			e.kind = meta.Kind
+			e.meta = meta
 		}
 		e.err = merr
 	})
-	return e.name, e.kind, e.err
+	return e.meta, e.err
 }
 
 func (r *chatNameResolver) resolve(ctx context.Context, chat string) (string, error) {
-	name, _, err := r.resolveMeta(ctx, chat)
-	return name, err
-}
-
-func (r *chatNameResolver) name(ctx context.Context, chat string) string {
-	name, _, _ := r.resolveMeta(ctx, chat)
-	return name
-}
-
-func (r *chatNameResolver) kind(ctx context.Context, chat string) string {
-	_, kind, _ := r.resolveMeta(ctx, chat)
-	return kind
+	meta, err := r.resolveMeta(ctx, chat)
+	return meta.Name, err
 }
 
 // filterBlockedChats removes queue items whose chat id or readable display name

@@ -324,21 +324,3 @@ func ArchiveBaseKey(key string) string {
 	base, _, _ := ParseArchivePartKey(key)
 	return base
 }
-
-// PartialRecords returns all latest ExtractDoneRecords whose effective outcome
-// is OutcomePartial, sorted by key for deterministic operator reporting.
-func (d *ExtractDoneStore) PartialRecords() ([]ExtractDoneRecord, error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if err := d.loadLocked(); err != nil {
-		return nil, err
-	}
-	var out []ExtractDoneRecord
-	for _, rec := range d.cache {
-		if rec.EffectiveOutcome() == OutcomePartial {
-			out = append(out, rec)
-		}
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
-	return out, nil
-}

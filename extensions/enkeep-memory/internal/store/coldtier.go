@@ -1107,7 +1107,7 @@ func (s *Store) openColdTier() error {
 			return err
 		}
 	}
-	s.cold = cs
+	s.setColdLocked(cs)
 	s.coldFlattened = false
 	if s.S != nil {
 		// A normal re-tiered state.json records MinReaderVersion >= CurrentReaderVersion.
@@ -1116,11 +1116,39 @@ func (s *Store) openColdTier() error {
 		if s.S.MinReaderVersion == 0 {
 			s.coldFlattened = true
 		}
-		s.S.coldStore = cs
 		s.S.coldTpl = tpl
 		s.S.coldPageable = man.Counts.Pageable
 	}
 	return nil
+}
+
+// setColdLocked replaces the committed cold store handle and bumps coldGen atomically.
+// Call with s.mu held (or during Open before concurrent access).
+func (s *Store) setColdLocked(cs *segColdStore) {
+	s.cold = cs
+	if s.S != nil {
+		s.S.coldStore = cs
+	}
+	s.coldGen.Add(1)
+}
+
+// ColdGen returns the monotonic generation of the committed cold tier. Every operation
+// that installs, updates, re-tiers, or removes cold segments increments ColdGen under s.mu.
+func (s *Store) ColdGen() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.coldGen.Load()
+}
+
+// ColdSnapshotLocked returns the current cold store handle, its generation, and whether
+// the cold tier is already loaded in memory. Call with s.mu held; the returned ColdStore
+// is immutable and safe to stream after releasing s.mu (callers re-check ColdGen under s.mu).
+func (s *Store) ColdSnapshotLocked() (ColdStore, uint64, bool) {
+	if s == nil {
+		return nil, 0, false
+	}
+	return s.cold, s.coldGen.Load(), s.coldLoaded
 }
 
 // ColdManifest returns the committed cold generation's manifest (nil when there is no cold tier).
@@ -1622,7 +1650,7 @@ func (s *Store) dropColdTierLocked() error {
 		return err
 	}
 	old := s.cold
-	s.cold = nil
+	s.setColdLocked(nil)
 	s.coldLoaded = true
 	s.coldFlattened = false
 	s.coldDirty = nil
@@ -1973,8 +2001,7 @@ func (s *Store) retierLocked(asOf string) error {
 		tpl[k] = refs
 	}
 	s.S.MinReaderVersion = CurrentReaderVersion
-	s.cold = &segColdStore{dir: s.coldDir(), man: man}
-	s.S.coldStore = s.cold
+	s.setColdLocked(&segColdStore{dir: s.coldDir(), man: man})
 	s.S.coldTpl = tpl
 	s.S.coldPageable = man.Counts.Pageable
 	s.coldLoaded = false

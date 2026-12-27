@@ -111,10 +111,18 @@ func normalizeHistoryChatRef(chat string) (id, ref string) {
 	return c, "chats/" + c
 }
 
-func (b *HistoryBridge) buildComposite(ctx context.Context, chat string, days []history.BatchDayInput, privacy history.InputPrivacy) historyComposite {
+func (b *HistoryBridge) buildComposite(ctx context.Context, chat string, chatMeta history.KBMeta, days []history.BatchDayInput, privacy history.InputPrivacy) historyComposite {
 	chatID, ref := normalizeHistoryChatRef(chat)
-	var meta kbsrc.Meta
-	if b.c != nil && b.c.Src != nil && chatID != "" {
+	meta := kbsrc.Meta{
+		ID:     chatMeta.ID,
+		Name:   chatMeta.Name,
+		Kind:   chatMeta.Kind,
+		Source: chatMeta.Source,
+		LastAt: chatMeta.LastAt,
+	}
+	// Only fall back to reading chats/<id> when caller did not supply ChatMeta (direct
+	// unit tests or offline replay) and the source is not a recording.
+	if meta.Kind == "" && meta.Name == "" && !history.IsRecordingChat(chat) && b.c != nil && b.c.Src != nil && chatID != "" {
 		if detail, err := b.c.Src.Get(ctx, "chats", chatID); err == nil {
 			meta = kbsrc.DecodeMeta(detail)
 		}
@@ -125,6 +133,9 @@ func (b *HistoryBridge) buildComposite(ctx context.Context, chat string, days []
 	if meta.Source == "" && len(days) > 0 {
 		meta.Source = days[0].Item.Source
 	}
+	// Fail closed on empty or unrecognized chat kinds (recordings/ stays "recording",
+	// canonical "dm" stays "dm", everything else normalizes to "group").
+	meta.Kind = history.NormalizeHistoryChatKind(chat, meta.Kind)
 
 	multiDay := len(days) > 1
 	lines := make([]norm.Line, 0)
@@ -155,9 +166,13 @@ func (b *HistoryBridge) buildComposite(ctx context.Context, chat string, days []
 		}
 	}
 
+	entity := "chats"
+	if history.IsRecordingChat(chat) {
+		entity = "recordings"
+	}
 	u := &Unit{
 		Ref:    ref,
-		Entity: "chats",
+		Entity: entity,
 		Meta:   meta,
 		Day:    firstDay,
 		Lines:  lines,
@@ -166,14 +181,14 @@ func (b *HistoryBridge) buildComposite(ctx context.Context, chat string, days []
 		b.c.attribute(ctx, u)
 	}
 
-	// Structural tier: DMs are TierOwn; groups with owner speech are TierEngaged;
-	// groups without owner speech stay TierBackground so stranger lines cannot
-	// produce self-attributed observations or decisions. Only lines resolved to
-	// WhoSelf with RoleUser (matching observe.go:own) count as owner speech; never
-	// match display names or literal "me" fallbacks.
-	tier := triage.TierOwn
-	if strings.EqualFold(strings.TrimSpace(u.Meta.Kind), "group") {
-		tier = triage.TierBackground
+	// Structural tier: only canonical "dm" and "recording" default to TierOwn.
+	// Groups (including empty/unknown kinds normalized fail-closed to "group") stay
+	// TierBackground unless at least one line resolves to WhoSelf + RoleUser.
+	tier := triage.TierBackground
+	switch u.Meta.Kind {
+	case "dm", "recording":
+		tier = triage.TierOwn
+	case "group":
 		for _, l := range u.Lines {
 			if !shown[l.N] {
 				continue
@@ -243,7 +258,7 @@ func (b *HistoryBridge) ExtractBatch(ctx context.Context, req history.BatchExtra
 		lang = b.c.language()
 	}
 	owner, k := b.ownerAndKnown(ctx)
-	comp := b.buildComposite(ctx, req.Chat, req.Days, req.Privacy)
+	comp := b.buildComposite(ctx, req.Chat, req.ChatMeta, req.Days, req.Privacy)
 
 	cfg := b.c.Config()
 	cfg.Graph = false
@@ -318,6 +333,12 @@ func (b *HistoryBridge) ExtractBatch(ctx context.Context, req history.BatchExtra
 		return nil
 	}
 
+	var (
+		anyRefused           bool
+		anyUnreadableSkipped bool
+		anyInputSkipped      bool
+		inputAbortErr        error
+	)
 	for _, pt := range parts {
 		if !singleDay {
 			raw, err := callPart(pt.d)
@@ -331,12 +352,10 @@ func (b *HistoryBridge) ExtractBatch(ctx context.Context, req history.BatchExtra
 		}
 
 		// Single-day batch: run bounded line-level SplitOn on content-isolatable
-		// errors (refused / unreadable), record skipped original line ranges so
-		// partial completions are explicit and queryable, and never retry infinitely.
+		// errors (refused / unreadable / input_rejected). Never return early inside
+		// the parts loop: finish all dailyParts and classify once in classifyUnitExtraction.
 		lines := shownLines(pt.d)
 		first := true
-		anyRefused := false
-		anyUnreadableSkipped := false
 		_, splitErr := model.SplitOn(lines, model.SplitPolicy{MinBatch: minRefusedBatch, MaxDepth: maxSplitDepth}, func(ns []int) error {
 			pd := pt.d
 			partName := pt.part
@@ -354,34 +373,67 @@ func (b *HistoryBridge) ExtractBatch(ctx context.Context, req history.BatchExtra
 				return err
 			}
 			return appendProjected(partName, pd, raw)
-		}, func(ns []int, cause string, outcome model.SplitOutcome, _ error) {
+		}, func(ns []int, cause string, outcome model.SplitOutcome, causeErr error) {
 			if outcome != model.SplitOutcomeSkipped {
 				return
 			}
-			if rng, ok := skippedOrigLineRange(ns, comp.lineOrigN, cause); ok {
-				res.SkippedRanges = append(res.SkippedRanges, rng)
-			}
-			if cause == model.SplitCauseUnreadable {
+			if cause == model.SplitCauseInput {
+				// InputError (HTTP 400/413/422 or invalid_params) may indicate a broken
+				// gateway or bad config: only record a skip when another call in this round
+				// has already succeeded (either earlier in this round or another part of this day).
+				roundOK := len(res.Parts) > 0 || (req.RoundHasSuccess != nil && req.RoundHasSuccess())
+				if !roundOK {
+					if inputAbortErr == nil {
+						inputAbortErr = causeErr
+					}
+					return
+				}
+				anyInputSkipped = true
+			} else if cause == model.SplitCauseUnreadable {
 				anyUnreadableSkipped = true
 			} else {
 				anyRefused = true
+			}
+			if rng, ok := skippedOrigLineRange(ns, comp.lineOrigN, cause); ok {
+				res.SkippedRanges = append(res.SkippedRanges, rng)
 			}
 		})
 		if splitErr != nil {
 			return res, splitErr
 		}
-		if len(res.Parts) == 0 {
-			if anyRefused {
-				res.Refused = true
-				res.SkipReason = "model_refused"
-				return res, nil
-			}
-			if anyUnreadableSkipped {
-				res.UnreadableExhausted = true
-				res.SkipReason = history.SkipReasonUnreadableExhausted
-				return res, nil
-			}
+		if inputAbortErr != nil && len(res.Parts) == 0 && (req.RoundHasSuccess == nil || !req.RoundHasSuccess()) {
+			return res, inputAbortErr
 		}
+	}
+	return classifyUnitExtraction(res, anyRefused, anyUnreadableSkipped, anyInputSkipped, inputAbortErr)
+}
+
+// classifyUnitExtraction is the single post-loop classifier for a unit's dailyParts.
+// Every part runs to completion before deciding complete, partial, refused, unreadable,
+// or aborting on an unconfirmed InputError.
+func classifyUnitExtraction(res *history.BatchExtractResult, anyRefused, anyUnreadable, anyInput bool, inputAbortErr error) (*history.BatchExtractResult, error) {
+	if len(res.Parts) > 0 {
+		// At least one part succeeded; any skipped ranges stay attached so the executor
+		// commits the succeeded parts and records OutcomePartial.
+		return res, nil
+	}
+	if inputAbortErr != nil {
+		return res, inputAbortErr
+	}
+	if anyRefused {
+		res.Refused = true
+		res.SkipReason = "model_refused"
+		return res, nil
+	}
+	if anyUnreadable {
+		res.UnreadableExhausted = true
+		res.SkipReason = history.SkipReasonUnreadableExhausted
+		return res, nil
+	}
+	if anyInput {
+		res.InputRejected = true
+		res.SkipReason = history.SkipReasonUnreadableExhausted
+		return res, nil
 	}
 	return res, nil
 }
@@ -398,7 +450,7 @@ func (b *HistoryBridge) ReplayBatch(ctx context.Context, req history.BatchReplay
 		lang = b.c.language()
 	}
 	owner, k := b.ownerAndKnown(ctx)
-	comp := b.buildComposite(ctx, req.Chat, req.Days, req.Privacy)
+	comp := b.buildComposite(ctx, req.Chat, req.ChatMeta, req.Days, req.Privacy)
 
 	res := &history.BatchExtractResult{}
 	seenID := map[string]bool{}

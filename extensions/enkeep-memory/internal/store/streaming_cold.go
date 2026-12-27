@@ -982,8 +982,7 @@ func (s *Store) retierStreamingLocked(asOf string) error {
 		tpl[k] = compactSlice(refs)
 	}
 	s.S.MinReaderVersion = CurrentReaderVersion
-	s.cold = newCold
-	s.S.coldStore = newCold
+	s.setColdLocked(newCold)
 	s.S.coldTpl = tpl
 	s.S.coldPageable = man.Counts.Pageable
 	s.coldLoaded = false

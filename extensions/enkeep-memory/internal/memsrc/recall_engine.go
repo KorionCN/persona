@@ -406,10 +406,8 @@ func SelectRecallWithFilter(req RecallRequest, idx *RecallIndex, filterHot func(
 		candidates = filterInjected(candidates, req, injected, tr)
 		candidates = dedupRecallItems(candidates, tr)
 		items := arbitrateRecallBudget(candidates, recallTotalCap(RecallTriggerMissRetry, req.MaxBytes), 0, req.TensionActive, false, tr)
-		items = annotateHistoricalRecallItems(items)
-		resp.Items = items
-		resp.TotalBytes = sumRenderBytes(items)
-		tr.Selected = len(items)
+		resp.Items, resp.TotalBytes = finalizeRecallItems(items)
+		tr.Selected = len(resp.Items)
 		tr.ElapsedUS = time.Since(start).Microseconds()
 		resp.TraceID = recallTraceID(req, tr)
 		return resp
@@ -450,11 +448,8 @@ func SelectRecallWithFilter(req RecallRequest, idx *RecallIndex, filterHot func(
 	if trigger == RecallTriggerToolError {
 		items = capToolErrorItems(items)
 	}
-	items = annotateHistoricalRecallItems(items)
-
-	resp.Items = items
-	resp.TotalBytes = sumRenderBytes(items)
-	tr.Selected = len(items)
+	resp.Items, resp.TotalBytes = finalizeRecallItems(items)
+	tr.Selected = len(resp.Items)
 	tr.ElapsedUS = time.Since(start).Microseconds()
 	if tr.ElapsedUS > 5000 {
 		resp.Warnings = append(resp.Warnings, "recall_rule_slow")
@@ -1236,7 +1231,7 @@ func dedupRecallItems(items []RecallItem, tr *RecallTrace) []RecallItem {
 		// pre-append len(out) that a later Gate 2b merge would leave stale.
 		if lk != "" {
 			if prior, ok := lineageSeen[lk]; ok {
-				if recallKindPriority(it.Kind) > recallKindPriority(out[prior].Kind) {
+				if preferRecallWinner(it, out[prior]) {
 					out[prior] = mergeRecallWinner(it, out[prior])
 					sets[prior] = cur
 				}
@@ -1254,7 +1249,7 @@ func dedupRecallItems(items []RecallItem, tr *RecallTrace) []RecallItem {
 			}
 		}
 		if dup >= 0 {
-			if recallKindPriority(it.Kind) > recallKindPriority(out[dup].Kind) {
+			if preferRecallWinner(it, out[dup]) {
 				out[dup] = mergeRecallWinner(it, out[dup])
 				sets[dup] = cur
 			}
@@ -1277,8 +1272,25 @@ func dedupRecallItems(items []RecallItem, tr *RecallTrace) []RecallItem {
 	return out
 }
 
+// HistoricalDayUnknown marks an all-history entry whose Last/First dates are both empty
+// so the delivery formatter still labels it as historical with unknown date rather than
+// silently presenting it as current state.
+const HistoricalDayUnknown = "unknown"
+
+// preferRecallWinner decides whether cand replaces existing when two items deduplicate.
+// Current (non-historical) items strictly beat historical items so active state is never
+// downgraded to historical context; within the same class, higher kind priority wins.
+func preferRecallWinner(cand, existing RecallItem) bool {
+	candHist := strings.TrimSpace(cand.HistoricalDay) != ""
+	existHist := strings.TrimSpace(existing.HistoricalDay) != ""
+	if candHist != existHist {
+		return !candHist
+	}
+	return recallKindPriority(cand.Kind) > recallKindPriority(existing.Kind)
+}
+
 // mergeRecallWinner returns keep as the base and fills any missing richer
-// fields from drop. The caller guarantees keep is the higher-priority item.
+// fields from drop. HistoricalDay is strictly owned by keep and never copied from drop.
 func mergeRecallWinner(keep, drop RecallItem) RecallItem {
 	if len(drop.Steps) > len(keep.Steps) {
 		keep.Steps = drop.Steps
@@ -1295,30 +1307,46 @@ func mergeRecallWinner(keep, drop RecallItem) RecallItem {
 	if keep.DoInstead == "" {
 		keep.DoInstead = drop.DoInstead
 	}
-	if keep.HistoricalDay == "" {
-		keep.HistoricalDay = drop.HistoricalDay
-	}
 	return keep
 }
 
-// annotateHistoricalRecallItems prepends the historical date prefix to selected
-// all-history World items right before model delivery, after scoring, dedup,
-// and body truncation have already run on pure body text.
-func annotateHistoricalRecallItems(items []RecallItem) []RecallItem {
-	for i := range items {
-		day := strings.TrimSpace(items[i].HistoricalDay)
-		if day == "" || strings.TrimSpace(items[i].Text) == "" {
-			continue
-		}
-		prefix := "[Historical record " + day + " (past context, not current state)] "
-		if !strings.HasPrefix(items[i].Text, "[Historical record ") {
-			items[i].Text = prefix + items[i].Text
-		}
-		if items[i].ExpandBody != "" && !strings.HasPrefix(items[i].ExpandBody, "[Historical record ") {
-			items[i].ExpandBody = prefix + items[i].ExpandBody
-		}
+func historicalPrefix(day string) string {
+	day = strings.TrimSpace(day)
+	if day == "" {
+		return ""
 	}
-	return items
+	if strings.EqualFold(day, HistoricalDayUnknown) {
+		return "[Historical record (date unknown, past context, not current state)] "
+	}
+	return "[Historical record " + day + " (past context, not current state)] "
+}
+
+// formatRecallItemForDelivery is the single rendering function shared by budget accounting
+// and final model delivery (ready to fold directly into #43224's unified output choke point).
+func formatRecallItemForDelivery(it RecallItem) RecallItem {
+	prefix := historicalPrefix(it.HistoricalDay)
+	if prefix == "" || strings.TrimSpace(it.Text) == "" {
+		return it
+	}
+	if !strings.HasPrefix(it.Text, "[Historical record ") {
+		it.Text = prefix + it.Text
+	}
+	if it.ExpandBody != "" && !strings.HasPrefix(it.ExpandBody, "[Historical record ") {
+		it.ExpandBody = prefix + it.ExpandBody
+	}
+	return it
+}
+
+// finalizeRecallItems applies the single delivery formatter to every selected item and
+// returns both the final items and their exact rendered byte total.
+func finalizeRecallItems(items []RecallItem) ([]RecallItem, int) {
+	out := make([]RecallItem, len(items))
+	total := 0
+	for i, it := range items {
+		out[i] = formatRecallItemForDelivery(it)
+		total += renderBytes(out[i])
+	}
+	return out, total
 }
 
 // recallKindPriority decides which duplicate survives. Execution steps win
@@ -1434,9 +1462,14 @@ func capToolErrorItems(items []RecallItem) []RecallItem {
 
 func capToolErrorItem(it RecallItem) RecallItem {
 	const limit = RecallToolErrorItemMaxBytes
-	it.Text = truncateBytes(it.Text, 120)
+	prefixLen := len(historicalPrefix(it.HistoricalDay))
+	textMax := 120
+	if prefixLen+textMax > limit {
+		textMax = max(0, limit-prefixLen)
+	}
+	it.Text = truncateBytes(it.Text, textMax)
 	if it.DoInstead != "" {
-		doMax := limit - len(it.Text) - 4 // "Do: " allowance
+		doMax := limit - prefixLen - len(it.Text) - 4 // "Do: " allowance
 		if doMax < 0 {
 			doMax = 0
 		}
@@ -1446,8 +1479,10 @@ func capToolErrorItem(it RecallItem) RecallItem {
 	for renderBytes(it) > limit {
 		if len(it.DoInstead) > 0 {
 			it.DoInstead = truncateBytes(it.DoInstead, len(it.DoInstead)-1)
-		} else {
+		} else if len(it.Text) > 0 {
 			it.Text = truncateBytes(it.Text, len(it.Text)-1)
+		} else {
+			break
 		}
 	}
 	return it
@@ -1556,11 +1591,12 @@ func catalogHandleMatches(it RecallItem, handleLower string) bool {
 // ---- byte / identity helpers ----
 
 func renderBytes(it RecallItem) int {
-	// The compact one-line Text already carries the rendered steps/warning
-	// chain for workflow cards; count Text plus the separate antidote field.
-	n := len(it.Text)
-	if it.Kind == RecallKindToolPitfall && it.DoInstead != "" {
-		n += len(it.DoInstead) + 4 // "Do: " prefix allowance
+	// Measure the exact delivered representation (including any historical prefix)
+	// so budget arbitration and final output always agree byte-for-byte.
+	rendered := formatRecallItemForDelivery(it)
+	n := len(rendered.Text)
+	if rendered.Kind == RecallKindToolPitfall && rendered.DoInstead != "" {
+		n += len(rendered.DoInstead) + 4 // "Do: " prefix allowance
 	}
 	return n
 }

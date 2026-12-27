@@ -235,11 +235,11 @@ func TestShadowDoneFilterBeforeScanWindow(t *testing.T) {
 			t.Errorf("already-done unit %d was re-executed", i)
 		}
 	}
-	// Each remaining day is read once for the scan and once for execution;
-	// done units must produce zero KB reads this round.
+	// Each remaining day is read once during scan (reused in execution without
+	// redundant re-reads); done units must produce zero KB reads this round.
 	calls := kb.dayCallsSnapshot()
-	if len(calls) != 2*(n-doneCount) {
-		t.Errorf("KB day reads = %d, want %d; calls=%v", len(calls), 2*(n-doneCount), calls)
+	if len(calls) != n-doneCount {
+		t.Errorf("KB day reads = %d, want %d; calls=%v", len(calls), n-doneCount, calls)
 	}
 	for _, call := range calls {
 		for i := 0; i < doneCount; i++ {

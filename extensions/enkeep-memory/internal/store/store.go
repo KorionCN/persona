@@ -764,6 +764,7 @@ type Store struct {
 	// holding it, the sidecar keep hook, the last re-tiering error and report, and dirty hot ids mutated while cold
 	// stayed unloaded.
 	cold                    *segColdStore
+	coldGen                 atomic.Uint64
 	coldLoaded              bool
 	coldFlattened           bool
 	coldRefs                int
