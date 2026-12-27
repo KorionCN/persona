@@ -45,35 +45,35 @@ func TestPrivacyIndex_GraphClosure_L1_L3_L4_O1_O2_AndMixedWorkMethod(t *testing.
 		DomainRelabelVersion: 1,
 		Entries: map[string]*entry.Entry{
 			// L1: hot work container backed by cold health member.
-			"hot-cont-l1": {ID: "hot-cont-l1", Facet: World, Domain: entry.Work, Members: []string{"cold-health-l1"}},
+			"hot-cont-l1": {ID: "hot-cont-l1", Facet: entry.World, Domain: entry.Work, Members: []string{"cold-health-l1"}},
 			// L3: hot container backed by cold Retired health member + depth-3 chain + dangling member.
-			"hot-cont-l3-ret":  {ID: "hot-cont-l3-ret", Facet: Workflow, Domain: entry.Work, Members: []string{"cold-ret-health"}},
-			"hot-cont-l3-d3":   {ID: "hot-cont-l3-d3", Facet: World, Domain: entry.Work, Members: []string{"cold-mid-1"}},
-			"hot-cont-l3-miss": {ID: "hot-cont-l3-miss", Facet: World, Domain: entry.Work, Members: []string{"does-not-exist"}},
-			"hot-cont-l3-wrng": {ID: "hot-cont-l3-wrng", Facet: World, Domain: entry.Work, Members: []string{"wrong-entry"}},
-			"wrong-entry":      {ID: "wrong-entry", Facet: World, Domain: entry.Work, Verdicts: []entry.Verdict{{Mark: "wrong"}}},
-			"deleted-entry":    {ID: "deleted-entry", Facet: World, Domain: entry.Work, Deleted: true},
+			"hot-cont-l3-ret":  {ID: "hot-cont-l3-ret", Facet: entry.Workflow, Domain: entry.Work, Members: []string{"cold-ret-health"}},
+			"hot-cont-l3-d3":   {ID: "hot-cont-l3-d3", Facet: entry.World, Domain: entry.Work, Members: []string{"cold-mid-1"}},
+			"hot-cont-l3-miss": {ID: "hot-cont-l3-miss", Facet: entry.World, Domain: entry.Work, Members: []string{"does-not-exist"}},
+			"hot-cont-l3-wrng": {ID: "hot-cont-l3-wrng", Facet: entry.World, Domain: entry.Work, Members: []string{"wrong-entry"}},
+			"wrong-entry":      {ID: "wrong-entry", Facet: entry.World, Domain: entry.Work, Verdicts: []entry.Verdict{{Mark: "wrong"}}},
+			"deleted-entry":    {ID: "deleted-entry", Facet: entry.World, Domain: entry.Work, Deleted: true},
 			// L4: work entry merged into life target, and dangling merged_into.
-			"hot-merged-l4":      {ID: "hot-merged-l4", Facet: World, Domain: entry.Work, MergedInto: "cold-life-target"},
-			"hot-merged-dangling": {ID: "hot-merged-dangling", Facet: World, Domain: entry.Work, MergedInto: "missing-target"},
+			"hot-merged-l4":       {ID: "hot-merged-l4", Facet: entry.World, Domain: entry.Work, MergedInto: "cold-life-target"},
+			"hot-merged-dangling": {ID: "hot-merged-dangling", Facet: entry.World, Domain: entry.Work, MergedInto: "missing-target"},
 			// Work-method mixed work+life stays work (flagged), non-work-method mixed escalates to life,
 			// work-method mixed with health strictly escalates to health.
-			"wm-mixed-ok":      {ID: "wm-mixed-ok", Facet: Workflow, Domain: entry.Work, Members: []string{"hot-work-leaf", "cold-life-target"}},
-			"nonwm-mixed-life": {ID: "nonwm-mixed-life", Facet: World, Domain: entry.Work, Members: []string{"hot-work-leaf", "cold-life-target"}},
-			"wm-mixed-health":  {ID: "wm-mixed-health", Facet: Workflow, Domain: entry.Work, Members: []string{"hot-work-leaf", "cold-health-l1"}},
-			"hot-work-leaf":    {ID: "hot-work-leaf", Facet: Workflow, Domain: entry.Work, Text: "deploy checklist"},
+			"wm-mixed-ok":      {ID: "wm-mixed-ok", Facet: entry.Workflow, Domain: entry.Work, Members: []string{"hot-work-leaf", "cold-life-target"}},
+			"nonwm-mixed-life": {ID: "nonwm-mixed-life", Facet: entry.World, Domain: entry.Work, Members: []string{"hot-work-leaf", "cold-life-target"}},
+			"wm-mixed-health":  {ID: "wm-mixed-health", Facet: entry.Workflow, Domain: entry.Work, Members: []string{"hot-work-leaf", "cold-health-l1"}},
+			"hot-work-leaf":    {ID: "hot-work-leaf", Facet: entry.Workflow, Domain: entry.Work, Text: "deploy checklist"},
 		},
 		coldStore: &stubColdStore{
 			gen: 7,
 			entries: []*entry.Entry{
-				{ID: "cold-health-l1", Facet: World, Domain: entry.Health},
-				{ID: "cold-ret-health", Facet: World, Domain: entry.Health, Status: entry.Retired},
-				{ID: "cold-mid-1", Facet: World, Domain: entry.Work, Members: []string{"cold-mid-2"}},
-				{ID: "cold-mid-2", Facet: World, Domain: entry.Work, Members: []string{"cold-leaf-life"}},
-				{ID: "cold-leaf-life", Facet: World, Domain: entry.Life},
-				{ID: "cold-life-target", Facet: World, Domain: entry.Life},
+				{ID: "cold-health-l1", Facet: entry.World, Domain: entry.Health},
+				{ID: "cold-ret-health", Facet: entry.World, Domain: entry.Health, Status: entry.Retired},
+				{ID: "cold-mid-1", Facet: entry.World, Domain: entry.Work, Members: []string{"cold-mid-2"}},
+				{ID: "cold-mid-2", Facet: entry.World, Domain: entry.Work, Members: []string{"cold-leaf-life"}},
+				{ID: "cold-leaf-life", Facet: entry.World, Domain: entry.Life},
+				{ID: "cold-life-target", Facet: entry.World, Domain: entry.Life},
 				// O2: pure cold work entry remains known work_or_general.
-				{ID: "cold-work-o2", Facet: Workflow, Domain: entry.Work, Text: "release checklist"},
+				{ID: "cold-work-o2", Facet: entry.Workflow, Domain: entry.Work, Text: "release checklist"},
 			},
 		},
 	}
@@ -145,7 +145,7 @@ func TestPrivacyIndex_Scale83kPerformanceAndMemory(t *testing.T) {
 	hot := make(map[string]*entry.Entry, nHot)
 	for i := 0; i < nHot; i++ {
 		id := fmt.Sprintf("h-%06d", i)
-		e := &entry.Entry{ID: id, Facet: Workflow, Domain: entry.Work}
+		e := &entry.Entry{ID: id, Facet: entry.Workflow, Domain: entry.Work}
 		if i%20 == 0 {
 			e.Domain = entry.Life
 		} else if i%400 == 1 {
@@ -162,7 +162,7 @@ func TestPrivacyIndex_Scale83kPerformanceAndMemory(t *testing.T) {
 		coldStore: &stubColdStore{
 			gen: 36,
 			stream: func(fn func(e *entry.Entry) error) error {
-				e := &entry.Entry{Facet: World}
+				e := &entry.Entry{Facet: entry.World}
 				for i := 0; i < nCold; i++ {
 					e.ID = fmt.Sprintf("c-%06d", i)
 					e.Domain = entry.Work

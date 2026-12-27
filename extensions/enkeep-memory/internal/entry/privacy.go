@@ -142,7 +142,7 @@ func ExplicitSpaceDomainTier(space string, explicit map[string]string) PrivacyTi
 }
 
 var (
-	healthTags         = strings.Fields("health medical clinical medical_clinic symptom diagnos health_lifestyle 健康 医疗")                                                                                                                                                                                                                            // i18n-ignore
+	healthTags         = strings.Fields("health medical clinical medical_clinic symptom diagnos health_lifestyle 健康 医疗")                                                                                                                                                                                                                                                  // i18n-ignore
 	lifeCats           = strings.Fields("finance relationships relationship emotion legal_id legal family personal life spouse wife husband parent child sibling brother sister relative friend alumni family_of spouse_of wife_of husband_of parent_of child_of sibling_of brother_of sister_of relative_of friend_of alumni_of personal_of 财务 金融 关系 情感 情绪 证件 家庭 生活 私人") // i18n-ignore
 	healthASCIIMarkers = []string{"apple health", "blood pressure", "heart rate", "resting heart", "blood oxygen", "medication", "prescription", "clinic visit", "medical record", "sleep stage", "biometric", "diagnosis"}
 	healthCJKMarkers   = strings.Fields("心率 血氧 血压 医疗 医院 吃药 睡眠分期 慢性病") // i18n-ignore
@@ -160,7 +160,9 @@ func MatchesLegacyHealthText(hay string) bool {
 	return slices.ContainsFunc(healthASCIIMarkers, func(kw string) bool { return strings.Contains(low, kw) })
 }
 
-func IsHealthTag(s string) bool { return slices.Contains(healthTags, strings.ToLower(strings.TrimSpace(s))) }
+func IsHealthTag(s string) bool {
+	return slices.Contains(healthTags, strings.ToLower(strings.TrimSpace(s)))
+}
 func IsKnownPublicDomain(raw string) bool {
 	d := strings.ToLower(strings.TrimSpace(raw))
 	return d == "" || d == Work || d == General || d == "workspace"
