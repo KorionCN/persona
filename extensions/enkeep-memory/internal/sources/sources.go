@@ -733,6 +733,9 @@ func (*Source) PerRPCBoundedRecent() {}
 // PerPageBoundedList marks Source as forwarding per-page bounded List calls.
 func (*Source) PerPageBoundedList() {}
 
+// PerPageBoundedDay marks Source as forwarding per-page bounded Day calls.
+func (*Source) PerPageBoundedDay() {}
+
 // ClearProbeCache releases any in-memory conversation probe cache held by the wrapped source.
 func (s *Source) ClearProbeCache() {
 	if c, ok := s.Source.(interface{ ClearProbeCache() }); ok {
@@ -814,7 +817,7 @@ func (s *Source) RecentForKinds(ctx context.Context, since, until time.Time, kin
 		}
 		t0 := time.Now()
 		es, pages, _ := kbsrc.RunSource(ctx, opt.kind, false, func(c context.Context) ([]wire.KBEntry, error) { return opt.fn(c), c.Err() })
-		kbsrc.Logf(ctx, "source=%s pages=%d count=%d elapsed=%.2fs", opt.kind, pages, len(es), time.Since(t0).Seconds())
+		kbsrc.Logf(ctx, "source=%s count=%d pages=%d elapsed=%.2fs", opt.kind, len(es), pages, time.Since(t0).Seconds())
 		if err := kbsrc.CheckYield(ctx); err != nil {
 			return out, err
 		}
@@ -1091,7 +1094,7 @@ func workspaceShortName(project string) string {
 func (s *Source) Day(ctx context.Context, chat, day string) (wire.KBDayResult, error) {
 	kind, id, _ := strings.Cut(chat, "/")
 	if !DayKind(kind) {
-		r, err := s.Source.Day(ctx, chat, day)
+		r, err := kbsrc.DayCall(ctx, s.Source, chat, day)
 		if err == nil {
 			s.countDay(chat, day, r)
 			s.recordSent(chat, day, r)
