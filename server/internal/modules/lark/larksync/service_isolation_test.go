@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/extensions/lark/syncread"
+	"github.com/nwverse/persona/server/extensions/lark/syncrun"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/larksyncwire"
 )
@@ -86,13 +87,13 @@ func TestLarkSyncBindingsFailOnTheirOwn(t *testing.T) {
 	if b := w.binding(t, keyA); b.Health != larksyncwire.HealthNeedsReauth || b.LastError == "" || len(w.store.cursorsOf(keyA)) != 0 {
 		t.Fatalf("A: %+v cursors %v", b, w.store.cursorsOf(keyA))
 	}
-	if b := w.binding(t, keyB); b.Health != larksyncwire.HealthRateLimited || b.Failures != 0 || !b.NextRunAt.Equal(now.Add(partialNext)) || b.LastDocs != 1 {
+	if b := w.binding(t, keyB); b.Health != larksyncwire.HealthRateLimited || b.Failures != 0 || !b.NextRunAt.Equal(now.Add(syncrun.PartialNext)) || b.LastDocs != 1 {
 		t.Fatalf("B: %+v", b)
 	}
 	if c := w.store.cursorsOf(keyB); len(c) != 1 || c["drive"] != "100" {
 		t.Fatalf("B's cursors: %v", c)
 	}
-	if b := w.binding(t, keyC); b.Health != larksyncwire.HealthScopeMissing || b.Failures != 1 || !b.NextRunAt.Equal(now.Add(failSoon)) {
+	if b := w.binding(t, keyC); b.Health != larksyncwire.HealthScopeMissing || b.Failures != 1 || !b.NextRunAt.Equal(now.Add(15*time.Minute)) {
 		t.Fatalf("C: %+v", b)
 	}
 	if len(w.store.cursorsOf(keyC)) != 0 || w.store.index[larksyncwire.KeyDoc+"neverC"].Key != "" {
@@ -102,7 +103,7 @@ func TestLarkSyncBindingsFailOnTheirOwn(t *testing.T) {
 	if b.Health != larksyncwire.HealthOK || b.LastMessages != 3 || b.LastDocs != 1 || b.Failures != 0 || !b.LastRunAt.Equal(now) {
 		t.Fatalf("D: %+v", b)
 	}
-	if want := nextSlot(now, defaultHour, keyD); !b.NextRunAt.Equal(want) || b.NextRunAt.Hour() != defaultHour || !b.NextRunAt.After(now) {
+	if want := syncrun.NextSlot(now, defaultHour, keyD); !b.NextRunAt.Equal(want) || b.NextRunAt.Hour() != defaultHour || !b.NextRunAt.After(now) {
 		t.Fatalf("D's next run %v, want %v", b.NextRunAt, want)
 	}
 	if c := w.store.cursorsOf(keyD); len(c) != 2 || c["drive"] != "200" || c["im:oc_d"] != "1700000000000" {

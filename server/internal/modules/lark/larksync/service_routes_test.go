@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/extensions/lark/syncread"
+	"github.com/nwverse/persona/server/extensions/lark/syncrun"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/larksyncwire"
 )
@@ -74,7 +75,7 @@ func TestLarkSyncRoutesChangeTheBindings(t *testing.T) {
 	if code != 200 || b["enabled"] != false || b["label"] != "Work" || b["tier"] != larksyncwire.TierFull {
 		t.Fatalf("change: %d %v", code, view)
 	}
-	if isDue(w.binding(t, key), w.now().Add(72*time.Hour)) {
+	if dueFull(w.binding(t, key), w.now().Add(72*time.Hour)) {
 		t.Fatal("a switched-off binding is due")
 	}
 
@@ -394,7 +395,7 @@ func TestLarkSyncRestrictedChatKeepsHealthAndIsListed(t *testing.T) {
 		t.Fatalf("health %q error %q failures %d messages %d docs %d, want ok, none, 0, 1, 1",
 			b.Health, b.LastError, b.Failures, b.LastMessages, b.LastDocs)
 	}
-	want := []unreadableChat{{ChatID: "oc_restricted", Name: "Restricted group"}}
+	want := []syncrun.UnreadableChat{{ChatID: "oc_restricted", Name: "Restricted group"}}
 	if !slices.Equal(b.UnreadableChats, want) {
 		t.Fatalf("unreadable chats = %+v, want %+v", b.UnreadableChats, want)
 	}

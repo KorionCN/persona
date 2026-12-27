@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/extensions/lark/syncread"
+	"github.com/nwverse/persona/server/extensions/lark/syncrun"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/larksyncwire"
@@ -94,22 +95,22 @@ func TestLarkSyncIMPollScheduleToggleAndMutualExclusion(t *testing.T) {
 	if !fb.NextRunAt.Equal(fullNextDaily) {
 		t.Fatalf("IM poll moved daily NextRunAt: got %v, want %v", fb.NextRunAt, fullNextDaily)
 	}
-	if !fb.NextIMRunAt.Equal(w.now().Add(imEvery)) {
-		t.Fatalf("NextIMRunAt = %v, want %v", fb.NextIMRunAt, w.now().Add(imEvery))
+	if !fb.NextIMRunAt.Equal(w.now().Add(syncrun.IMEvery)) {
+		t.Fatalf("NextIMRunAt = %v, want %v", fb.NextIMRunAt, w.now().Add(syncrun.IMEvery))
 	}
 	items, err := syncItems(syncConnector{w.svc}).Items(ctx)
 	if err != nil || len(items) != 1 || items[0].Note != "unreadable: docx document (forbidden, code 1770032)" {
 		t.Fatalf("outbox items = %+v, err = %v", items, err)
 	}
 
-	w.advance(imEvery)
+	w.advance(syncrun.IMEvery)
 	mu.Lock()
 	nextRes = syncread.Result{
 		Errors: []syncread.ResourceError{{Resource: "im:oc_1", Kind: larksyncwire.ErrKindRateLimited, Detail: "429"}},
 	}
 	mu.Unlock()
 	w.svc.tickOnce(ctx)
-	if fb := w.binding(t, fullKey); fb.Health != larksyncwire.HealthRateLimited || !fb.NextIMRunAt.Equal(w.now().Add(partialNext)) {
+	if fb := w.binding(t, fullKey); fb.Health != larksyncwire.HealthRateLimited || !fb.NextIMRunAt.Equal(w.now().Add(syncrun.PartialNext)) {
 		t.Fatalf("rate-limited IM poll: health=%s nextIM=%v", fb.Health, fb.NextIMRunAt)
 	}
 
@@ -134,7 +135,7 @@ func TestLarkSyncIMPollScheduleToggleAndMutualExclusion(t *testing.T) {
 	if code != 200 || view["im_poll"] != true {
 		t.Fatalf("re-enable im_poll = %d %v", code, view)
 	}
-	w.advance(imEvery)
+	w.advance(syncrun.IMEvery)
 	w.svc.tickOnce(ctx)
 	if modes[len(modes)-1] != larksyncwire.ModeIM {
 		t.Fatalf("IM poll did not resume after re-enabling: modes=%v", modes)
@@ -188,7 +189,7 @@ func TestLarkSyncIMPollPartialWithProgressKeeps15MinuteCadence(t *testing.T) {
 	mu.Unlock()
 	w.svc.tickOnce(ctx)
 
-	w.advance(imEvery)
+	w.advance(syncrun.IMEvery)
 	mu.Lock()
 	nextRes = syncread.Result{
 		Partial: true,
@@ -196,11 +197,11 @@ func TestLarkSyncIMPollPartialWithProgressKeeps15MinuteCadence(t *testing.T) {
 	}
 	mu.Unlock()
 	w.svc.tickOnce(ctx)
-	if fb := w.binding(t, fullKey); !fb.NextIMRunAt.Equal(w.now().Add(imEvery)) {
-		t.Fatalf("partial ModeIM with cursor progress: NextIMRunAt=%v, want +15m (%v)", fb.NextIMRunAt, w.now().Add(imEvery))
+	if fb := w.binding(t, fullKey); !fb.NextIMRunAt.Equal(w.now().Add(syncrun.IMEvery)) {
+		t.Fatalf("partial ModeIM with cursor progress: NextIMRunAt=%v, want +15m (%v)", fb.NextIMRunAt, w.now().Add(syncrun.IMEvery))
 	}
 
-	w.advance(imEvery)
+	w.advance(syncrun.IMEvery)
 	mu.Lock()
 	nextRes = syncread.Result{
 		Partial: true,
@@ -208,8 +209,8 @@ func TestLarkSyncIMPollPartialWithProgressKeeps15MinuteCadence(t *testing.T) {
 	}
 	mu.Unlock()
 	w.svc.tickOnce(ctx)
-	if fb := w.binding(t, fullKey); !fb.NextIMRunAt.Equal(w.now().Add(partialNext)) {
-		t.Fatalf("partial ModeIM with zero progress: NextIMRunAt=%v, want +1h (%v)", fb.NextIMRunAt, w.now().Add(partialNext))
+	if fb := w.binding(t, fullKey); !fb.NextIMRunAt.Equal(w.now().Add(syncrun.PartialNext)) {
+		t.Fatalf("partial ModeIM with zero progress: NextIMRunAt=%v, want +1h (%v)", fb.NextIMRunAt, w.now().Add(syncrun.PartialNext))
 	}
 }
 
@@ -288,8 +289,8 @@ func TestLarkSyncBackfillSenderNamesIdempotentAndScoped(t *testing.T) {
 	if !slices.Equal(lastRequested, []string{"ou_alice", "ou_bob"}) {
 		t.Fatalf("resolved openIDs = %v, want [ou_alice ou_bob]", lastRequested)
 	}
-	if got := w.binding(t, keyA).BackfillVersion; got != backfillVersion {
-		t.Fatalf("BackfillVersion = %d, want %d", got, backfillVersion)
+	if got := w.binding(t, keyA).BackfillVersion; got != syncrun.NamesVersion {
+		t.Fatalf("BackfillVersion = %d, want %d", got, syncrun.NamesVersion)
 	}
 	rows, err := w.store.LarkSyncOutboxAfter(ctx, larksyncwire.OutboxChat, 2, 10)
 	if err != nil || len(rows) != 2 {
@@ -344,7 +345,7 @@ func TestLarkSyncSenderRepairRetriesAfterReauthorization(t *testing.T) {
 			if _, err := w.svc.change(ctx, func(st *syncState) error {
 				st.binding(key).Tier = larksyncwire.TierFull
 				if tc.completed {
-					st.binding(key).BackfillVersion = backfillVersion
+					st.binding(key).BackfillVersion = syncrun.NamesVersion
 				}
 				return nil
 			}); err != nil {
@@ -426,7 +427,7 @@ func TestLarkSyncSenderRepairRetriesAfterReauthorization(t *testing.T) {
 			if tc.completed {
 				wantCalls = 1
 			}
-			if b = w.binding(t, key); b.Health != larksyncwire.HealthOK || b.BackfillVersion != backfillVersion || calls.Load() != wantCalls {
+			if b = w.binding(t, key); b.Health != larksyncwire.HealthOK || b.BackfillVersion != syncrun.NamesVersion || calls.Load() != wantCalls {
 				t.Fatalf("scheduler did not recover repair: health=%s version=%d calls=%d", b.Health, b.BackfillVersion, calls.Load())
 			}
 			rows, err := w.store.LarkSyncOutboxAfter(ctx, larksyncwire.OutboxChat, 1, 10)
@@ -448,7 +449,7 @@ func TestLarkSyncSenderRepairRetriesAfterReauthorization(t *testing.T) {
 			if len(repaired) != 2 {
 				t.Fatalf("repair did not deliver both sender names: %v", repaired)
 			}
-			w.advance(imEvery)
+			w.advance(syncrun.IMEvery)
 			w.svc.tickOnce(ctx)
 			if calls.Load() != wantCalls {
 				t.Fatal("completed repair was not idempotent")
@@ -517,7 +518,7 @@ func TestLarkSyncBackfillDroppedLinksIdempotentAndScoped(t *testing.T) {
 	keyB, _ := w.adopt(t, "bsyncB", "ou_owner_b", "acc-b", "ref-b", 24*time.Hour)
 	if _, err := w.svc.change(ctx, func(st *syncState) error {
 		st.binding(keyA).Tier = larksyncwire.TierFull
-		st.binding(keyA).BackfillVersion = backfillVersion
+		st.binding(keyA).BackfillVersion = syncrun.NamesVersion
 		st.binding(keyB).Tier = larksyncwire.TierFull
 		return nil
 	}); err != nil {
@@ -643,8 +644,8 @@ func TestLarkSyncBackfillDroppedLinksIdempotentAndScoped(t *testing.T) {
 	if got := w.store.cursorsOf(keyA)[larksyncwire.PendingLinksCursor]; got != wantQueue {
 		t.Fatalf("persisted links_queue = %s, want %s", got, wantQueue)
 	}
-	if got := w.binding(t, keyA).LinksBackfillVersion; got != linksBackfillVersion {
-		t.Fatalf("LinksBackfillVersion = %d, want %d", got, linksBackfillVersion)
+	if got := w.binding(t, keyA).LinksBackfillVersion; got != syncrun.LinksVersion {
+		t.Fatalf("LinksBackfillVersion = %d, want %d", got, syncrun.LinksVersion)
 	}
 	extractAfterRun1 := extractCalls.Load()
 	mergeAfterRun1 := mergeCalls.Load()
@@ -653,7 +654,7 @@ func TestLarkSyncBackfillDroppedLinksIdempotentAndScoped(t *testing.T) {
 		t.Fatal(err)
 	}
 	if extractCalls.Load() != extractAfterRun1 || mergeCalls.Load() != mergeAfterRun1 {
-		t.Fatalf("run 2 re-ran remediation despite LinksBackfillVersion=%d", linksBackfillVersion)
+		t.Fatalf("run 2 re-ran remediation despite LinksBackfillVersion=%d", syncrun.LinksVersion)
 	}
 
 	if err := w.store.CommitLarkSyncRun(ctx, larksyncwire.FirstTenure(), keyA, nil, []larksyncwire.IndexRecord{
@@ -769,11 +770,11 @@ func TestLarkSyncBackfillV2ResolvesExternalSendersAndUnnamedDMsIdempotently(t *t
 	if !gotReq.SampleTimes["ou_ext"].Equal(at) || gotReq.SampleChats["ou_ext"] != "oc_ext_grp" || gotReq.SampleMessages["ou_ext"] != "om_ext" {
 		t.Fatalf("sample of ou_ext = %v %v %v", gotReq.SampleMessages["ou_ext"], gotReq.SampleTimes["ou_ext"], gotReq.SampleChats["ou_ext"])
 	}
-	if backfillVersion != 3 {
-		t.Fatalf("backfillVersion = %d, want 3", backfillVersion)
+	if syncrun.NamesVersion != 3 {
+		t.Fatalf("syncrun.NamesVersion = %d, want 3", syncrun.NamesVersion)
 	}
-	if got := w.binding(t, key).BackfillVersion; got != backfillVersion {
-		t.Fatalf("BackfillVersion = %d, want %d", got, backfillVersion)
+	if got := w.binding(t, key).BackfillVersion; got != syncrun.NamesVersion {
+		t.Fatalf("BackfillVersion = %d, want %d", got, syncrun.NamesVersion)
 	}
 
 	rows, err := w.store.LarkSyncOutboxAfter(ctx, larksyncwire.OutboxChat, 4, 20)

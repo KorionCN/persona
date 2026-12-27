@@ -7,11 +7,14 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"pgregory.net/rapid"
 
+	"github.com/nwverse/persona/server/extensions/lark/syncalgo"
 	"github.com/nwverse/persona/server/extensions/lark/syncread"
 	"github.com/nwverse/persona/server/extensions/lark/syncread/syncreadtest"
 	"github.com/nwverse/persona/server/extensions/lark/syncrun"
@@ -143,4 +146,29 @@ func TestReaderErrorsStayTheHubs(t *testing.T) {
 	if b := w.binding(t, key); b.Health != larksyncwire.HealthNeedsReauth {
 		t.Fatalf("health %s", b.Health)
 	}
+}
+
+// A run judges a refused scope as the page does, whatever the platform's error names.
+func TestScopeRulesAreTheHubs(t *testing.T) {
+	names := append(larksyncwire.ScopesFor(larksyncwire.TierFull), "drive:drive:readonly", "drive:file:readonly", "sheets:spreadsheet:readonly",
+		"bitable:app:readonly", "wiki:wiki:readonly", "minutes:minutes:readonly", "minutes:minute:download", "im:chat:readonly", "im:chat", "other:scope")
+	for _, name := range names { // each on its own, so none depends on being drawn
+		for _, tier := range []string{larksyncwire.TierDocs, larksyncwire.TierFull, ""} {
+			if got, want := syncalgo.MissingScopesFromError(tier, name, nil), larksyncwire.MissingScopesFromError(tier, name, nil); !slices.Equal(got, want) {
+				t.Errorf("%q names %v, the hub says %v", name, got, want)
+			}
+			if got, want := syncalgo.ScopesFor(tier), larksyncwire.ScopesFor(tier); !slices.Equal(got, want) {
+				t.Fatalf("tier %q asks for %v, the hub for %v", tier, got, want)
+			}
+		}
+	}
+	rapid.Check(t, func(t *rapid.T) {
+		some := rapid.SliceOfN(rapid.SampledFrom(names), 0, 4)
+		tier := rapid.SampledFrom([]string{larksyncwire.TierDocs, larksyncwire.TierFull}).Draw(t, "tier")
+		text := strings.Join(some.Draw(t, "named"), rapid.SampledFrom([]string{" ", ", ", "x", "]["}).Draw(t, "between"))
+		granted := some.Draw(t, "granted")
+		if got, want := syncalgo.MissingScopesFromError(tier, text, granted), larksyncwire.MissingScopesFromError(tier, text, granted); !slices.Equal(got, want) {
+			t.Fatalf("%q with %v granted names %v, the hub says %v", text, granted, got, want)
+		}
+	})
 }

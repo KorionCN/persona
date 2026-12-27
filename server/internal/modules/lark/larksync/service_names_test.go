@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/extensions/lark/syncread"
+	"github.com/nwverse/persona/server/extensions/lark/syncrun"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/larksyncwire"
@@ -80,7 +81,7 @@ func TestLarkSyncSenderNamesTimeoutDegradesHealthOnly(t *testing.T) {
 			if b.NamesWarning == "" || b.NamesRounds != 1 || b.BackfillVersion != 2 {
 				t.Fatalf("warning = %q, rounds = %d, backfill = %d; want a warning, 1, still v2", b.NamesWarning, b.NamesRounds, b.BackfillVersion)
 			}
-			if !b.NextIMRunAt.Equal(w.now().Add(imEvery)) {
+			if !b.NextIMRunAt.Equal(w.now().Add(syncrun.IMEvery)) {
 				t.Errorf("next IM run = %v, want the regular cadence", b.NextIMRunAt.Sub(w.now()))
 			}
 			cur, _ := w.store.LarkSyncCursors(context.Background(), key)
@@ -153,7 +154,7 @@ func TestLarkSyncSenderNamesResumeAcrossRuns(t *testing.T) {
 		}
 	}
 	b = w.binding(t, key)
-	if b.BackfillVersion != backfillVersion || b.NamesRounds != 0 || b.Health != larksyncwire.HealthOK {
+	if b.BackfillVersion != syncrun.NamesVersion || b.NamesRounds != 0 || b.Health != larksyncwire.HealthOK {
 		t.Fatalf("after round 2: backfill %d, rounds %d, health %q", b.BackfillVersion, b.NamesRounds, b.Health)
 	}
 

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/extensions/lark/syncread"
+	"github.com/nwverse/persona/server/extensions/lark/syncrun"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/kbwire"
@@ -201,7 +202,7 @@ func (st syncState) bindingHealth(b syncBinding, at time.Time) []connectorwire.S
 			out[i] = h.Disabled()
 			out[i].LastP1At = h.LastP1At
 		} else {
-			out[i] = h.WithElapsed(at, imEvery)
+			out[i] = h.WithElapsed(at, syncrun.IMEvery)
 		}
 	}
 	return out
@@ -262,8 +263,8 @@ func syncHealthCode(health string) connectorwire.SyncReadCode {
 
 // Steps of syncBinding.FullFailed and IncrementalFailed besides the resources a run's errors name.
 const (
-	stepRun     = "run" // the run as a whole: its token, its app, the commit
-	stepUnknown = "*"   // not recorded (a failure from an earlier build, or too many to list): only a run that read everything ends it
+	stepRun     = syncrun.StepRun
+	stepUnknown = "*" // not recorded (a failure from an earlier build, or too many to list): only a run that read everything ends it
 	stepsMost   = 50
 )
 
@@ -272,6 +273,7 @@ type runOutcome struct {
 	at        time.Time
 	code      connectorwire.SyncReadCode // "" when nothing failed
 	partial   bool                       // the budget ran out before everything was read
+	slot      time.Time                  // when the daily run was due
 	failed    []string
 	completed []string // steps read to their end
 }
@@ -281,20 +283,20 @@ type runOutcome struct {
 func (b *syncBinding) observe(imOnly, chats bool, o runOutcome) {
 	health, steps, every := &b.FullSync, &b.FullFailed, time.Duration(0)
 	if imOnly {
-		health, steps, every = &b.IncrementalSync, &b.IncrementalFailed, imEvery
+		health, steps, every = &b.IncrementalSync, &b.IncrementalFailed, syncrun.IMEvery
 	}
 	if o.code != "" {
 		first := !health.ActiveFailure()
 		*steps = failedSteps(*health, *steps, o)
 		*health = health.Observe(o.at, every, o.code)
-		if !imOnly && o.code != connectorwire.SyncReadLoginRefused && first && b.NextRunAt.After(o.at) {
-			health.FailureSince = b.NextRunAt // a manual failure cannot make the daily slot overdue early
+		if !imOnly && o.code != connectorwire.SyncReadLoginRefused && first && o.slot.After(o.at) {
+			health.FailureSince = o.slot // a manual failure cannot make the daily slot overdue early
 		}
 		return
 	}
 	endFailure(health, steps, every, o)
 	if !imOnly && chats && b.IncrementalSync.State != "" {
-		endFailure(&b.IncrementalSync, &b.IncrementalFailed, imEvery, o)
+		endFailure(&b.IncrementalSync, &b.IncrementalFailed, syncrun.IMEvery, o)
 	}
 }
 

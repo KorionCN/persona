@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/extensions/lark/syncread"
+	"github.com/nwverse/persona/server/extensions/lark/syncrun"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -772,3 +773,6 @@ func marshalJSON(t *testing.T, v any) string {
 func (w *serviceWorld) tokenFunc(key string) tokenFunc {
 	return func(ctx context.Context) (string, error) { return w.svc.accessToken(ctx, key, "") }
 }
+
+// dueFull says whether the scheduler would start b's full run at now.
+func dueFull(b syncBinding, now time.Time) bool { return b.readable() && syncrun.Due(b.State, now) }

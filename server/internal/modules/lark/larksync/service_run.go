@@ -3,10 +3,8 @@ package larksync
 import (
 	"context"
 	"errors"
-	"hash/fnv"
 	"math"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -412,7 +410,7 @@ func (s *Service) runHeld(ctx context.Context, key, mode string, rt *bindingRunt
 		if rt.isRevoked(runGen) {
 			return errNoBinding
 		}
-		s.finishRun(ctx, key, mode, syncread.Result{}, err, nil, false, 0, 0, b.AuthorizedAt, namesRound{})
+		s.finishRun(ctx, key, mode, syncrun.Outcome{Err: readerError(err)}, b.AuthorizedAt)
 		return err
 	}
 	reader := s.readerOf(rt)
@@ -427,12 +425,12 @@ func (s *Service) runHeld(ctx context.Context, key, mode string, rt *bindingRunt
 	if a := st.account(b.AccountID); a != nil && label == "" {
 		label = a.Label
 	}
-	budget := runBudget
+	budget := syncrun.FullBudget
 	if mode == larksyncwire.ModeIM {
-		budget = imBudget
+		budget = syncrun.IMBudget
 	}
 	binding := syncread.Binding{Key: key, BotID: b.BotID, AccountID: b.AccountID, Label: label, Tier: tier, Mode: mode,
-		App: readerApp(app), Backfill: backfillWindow, Budget: budget, AuthorizedAt: b.AuthorizedAt, GrantedScopes: slices.Clone(b.GrantedScopes)}
+		App: readerApp(app), Backfill: syncrun.Backfill, Budget: budget, AuthorizedAt: b.AuthorizedAt, GrantedScopes: slices.Clone(b.GrantedScopes)}
 	token := func(tctx context.Context) (string, error) {
 		if rt.isRevoked(runGen) {
 			return "", errNoBinding
@@ -470,24 +468,16 @@ func (s *Service) runHeld(ctx context.Context, key, mode string, rt *bindingRunt
 		Logf: func(format string, args ...any) {
 			s.host.Logf("lark sync: %s: "+format, append([]any{key}, args...)...)
 		},
-	}, syncrun.Job{Binding: binding, NamesDue: tier == larksyncwire.TierFull && b.BackfillVersion < backfillVersion,
-		LinksDue: tier == larksyncwire.TierFull && b.LinksBackfillVersion < linksBackfillVersion, OnlyChatReader: full <= 1})
+	}, syncrun.Job{Binding: binding, NamesDue: tier == larksyncwire.TierFull && b.BackfillVersion < syncrun.NamesVersion,
+		LinksDue: tier == larksyncwire.TierFull && b.LinksBackfillVersion < syncrun.LinksVersion, OnlyChatReader: full <= 1})
 	switch {
 	case rt.isRevoked(runGen), errors.Is(err, errNoBinding):
 		return errNoBinding
 	case err != nil:
 		return larksyncwire.ErrNotOwner // not a failure of the binding: its health and schedule are the new owner's to report
 	}
-	res, runErr, commitErr := out.Result, hubError(out.Err), out.CommitErr
-	backfillVer, committedLinksBackfillVer := 0, 0
-	if out.NamesDone {
-		backfillVer = backfillVersion
-	}
-	if out.LinksDone {
-		committedLinksBackfillVer = linksBackfillVersion
-	}
-	names := namesRound{ran: out.NamesRan, warning: out.NamesWarning}
-	if gone := s.finishRun(ctx, key, mode, res, runErr, commitErr, out.Progress, backfillVer, committedLinksBackfillVer, b.AuthorizedAt, names); gone {
+	runErr, commitErr := hubError(out.Err), out.CommitErr
+	if gone := s.finishRun(ctx, key, mode, out, b.AuthorizedAt); gone {
 		// The binding was removed while it ran without going through the delete route: drop its cursors only if it is
 		// still absent so a concurrent re-authorization's cursors are never wiped.
 		rt.commitMu.Lock()
@@ -512,13 +502,6 @@ func (s *Service) runHeld(ctx context.Context, key, mode string, rt *bindingRunt
 	return errors.Join(runErr, commitErr)
 }
 
-// namesRound is what a run's sender-name backfill round left for the binding: whether one ran, and why it
-// stopped short ("" when it did not). It never fails the run.
-type namesRound struct {
-	ran     bool
-	warning string
-}
-
 // linkStubs are the link-only document, wiki and minutes entries other connectors recorded in the knowledge base, for a
 // run to fetch their bodies (when the Host has them).
 func (s *Service) linkStubs(ctx context.Context, limit int) ([]syncrun.LinkStub, error) {
@@ -532,12 +515,9 @@ func (s *Service) linkStubs(ctx context.Context, limit int) ([]syncrun.LinkStub,
 	return each(items, func(it kbwire.Item) syncrun.LinkStub { return syncrun.LinkStub{URL: it.URL, At: it.At} }), err
 }
 
-// finishRun keeps how a run of key went: its health, last error, counts and when it runs next. A failed run
-// (an error before the hand-over, or the hand-over itself) counts towards the binding's circuit. IM incremental runs
-// (ModeIM) advance NextIMRunAt without disturbing the daily full run's NextRunAt; when a ModeIM run was partial only
-// because a large chat hit its budget/cap while still making forward progress, NextIMRunAt stays at 15 minutes
-// (imEvery) instead of backing off for an hour. gone: the binding was removed meanwhile.
-func (s *Service) finishRun(ctx context.Context, key, mode string, res syncread.Result, runErr, commitErr error, progress bool, backfillVer, linksBackfillVer int, authorizedAt time.Time, names namesRound) (gone bool) {
+// finishRun keeps how a run of key went and when it runs next (syncrun.Finish), and the health the notices follow. gone:
+// the binding was removed meanwhile.
+func (s *Service) finishRun(ctx context.Context, key, mode string, out syncrun.Outcome, authorizedAt time.Time) (gone bool) {
 	now := s.clock()
 	_, err := s.change(context.WithoutCancel(ctx), func(st *syncState) error {
 		b := st.binding(key)
@@ -549,289 +529,16 @@ func (s *Service) finishRun(ctx context.Context, key, mode string, res syncread.
 			// overwritten by the old grant's missing-scope result or daily backoff.
 			return nil
 		}
-		imOnly := mode == larksyncwire.ModeIM
-		if imOnly {
-			b.LastIMRunAt = now
-		} else {
-			b.LastRunAt = now
-		}
-		if backfillVer > b.BackfillVersion {
-			b.BackfillVersion = backfillVer
-		}
-		if linksBackfillVer > b.LinksBackfillVersion {
-			b.LinksBackfillVersion = linksBackfillVer
-		}
-		if names.ran {
-			b.NamesWarning = cutUTF8(names.warning, 300)
-			if backfillVer >= backfillVersion {
-				b.NamesRounds = 0
-			} else {
-				b.NamesRounds++
-			}
-		}
-		for _, e := range res.Errors {
-			if e.Resource == larksyncwire.SenderNamesCursor && e.Kind == larksyncwire.ErrKindScope {
-				// New unnamed messages can arrive after an earlier repair completed. Keep those eligible
-				// for repair when the owner restores contact access, not just pre-upgrade messages.
-				b.BackfillVersion = 0
-				break
-			}
-		}
-		errs, skipped := splitScopeGaps(st.effectiveTier(*b), b.GrantedScopes, res.Errors)
-		errs, unreadable := splitUnreadable(errs)
-		health, detail := larksyncwire.HealthOK, ""
-		failed := false
-		switch {
-		case runErr != nil:
-			health, detail, failed = healthOf(errorKindOf(runErr)), errorDetail(runErr), true
-		case commitErr != nil:
-			health, detail, failed = larksyncwire.HealthFailing, errorDetail(commitErr), true
-		case len(errs) > 0:
-			worst := ""
-			for _, e := range errs {
-				if severityOf(e.Kind) > severityOf(worst) {
-					worst = e.Kind
-					detail = strings.TrimSpace(e.Resource + " " + e.Kind + " " + e.Detail)
-				}
-			}
-			health = healthOf(worst)
-		}
-		if b.Health == larksyncwire.HealthNeedsReauth && runErr != nil && health != larksyncwire.HealthNeedsReauth {
-			health, detail = larksyncwire.HealthNeedsReauth, extauth.PreserveReauthError(b.LastError, detail, runErr)
-		}
-		o := runOutcome{at: now, code: syncHealthCode(health), partial: res.Partial}
-		if failed {
-			o.failed = []string{stepRun}
-		} else {
-			o.completed = append([]string{stepRun}, res.Completed...)
-			for _, e := range errs {
-				o.failed = append(o.failed, e.Resource)
-			}
-		}
-		b.observe(imOnly, st.effectiveTier(*b) == larksyncwire.TierFull, o)
-		if imOnly && health == larksyncwire.HealthOK && b.Health == larksyncwire.HealthScopeMissing {
-			// Keep a full run's missing-scope status (e.g. Drive/Wiki) until the next full run clears it.
-		} else {
-			b.Health, b.LastError = health, cutUTF8(detail, 300)
-		}
-		if runErr == nil && commitErr == nil {
-			b.SkippedScopes = skipped
-			b.UnreadableChats = mergeUnreadableChats(b.UnreadableChats, unreadable, res.Cursors)
-			if !imOnly {
-				b.LastMessages, b.LastDocs = len(res.Messages), len(res.Docs)
-			} else if len(res.Messages) > 0 || len(res.Docs) > 0 {
-				b.LastRunAt = now
-				b.LastMessages, b.LastDocs = len(res.Messages), len(res.Docs)
-			}
-		}
-		switch {
-		case failed:
-			b.Failures++
-			wait := failSoon
-			if b.Failures >= 3 {
-				wait = failBackoff[min(b.Failures-3, len(failBackoff)-1)]
-			}
-			if imOnly {
-				b.NextIMRunAt = now.Add(wait)
-			} else {
-				b.NextRunAt = now.Add(wait)
-				b.NextIMRunAt = b.NextRunAt
-			}
-		case health == larksyncwire.HealthRateLimited:
-			b.Failures = 0
-			if imOnly {
-				b.NextIMRunAt = now.Add(partialNext)
-			} else {
-				b.NextRunAt = now.Add(partialNext)
-				b.NextIMRunAt = b.NextRunAt
-			}
-		case res.Partial:
-			b.Failures = 0
-			if imOnly {
-				if progress && health != larksyncwire.HealthScopeMissing {
-					b.NextIMRunAt = now.Add(imEvery)
-				} else {
-					b.NextIMRunAt = now.Add(partialNext)
-				}
-			} else {
-				b.NextRunAt = now.Add(partialNext)
-				b.NextIMRunAt = b.NextRunAt
-				if progress && health == larksyncwire.HealthOK {
-					b.NextIMRunAt = now.Add(imEvery) // a backlog can take many full runs: new messages do not wait for it
-				}
-			}
-		default:
-			b.Failures = 0
-			if imOnly {
-				if health == larksyncwire.HealthScopeMissing {
-					b.NextIMRunAt = now.Add(partialNext)
-				} else {
-					b.NextIMRunAt = now.Add(imEvery)
-				}
-			} else {
-				b.NextRunAt = nextSlot(now, st.scheduleHour(), key)
-				b.NextIMRunAt = now.Add(imEvery)
-			}
-		}
+		slot, tier := b.NextRunAt, st.effectiveTier(*b)
+		report := syncrun.Finish(&b.State, syncrun.Account{Key: key, Tier: tier, GrantedScopes: b.GrantedScopes, Hour: st.scheduleHour()}, mode, now, out)
+		b.observe(mode == larksyncwire.ModeIM, tier == larksyncwire.TierFull, runOutcome{at: now, slot: slot, code: syncHealthCode(report.Health),
+			partial: out.Result.Partial, failed: report.Failed, completed: report.Completed})
 		return nil
 	})
 	if err != nil && !errors.Is(err, errNoBinding) {
 		s.host.Logf("lark sync: %s: keep the run: %v", key, err)
 	}
 	return errors.Is(err, errNoBinding)
-}
-
-// splitScopeGaps separates a run's scope gaps (one kind of document refused for a missing scope, isScopeGap) from its
-// errors: the gaps become the tier's scopes they name, in tier order, and never reach the binding's health. A gap
-// naming no scope of the tier stays an error, so a refusal is never dropped unexplained.
-func splitScopeGaps(tier string, granted []string, all []syncread.ResourceError) (errs []syncread.ResourceError, skipped []string) {
-	named := map[string]bool{}
-	for _, e := range all {
-		if syncread.IsScopeGap(e) {
-			if found := larksyncwire.MissingScopesFromError(tier, e.Detail, granted); len(found) > 0 {
-				for _, sc := range found {
-					named[sc] = true
-				}
-				continue
-			}
-		}
-		errs = append(errs, e)
-	}
-	for _, sc := range larksyncwire.ScopesFor(tier) {
-		if named[sc] {
-			skipped = append(skipped, sc)
-		}
-	}
-	return errs, skipped
-}
-
-// unreadableChatsMost caps a binding's UnreadableChats.
-const unreadableChatsMost = 50
-
-// unreadableChat is a chat the sync passes over because the platform never hands out its messages.
-type unreadableChat struct {
-	ChatID string `json:"chat_id"`
-	Name   string `json:"name,omitempty"`
-}
-
-// splitUnreadable separates a run's unreadable resources (ErrKindUnreadable: content the platform never hands out,
-// such as a group chat in restricted mode) from its errors: they are skipped, not failed, so they never reach the
-// binding's health.
-func splitUnreadable(all []syncread.ResourceError) (errs, unreadable []syncread.ResourceError) {
-	for _, e := range all {
-		if e.Kind == larksyncwire.ErrKindUnreadable {
-			unreadable = append(unreadable, e)
-			continue
-		}
-		errs = append(errs, e)
-	}
-	return errs, unreadable
-}
-
-// mergeUnreadableChats is a binding's UnreadableChats after a run: the chats it found unreadable join (or refresh their
-// name), and a chat the run read (its cursor moved) leaves. Chats a run did not reach (budget, IM rotation) stay. The
-// list keeps the latest unreadableChatsMost.
-func mergeUnreadableChats(prev []unreadableChat, found []syncread.ResourceError, cursors map[string]string) []unreadableChat {
-	var out []unreadableChat
-	for _, c := range prev {
-		if _, read := cursors[syncread.ChatResourceStem+c.ChatID]; !read {
-			out = append(out, c)
-		}
-	}
-	for _, e := range found {
-		id, ok := strings.CutPrefix(e.Resource, syncread.ChatResourceStem)
-		if !ok || id == "" {
-			continue
-		}
-		c := unreadableChat{ChatID: id, Name: e.Name}
-		if i := slices.IndexFunc(out, func(o unreadableChat) bool { return o.ChatID == id }); i >= 0 {
-			if c.Name == "" {
-				c.Name = out[i].Name
-			}
-			out = slices.Delete(out, i, i+1)
-		}
-		out = append(out, c)
-	}
-	if len(out) > unreadableChatsMost {
-		out = out[len(out)-unreadableChatsMost:]
-	}
-	return out
-}
-
-// healthOf is the health an error kind leaves a binding in.
-func healthOf(kind string) string {
-	switch kind {
-	case "":
-		return larksyncwire.HealthOK
-	case larksyncwire.ErrKindAuth, larksyncwire.ErrKindInvalidGrant:
-		return larksyncwire.HealthNeedsReauth
-	case larksyncwire.ErrKindScope:
-		return larksyncwire.HealthScopeMissing
-	case larksyncwire.ErrKindRateLimited:
-		return larksyncwire.HealthRateLimited
-	default:
-		return larksyncwire.HealthFailing
-	}
-}
-
-// severityOf orders error kinds by what the owner must do about them: authorize again, then approve a scope,
-// then wait.
-func severityOf(kind string) int {
-	switch kind {
-	case "":
-		return 0
-	case larksyncwire.ErrKindAuth, larksyncwire.ErrKindInvalidGrant:
-		return 4
-	case larksyncwire.ErrKindScope:
-		return 3
-	case larksyncwire.ErrKindRateLimited:
-		return 1
-	default:
-		return 2
-	}
-}
-
-// nextSlot is a binding's next daily run after now: hour o'clock in now's time zone, at a minute of its own
-// (spread from its key, so bindings do not all start at once).
-func nextSlot(now time.Time, hour int, key string) time.Time {
-	f := fnv.New32a()
-	_, _ = f.Write([]byte(key))
-	minute := int(f.Sum32() % 60)
-	slot := time.Date(now.Year(), now.Month(), now.Day(), hour, minute, 0, 0, now.Location())
-	for !slot.After(now) {
-		slot = slot.AddDate(0, 0, 1)
-	}
-	return slot
-}
-
-// isDue says whether b is due for a full daily run at now.
-func isDue(b syncBinding, now time.Time) bool {
-	return b.Enabled && b.authorized() && b.Health != larksyncwire.HealthNeedsReauth && !now.Before(b.NextRunAt)
-}
-
-// isIMDue says whether b is due for a lightweight 15-minute IM incremental run at now. Only chat-enabled
-// (TierFull) bindings that have completed at least one full run participate; failure/rate-limit backoff is respected.
-func isIMDue(b syncBinding, fallbackTier string, now time.Time) bool {
-	if !b.Enabled || !b.authorized() || b.Health == larksyncwire.HealthNeedsReauth {
-		return false
-	}
-	tier := b.Tier
-	if !larksyncwire.ValidTier(tier) {
-		tier = fallbackTier
-	}
-	if tier != larksyncwire.TierFull {
-		return false
-	}
-	if b.LastRunAt.IsZero() {
-		return false
-	}
-	if b.NextIMRunAt.IsZero() {
-		if b.Failures > 0 {
-			return false
-		}
-		return !now.Before(b.LastRunAt.Add(imEvery))
-	}
-	return !now.Before(b.NextIMRunAt)
 }
 
 // Loop is the scheduler: every tickEvery it runs the due bindings, reminds of authorizations that end
@@ -878,8 +585,8 @@ func (s *Service) tickOnce(ctx context.Context) {
 		s.keepGrants(ctx)
 		return
 	}
-	if s.lastPrune.IsZero() || now.Sub(s.lastPrune) >= pruneEvery {
-		if n, err := store.PruneLarkSyncOutbox(ctx, held, now.Add(-outboxKeep)); err != nil {
+	if s.lastPrune.IsZero() || now.Sub(s.lastPrune) >= syncrun.PruneEvery {
+		if n, err := store.PruneLarkSyncOutbox(ctx, held, now.Add(-syncrun.OutboxKeep)); err != nil {
 			s.host.Logf("lark sync: prune: %v", err)
 		} else {
 			s.lastPrune = now
@@ -898,14 +605,14 @@ func (s *Service) tickOnce(ctx context.Context) {
 	var due []dueRun
 	imPoll := st.imPollEnabled()
 	for _, b := range st.bindings {
-		if isDue(b, now) {
+		if b.readable() && syncrun.Due(b.State, now) {
 			due = append(due, dueRun{key: b.Key, mode: larksyncwire.ModeFull})
-		} else if imPoll && isIMDue(b, st.tierOf(b.BotID), now) {
+		} else if imPoll && b.readable() && st.effectiveTier(b) == larksyncwire.TierFull && syncrun.IMDue(b.State, now) {
 			due = append(due, dueRun{key: b.Key, mode: larksyncwire.ModeIM})
 		}
 	}
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, parallelRuns)
+	sem := make(chan struct{}, syncrun.ParallelRuns)
 	for _, item := range due {
 		wg.Add(1)
 		go func() {

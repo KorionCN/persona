@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/extensions/lark/syncread"
 	"github.com/nwverse/persona/server/extensions/lark/syncread/syncreadtest"
+	"github.com/nwverse/persona/server/extensions/lark/syncrun"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/larksyncwire"
@@ -127,24 +128,24 @@ func TestLarkSyncPartialRunsEndFailuresAndKeepChatRunsOnTime(t *testing.T) {
 	}
 
 	b := run(larksyncwire.ModeFull, syncread.Result{Partial: true, Cursors: map[string]string{larksyncwire.ResSearch: `{"to":9,"gaps":[[1,5]]}`}})
-	if !b.NextRunAt.Equal(w.now().Add(partialNext)) || !b.NextIMRunAt.Equal(w.now().Add(imEvery)) {
+	if !b.NextRunAt.Equal(w.now().Add(syncrun.PartialNext)) || !b.NextIMRunAt.Equal(w.now().Add(syncrun.IMEvery)) {
 		t.Fatalf("after a partial full run: next full %v, next chat run %v", b.NextRunAt.Sub(w.now()), b.NextIMRunAt.Sub(w.now()))
 	}
 
-	w.advance(imEvery)
+	w.advance(syncrun.IMEvery)
 	b = run(larksyncwire.ModeIM, syncread.Result{Partial: true, Cursors: map[string]string{"im:oc_1": "1"},
 		Errors: []syncread.ResourceError{{Resource: larksyncwire.ResSearch, Kind: larksyncwire.ErrKindOther, Detail: "invalid param"}}})
 	if !b.IncrementalSync.ActiveFailure() || !slices.Equal(b.IncrementalFailed, []string{larksyncwire.ResSearch}) {
 		t.Fatalf("after the failure: %+v %v", b.IncrementalSync, b.IncrementalFailed)
 	}
 
-	w.advance(imEvery)
+	w.advance(syncrun.IMEvery)
 	b = run(larksyncwire.ModeIM, syncread.Result{Partial: true, Cursors: map[string]string{"im:oc_1": "2"}, Completed: []string{larksyncwire.ResIM, "im:oc_1"}})
 	if !b.IncrementalSync.ActiveFailure() {
 		t.Fatalf("a run that did not finish the search ended its failure: %+v", b.IncrementalSync)
 	}
 
-	w.advance(imEvery)
+	w.advance(syncrun.IMEvery)
 	b = run(larksyncwire.ModeIM, syncread.Result{Partial: true, Cursors: map[string]string{"im:oc_1": "3"}, Completed: []string{larksyncwire.ResSearch}})
 	if b.IncrementalSync.State != connectorwire.SyncHealthy || len(b.IncrementalFailed) != 0 {
 		t.Fatalf("the finished search left its failure: %+v %v", b.IncrementalSync, b.IncrementalFailed)
@@ -210,7 +211,7 @@ func TestLarkSyncFailureEndsWithItsStep(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var b syncBinding
 			if tc.legacyIncrementalFail {
-				b.IncrementalSync = connectorwire.SyncHealth{}.Observe(now.Add(-time.Hour), imEvery, connectorwire.SyncReadFailed)
+				b.IncrementalSync = connectorwire.SyncHealth{}.Observe(now.Add(-time.Hour), syncrun.IMEvery, connectorwire.SyncReadFailed)
 			}
 			for i, s := range tc.steps {
 				o := runOutcome{at: now.Add(time.Duration(i) * 15 * time.Minute), partial: s.partial, failed: s.failed, completed: s.completed}

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/extensions/lark/syncread"
+	"github.com/nwverse/persona/server/extensions/lark/syncrun"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -580,7 +581,7 @@ func TestLarkSyncInvalidGrantNeedsReauth(t *testing.T) {
 		t.Fatalf("refreshes: %d, want 1 (no retry storm)", n)
 	}
 	b := w.binding(t, key)
-	if b.Health != larksyncwire.HealthNeedsReauth || isDue(b, w.now().Add(72*time.Hour)) {
+	if b.Health != larksyncwire.HealthNeedsReauth || dueFull(b, w.now().Add(72*time.Hour)) {
 		t.Fatalf("binding: %+v", b)
 	}
 	_, view := w.do(t, "GET", "/api/v1/bots/feishu/sync", "")
@@ -589,7 +590,7 @@ func TestLarkSyncInvalidGrantNeedsReauth(t *testing.T) {
 	}
 	// Authorizing again heals it.
 	w.adopt(t, larksyncwire.PrimaryBot, "ou_a", "acc-3", "ref-3", 2*time.Hour)
-	if b := w.binding(t, key); b.Health != larksyncwire.HealthOK || !isDue(b, w.now()) {
+	if b := w.binding(t, key); b.Health != larksyncwire.HealthOK || !dueFull(b, w.now()) {
 		t.Fatalf("authorized again: %+v", b)
 	}
 }
@@ -1073,7 +1074,7 @@ func TestLarkSyncFinishRunPreservesReauthCodeOnContextCancellation(t *testing.T)
 				t.Fatalf("accessToken err = %v, want invalid_grant", err)
 			}
 
-			gone := w.svc.finishRun(ctx, key, larksyncwire.ModeFull, syncread.Result{}, cancelErr, nil, false, 0, 0, authAt, namesRound{})
+			gone := w.svc.finishRun(ctx, key, larksyncwire.ModeFull, syncrun.Outcome{Err: cancelErr}, authAt)
 			if gone {
 				t.Fatal("finishRun reported binding gone")
 			}
