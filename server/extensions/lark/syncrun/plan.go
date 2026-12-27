@@ -40,6 +40,8 @@ const (
 	PruneEvery   = 24 * time.Hour
 	ParallelRuns = 4 // accounts read at once, at most
 
+	HealthNeedsReauth = wire.HealthNeedsReauth // no run until the owner authorizes again
+
 	StepRun = "run" // Report's step of the run as a whole
 
 	failSoon            = 15 * time.Minute // the retry after one of the first failed runs
@@ -49,6 +51,13 @@ const (
 
 // failBackoff is the wait after the third, fourth and later consecutive failed runs (an account's circuit).
 var failBackoff = [...]time.Duration{time.Hour, 6 * time.Hour, 24 * time.Hour}
+
+// Reauthorized makes an account the owner has just authorized due at once, with nothing held against it. The repairs
+// already done stay done.
+func Reauthorized(st *State, now time.Time) {
+	st.Health, st.LastError, st.Failures, st.SkippedScopes = wire.HealthOK, "", 0, nil
+	st.NextRunAt, st.NextIMRunAt = now, now
+}
 
 // NextSlot is an account's next daily run after now: hour o'clock in now's time zone, at a minute of its own
 // (spread from its key, so accounts do not all start at once).

@@ -6,6 +6,9 @@
 //	index      <canonical key>              {kind,rev,hash,sources,t}
 //	chat, doc  <sequence>/<part>            {seq,key,t,p} as JSON, cut into parts
 //	state      state                        the last sequence, and whether a journal is waiting
+//	state      pushed                       the last document row the knowledge base has taken
+//	accounts   <binding>                    whose content to read, and how: the host writes these (Account)
+//	runs       <binding>                    how the account's runs went (Run)
 //	journal    <number>                     one change of a run too large for one commit
 //
 // A run is one commit. One over the host's limits is written to the journal first, in as many commits as it takes. Nothing
@@ -22,6 +25,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -35,7 +39,7 @@ import (
 )
 
 // Collections are what the manifest's storage permission names.
-var Collections = []string{cursorsColl, indexColl, string(syncrun.Chat), string(syncrun.Doc), stateColl, journalColl}
+var Collections = []string{cursorsColl, indexColl, string(syncrun.Chat), string(syncrun.Doc), stateColl, journalColl, accountsColl, runsColl}
 
 const (
 	cursorsColl = "cursors"
@@ -43,6 +47,10 @@ const (
 	stateColl   = "state"
 	journalColl = "journal"
 	stateKey    = "state"
+	pushedKey   = "pushed"
+
+	accountsColl = "accounts"
+	runsColl     = "runs"
 
 	partBytes = 70 << 10 // a value's part; two fit one of the SDK's frames
 )
@@ -490,21 +498,31 @@ func (a account) OutboxAfter(ctx context.Context, kind syncrun.Kind, after int64
 
 // OutboxAfter are the rows of kind after a sequence, oldest first, at most limit.
 func (s *Store) OutboxAfter(ctx context.Context, kind syncrun.Kind, after int64, limit int) ([]syncrun.Row, error) {
+	rows, _, err := s.Page(ctx, kind, after, limit, math.MaxInt)
+	return rows, err
+}
+
+// Page is OutboxAfter for an answer that must not grow past size bytes by more than its last row. more: there are others.
+func (s *Store) Page(ctx context.Context, kind syncrun.Kind, after int64, limit, size int) (rows []syncrun.Row, more bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.settle(ctx); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	var out []syncrun.Row
-	err := s.docs(ctx, string(kind), seqKey(after+1), "~", func(raw []byte) (bool, error) {
+	err = s.docs(ctx, string(kind), seqKey(after+1), "~", func(raw []byte) (bool, error) {
+		if len(rows) == limit || size <= 0 {
+			more = true
+			return false, nil
+		}
 		var d rowDoc
 		if err := json.Unmarshal(raw, &d); err != nil {
 			return false, err
 		}
-		out = append(out, syncrun.Row{Seq: d.Seq, Kind: kind, CanonicalKey: d.Key, Payload: d.Payload, CreatedAt: d.At})
-		return len(out) < limit, nil
+		rows = append(rows, syncrun.Row{Seq: d.Seq, Kind: kind, CanonicalKey: d.Key, Payload: d.Payload, CreatedAt: d.At})
+		size -= len(d.Payload)
+		return true, nil
 	})
-	return out, err
+	return rows, more, err
 }
 
 // merge is the record to keep when add arrives for a key stored as have, as the hub's tables merge it.
@@ -617,7 +635,7 @@ func (a account) Commit(ctx context.Context, cursors map[string]string, recs []s
 	return s.apply(ctx, changes, st, stateRev)
 }
 
-// Forget drops a removed account's cursors. What it read stays.
+// Forget drops a removed account's cursors and how its runs went. What it read stays.
 func (s *Store) Forget(ctx context.Context, binding string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -625,7 +643,8 @@ func (s *Store) Forget(ctx context.Context, binding string) error {
 		return err
 	}
 	lower, upper := account{s, binding}.bounds()
-	return s.removeAll(ctx, cursorsColl, lower, upper, func(string) bool { return true })
+	every := func(string) bool { return true }
+	return errors.Join(s.removeAll(ctx, cursorsColl, lower, upper, every), s.removeAll(ctx, runsColl, binding, binding+"\x00", every))
 }
 
 // Prune removes the rows written before a time and says how many there were. Rows are in time order, so it stops at the

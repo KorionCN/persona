@@ -115,7 +115,8 @@ Claude / Codex, host connections and the terminal keep using the Persona archite
 
 This is the plan for moving the built-in Lark module out into an extension of its own (#38391). The takeover is not
 built. Today `server/extensions/lark` holds a candidate that says it is not enabled. It can trade the app's tokens for the
-host ([token providers](lark-token-providers.md#the-lark-extension-as-a-provider)), but no host asks it.
+host ([token providers](lark-token-providers.md#the-lark-extension-as-a-provider)) and read documents, chats and minutes
+([the sync in the extension](#the-sync-in-the-extension)), but no host asks it or gives it an account.
 File owners and steps are in the [migration inventory](lark-migration-inventory.md).
 
 ### What is decided
@@ -250,6 +251,27 @@ owner, who can check the chat and decide.
 
 Rolling back works only while the built-in is still in the release and can read the data. Until the built-in is deleted,
 the extension must not write a format that the built-in cannot read.
+
+### The sync in the extension
+
+Code: `server/extensions/lark/sync.go`, `syncstore` and, shared with the built-in, `syncread` and `syncrun`.
+
+- **Accounts come from the host.** It writes one record per account into the extension's collection `accounts`: whose
+  content to read, the tier, the hour of the daily run and when the owner authorized. The records hold no token and no
+  secret. The extension only reads them, and looks every 5 minutes. Without one it does nothing. How the runs went is in
+  `runs`, which only the extension writes, in the form the binding's settings use.
+- **The same run and the same rules.** Reading, repairs, health, retries and the time of the next run are the built-in's
+  code, so an account goes on where the other side stopped.
+- **Tokens.** A run starts only with an access token the host's last refresh left. One the platform refuses is dropped. The
+  account then waits for the host's next refresh, which also finds out whether the owner has to authorize again.
+- **Chats** are fetched by the knowledge base through the connector `larksync`. Its position is the outbox sequence.
+- **Documents** are pushed with `connector.items.put`, at most 100 or about 16 MiB at a time. The position moves after the
+  acknowledgment. A batch whose answer was lost goes again, and the knowledge base skips what it has.
+- **Limits.** A cursor or document over the 96 KiB of one record is stored in parts. A run over one commit (32,768
+  operations or 64 MiB) is written ahead to a journal nobody reads, and counts from the commit that completes it.
+- **U+0000** is removed before writing, as the hub's tables do, because the copy back could not store it.
+- **Permissions.** Besides its own storage it needs `kb.read`, to find documents that other sources know only by link. That
+  listing leaves out sensitive entries, which the built-in would also fetch.
 
 ### Rolling back the sync
 

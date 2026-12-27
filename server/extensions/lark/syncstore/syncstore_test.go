@@ -2,131 +2,20 @@ package syncstore
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"maps"
 	"slices"
-	"sort"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"pgregory.net/rapid"
 
-	"github.com/nwverse/persona/sdk/go/ext"
-	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/extensions/lark/syncread"
 	"github.com/nwverse/persona/server/extensions/lark/syncrun"
+	"github.com/nwverse/persona/server/extensions/lark/syncstore/syncstoretest"
 )
-
-var errKilled = errors.New("killed")
-
-// records is the host's record storage in memory, with its rules: every write names the revision it replaces, a commit is
-// all or nothing, and a page cursor ends when its collection changes.
-type records struct {
-	colls   map[string]map[string]wire.StorageRecord
-	high    map[string]int64
-	seq     int64
-	commits int
-	// killAt ends the process at that commit from now: before it is stored, or (after) once it is.
-	killAt int
-	after  bool
-	most   int // operations in the largest commit so far
-}
-
-func newRecords() *records {
-	return &records{colls: map[string]map[string]wire.StorageRecord{}, high: map[string]int64{}}
-}
-
-func (r *records) StorageRequest(context.Context) (wire.StorageRequestResult, error) {
-	return wire.StorageRequestResult{RequestID: "r"}, nil
-}
-
-func (r *records) RecordsGet(_ context.Context, p wire.RecordsGetParams) (wire.RecordsGetResult, error) {
-	var out wire.RecordsGetResult
-	for _, k := range p.Keys[:min(len(p.Keys), 2)] { // as when the answer's size ends it early
-		l := wire.RecordLookup{Key: k}
-		if rec, ok := r.colls[p.Collection][k]; ok {
-			l.Found, l.Record = true, &rec
-		}
-		out.Results = append(out.Results, l)
-		out.Consumed++
-	}
-	return out, nil
-}
-
-func (r *records) RecordsScan(_ context.Context, p wire.RecordsScanParams) (wire.RecordsScanResult, error) {
-	lower, _ := base64.StdEncoding.DecodeString(p.LowerB64)
-	upper, _ := base64.StdEncoding.DecodeString(p.UpperB64)
-	from, high := string(lower), strconv.FormatInt(r.high[p.Collection], 10)
-	skip := ""
-	if p.Cursor != "" {
-		at, last, _ := strings.Cut(p.Cursor, " ")
-		if at != high {
-			return wire.RecordsScanResult{}, errors.New("the page's collection changed")
-		}
-		from, skip = last, last
-	}
-	keys := slices.Sorted(maps.Keys(r.colls[p.Collection]))
-	var out wire.RecordsScanResult
-	for _, k := range keys[sort.SearchStrings(keys, from):] {
-		if k == skip && skip != "" {
-			continue
-		}
-		if k >= string(upper) {
-			break
-		}
-		if len(out.Records) == 3 {
-			out.HasMore = true
-			out.NextCursor = high + " " + out.Records[2].Key
-			break
-		}
-		out.Records = append(out.Records, r.colls[p.Collection][k])
-	}
-	return out, nil
-}
-
-func (r *records) RecordsCommit(_ context.Context, b ext.RecordBatch) (wire.RecordsCommitResult, error) {
-	r.commits++
-	kill := r.killAt > 0 && r.commits == r.killAt
-	if r.killAt > 0 && r.commits > r.killAt || kill && !r.after {
-		return wire.RecordsCommitResult{}, errKilled
-	}
-	r.most = max(r.most, len(b.Ops))
-	seen := map[string]bool{}
-	for _, op := range b.Ops {
-		have := r.colls[op.Collection][op.Key].Revision
-		if have == "" {
-			have = "0"
-		}
-		if id := op.Collection + " " + op.Key; seen[id] || op.ExpectedRevision != have || len(op.Key) > ext.RecordKeyBytes ||
-			op.Op == "remove" && have == "0" || !slices.Contains(Collections, op.Collection) {
-			return wire.RecordsCommitResult{}, fmt.Errorf("refused: %s %s expects %s, has %s", op.Op, id, op.ExpectedRevision, have)
-		} else {
-			seen[id] = true
-		}
-	}
-	for _, op := range b.Ops {
-		r.seq++
-		r.high[op.Collection] = r.seq
-		if op.Op == "remove" {
-			delete(r.colls[op.Collection], op.Key)
-			continue
-		}
-		if r.colls[op.Collection] == nil {
-			r.colls[op.Collection] = map[string]wire.StorageRecord{}
-		}
-		at := strconv.FormatInt(r.seq, 10)
-		r.colls[op.Collection][op.Key] = wire.StorageRecord{Key: op.Key, Revision: at, Seq: at, SortKeyB64: *op.SortKeyB64, DataB64: *op.DataB64}
-	}
-	if kill {
-		return wire.RecordsCommitResult{}, errKilled
-	}
-	return wire.RecordsCommitResult{}, nil
-}
 
 // world is what a store holds, as a reader sees it.
 type world struct {
@@ -197,7 +86,7 @@ func (w world) clone() world {
 func TestRunsAreWholeWhereverTheProcessEnds(t *testing.T) {
 	journaled, cutShort := 0, 0
 	rapid.Check(t, func(t *rapid.T) {
-		hub := newRecords()
+		hub := syncstoretest.New(Collections)
 		limit := rapid.IntRange(2, 12).Draw(t, "limit")
 		open := func() *Store {
 			s := New(hub, func() time.Time { return time.Unix(100, 0) })
@@ -250,13 +139,13 @@ func TestRunsAreWholeWhereverTheProcessEnds(t *testing.T) {
 			}
 			slices.Sort(next.Rows)
 
-			hub.commits, hub.killAt, hub.after = 0, rapid.IntRange(0, 8).Draw(t, "kill at"), rapid.Bool().Draw(t, "after it is stored")
+			hub.Commits, hub.KillAt, hub.After = 0, rapid.IntRange(0, 8).Draw(t, "kill at"), rapid.Bool().Draw(t, "after it is stored")
 			err := s.For(b).Commit(t.Context(), cursors, recs, rows)
-			if err == nil && hub.commits > 1 {
+			if err == nil && hub.Commits > 1 {
 				journaled++
 			}
-			killed := hub.killAt > 0 && hub.commits >= hub.killAt
-			hub.killAt = 0
+			killed := hub.KillAt > 0 && hub.Commits >= hub.KillAt
+			hub.KillAt = 0
 			if killed {
 				cutShort++
 				s = open()
@@ -271,12 +160,12 @@ func TestRunsAreWholeWhereverTheProcessEnds(t *testing.T) {
 			default:
 				t.Fatalf("after %v (killed %v)\n got  %.600s\n want %.600s\n or   %.600s", err, killed, got, next, want)
 			}
-			if n := len(hub.colls[journalColl]); n != 0 {
+			if n := len(hub.Colls[journalColl]); n != 0 {
 				t.Fatalf("%d journal entries left", n)
 			}
 		}
-		if hub.most > limit {
-			t.Fatalf("a commit of %d operations over the limit of %d", hub.most, limit)
+		if hub.Most > limit {
+			t.Fatalf("a commit of %d operations over the limit of %d", hub.Most, limit)
 		}
 	})
 	if journaled == 0 || cutShort == 0 {
@@ -286,7 +175,7 @@ func TestRunsAreWholeWhereverTheProcessEnds(t *testing.T) {
 
 // A document larger than a commit's bytes goes through too, and comes back as it went.
 func TestLargeRun(t *testing.T) {
-	hub := newRecords()
+	hub := syncstoretest.New(Collections)
 	s := New(hub, time.Now)
 	s.mostBytes = 200 << 10
 	body := strings.Repeat("文档", 150<<10)
@@ -295,14 +184,14 @@ func TestLargeRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	rows, err := s.OutboxAfter(t.Context(), syncrun.Doc, 0, 10)
-	if err != nil || len(rows) != 1 || string(rows[0].Payload) != string(payload) || hub.commits < 5 {
-		t.Fatalf("%d rows, %v, in %d commits", len(rows), err, hub.commits)
+	if err != nil || len(rows) != 1 || string(rows[0].Payload) != string(payload) || hub.Commits < 5 {
+		t.Fatalf("%d rows, %v, in %d commits", len(rows), err, hub.Commits)
 	}
 }
 
 // U+0000 is taken out of what is stored, wherever it is, and text that only spells it out stays.
 func TestStoredWithoutNUL(t *testing.T) {
-	s := New(newRecords(), time.Now)
+	s := New(syncstoretest.New(Collections), time.Now)
 	in, _ := json.Marshal(map[string]any{"text": "a\x00b", "said": `\u0000`, "list": []string{"\x00"}, "n": json.Number("12345678901234567890")})
 	if err := s.For("b").Commit(t.Context(), nil, []syncread.IndexRecord{{Key: "k", Sources: []syncread.SourceRef{{Entry: "x\x00"}}}},
 		[]syncrun.Row{{Kind: syncrun.Chat, Payload: in}}); err != nil {
@@ -319,7 +208,7 @@ func TestStoredWithoutNUL(t *testing.T) {
 
 func TestPruneKeepsTheSequence(t *testing.T) {
 	now := time.Unix(1000, 0)
-	s := New(newRecords(), func() time.Time { return now })
+	s := New(syncstoretest.New(Collections), func() time.Time { return now })
 	add := func() {
 		t.Helper()
 		if err := s.For("b").Commit(t.Context(), nil, nil, []syncrun.Row{{Kind: syncrun.Chat, Payload: json.RawMessage(`{}`)}, {Kind: syncrun.Doc, Payload: json.RawMessage(`{}`)}}); err != nil {
