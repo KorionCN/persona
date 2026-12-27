@@ -49,8 +49,9 @@ type Account struct {
 // Report is what a run says about an account beyond its State, for who watches the sync's health. Failed and Completed
 // name resources; StepRun is the run as a whole (its token, its app, the commit).
 type Report struct {
-	Health            string // of this run, which State may not show
-	Failed, Completed []string
+	Health    string   `json:"health"` // of this run, which State may not show
+	Failed    []string `json:"failed,omitempty"`
+	Completed []string `json:"completed,omitempty"`
 }
 
 // An account's health, as the settings page shows it.

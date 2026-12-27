@@ -254,7 +254,7 @@ the extension must not write a format that the built-in cannot read.
 
 ### The sync in the extension
 
-Code: `server/extensions/lark/sync.go`, `syncstore` and, shared with the built-in, `syncread` and `syncrun`.
+Code: `server/extensions/lark/syncjob`, `syncstore` and, shared with the built-in, `syncread` and `syncrun`.
 
 - **Accounts come from the host.** It writes one record per account into the extension's collection `accounts`: whose
   content to read, the tier, the hour of the daily run and when the owner authorized. The records hold no token and no

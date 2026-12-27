@@ -35,6 +35,8 @@ type Records struct {
 	KillAt int
 	After  bool
 	Most   int // operations in the largest commit so far
+	// Before, when set, is called ahead of each commit with its number.
+	Before func(commit int)
 }
 
 // New is an empty storage that takes the collections the manifest declares.
@@ -98,6 +100,9 @@ func (r *Records) RecordsCommit(_ context.Context, b ext.RecordBatch) (wire.Reco
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.Commits++
+	if r.Before != nil {
+		r.Before(r.Commits)
+	}
 	kill := r.KillAt > 0 && r.Commits == r.KillAt
 	if r.KillAt > 0 && r.Commits > r.KillAt || kill && !r.After {
 		return wire.RecordsCommitResult{}, ErrKilled

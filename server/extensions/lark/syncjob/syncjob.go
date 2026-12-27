@@ -1,4 +1,10 @@
-package larkext
+// Package syncjob is the sync of documents, chats and minutes in the extension (docs/extensions/lark-migration.md "The sync
+// in the extension"). The host says whose content to read (syncstore.Account) and refreshes the tokens. Without an account
+// nothing here reads or writes. The knowledge base takes the chats by sequence through the connector, and is handed the
+// documents in batches.
+//
+//persona:layer application
+package syncjob
 
 import (
 	"cmp"
@@ -20,10 +26,6 @@ import (
 	"github.com/nwverse/persona/server/extensions/lark/syncstore"
 )
 
-// The sync of documents, chats and minutes (docs/extensions/lark-migration.md "The sync in the extension"). The host says
-// whose content to read (syncstore.Account) and refreshes the tokens. Without an account nothing here reads or writes.
-// The knowledge base takes the chats by sequence through the connector, and is handed the documents in batches.
-
 const (
 	firstTick   = 30 * time.Second // a host that has just started has more pressing things to do
 	tickEvery   = 5 * time.Minute
@@ -33,18 +35,26 @@ const (
 	mediaMost   = 20 << 20 // what the host takes of archive.media
 )
 
-// syncHost is what the sync asks of the host (*ext.Hub).
-type syncHost interface {
+// Host is what the sync asks of the host (*ext.Hub).
+type Host interface {
 	syncstore.Records
 	KBList(ctx context.Context, p wire.KBListParams) (wire.KBListResult, error)
 	PutItems(ctx context.Context, p wire.ConnectorItemsPutParams) (wire.ConnectorItemsPut, error)
 	ConnectorChanged(contribution, scope string) error
 }
 
-type syncer struct {
-	tokens *tokenSource
+// Tokens are the accounts' access tokens, by account ID. Only the host gets new ones.
+type Tokens interface {
+	UserToken(ctx context.Context, account string) (string, error)
+	// Refused drops a token the platform took no more before its end. nil: the host has brought another since.
+	Refused(account, token string) error
+}
+
+// Sync is the extension's one sync.
+type Sync struct {
+	tokens Tokens
 	now    func() time.Time
-	host   syncHost
+	host   Host
 	store  *syncstore.Store
 
 	mu        sync.Mutex
@@ -52,13 +62,15 @@ type syncer struct {
 	lastPrune time.Time                   // the scheduler's own
 }
 
-func newSyncer(tokens *tokenSource, now func() time.Time) *syncer {
-	return &syncer{tokens: tokens, now: now, readers: map[string]*syncread.Syncer{}}
+func New(tokens Tokens, now func() time.Time) *Sync {
+	return &Sync{tokens: tokens, now: now, readers: map[string]*syncread.Syncer{}}
 }
 
-func (s *syncer) use(host syncHost) { s.host, s.store = host, syncstore.New(host, s.now) }
+// Use is called once, before anything else.
+func (s *Sync) Use(host Host) { s.host, s.store = host, syncstore.New(host, s.now) }
 
-func (s *syncer) loop(ctx context.Context) {
+// Loop looks for due accounts until ctx ends.
+func (s *Sync) Loop(ctx context.Context) {
 	next := time.NewTimer(firstTick)
 	defer next.Stop()
 	for {
@@ -67,15 +79,15 @@ func (s *syncer) loop(ctx context.Context) {
 			return
 		case <-next.C:
 		}
-		if err := s.tick(ctx); err != nil && ctx.Err() == nil {
+		if err := s.Tick(ctx); err != nil && ctx.Err() == nil {
 			log.Printf("lark sync: %v", err)
 		}
 		next.Reset(tickEvery)
 	}
 }
 
-// tick is one look of the scheduler. It returns once the runs it started are over.
-func (s *syncer) tick(ctx context.Context) error {
+// Tick is one look of the scheduler. It returns once the runs it started are over.
+func (s *Sync) Tick(ctx context.Context) error {
 	accounts, err := s.store.Accounts(ctx)
 	if err != nil || len(accounts) == 0 {
 		return err
@@ -134,7 +146,7 @@ func (s *syncer) tick(ctx context.Context) error {
 }
 
 // runOf is how a's runs went, or what a new authorization leaves of it: due now, with a clean record.
-func (s *syncer) runOf(ctx context.Context, a syncstore.Account) (syncstore.Run, error) {
+func (s *Sync) runOf(ctx context.Context, a syncstore.Account) (syncstore.Run, error) {
 	run, err := s.store.Run(ctx, a.Key)
 	if err == nil && !run.AuthorizedAt.Equal(a.AuthorizedAt) {
 		run.AuthorizedAt = a.AuthorizedAt
@@ -145,8 +157,8 @@ func (s *syncer) runOf(ctx context.Context, a syncstore.Account) (syncstore.Run,
 
 // run reads a once and hands over what is new. Without an access token there is nothing to start: the host refreshes it
 // within minutes, or has told the owner that the account needs a new authorization.
-func (s *syncer) run(ctx context.Context, a syncstore.Account, run syncstore.Run, mode string, onlyChatReader bool) error {
-	if _, err := s.tokens.userToken(ctx, string(a.AccountID)); err != nil {
+func (s *Sync) run(ctx context.Context, a syncstore.Account, run syncstore.Run, mode string, onlyChatReader bool) error {
+	if _, err := s.tokens.UserToken(ctx, string(a.AccountID)); err != nil {
 		return err
 	}
 	b := binding(a)
@@ -158,7 +170,7 @@ func (s *syncer) run(ctx context.Context, a syncstore.Account, run syncstore.Run
 		Reader:  s.reader(a.Key),
 		Store:   s.store.For(a.Key),
 		Token:   s.tokenOf(a),
-		Refresh: func(_ context.Context, refused string) error { return s.tokens.refused(string(a.AccountID), refused) },
+		Refresh: func(_ context.Context, refused string) error { return s.tokens.Refused(string(a.AccountID), refused) },
 		Stubs:   s.linkStubs,
 		// The host tells its own about new messages when it takes the batch.
 		Committed: func([]syncread.Message) {},
@@ -172,7 +184,13 @@ func (s *syncer) run(ctx context.Context, a syncstore.Account, run syncstore.Run
 	if err != nil || ctx.Err() != nil {
 		return cmp.Or(err, ctx.Err()) // stopping says nothing about the account
 	}
-	syncrun.Finish(&run.State, syncrun.Account{Key: a.Key, Tier: a.Tier, GrantedScopes: a.GrantedScopes, Hour: a.Hour}, mode, s.now(), out)
+	done := syncstore.Finished{At: s.now(), Slot: run.State.NextRunAt, Partial: out.Result.Partial}
+	done.Report = syncrun.Finish(&run.State, syncrun.Account{Key: a.Key, Tier: a.Tier, GrantedScopes: a.GrantedScopes, Hour: a.Hour}, mode, done.At, out)
+	if mode == syncread.ModeIM {
+		run.Chat = done
+	} else {
+		run.Full = done
+	}
 	err = errors.Join(out.Err, out.CommitErr, s.store.SaveRun(ctx, a.Key, run))
 	if out.Chats > 0 {
 		err = errors.Join(err, s.host.ConnectorChanged(syncread.ConnectorID, wire.ConnectorScopeChats))
@@ -185,7 +203,7 @@ func binding(a syncstore.Account) syncread.Binding {
 		App: syncread.App{AppID: string(a.AppID), Domain: a.Domain}, Backfill: syncrun.Backfill, AuthorizedAt: a.AuthorizedAt, GrantedScopes: a.GrantedScopes}
 }
 
-func (s *syncer) reader(key string) *syncread.Syncer {
+func (s *Sync) reader(key string) *syncread.Syncer {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.readers[key] == nil {
@@ -196,18 +214,18 @@ func (s *syncer) reader(key string) *syncread.Syncer {
 
 // tokenOf gives the reader a's access token. A missing one ends the run as something that passes, never as a refusal the
 // owner has to fix: only the host can tell those apart.
-func (s *syncer) tokenOf(a syncstore.Account) func(context.Context) (string, error) {
+func (s *Sync) tokenOf(a syncstore.Account) func(context.Context) (string, error) {
 	return func(ctx context.Context) (string, error) {
-		token, err := s.tokens.userToken(ctx, string(a.AccountID))
+		token, err := s.tokens.UserToken(ctx, string(a.AccountID))
 		if err != nil {
-			err = &syncread.Error{Kind: syncread.ErrKindTransient, Op: "token", Msg: errNoUserToken.Error()}
+			err = &syncread.Error{Kind: syncread.ErrKindTransient, Op: "token", Msg: err.Error()}
 		}
 		return token, err
 	}
 }
 
 // linkStubs are the documents and minutes other sources left in the knowledge base with a link and no body.
-func (s *syncer) linkStubs(ctx context.Context, limit int) ([]syncrun.LinkStub, error) {
+func (s *Sync) linkStubs(ctx context.Context, limit int) ([]syncrun.LinkStub, error) {
 	list, err := s.host.KBList(ctx, wire.KBListParams{BodylessOnly: true, ExcludeSource: syncread.ConnectorID, Limit: limit})
 	if err != nil {
 		return nil, err
@@ -225,7 +243,7 @@ func (s *syncer) linkStubs(ctx context.Context, limit int) ([]syncrun.LinkStub, 
 
 // push hands the knowledge base the documents it has not taken yet, oldest first. The position moves once a batch is
 // acknowledged, so a batch whose answer was lost goes again, which changes nothing there.
-func (s *syncer) push(ctx context.Context) error {
+func (s *Sync) push(ctx context.Context) error {
 	pushed, err := s.store.Pushed(ctx)
 	for err == nil {
 		var rows []syncrun.Row
@@ -249,8 +267,8 @@ func (s *syncer) push(ctx context.Context) error {
 	return err
 }
 
-// handler answers the knowledge base for the connector.
-func (s *syncer) handler() ext.Handler {
+// Handler answers the knowledge base for the connector.
+func (s *Sync) Handler() ext.Handler {
 	return ext.Methods{
 		"status":          ext.Method(s.status),
 		"archive.changes": ext.Method(s.changes),
@@ -262,7 +280,7 @@ func (s *syncer) handler() ext.Handler {
 	}.For(syncread.ConnectorID)
 }
 
-func (s *syncer) status(ctx context.Context, _ wire.ConnectorParams) (wire.ConnectorStatus, error) {
+func (s *Sync) status(ctx context.Context, _ wire.ConnectorParams) (wire.ConnectorStatus, error) {
 	out := wire.ConnectorStatus{State: wire.ConnectorStateNotConfigured}
 	accounts, err := s.store.Accounts(ctx)
 	if err != nil {
@@ -292,7 +310,7 @@ func (s *syncer) status(ctx context.Context, _ wire.ConnectorParams) (wire.Conne
 }
 
 // changes are the chat batches after the cursor, which is the sequence of the last one taken.
-func (s *syncer) changes(ctx context.Context, p wire.ConnectorChangesParams) (wire.ConnectorChangesResult, error) {
+func (s *Sync) changes(ctx context.Context, p wire.ConnectorChangesParams) (wire.ConnectorChangesResult, error) {
 	after := int64(0)
 	if p.Cursor != "" {
 		var err error
@@ -316,7 +334,7 @@ func (s *syncer) changes(ctx context.Context, p wire.ConnectorChangesParams) (wi
 }
 
 // media fetches a message's attachment as the account that read it, whose key its ref begins with.
-func (s *syncer) media(ctx context.Context, p wire.ConnectorMediaParams) (wire.ConnectorMedia, error) {
+func (s *Sync) media(ctx context.Context, p wire.ConnectorMediaParams) (wire.ConnectorMedia, error) {
 	key, _, _ := strings.Cut(p.Ref, "|")
 	accounts, err := s.store.Accounts(ctx)
 	if err != nil {

@@ -166,8 +166,8 @@ func (s *tokenSource) user(ctx context.Context, p wire.LarkUserTokenParams) (wir
 		RefreshTokenExpiresIn: int(cred.RefreshExpiresIn), Scope: cred.Scope}, nil
 }
 
-// userToken is the access token of an account, by accountKey. It never asks for a new one: only the host refreshes.
-func (s *tokenSource) userToken(ctx context.Context, account string) (string, error) {
+// UserToken is the access token of an account, by accountKey. It never asks for a new one: only the host refreshes.
+func (s *tokenSource) UserToken(ctx context.Context, account string) (string, error) {
 	err := s.settle(ctx)
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -177,8 +177,8 @@ func (s *tokenSource) userToken(ctx context.Context, account string) (string, er
 	return "", errors.Join(errNoUserToken, err)
 }
 
-// refused drops an access token the platform took no more before its end. nil: the host has brought another since.
-func (s *tokenSource) refused(account, token string) error {
+// Refused drops an access token the platform took no more before its end. nil: the host has brought another since.
+func (s *tokenSource) Refused(account, token string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	t := s.accounts[account]

@@ -8,8 +8,12 @@ import (
 )
 
 type (
-	Account = wire.SyncAccount
-	Run     = wire.SyncRun
+	Account   = wire.SyncAccount
+	BotID     = wire.BotID
+	AccountID = wire.AccountID
+	AppID     = wire.AppID
+	Run       = wire.SyncRun
+	Finished  = wire.Finished
 )
 
 // Accounts are the accounts the host set up, by key.
@@ -47,6 +51,17 @@ func (s *Store) Pushed(ctx context.Context) (int64, error) {
 
 func (s *Store) SavePushed(ctx context.Context, seq int64) error {
 	return s.save(ctx, stateColl, pushedKey, seq)
+}
+
+// Last is the last sequence handed out.
+func (s *Store) Last(ctx context.Context) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.settle(ctx); err != nil {
+		return 0, err
+	}
+	st, _, err := s.state(ctx)
+	return st.Seq, err
 }
 
 func (s *Store) load(ctx context.Context, coll, key string, out any) error {

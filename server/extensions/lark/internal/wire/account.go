@@ -35,4 +35,15 @@ type SyncAccount struct {
 type SyncRun struct {
 	AuthorizedAt time.Time `json:"authorized_at"`
 	State        State     `json:"state"`
+	// Full and Chat are the last run of each kind, for who watches the sync's health.
+	Full Finished `json:"full,omitzero"`
+	Chat Finished `json:"chat,omitzero"`
+}
+
+// Finished is what one run said about its account.
+type Finished struct {
+	At      time.Time `json:"at"`
+	Slot    time.Time `json:"slot,omitzero"` // when the daily run was due
+	Partial bool      `json:"partial,omitempty"`
+	Report  Report    `json:"report"`
 }

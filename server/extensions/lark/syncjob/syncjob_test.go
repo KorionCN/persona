@@ -1,4 +1,4 @@
-package larkext
+package syncjob
 
 import (
 	"context"
@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -23,12 +24,13 @@ import (
 // syncWorld is the sync with a made-up platform, the host's storage in memory and a knowledge base that takes documents.
 type syncWorld struct {
 	*syncstoretest.Records
-	t     *testing.T
-	clk   *syncreadtest.Clock
-	open  *syncreadtest.Open
-	sync  *syncer
-	taken []string // each document the knowledge base took: its id and revision
-	puts  int
+	t      *testing.T
+	clk    *syncreadtest.Clock
+	open   *syncreadtest.Open
+	sync   *Sync
+	tokens *tokens
+	taken  []string // each document the knowledge base took: its id and revision
+	puts   int
 	// put, when set, decides over a batch: whether it is stored, and what the call answers.
 	put     func() (stored bool, err error)
 	changed []string
@@ -64,7 +66,10 @@ func (w *syncWorld) ConnectorChanged(contribution, scope string) error {
 	return nil
 }
 
-const testOwner = "ou_me"
+const (
+	testOwner   = "ou_me"
+	testAccount = "feishu:t1:" + testOwner
+)
 
 func newSyncWorld(t *testing.T) *syncWorld {
 	t.Setenv("PERSONA_TEST_LARKSYNC_UNTHROTTLED", "1")
@@ -75,19 +80,44 @@ func newSyncWorld(t *testing.T) *syncWorld {
 	return w
 }
 
+// tokens are what the host's refreshes left, as the extension's token source keeps them.
+type tokens struct {
+	mu    sync.Mutex
+	now   func() time.Time
+	token string
+	ends  time.Time
+}
+
+func (k *tokens) UserToken(_ context.Context, account string) (string, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if account != testAccount || k.token == "" || !k.ends.After(k.now()) {
+		return "", errors.New("no token")
+	}
+	return k.token, nil
+}
+
+func (k *tokens) Refused(_, token string) error {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.token != token {
+		return nil
+	}
+	k.token = ""
+	return &syncread.Error{Kind: syncread.ErrKindTransient, Op: "token", Msg: "no token"}
+}
+
 // restart is the extension's next process. The access token survives, as the host keeps it sealed.
 func (w *syncWorld) restart() {
-	tokens := newTokenSource()
-	tokens.now, tokens.loaded = w.clk.Now, true
-	if w.sync != nil {
-		tokens.accounts = w.sync.tokens.accounts
+	if w.tokens == nil {
+		w.tokens = &tokens{now: w.clk.Now}
 	}
-	w.sync = newSyncer(tokens, w.clk.Now)
-	w.sync.use(w)
+	w.sync = New(w.tokens, w.clk.Now)
+	w.sync.Use(w)
 }
 
 func (w *syncWorld) account() syncstore.Account {
-	return syncstore.Account{Key: "primary~a", BotID: "primary", AccountID: "feishu:t1:" + testOwner, Tier: syncread.TierDocs,
+	return syncstore.Account{Key: "primary~a", BotID: "primary", AccountID: testAccount, Tier: syncread.TierDocs,
 		AppID: "cli_a", Domain: w.open.URL, Enabled: true, Hour: 3, AuthorizedAt: w.clk.Now().Add(-time.Hour)}
 }
 
@@ -103,14 +133,14 @@ func (w *syncWorld) setUp(a syncstore.Account) {
 
 // refresh is the host refreshing the account's token through the extension.
 func (w *syncWorld) refresh(token string) {
-	w.sync.tokens.mu.Lock()
-	defer w.sync.tokens.mu.Unlock()
-	w.sync.tokens.accounts["feishu:t1:"+testOwner] = accessToken{Token: token, Expires: w.clk.Now().Add(2 * time.Hour)}
+	w.tokens.mu.Lock()
+	defer w.tokens.mu.Unlock()
+	w.tokens.token, w.tokens.ends = token, w.clk.Now().Add(2*time.Hour)
 }
 
 func (w *syncWorld) tick() {
 	w.t.Helper()
-	if err := w.sync.tick(w.t.Context()); err != nil {
+	if err := w.sync.Tick(w.t.Context()); err != nil {
 		w.t.Fatal(err)
 	}
 }
@@ -258,7 +288,7 @@ func TestSyncPushesDocumentsInBatches(t *testing.T) {
 			}
 			return true, nil
 		}
-		err := w.sync.tick(t.Context())
+		err := w.sync.Tick(t.Context())
 		if err == nil {
 			break
 		}
