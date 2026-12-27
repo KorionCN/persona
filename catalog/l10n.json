@@ -3226,5 +3226,29 @@
         "サーバー"
       ]
     }
+  },
+  "cloud-devsky": {
+    "en": {
+      "name": "Devsky",
+      "description": "Puts your Devsky machines on the computers' page: lists them, shows whether each is the free one and when Devsky removes an idle one, and opens your Devsky account. A machine is deleted only after you confirm in person that its disk is lost. Nothing is started from here.",
+      "tags": [
+        "Cloud Hosts",
+        "Cloud",
+        "Sandbox",
+        "Devsky",
+        "Servers"
+      ]
+    },
+    "ja": {
+      "name": "Devsky",
+      "description": "Devsky のマシンをコンピューターページにまとめます。一覧表示、無料枠かどうかと、使われていないマシンが削除されるまでの時間の確認、Devsky アカウントを開く操作ができます。マシンの削除は、ディスクが失われることを本人が確認した場合だけ行います。ここからは起動しません。",
+      "tags": [
+        "クラウドホスト",
+        "クラウド",
+        "サンドボックス",
+        "Devsky",
+        "サーバー"
+      ]
+    }
   }
 }
