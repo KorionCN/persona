@@ -164,12 +164,14 @@ func decode(r wire.StorageRecord) (record, error) {
 	return record{r.Key, rev, data}, err
 }
 
-// scan gives the records with lower <= key < upper in key order, until fn says stop.
+// scan gives the records with lower <= key < upper in key order, until fn says stop. Each page is a query of its own that
+// starts after the last key: the host follows a page cursor by reading everything before it again, which a collection of
+// tens of thousands of records does not stand. The host also reads as many records as it is asked for, however few fit in
+// its answer, so a page asks for about what the last one brought. Nothing else writes meanwhile (mu).
 func (s *Store) scan(ctx context.Context, coll, lower, upper string, fn func(record) (more bool, err error)) error {
-	p := wire.RecordsScanParams{Collection: coll, Order: "sort_asc", Limit: ext.RecordScanLimit,
-		LowerB64: base64.StdEncoding.EncodeToString([]byte(lower)), UpperB64: base64.StdEncoding.EncodeToString([]byte(upper))}
-	for {
-		page, err := s.hub.RecordsScan(ctx, p)
+	for limit := ext.RecordScanLimit; ; {
+		page, err := s.hub.RecordsScan(ctx, wire.RecordsScanParams{Collection: coll, Order: "sort_asc", Limit: limit,
+			LowerB64: base64.StdEncoding.EncodeToString([]byte(lower)), UpperB64: base64.StdEncoding.EncodeToString([]byte(upper))})
 		if err != nil {
 			return err
 		}
@@ -181,11 +183,15 @@ func (s *Store) scan(ctx context.Context, coll, lower, upper string, fn func(rec
 			if more, err := fn(rec); err != nil || !more {
 				return err
 			}
+			lower = rec.key + "\x00" // the next key there can be
 		}
 		if !page.HasMore {
 			return nil
 		}
-		p.Cursor = page.NextCursor
+		if len(page.Records) == 0 {
+			return errors.New("storage.records.scan answered nothing")
+		}
+		limit = min(2*len(page.Records), ext.RecordScanLimit)
 	}
 }
 
