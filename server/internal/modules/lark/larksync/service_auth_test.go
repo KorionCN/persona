@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/extensions/lark/syncread"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -510,13 +511,13 @@ func TestLarkSyncRefreshIsSingleFlight(t *testing.T) {
 		<-release
 		return larksyncwire.Token{AccessToken: "acc-2", RefreshToken: "ref-2", ExpiresAt: w.now().Add(2 * time.Hour)}, nil
 	}
-	shared, _ := w.svc.tokenFunc(key)
+	shared := w.tokenFunc(key)
 	var wg sync.WaitGroup
 	errs := make(chan string, 20)
 	for i := range 20 {
 		token := shared
 		if i%2 == 1 {
-			token, _ = w.svc.tokenFunc(key)
+			token = w.tokenFunc(key)
 		}
 		wg.Add(1)
 		go func() {
@@ -569,7 +570,7 @@ func TestLarkSyncInvalidGrantNeedsReauth(t *testing.T) {
 	w.ua.refresh = func(larksyncwire.App, string) (larksyncwire.Token, error) {
 		return larksyncwire.Token{}, &larksyncwire.Error{Kind: larksyncwire.ErrKindInvalidGrant, Op: "refresh", Code: 20037, Msg: "expired"}
 	}
-	token, _ := w.svc.tokenFunc(key)
+	token := w.tokenFunc(key)
 	for range 3 {
 		if _, err := token(ctx); errorKindOf(err) != larksyncwire.ErrKindInvalidGrant {
 			t.Fatalf("token: %v", err)
@@ -601,16 +602,16 @@ func TestLarkSyncRunRefreshesOnARefusedToken(t *testing.T) {
 	key, acc := w.adopt(t, larksyncwire.PrimaryBot, "ou_a", "acc-1", "ref-1", 2*time.Hour)
 	var seen []string
 	refuse := "acc-1"
-	w.script(larksyncwire.PrimaryBot, acc, func(ctx context.Context, _ larksyncwire.Binding, token func(context.Context) (string, error), _ map[string]string, _ larksyncwire.Index) (larksyncwire.Result, error) {
+	w.script(larksyncwire.PrimaryBot, acc, func(ctx context.Context, _ syncread.Binding, token func(context.Context) (string, error), _ map[string]string, _ syncread.Index) (syncread.Result, error) {
 		tok, err := token(ctx)
 		if err != nil {
-			return larksyncwire.Result{}, err
+			return syncread.Result{}, err
 		}
 		seen = append(seen, tok)
 		if tok == refuse {
-			return larksyncwire.Result{Cursors: map[string]string{"drive": "1"}}, &larksyncwire.Error{Kind: larksyncwire.ErrKindAuth, Op: "drive", Code: 99991663}
+			return syncread.Result{Cursors: map[string]string{"drive": "1"}}, &larksyncwire.Error{Kind: larksyncwire.ErrKindAuth, Op: "drive", Code: 99991663}
 		}
-		return larksyncwire.Result{Cursors: map[string]string{"drive": "2"}}, nil
+		return syncread.Result{Cursors: map[string]string{"drive": "2"}}, nil
 	})
 	if err := w.svc.runSync(ctx, key); err != nil {
 		t.Fatal(err)
@@ -622,11 +623,11 @@ func TestLarkSyncRunRefreshesOnARefusedToken(t *testing.T) {
 		t.Fatalf("after the refresh: %+v %v", b, w.store.cursorsOf(key))
 	}
 	// Refused even after a good refresh: authorize again.
-	w.script(larksyncwire.PrimaryBot, acc, func(ctx context.Context, _ larksyncwire.Binding, token func(context.Context) (string, error), _ map[string]string, _ larksyncwire.Index) (larksyncwire.Result, error) {
+	w.script(larksyncwire.PrimaryBot, acc, func(ctx context.Context, _ syncread.Binding, token func(context.Context) (string, error), _ map[string]string, _ syncread.Index) (syncread.Result, error) {
 		if _, err := token(ctx); err != nil {
-			return larksyncwire.Result{}, err
+			return syncread.Result{}, err
 		}
-		return larksyncwire.Result{}, &larksyncwire.Error{Kind: larksyncwire.ErrKindAuth, Op: "im", Code: 99991663}
+		return syncread.Result{}, &larksyncwire.Error{Kind: larksyncwire.ErrKindAuth, Op: "im", Code: 99991663}
 	})
 	if err := w.svc.runSync(ctx, key); errorKindOf(err) != larksyncwire.ErrKindAuth {
 		t.Fatalf("run: %v", err)
@@ -1072,7 +1073,7 @@ func TestLarkSyncFinishRunPreservesReauthCodeOnContextCancellation(t *testing.T)
 				t.Fatalf("accessToken err = %v, want invalid_grant", err)
 			}
 
-			gone := w.svc.finishRun(ctx, key, larksyncwire.ModeFull, larksyncwire.Result{}, cancelErr, nil, false, 0, 0, authAt, namesRound{})
+			gone := w.svc.finishRun(ctx, key, larksyncwire.ModeFull, syncread.Result{}, cancelErr, nil, false, 0, 0, authAt, namesRound{})
 			if gone {
 				t.Fatal("finishRun reported binding gone")
 			}

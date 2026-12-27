@@ -5,7 +5,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/nwverse/persona/server/extensions/lark/syncread/internal/wire"
+	"github.com/nwverse/persona/server/extensions/lark/internal/wire"
 )
 
 type (
@@ -30,6 +30,39 @@ type (
 
 // ErrTooLarge is an attachment over the caller's limit.
 var ErrTooLarge = errors.New("lark download: too large")
+
+// The values a caller names (see wire for what each means).
+const (
+	ModeFull                  = wire.ModeFull
+	ModeIM                    = wire.ModeIM
+	TierFull                  = wire.TierFull
+	ConnectorID               = wire.ConnectorID
+	KeyMessage                = wire.KeyMessage
+	KeyDoc                    = wire.KeyDoc
+	KeyMinute                 = wire.KeyMinute
+	ResIM                     = wire.ResIM
+	ResSearch                 = wire.ResSearch
+	ResDocSearch              = wire.ResDocSearch
+	ResMinuteSearch           = wire.ResMinuteSearch
+	PendingLinksCursor        = wire.PendingLinksCursor
+	SenderNamesCursor         = wire.SenderNamesCursor
+	SenderNamesProgressCursor = wire.SenderNamesProgressCursor
+	ErrKindAuth               = wire.ErrKindAuth
+	ErrKindInvalidGrant       = wire.ErrKindInvalidGrant
+	ErrKindScope              = wire.ErrKindScope
+	ErrKindRateLimited        = wire.ErrKindRateLimited
+	ErrKindTransient          = wire.ErrKindTransient
+	ErrKindUnreadable         = wire.ErrKindUnreadable
+	ErrKindOther              = wire.ErrKindOther
+	LinkObjWiki               = wire.LinkObjWiki
+	TierDocs                  = wire.TierDocs
+	SignalMentions            = wire.SignalMentions
+	SignalAuthored            = wire.SignalAuthored
+	SignalViewed              = wire.SignalViewed
+)
+
+// CanonicalSignals is a document's signals as the knowledge base keeps them.
+func CanonicalSignals(in []string) []string { return wire.CanonicalSignals(in) }
 
 // What a caller reads from a run's cursors and errors.
 const (

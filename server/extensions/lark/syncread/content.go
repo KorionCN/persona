@@ -11,7 +11,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/nwverse/persona/server/extensions/lark/syncread/internal/wire"
+	"github.com/nwverse/persona/server/extensions/lark/internal/wire"
 )
 
 // Content bounds.

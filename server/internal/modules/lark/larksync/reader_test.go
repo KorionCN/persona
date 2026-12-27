@@ -1,7 +1,8 @@
 package larksync
 
 import (
-	"context"
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -13,7 +14,10 @@ import (
 
 	"github.com/nwverse/persona/server/extensions/lark/syncread"
 	"github.com/nwverse/persona/server/extensions/lark/syncread/syncreadtest"
+	"github.com/nwverse/persona/server/extensions/lark/syncrun"
 	"github.com/nwverse/persona/server/internal/botcard"
+	"github.com/nwverse/persona/server/internal/connectorwire"
+	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/larksyncwire"
 )
 
@@ -56,21 +60,38 @@ func filled[T any]() T {
 	return v
 }
 
-// What the reader found reaches the hub whole, and an index record comes back as it went.
+// A message and an index record reach the hub whole, and a record comes back as it went.
 func TestReaderConversionsLoseNothing(t *testing.T) {
-	res := filled[syncread.Result]()
-	if got, want := fmt.Sprintf("%+v", hubResult(res)), fmt.Sprintf("%+v", res); got != want {
-		t.Errorf("result\n got %s\nwant %s", got, want)
-	}
-	if reflect.TypeFor[syncread.Result]().NumField() != reflect.TypeFor[larksyncwire.Result]().NumField() {
-		t.Error("the two Result types differ")
+	m := filled[syncread.Message]()
+	if got, want := fmt.Sprintf("%+v", hubMessage(m)), fmt.Sprintf("%+v", m); got != want {
+		t.Errorf("message\n got %s\nwant %s", got, want)
 	}
 	rec := filled[larksyncwire.IndexRecord]()
 	if got := hubRecord(readerRecord(rec)); !reflect.DeepEqual(got, rec) {
 		t.Errorf("record %+v, want %+v", got, rec)
 	}
-	if got := hubResult(syncread.Result{}); !reflect.DeepEqual(got, larksyncwire.Result{}) {
-		t.Errorf("an empty result became %+v", got)
+}
+
+// What a run hands over is, to the byte, what the hub's own types write: either sync reads the other's rows, and a
+// document that did not change does not look changed.
+func TestRunPayloadsAreTheHubs(t *testing.T) {
+	d, m := filled[syncread.Doc](), filled[syncread.Message]()
+	d.Kind, d.Signals = "docs", []string{syncread.SignalViewed, syncread.SignalAuthored}
+	bare := syncread.Doc{Key: larksyncwire.KeyMinute + "m1", Kind: "meetings", Title: "t"}
+	rows, chats, docs := syncrun.Rows(syncread.Binding{Key: "b", AccountID: "a"}, syncread.Result{
+		Messages: []syncread.Message{m, {ID: "om_2", ChatID: m.ChatID}}, Docs: []syncread.Doc{d, bare}}, time.Unix(9, 0).UTC())
+	if chats != 1 || docs != 2 || len(rows) != 3 {
+		t.Fatalf("%d chats, %d docs, %d rows", chats, docs, len(rows))
+	}
+	for i, into := range []any{&connectorwire.ChatBatch{}, &kbwire.Item{}, &kbwire.Item{}} {
+		dec := json.NewDecoder(bytes.NewReader(rows[i].Payload))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(into); err != nil {
+			t.Fatal(err)
+		}
+		if own, err := json.Marshal(into); err != nil || !bytes.Equal(own, rows[i].Payload) {
+			t.Errorf("row %d (%v)\n run %s\n hub %s", i, err, rows[i].Payload, own)
+		}
 	}
 }
 
@@ -93,25 +114,33 @@ func TestReaderErrorsStayTheHubs(t *testing.T) {
 	clk := syncreadtest.NewClock()
 	f := syncreadtest.NewOpen(t, clk)
 	syncreadtest.EmptyDocs(f)
-	s := NewSyncer(nil, clk.Now)
-	b := larksyncwire.Binding{Key: "k", BotID: larksyncwire.PrimaryBot, AccountID: "feishu:t1:ou_a", Tier: larksyncwire.TierDocs,
-		App: larksyncwire.App{AppID: "cli_a", Domain: f.URL}}
-	lost := &larksyncwire.Error{Kind: larksyncwire.ErrKindInvalidGrant, Op: "token", Msg: "authorize again"}
-	_, err := s.Run(t.Context(), b, func(context.Context) (string, error) { return "", fmt.Errorf("token: %w", lost) }, nil, &runStagingIndex{store: newMemSyncStore(clk.Now)})
-	var e *larksyncwire.Error
-	if !errors.As(err, &e) || e.Kind != larksyncwire.ErrKindInvalidGrant {
-		t.Fatalf("a lost grant: %v", err)
-	}
-
-	f.Handle("/open-apis/im/v1/messages/om_1/resources/img_1", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(make([]byte, 100)) })
-	token := func(context.Context) (string, error) { return "tok", nil }
-	if _, _, err := s.Media(t.Context(), b, token, "k|om_1|img_1|image", 10); !errors.Is(err, botcard.ErrTooLarge) {
+	w := newServiceWorld(t)
+	w.svc.newSyncer = func() reader { return syncread.NewSyncer(nil, clk.Now) }
+	w.host.primaryApp.Domain = f.URL
+	key, _ := w.adopt(t, larksyncwire.PrimaryBot, "ou_a", "tok", "ref", time.Hour)
+	c := syncConnector{w.svc}
+	f.Handle("/open-apis/im/v1/messages/om_1/resources/img_1", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(make([]byte, connectorwire.ArchiveMediaMost+1))
+	})
+	if _, err := c.ArchiveMedia(t.Context(), key+"|om_1|img_1|image"); !errors.Is(err, botcard.ErrTooLarge) {
 		t.Fatalf("too large: %v", err)
 	}
 	f.Handle("/open-apis/im/v1/messages/om_1/resources/img_1", func(w http.ResponseWriter, _ *http.Request) {
 		syncreadtest.WriteCode(w, http.StatusUnauthorized, 99991668, "bad token")
 	})
-	if _, _, err := s.Media(t.Context(), b, token, "k|om_1|img_1|image", 1000); !errors.As(err, &e) || e.Kind != larksyncwire.ErrKindAuth {
+	var e *larksyncwire.Error
+	if _, err := c.ArchiveMedia(t.Context(), key+"|om_1|img_1|image"); !errors.As(err, &e) || e.Kind != larksyncwire.ErrKindAuth {
 		t.Fatalf("a refused token: %v", err)
+	}
+
+	w.advance(2 * time.Hour)
+	w.ua.refresh = func(larksyncwire.App, string) (larksyncwire.Token, error) {
+		return larksyncwire.Token{}, &larksyncwire.Error{Kind: larksyncwire.ErrKindInvalidGrant, Op: "token", Msg: "gone"}
+	}
+	if err := w.svc.runSync(t.Context(), key); !errors.As(err, &e) || e.Kind != larksyncwire.ErrKindInvalidGrant {
+		t.Fatalf("a lost grant: %v", err)
+	}
+	if b := w.binding(t, key); b.Health != larksyncwire.HealthNeedsReauth {
+		t.Fatalf("health %s", b.Health)
 	}
 }

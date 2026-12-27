@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/extensions/lark/syncread/internal/wire"
+	"github.com/nwverse/persona/server/extensions/lark/internal/wire"
 )
 
 // Naming senders a large group or a departure hides.

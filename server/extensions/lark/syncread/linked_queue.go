@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/extensions/lark/internal/wire"
 	"github.com/nwverse/persona/server/extensions/lark/syncalgo"
-	"github.com/nwverse/persona/server/extensions/lark/syncread/internal/wire"
 )
 
 const (

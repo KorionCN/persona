@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/extensions/lark/syncread/internal/wire"
+	"github.com/nwverse/persona/server/extensions/lark/internal/wire"
 )
 
 // Message search bounds. POST /open-apis/search/v2/message gives at most 100 distinct messages of one time window,

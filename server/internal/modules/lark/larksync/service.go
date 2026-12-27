@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/extensions/lark/syncread"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -81,7 +82,6 @@ const (
 	runBudget           = 20 * time.Minute     // one full run's budget: what is left is read next time
 	imBudget            = 5 * time.Minute      // one lightweight IM incremental run's budget
 	imEvery             = 15 * time.Minute     // how often chat-enabled bindings run a lightweight IM incremental sync
-	namesBudget         = 90 * time.Second     // one sender-name backfill round's own budget, after the run's commit
 	pendingTail         = "~pending"           // the key suffix of a bot's authorization under way
 	docsWindow          = 7 * 24 * time.Hour   // how far back the connector's Items reach
 	outboxKeep          = 30 * 24 * time.Hour  // how long outbox rows are kept
@@ -393,7 +393,7 @@ type Service struct {
 
 	// Seams (tests): the OAuth client and the readers (nil: the module's own), the clock and the scheduler's tick.
 	userAuth  larksyncwire.UserAuth
-	newSyncer func() larksyncwire.Syncer
+	newSyncer func() reader
 	now       func() time.Time
 	tick      <-chan time.Time
 
@@ -442,11 +442,11 @@ func (s *Service) getUserAuth() larksyncwire.UserAuth {
 }
 
 // makeSyncer is a new binding's reader.
-func (s *Service) makeSyncer() larksyncwire.Syncer {
+func (s *Service) makeSyncer() reader {
 	if s.newSyncer != nil {
 		return s.newSyncer()
 	}
-	return NewSyncer(nil, s.now)
+	return syncread.NewSyncer(nil, s.now)
 }
 
 // available says whether the sync can run here: the database keeps the sync's tables and OAuth is available.

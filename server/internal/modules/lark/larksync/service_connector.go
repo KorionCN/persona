@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/extensions/lark/syncread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/kbwire"
@@ -80,11 +81,11 @@ func (c syncConnector) ArchiveMedia(ctx context.Context, ref string) (connectorw
 	if reader == nil {
 		return connectorwire.Media{}, errUnavailable
 	}
-	binding := larksyncwire.Binding{Key: key, BotID: b.BotID, AccountID: b.AccountID, Label: b.Label, Tier: b.Tier, App: app}
-	token, _ := c.s.tokenFunc(key)
+	binding := syncread.Binding{Key: key, BotID: b.BotID, AccountID: b.AccountID, Label: b.Label, Tier: b.Tier, App: readerApp(app)}
+	token := readerToken(func(ctx context.Context) (string, error) { return c.s.accessToken(ctx, key, "") })
 	data, mime, err := reader.Media(ctx, binding, token, ref, connectorwire.ArchiveMediaMost)
 	if err != nil {
-		return connectorwire.Media{}, err
+		return connectorwire.Media{}, hubError(err)
 	}
 	return connectorwire.Media{Mime: mime, Data: data}, nil
 }

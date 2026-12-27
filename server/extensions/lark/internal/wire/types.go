@@ -1,6 +1,6 @@
-// Package wire is what a run of the Lark reader is given and gives back. The hub's own copy of these types is
-// larksyncwire, which the built-in sync converts to and from (server/internal/modules/lark/larksync/reader.go). Values
-// that reach storage (keys, cursors, entries) are the same strings in both.
+// Package wire is what the Lark sync's reader (syncread) and its run (syncrun) are given and give back. The hub has types
+// of its own for what it stores and sends on (larksyncwire), which the built-in sync converts to and from
+// (server/internal/modules/lark/larksync/reader.go). Values that reach storage (keys, cursors, entries) are the same in both.
 //
 //persona:layer contract
 package wire

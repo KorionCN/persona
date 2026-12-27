@@ -2,48 +2,17 @@ package larksync
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/extensions/lark/syncread"
 	"github.com/nwverse/persona/server/extensions/lark/syncread/syncreadtest"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/larksyncwire"
 )
-
-// A search that found nothing or failed is said in the hub's log.
-func TestSearchOutcomeIsLogged(t *testing.T) {
-	w := newServiceWorld(t)
-	none := `{"v":2,"done":true,"last_hits":0,"windows_checked":1,"zero_runs":2}`
-	w.svc.logSearchOutcome("primary~a1", map[string]string{larksyncwire.ResDocSearch: none, larksyncwire.ResMinuteSearch: none}, []larksyncwire.ResourceError{
-		{Resource: larksyncwire.ResDocSearch, Kind: larksyncwire.ErrKindTransient, Detail: "503"},
-	})
-	logs := strings.Join(w.host.logged(), "\n")
-	if !strings.Contains(logs, "docs_search failed (transient): 503") ||
-		!strings.Contains(logs, "docs_search completed with 0 hits (windows=1, zero_runs=2)") ||
-		!strings.Contains(logs, "minutes_search completed with 0 hits (windows=1, zero_runs=2)") {
-		t.Fatalf("unexpected search outcome logs:\n%s", logs)
-	}
-}
-
-// The hub's log says which minutes were kept without their transcript, and how many other documents were kept
-// without their content.
-func TestLogUnreadableNamesMinutesAndCountsDocuments(t *testing.T) {
-	w := newServiceWorld(t)
-	w.svc.logUnreadable("primary~a1", larksyncwire.Result{Docs: []larksyncwire.Doc{
-		{ObjType: "minutes", ObjToken: "obcnM20000000000", Note: "unreadable: get minute (permission denied, code 2091005)"},
-		{ObjType: "docx", ObjToken: "doxN", Note: "unreadable: docx blocks (forbidden, code 1770032)"},
-		{ObjType: "docx", ObjToken: "dox000000000039xxxxxxxxxxxx", Body: "fine"},
-	}})
-	logs := w.host.logged()
-	if len(logs) != 2 || !strings.Contains(logs[0], "minute obcnM20000000000") || !strings.Contains(logs[0], "permission denied") || !strings.Contains(logs[1], "1 documents") {
-		t.Fatalf("logs = %q", logs)
-	}
-}
 
 // On a docs_standard binding (which does not read IM), link-only Feishu/Lark document, wiki, and minutes stubs
 // recorded in the knowledge base by other connectors enter links_queue, resolve wiki nodes to obj_token with aliases,
@@ -85,7 +54,7 @@ func TestDocsStandardBackfillsExternalKBDocWikiAndMinuteLinks(t *testing.T) {
 	w := newServiceWorld(t)
 	w.clock = syncreadtest.Now
 	w.host.primaryApp.Domain = f.URL
-	w.svc.newSyncer = func() larksyncwire.Syncer { return NewSyncer(nil, clk.Now) }
+	w.svc.newSyncer = func() reader { return syncread.NewSyncer(nil, clk.Now) }
 	key, _ := w.adopt(t, larksyncwire.PrimaryBot, "ou_owner", "tok", "ref", 2*time.Hour)
 	w.host.bodylessKB = []kbwire.Item{
 		{Kind: "docs", ID: "dox000000000016xxxxxxxxxxxx", Source: "lark", URL: "https://tenant.feishu.cn/docx/dox000000000016xxxxxxxxxxxx", At: syncreadtest.Now.Add(-time.Hour)},
@@ -141,13 +110,13 @@ func TestLarkSyncPartialRunsEndFailuresAndKeepChatRunsOnTime(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	var next larksyncwire.Result
+	var next syncread.Result
 	var mode string
-	w.script("bsync", acc, func(_ context.Context, b larksyncwire.Binding, _ func(context.Context) (string, error), _ map[string]string, _ larksyncwire.Index) (larksyncwire.Result, error) {
+	w.script("bsync", acc, func(_ context.Context, b syncread.Binding, _ func(context.Context) (string, error), _ map[string]string, _ syncread.Index) (syncread.Result, error) {
 		mode = b.Mode
 		return next, nil
 	})
-	run := func(wantMode string, res larksyncwire.Result) syncBinding {
+	run := func(wantMode string, res syncread.Result) syncBinding {
 		t.Helper()
 		mode, next = "none", res
 		w.svc.tickOnce(ctx)
@@ -157,26 +126,26 @@ func TestLarkSyncPartialRunsEndFailuresAndKeepChatRunsOnTime(t *testing.T) {
 		return w.binding(t, key)
 	}
 
-	b := run(larksyncwire.ModeFull, larksyncwire.Result{Partial: true, Cursors: map[string]string{larksyncwire.ResSearch: `{"to":9,"gaps":[[1,5]]}`}})
+	b := run(larksyncwire.ModeFull, syncread.Result{Partial: true, Cursors: map[string]string{larksyncwire.ResSearch: `{"to":9,"gaps":[[1,5]]}`}})
 	if !b.NextRunAt.Equal(w.now().Add(partialNext)) || !b.NextIMRunAt.Equal(w.now().Add(imEvery)) {
 		t.Fatalf("after a partial full run: next full %v, next chat run %v", b.NextRunAt.Sub(w.now()), b.NextIMRunAt.Sub(w.now()))
 	}
 
 	w.advance(imEvery)
-	b = run(larksyncwire.ModeIM, larksyncwire.Result{Partial: true, Cursors: map[string]string{"im:oc_1": "1"},
-		Errors: []larksyncwire.ResourceError{{Resource: larksyncwire.ResSearch, Kind: larksyncwire.ErrKindOther, Detail: "invalid param"}}})
+	b = run(larksyncwire.ModeIM, syncread.Result{Partial: true, Cursors: map[string]string{"im:oc_1": "1"},
+		Errors: []syncread.ResourceError{{Resource: larksyncwire.ResSearch, Kind: larksyncwire.ErrKindOther, Detail: "invalid param"}}})
 	if !b.IncrementalSync.ActiveFailure() || !slices.Equal(b.IncrementalFailed, []string{larksyncwire.ResSearch}) {
 		t.Fatalf("after the failure: %+v %v", b.IncrementalSync, b.IncrementalFailed)
 	}
 
 	w.advance(imEvery)
-	b = run(larksyncwire.ModeIM, larksyncwire.Result{Partial: true, Cursors: map[string]string{"im:oc_1": "2"}, Completed: []string{larksyncwire.ResIM, "im:oc_1"}})
+	b = run(larksyncwire.ModeIM, syncread.Result{Partial: true, Cursors: map[string]string{"im:oc_1": "2"}, Completed: []string{larksyncwire.ResIM, "im:oc_1"}})
 	if !b.IncrementalSync.ActiveFailure() {
 		t.Fatalf("a run that did not finish the search ended its failure: %+v", b.IncrementalSync)
 	}
 
 	w.advance(imEvery)
-	b = run(larksyncwire.ModeIM, larksyncwire.Result{Partial: true, Cursors: map[string]string{"im:oc_1": "3"}, Completed: []string{larksyncwire.ResSearch}})
+	b = run(larksyncwire.ModeIM, syncread.Result{Partial: true, Cursors: map[string]string{"im:oc_1": "3"}, Completed: []string{larksyncwire.ResSearch}})
 	if b.IncrementalSync.State != connectorwire.SyncHealthy || len(b.IncrementalFailed) != 0 {
 		t.Fatalf("the finished search left its failure: %+v %v", b.IncrementalSync, b.IncrementalFailed)
 	}
@@ -257,54 +226,6 @@ func TestLarkSyncFailureEndsWithItsStep(t *testing.T) {
 				t.Errorf("full runs: %q %v, want %q %v", b.FullSync.State, b.FullFailed, tc.full, tc.fullF)
 			}
 		})
-	}
-}
-
-// outboxRows propagates canonical kbwire.Item.Signals for documents and leaves Signals empty for meetings (minutes).
-func TestOutboxRowsPropagateDocSignals(t *testing.T) {
-	b := larksyncwire.Binding{Key: "primary~a1", AccountID: "feishu:tenant_x:ou_owner"}
-	res := larksyncwire.Result{
-		Docs: []larksyncwire.Doc{
-			{
-				Key:      larksyncwire.KeyDoc + "dox000000000001xxxxxxxxxxxx",
-				Kind:     "docs",
-				ObjToken: "dox000000000001xxxxxxxxxxxx",
-				ObjType:  "docx",
-				Title:    "Authored And Viewed",
-				Revision: 2,
-				Body:     "hello",
-				At:       syncreadtest.Now,
-				Signals:  []string{kbwire.SignalViewed, kbwire.SignalAuthored, kbwire.SignalViewed},
-			},
-			{
-				Key:      larksyncwire.KeyMinute + "obcn100000000000",
-				Kind:     "meetings",
-				ObjToken: "obcn100000000000",
-				ObjType:  "minutes",
-				Title:    "Weekly Sync",
-				Revision: 1,
-				Body:     "transcript",
-				At:       syncreadtest.Now,
-				Signals:  []string{kbwire.SignalViewed}, // must not leak onto meetings
-			},
-		},
-	}
-	rows, _, docs := outboxRows(b, res, syncreadtest.Now)
-	if docs != 2 || len(rows) != 2 {
-		t.Fatalf("outboxRows = %d rows (%d docs), want 2", len(rows), docs)
-	}
-	var docItem, meetingItem kbwire.Item
-	if err := json.Unmarshal(rows[0].Payload, &docItem); err != nil {
-		t.Fatal(err)
-	}
-	if err := json.Unmarshal(rows[1].Payload, &meetingItem); err != nil {
-		t.Fatal(err)
-	}
-	if want := []string{kbwire.SignalAuthored, kbwire.SignalViewed}; !slices.Equal(docItem.Signals, want) {
-		t.Errorf("docItem.Signals = %v, want %v", docItem.Signals, want)
-	}
-	if len(meetingItem.Signals) != 0 {
-		t.Errorf("meetingItem.Signals = %v, want empty", meetingItem.Signals)
 	}
 }
 

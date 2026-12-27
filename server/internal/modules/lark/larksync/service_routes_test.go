@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/extensions/lark/syncread"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/larksyncwire"
 )
@@ -78,12 +79,12 @@ func TestLarkSyncRoutesChangeTheBindings(t *testing.T) {
 	}
 
 	ran := make(chan struct{})
-	w.script(larksyncwire.PrimaryBot, acc, func(ctx context.Context, _ larksyncwire.Binding, token func(context.Context) (string, error), _ map[string]string, _ larksyncwire.Index) (larksyncwire.Result, error) {
+	w.script(larksyncwire.PrimaryBot, acc, func(ctx context.Context, _ syncread.Binding, token func(context.Context) (string, error), _ map[string]string, _ syncread.Index) (syncread.Result, error) {
 		defer close(ran)
 		if _, err := token(ctx); err != nil {
-			return larksyncwire.Result{}, err
+			return syncread.Result{}, err
 		}
-		return larksyncwire.Result{Cursors: map[string]string{"drive": "9"}}, nil
+		return syncread.Result{Cursors: map[string]string{"drive": "9"}}, nil
 	})
 	if code, _ := w.do(t, "POST", "/api/v1/bots/feishu/sync/bindings/"+key+"/run", ""); code != 200 {
 		t.Fatalf("run: %d", code)
@@ -265,14 +266,14 @@ func TestLarkSyncSheetScopeGapKeepsHealthAndCounts(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	gap := larksyncwire.ResourceError{Resource: scopeGapResource + "sheet", Kind: larksyncwire.ErrKindScope,
+	gap := syncread.ResourceError{Resource: syncread.ScopeGapResource + "sheet", Kind: larksyncwire.ErrKindScope,
 		Detail: "unreadable: list sheets (" + sheetsScopeRefused + ", code 99991679)"}
-	result := larksyncwire.Result{
-		Docs:    []larksyncwire.Doc{{Key: larksyncwire.KeyDoc + "dox000000000004xxxxxxxxxxxx", Kind: "docs", ObjToken: "dox000000000004xxxxxxxxxxxx", ObjType: "docx", Title: "Plan", Revision: 1, Body: "# Plan", BodyHash: "h1"}},
+	result := syncread.Result{
+		Docs:    []syncread.Doc{{Key: larksyncwire.KeyDoc + "dox000000000004xxxxxxxxxxxx", Kind: "docs", ObjToken: "dox000000000004xxxxxxxxxxxx", ObjType: "docx", Title: "Plan", Revision: 1, Body: "# Plan", BodyHash: "h1"}},
 		Cursors: map[string]string{"drive": "100"},
-		Errors:  []larksyncwire.ResourceError{gap},
+		Errors:  []syncread.ResourceError{gap},
 	}
-	w.script(larksyncwire.PrimaryBot, acc, func(context.Context, larksyncwire.Binding, func(context.Context) (string, error), map[string]string, larksyncwire.Index) (larksyncwire.Result, error) {
+	w.script(larksyncwire.PrimaryBot, acc, func(context.Context, syncread.Binding, func(context.Context) (string, error), map[string]string, syncread.Index) (syncread.Result, error) {
 		return result, nil
 	})
 
@@ -311,7 +312,7 @@ func TestLarkSyncSheetScopeGapKeepsHealthAndCounts(t *testing.T) {
 	}
 
 	// A refusal that names no scope of the tier is not dropped: it stays the binding's missing-scope error.
-	result.Errors = []larksyncwire.ResourceError{{Resource: scopeGapResource + "sheet", Kind: larksyncwire.ErrKindScope, Detail: "missing sheets scope"}}
+	result.Errors = []syncread.ResourceError{{Resource: syncread.ScopeGapResource + "sheet", Kind: larksyncwire.ErrKindScope, Detail: "missing sheets scope"}}
 	if err := w.svc.runMode(ctx, key, larksyncwire.ModeFull); err != nil {
 		t.Fatal(err)
 	}
@@ -373,15 +374,15 @@ func TestLarkSyncRestrictedChatKeepsHealthAndIsListed(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	restricted := larksyncwire.ResourceError{Resource: "im:oc_restricted", Kind: larksyncwire.ErrKindUnreadable, Name: "Restricted group",
+	restricted := syncread.ResourceError{Resource: "im:oc_restricted", Kind: larksyncwire.ErrKindUnreadable, Name: "Restricted group",
 		Detail: "lark list messages: unreadable The chat type is not supported, ext=Chat open Restricted Mode, don't allow copying or forwarding messages"}
-	result := larksyncwire.Result{
-		Messages: []larksyncwire.Message{{ID: "om_g1", ChatID: "oc_good", Text: "fine", At: w.now()}},
-		Docs:     []larksyncwire.Doc{{Key: larksyncwire.KeyDoc + "dox000000000004xxxxxxxxxxxx", Kind: "docs", ObjToken: "dox000000000004xxxxxxxxxxxx", ObjType: "docx", Title: "Plan", Revision: 1, Body: "# Plan", BodyHash: "h1"}},
+	result := syncread.Result{
+		Messages: []syncread.Message{{ID: "om_g1", ChatID: "oc_good", Text: "fine", At: w.now()}},
+		Docs:     []syncread.Doc{{Key: larksyncwire.KeyDoc + "dox000000000004xxxxxxxxxxxx", Kind: "docs", ObjToken: "dox000000000004xxxxxxxxxxxx", ObjType: "docx", Title: "Plan", Revision: 1, Body: "# Plan", BodyHash: "h1"}},
 		Cursors:  map[string]string{"im:oc_good": "100", "drive": "100"},
-		Errors:   []larksyncwire.ResourceError{restricted},
+		Errors:   []syncread.ResourceError{restricted},
 	}
-	w.script(larksyncwire.PrimaryBot, acc, func(context.Context, larksyncwire.Binding, func(context.Context) (string, error), map[string]string, larksyncwire.Index) (larksyncwire.Result, error) {
+	w.script(larksyncwire.PrimaryBot, acc, func(context.Context, syncread.Binding, func(context.Context) (string, error), map[string]string, syncread.Index) (syncread.Result, error) {
 		return result, nil
 	})
 
@@ -414,7 +415,7 @@ func TestLarkSyncRestrictedChatKeepsHealthAndIsListed(t *testing.T) {
 	}
 
 	// An IM run that does not reach the chat keeps it listed.
-	result = larksyncwire.Result{Cursors: map[string]string{"im:oc_good": "200"}}
+	result = syncread.Result{Cursors: map[string]string{"im:oc_good": "200"}}
 	if err := w.svc.runMode(ctx, key, larksyncwire.ModeIM); err != nil {
 		t.Fatal(err)
 	}
@@ -423,7 +424,7 @@ func TestLarkSyncRestrictedChatKeepsHealthAndIsListed(t *testing.T) {
 	}
 
 	// A run that reads the chat drops it.
-	result = larksyncwire.Result{Cursors: map[string]string{"im:oc_restricted": "300"}}
+	result = syncread.Result{Cursors: map[string]string{"im:oc_restricted": "300"}}
 	if err := w.svc.runMode(ctx, key, larksyncwire.ModeFull); err != nil {
 		t.Fatal(err)
 	}
@@ -676,15 +677,15 @@ func TestDeleteBindingDuringRunPreventsOverlapAndStaleCursorCommit(t *testing.T)
 	var closeRelease1 sync.Once
 	unlock1 := func() { closeRelease1.Do(func() { close(release1) }) }
 	t.Cleanup(unlock1)
-	w.script(larksyncwire.PrimaryBot, acc, func(runCtx context.Context, _ larksyncwire.Binding, _ func(context.Context) (string, error), _ map[string]string, _ larksyncwire.Index) (larksyncwire.Result, error) {
+	w.script(larksyncwire.PrimaryBot, acc, func(runCtx context.Context, _ syncread.Binding, _ func(context.Context) (string, error), _ map[string]string, _ syncread.Index) (syncread.Result, error) {
 		close(started1)
 		go func() {
 			<-runCtx.Done()
 			close(canceled1)
 		}()
 		<-release1
-		return larksyncwire.Result{
-			Messages: []larksyncwire.Message{{ID: "om_stale", ChatID: "oc_stale", Text: "stale", At: w.now()}},
+		return syncread.Result{
+			Messages: []syncread.Message{{ID: "om_stale", ChatID: "oc_stale", Text: "stale", At: w.now()}},
 			Cursors:  map[string]string{"drive": "stale-from-run1"},
 		}, nil
 	})
@@ -716,9 +717,9 @@ func TestDeleteBindingDuringRunPreventsOverlapAndStaleCursorCommit(t *testing.T)
 	}
 
 	var run2SeenCursors map[string]string
-	w.script(larksyncwire.PrimaryBot, acc, func(_ context.Context, _ larksyncwire.Binding, _ func(context.Context) (string, error), cursors map[string]string, _ larksyncwire.Index) (larksyncwire.Result, error) {
+	w.script(larksyncwire.PrimaryBot, acc, func(_ context.Context, _ syncread.Binding, _ func(context.Context) (string, error), cursors map[string]string, _ syncread.Index) (syncread.Result, error) {
 		run2SeenCursors = cursors
-		return larksyncwire.Result{Cursors: map[string]string{"drive": "fresh-run2"}}, nil
+		return syncread.Result{Cursors: map[string]string{"drive": "fresh-run2"}}, nil
 	})
 
 	// While run 1 is still active, a second run for the same key must not overlap it.
@@ -850,14 +851,14 @@ func TestDeleteSyncBotDuringRunRevokesBindingAndDropsCursors(t *testing.T) {
 	var closeRelease sync.Once
 	unlock := func() { closeRelease.Do(func() { close(release) }) }
 	t.Cleanup(unlock)
-	w.script("bsync", acc, func(runCtx context.Context, _ larksyncwire.Binding, _ func(context.Context) (string, error), _ map[string]string, _ larksyncwire.Index) (larksyncwire.Result, error) {
+	w.script("bsync", acc, func(runCtx context.Context, _ syncread.Binding, _ func(context.Context) (string, error), _ map[string]string, _ syncread.Index) (syncread.Result, error) {
 		close(started)
 		go func() {
 			<-runCtx.Done()
 			close(canceled)
 		}()
 		<-release
-		return larksyncwire.Result{Cursors: map[string]string{"drive": "bot-stale"}}, nil
+		return syncread.Result{Cursors: map[string]string{"drive": "bot-stale"}}, nil
 	})
 
 	runErr := make(chan error, 1)
