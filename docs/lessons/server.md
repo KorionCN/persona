@@ -1,5 +1,18 @@
 # Lessons: hub / node and networking
 
+## A marker that two kinds of install share cannot decide a changed default (2026-12-27, #39560)
+
+Recording and Health went from on to off by default, and an upgrade kept them on where the settings proved an older
+manager. Hubs first installed on v0.19.0 to v0.26.0 had recorded the opposite (`migrations.builtin_prior_manager=false`),
+the same as a new v0.27.0 install, so eight stable releases lost both modules without a notice. The comment called this a
+narrow window; nobody had listed the releases in it.
+
+- Before flipping a default, list the stable releases whose installs reach the new code, and upgrade a real install of
+  the newest one, used and unused. A fixture written from memory of the settings repeats the same assumption.
+- Where the settings cannot tell, ask the owner of the data whether there is any (`modruntime.SavedData`): read-only,
+  stopping at the first row or name, and before the knowledge base and the modules start.
+- Rows a migration seeds are not use: the strength exercise catalog exists on a hub nobody logged a set on.
+
 ## `FOR UPDATE` locks no row that is not there yet (2026-12-27, #44300)
 
 `mergeLarkSyncIndex` read the stored rows with `SELECT … FOR UPDATE`, merged in Go and wrote with `ON CONFLICT DO UPDATE`.
@@ -9,6 +22,18 @@ insert the missing rows first (`INSERT … ON CONFLICT DO NOTHING RETURNING`, in
 transaction waits at the insert and reads what the first wrote. Insert in one fixed order, or overlapping writers deadlock.
 Test it with a second transaction that `pg_blocking_pids` shows waiting, not with goroutines that may never meet
 (`TestLarkSyncIndexMergesConcurrentNewKeys`, `TestLarkSyncIndexOverlappingCommits`).
+
+## A sequence that was never used also has `last_value` 1 (2026-12-27, #44300)
+
+`SELECT setval(…) … WHERE last_value < $1` did not move a sequence nobody had used to 1: it already read 1, only with
+`is_called` false. The next value would have been 1 again. Compare with `last_value` and `is_called` together, and let a
+property test draw 0 as "never used" (`TestLarkSyncTakesBackASequenceOfAnyLength`).
+
+## A type that stands for a string in kept JSON needs `MarshalText`, not `MarshalJSON` (2026-12-27, #44300)
+
+A `MarshalJSON` that calls `json.Marshal` escapes `<`, `>` and `&` whatever the encoder around it was told, so records
+written with `SetEscapeHTML(false)` changed their bytes. The encoder writes the text of a `MarshalText` as it writes a
+string (`TestFailureIsKeptAsItsWords`). With `omitempty` such a struct is always written: use `omitzero`.
 
 ## Compare a thing with the last list that showed it, not with the last list (2026-12-25, #41280)
 
