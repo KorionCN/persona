@@ -132,12 +132,12 @@ type RecallRequest struct {
 	// AuthorizedTiers carries explicit user grants ("life", "health") when
 	// CallerScene is third_party_ext; ignored for all other scenes.
 	AuthorizedTiers []string `json:"authorized_tiers,omitempty"`
-	Projects            []string `json:"projects,omitempty"`
-	Query               string   `json:"query,omitempty"`
-	TaskType            string   `json:"task_type,omitempty"`
-	ToolScopes          []string `json:"tool_scopes,omitempty"`
-	ErrorSig            string   `json:"error_sig,omitempty"`
-	Kinds               []string `json:"kinds,omitempty"`
+	Projects        []string `json:"projects,omitempty"`
+	Query           string   `json:"query,omitempty"`
+	TaskType        string   `json:"task_type,omitempty"`
+	ToolScopes      []string `json:"tool_scopes,omitempty"`
+	ErrorSig        string   `json:"error_sig,omitempty"`
+	Kinds           []string `json:"kinds,omitempty"`
 	// Entities optionally carries normalized project/people/system anchors.
 	Entities []string `json:"entities,omitempty"`
 	// ExcludeIDs are items already injected this session (platform-side gate).

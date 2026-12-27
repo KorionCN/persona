@@ -2521,7 +2521,7 @@ func queryLiveRecallCandidatesWithIndex(
 			if entryTombstoned(in.State, h.e, derived.excluded, in.Tombstones) {
 				src.Tombstoned = true
 			}
-			if it, _, ok := memsrc.ProjectRecallSource(src, opts, day); ok {
+			if it, _, ok := memsrc.ProjectRecallSource(src, opts, day); ok && tierAllowed(it.PrivacyTier, allowLife, allowHealth) {
 				out = append(out, it)
 				seen[it.ID] = true
 			}
@@ -2532,7 +2532,7 @@ func queryLiveRecallCandidatesWithIndex(
 		if _, ok := scoreMasks(c.anchorMask, c.bodyMask, c.entMask, c.projMask); !ok {
 			continue
 		}
-		if it, _, ok := memsrc.ProjectRecallSource(derived.sidecars[c.sidecarIdx], opts, day); ok && !seen[it.ID] {
+		if it, _, ok := memsrc.ProjectRecallSource(derived.sidecars[c.sidecarIdx], opts, day); ok && !seen[it.ID] && tierAllowed(it.PrivacyTier, allowLife, allowHealth) {
 			out = append(out, it)
 			seen[it.ID] = true
 		}

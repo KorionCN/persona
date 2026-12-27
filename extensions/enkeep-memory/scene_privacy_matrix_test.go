@@ -570,7 +570,7 @@ func TestScenePrivacy_M5M6M7_IndexInvalidationSidecarsAndToolError(t *testing.T)
 	// The stale index MUST be invalidated so work_space never receives the unrelabeled health entry.
 	eUnrelabeled := &entry.Entry{
 		ID: "e-rollback-health", Facet: entry.World, Status: entry.Stable, Domain: entry.Work,
-		Text: "Synthetic resting heart rate rollbacktok overnight reading.",
+		Text:  "Synthetic resting heart rate rollbacktok overnight reading.",
 		Count: 3, Sessions: 2, ActiveDays: days, Evidence: ev, Last: "2026-12-20",
 	}
 	stV1 := &store.State{DomainRelabelVersion: 1, Entries: map[string]*entry.Entry{eUnrelabeled.ID: eUnrelabeled}}
@@ -632,8 +632,8 @@ func TestScenePrivacy_M5M6M7_IndexInvalidationSidecarsAndToolError(t *testing.T)
 				ID: "tool-health", Facet: entry.Tools, Status: entry.Stable, Domain: entry.Health,
 				Categories: []entry.Category{{Name: entry.CatHealth, By: entry.ByModel}},
 				Object:     "git", Pitfall: "health_export_format mismatch on wearable archive",
-				Text:       "Wearable health export archive format mismatch", Fix: "Pass --format=json to export health archive",
-				Sessions:   2, Count: 2, ActiveDays: days, Evidence: ev, Last: "2026-12-20",
+				Text: "Wearable health export archive format mismatch", Fix: "Pass --format=json to export health archive",
+				Sessions: 2, Count: 2, ActiveDays: days, Evidence: ev, Last: "2026-12-20",
 			},
 		},
 	}
@@ -784,7 +784,7 @@ func TestScenePrivacy_Round3_SealingN6_EngineeringNonRegressionAndPositiveRecall
 			},
 			"life-positive": {
 				ID: "life-positive", Facet: entry.World, Status: entry.Stable, Domain: entry.Life,
-				Text: "Synthetic weekend sourdough baking schedule toklifepos.",
+				Text:  "Synthetic weekend sourdough baking schedule toklifepos.",
 				Count: 3, Sessions: 2, ActiveDays: days, Evidence: ev, Last: "2026-12-20",
 			},
 		},

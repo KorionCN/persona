@@ -2,6 +2,7 @@ package entry
 
 import (
 	"math/bits"
+	"slices"
 	"strings"
 )
 
@@ -84,7 +85,7 @@ var (
 		"health": true, "medical": true, "clinical": true, "健康": true, "医疗": true,
 	}
 	healthCatExact = map[string]bool{
-		"health": true, "medical": true, "clinical": true, "health_lifestyle": true, "健康": true, "医疗": true,
+		"health": true, "medical": true, "clinical": true, "medical_clinic": true, "health_lifestyle": true, "健康": true, "医疗": true,
 	}
 	lifeCatExact = map[string]bool{
 		"finance": true, "relationships": true, "relationship": true, "emotion": true, "legal_id": true,
@@ -234,9 +235,10 @@ func ClassifyPrivacy(in PrivacyInput) PrivacyTier {
 		}
 	}
 	knownPublic := IsKnownPublicDomain(in.Domain)
-	explicitDomain := strings.TrimSpace(in.Domain) != ""
+	domTrim := strings.TrimSpace(in.Domain)
+	explicitDomain := domTrim != "" && !strings.EqualFold(domTrim, General)
 	// Transitional pre-relabel guard: OriginSpaces heuristics (segment-exact match on main's
-	// existing space tokens) apply ONLY when Domain is absent; never overwrite an explicit
+	// existing space tokens) apply ONLY when Domain is absent/general; never overwrite an explicit
 	// model/relabeled Domain. Delete together with LegacyHealthFallback once #43227 stock
 	// relabeling completes.
 	useOriginSpace := !explicitDomain
@@ -305,6 +307,48 @@ func ClassifyEntryPrivacy(e *Entry, legacyHealthFallback bool, extraSources ...*
 	return ClassifyEntryPrivacyWithAnchors(e, legacyHealthFallback, nil, extraSources...)
 }
 
+// EntryPrivacyCategories returns e's effective category tokens for privacy classification,
+// honoring CatsRemoved (both canonical and raw names) and GuardrailExempt while retaining
+// non-canonical/CJK category names and legacy e.Sensitive values.
+func EntryPrivacyCategories(e *Entry) []string {
+	if e == nil {
+		return nil
+	}
+	exempt := IsGuardrailExempt(e) && CanExemptGuardrail(e)
+	var out []string
+	add := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return
+		}
+		if canon := CategoryOf(raw); canon != "" {
+			if slices.Contains(e.CatsRemoved, canon) || slices.Contains(e.CatsRemoved, raw) {
+				return
+			}
+			if !slices.Contains(out, canon) {
+				out = append(out, canon)
+			}
+			return
+		}
+		if slices.Contains(e.CatsRemoved, raw) {
+			return
+		}
+		if !slices.Contains(out, raw) {
+			out = append(out, raw)
+		}
+	}
+	for _, c := range e.Categories {
+		if exempt && c.By != ByUser {
+			continue
+		}
+		add(c.Name)
+	}
+	if !exempt {
+		add(e.Sensitive)
+	}
+	return out
+}
+
 // ClassifyEntryPrivacyWithAnchors is ClassifyEntryPrivacy with optional recall entity anchors
 // (consulted ONLY when legacyHealthFallback is true).
 func ClassifyEntryPrivacyWithAnchors(e *Entry, legacyHealthFallback bool, extraEntities []string, extraSources ...*Entry) PrivacyTier {
@@ -331,7 +375,7 @@ func ClassifyEntryPrivacyWithAnchors(e *Entry, legacyHealthFallback bool, extraE
 		if len(e.AntiPatterns) > 0 {
 			texts = append(texts, e.AntiPatterns...)
 		}
-		ents = []string{e.ID, e.OriginSpace, e.Type, e.Subject, e.Target, e.Object, e.Impact.Object, e.WorkflowKind, e.LedgerRef}
+		ents = []string{e.ID, e.OriginSpace, e.OriginVersion, e.Type, e.Subject, e.Target, e.Object, e.Impact.Object, e.WorkflowKind, e.LedgerRef, e.First, e.Last, e.Updated}
 		for _, sc := range e.Scopes {
 			ents = append(ents, sc.Name)
 		}
@@ -341,7 +385,7 @@ func ClassifyEntryPrivacyWithAnchors(e *Entry, legacyHealthFallback bool, extraE
 	}
 	return ClassifyPrivacy(PrivacyInput{
 		Domain:               e.Domain,
-		Categories:           e.Cats(),
+		Categories:           EntryPrivacyCategories(e),
 		OriginSpaces:         spaces,
 		WorkMethod:           IsWorkMethodFacet(e.Facet),
 		GuardrailExempt:      exempt,

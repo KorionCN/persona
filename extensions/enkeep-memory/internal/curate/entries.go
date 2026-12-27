@@ -567,7 +567,7 @@ func mergeSighting(old, e *entry.Entry, day string, hints entry.SessionHintLooku
 	}
 	sort.Strings(old.ObservedUserWeeks)
 	old.Evidence = trimEvidence(old.Evidence)
-	old.MergeCategories(e)              // what a sighting carries, the entry carries (0.2.0-beta.40)
+	old.MergeCategories(e) // what a sighting carries, the entry carries (0.2.0-beta.40)
 	if old.Domain != "" || e.Domain != "" {
 		old.Domain = entry.ReconcileDomain(old.Domain, e.Domain, entry.IsWorkMethodFacet(old.Facet))
 	}

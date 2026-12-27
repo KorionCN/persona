@@ -317,4 +317,3 @@ func TestFilterHotRecallItems_PreservesUpdatedPrivacyTier(t *testing.T) {
 		t.Fatalf("filterHotRecallItems mutated backing slice in place: %+v", items[0])
 	}
 }
-

@@ -620,7 +620,9 @@ func (s sealedMemoryRPC) MarshalJSON() ([]byte, error) {
 }
 
 func handleSealedRPC(fn func(context.Context, string, json.RawMessage) (sealedMemoryRPC, error)) ext.Handler {
-	return func(ctx context.Context, method string, raw json.RawMessage) (any, error) { return fn(ctx, method, raw) }
+	return func(ctx context.Context, method string, raw json.RawMessage) (any, error) {
+		return fn(ctx, method, raw)
+	}
 }
 
 func classifyGatedAnalogyPrivacy(ag analogy.GatedAnalogy) entry.PrivacyTier {

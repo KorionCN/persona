@@ -990,9 +990,9 @@ type Params struct {
 	// Unified recall scene parameters (all omitempty). They are
 	// part of the scene fingerprint so pagination cursors never leak across
 	// task/tool/error/kinds scenes.
-	TaskType            string   `json:"task_type,omitempty"`
-	ToolScopes          []string `json:"tool_scopes,omitempty"`
-	ErrorSig            string   `json:"error_sig,omitempty"`
+	TaskType        string   `json:"task_type,omitempty"`
+	ToolScopes      []string `json:"tool_scopes,omitempty"`
+	ErrorSig        string   `json:"error_sig,omitempty"`
 	Kinds           []string `json:"kinds,omitempty"`
 	CallerScene     string   `json:"caller_scene,omitempty"`
 	AuthorizedTiers []string `json:"authorized_tiers,omitempty"`

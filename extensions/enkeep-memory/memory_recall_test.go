@@ -736,13 +736,13 @@ func TestPrivacyMatrix_HotIndexAndLiveLookupParity(t *testing.T) {
 
 	items := []itemSpec{
 		{
-			name: "life_space_labeled_work", targetID: "e-life-space-work", queryTok: "zephyrlife",
+			name: "life_space_unlabeled_domain", targetID: "e-life-space-work", queryTok: "zephyrlife",
 			allowWork: false, allowPriv: true,
 			build: func() RecallProjectionInputs {
 				return RecallProjectionInputs{State: &store.State{Entries: map[string]*entry.Entry{
 					"e-life-space-work": {
 						ID: "e-life-space-work", Facet: entry.World, Status: entry.Stable,
-						Domain: memsrc.WireDomainWork, OriginSpace: "personal/visa",
+						Domain: "", OriginSpace: "personal/visa",
 						Text: "Checklist for zephyrlife renewal documents.", ActiveDays: days, Sessions: 2, Count: 2, Evidence: ev,
 					},
 				}}}
@@ -806,7 +806,7 @@ func TestPrivacyMatrix_HotIndexAndLiveLookupParity(t *testing.T) {
 					},
 					"m-life": {
 						ID: "m-life", Facet: entry.World, Status: entry.Stable,
-						Domain: memsrc.WireDomainWork, OriginSpace: "life/family",
+						Domain: "", OriginSpace: "life/family",
 						Text: "Child item from life space.", ActiveDays: days, Sessions: 2, Count: 2, Evidence: ev,
 					},
 				}}}
@@ -877,7 +877,7 @@ func TestPrivacyMatrix_HotIndexAndLiveLookupParity(t *testing.T) {
 			build: func() RecallProjectionInputs {
 				return RecallProjectionInputs{
 					Stances: []entry.StanceExportView{{
-						ID: "st-life-space", Layer: "stance", Domain: memsrc.WireDomainWork,
+						ID: "st-life-space", Layer: "stance", Domain: memsrc.WireDomainGeneral,
 						OriginSpace: "life/private", Topic: "velvetstance",
 						Text:   "Prefer calm low-density itineraries for velvetstance trips.",
 						Status: "active", RecordStatus: "active", SpeakerVerified: true, Confidence: "high",
@@ -911,7 +911,7 @@ func TestPrivacyMatrix_HotIndexAndLiveLookupParity(t *testing.T) {
 			build: func() RecallProjectionInputs {
 				return RecallProjectionInputs{
 					Stances: []entry.StanceExportView{{
-						ID: "st-reinc-health", Layer: "stance", Domain: memsrc.WireDomainWork,
+						ID: "st-reinc-health", Layer: "stance", Domain: memsrc.WireDomainGeneral,
 						Topic: "berylhealth", Text: "Use simple baseline notes for berylhealth tracking.",
 						Where: &entry.StanceWhereView{
 							Mode:       "limited",
@@ -927,14 +927,14 @@ func TestPrivacyMatrix_HotIndexAndLiveLookupParity(t *testing.T) {
 			name: "stance_where_places_opaque_life_name", targetID: "st:st-where-life", queryTok: "garnetlife",
 			allowWork: false, allowPriv: true,
 			build: func() RecallProjectionInputs {
-				cjkPersonalLife := string([]rune{0x4e2a, 0x4eba, 0x751f, 0x6d3b})
+				cjkLife := string([]rune{0x751f, 0x6d3b})
 				return RecallProjectionInputs{
 					Stances: []entry.StanceExportView{{
-						ID: "st-where-life", Layer: "stance", Domain: memsrc.WireDomainWork,
+						ID: "st-where-life", Layer: "stance", Domain: memsrc.WireDomainGeneral,
 						Topic: "garnetlife", Text: "Keep garnetlife weekend plans lightweight.",
 						Where: &entry.StanceWhereView{
 							Mode:   "limited",
-							Places: []entry.StancePlaceRef{{Kind: "space", ID: "oc_space_opaque_93", Name: cjkPersonalLife}},
+							Places: []entry.StancePlaceRef{{Kind: "space", ID: "oc_space_opaque_93", Name: cjkLife}},
 						},
 						Status: "active", RecordStatus: "active", SpeakerVerified: true, Confidence: "high",
 						UpdatedAt: "2026-12-20T00:00:00Z",
@@ -948,7 +948,7 @@ func TestPrivacyMatrix_HotIndexAndLiveLookupParity(t *testing.T) {
 			build: func() RecallProjectionInputs {
 				return RecallProjectionInputs{
 					Stances: []entry.StanceExportView{{
-						ID: "st-reinc-life", Layer: "stance", Domain: memsrc.WireDomainWork,
+						ID: "st-reinc-life", Layer: "stance", Domain: memsrc.WireDomainGeneral,
 						Topic: "peridotlife", Text: "Keep peridotlife travel notes concise.",
 						Where: &entry.StanceWhereView{
 							Mode:       "limited",

@@ -373,10 +373,11 @@ func buildRecallSnapshotDerived(in RecallProjectionInputs, key recallSnapshotKey
 	var sidecarCls []memsrc.RecallPrivacyClass
 	var sidecarByID map[string]int
 	if len(sidecars) > 0 {
+		legacyGuard := legacyHealthGuardForState(in.State)
 		sidecarCls = make([]memsrc.RecallPrivacyClass, len(sidecars))
 		sidecarByID = make(map[string]int, len(sidecars))
 		for i, s := range sidecars {
-			sidecarCls[i] = memsrc.ClassifyRecallSourcePrivacy(s)
+			sidecarCls[i] = memsrc.ClassifyRecallSourcePrivacyWithGuard(s, legacyGuard)
 			sidecarByID[s.ID] = i
 		}
 	}
@@ -1140,7 +1141,7 @@ func recallSourceFromEntryWithLookup(st *store.State, e *entry.Entry, entityName
 			}
 		}
 	}
-	cats := e.Cats()
+	cats := entry.EntryPrivacyCategories(e)
 	cls := classifyEntryPrivacy(st, e, entityNames, excluded)
 	dom := memsrc.RecallPrivacyToWireDomain(e.Domain, cls)
 
@@ -2168,7 +2169,7 @@ func projectExplicitLiveIDs(in RecallProjectionInputs, wantIDs map[string]bool, 
 		if entryTombstoned(in.State, e, derived.excluded, in.Tombstones) {
 			src.Tombstoned = true
 		}
-		if it, _, ok := memsrc.ProjectRecallSource(src, opts, day); ok {
+		if it, _, ok := memsrc.ProjectRecallSource(src, opts, day); ok && tierAllowed(it.PrivacyTier, allowLife, allowHealth) {
 			out = append(out, it)
 			seen[it.ID] = true
 			return true
@@ -2195,7 +2196,7 @@ func projectExplicitLiveIDs(in RecallProjectionInputs, wantIDs map[string]bool, 
 			continue
 		}
 		if !seen[src.ID] {
-			if it, _, ok := memsrc.ProjectRecallSource(src, opts, day); ok {
+			if it, _, ok := memsrc.ProjectRecallSource(src, opts, day); ok && tierAllowed(it.PrivacyTier, allowLife, allowHealth) {
 				out = append(out, it)
 				seen[it.ID] = true
 				if wantLower[idKey] {
@@ -2384,7 +2385,7 @@ func (a *app) restoredLiveToolErrorCandidates(base *store.State, in RecallProjec
 			continue
 		}
 		src := recallSourceFromEntryWithLookup(in.State, e, derived.entityNames, derived.excluded)
-		if it, _, ok := memsrc.ProjectRecallSource(src, opts, day); ok && memsrc.NormalizeRecallKind(it.Kind) == memsrc.RecallKindToolPitfall {
+		if it, _, ok := memsrc.ProjectRecallSource(src, opts, day); ok && tierAllowed(it.PrivacyTier, allowLife, allowHealth) && memsrc.NormalizeRecallKind(it.Kind) == memsrc.RecallKindToolPitfall {
 			out = append(out, it)
 		}
 	}

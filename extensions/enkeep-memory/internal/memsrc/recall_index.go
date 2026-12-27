@@ -90,8 +90,8 @@ type RecallIndexOptions struct {
 	// LegacyHealthTextGuard enables the transitional pre-relabel health text guard
 	// while State.DomainRelabelVersion < 1.
 	LegacyHealthTextGuard bool
-	NowDay           string
-	HardRedlines     []string
+	NowDay                string
+	HardRedlines          []string
 }
 
 // DefaultRecallIndexOptions returns the default broad-domain caps (60/40 hard
@@ -1345,6 +1345,10 @@ func ClassifyRecallPrivacy(in RecallPrivacyInput) RecallPrivacyClass {
 // ClassifyRecallSourcePrivacy applies structured ClassifyRecallPrivacy to s.
 func ClassifyRecallSourcePrivacy(s RecallSource) RecallPrivacyClass {
 	return classifyRecallSourcePrivacy(s, false)
+}
+
+func ClassifyRecallSourcePrivacyWithGuard(s RecallSource, legacyGuard bool) RecallPrivacyClass {
+	return classifyRecallSourcePrivacy(s, legacyGuard)
 }
 
 func classifyRecallSourcePrivacy(s RecallSource, legacyGuard bool) RecallPrivacyClass {
