@@ -170,7 +170,7 @@ func runPrivacyStats(dir, outPath string, explicit map[string]string, frozen, qu
 		if r.Kind == "rule" && (r.Status == string(ledger.StatusActive) || r.Status == string(ledger.StatusHard)) {
 			bump(sum.ByKind, "rule_active", r, false)
 		}
-		if r.Kind == "pattern" && (r.Status == overview.CoreStable || r.Status == overview.Scoped) {
+		if r.Kind == "pattern" && (r.Status == overview.Core || r.Status == overview.Scoped) {
 			bump(sum.ByKind, "pattern_live", r, false)
 		}
 		if r.Kind == "portrait_claim" && r.Status == entry.PortraitStatusConfirmed {
@@ -246,7 +246,7 @@ func runPrivacyStats(dir, outPath string, explicit map[string]string, frozen, qu
 					continue
 				}
 				t, reason, mixed := overview.ComputePatternPrivacyTier(p, idx.Lookup, st.DomainRelabelVersion, explicit)
-				live := p.Lifecycle == overview.CoreStable || p.Lifecycle == overview.Scoped
+				live := p.Lifecycle == overview.Core || p.Lifecycle == overview.Scoped
 				record(privacyStatsRow{
 					ID: p.ID, Kind: "pattern", Facet: p.Facet, Status: p.Lifecycle, Location: "derived", OriginSpace: p.OriginSpace,
 					CurrentWorkAllowed: live && !mainlineBlocked("", p.OriginSpace, p.Categories), Tier: t, Reason: reason, MixedWorkLifeKept: mixed,
