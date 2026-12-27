@@ -15,10 +15,10 @@ func TestCompileSelfCardSurface_O3AtlasWorkTierAndWireJSONUnchanged(t *testing.T
 		Atlas: AtlasInput{
 			Lang: "en",
 			Timeline: []AtlasTimelineRow{
-				{Year: 2026, Count: 5, Summary: "storage engine upgrades"},
+				{Year: "2026", RawCount: 5, RecordCount: 5, Handles: []string{"storage-engine"}},
 			},
 			Projects: []AtlasProjectRow{
-				{Name: "alpha-service", Summary: "core build pipeline"},
+				{Name: "alpha-service", Active: 3},
 			},
 		},
 	})
