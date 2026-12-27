@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxautoagent"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -127,6 +128,11 @@ func (s *Service) loadInbox(ctx context.Context) bool {
 		b.stored(it)
 		b.publishItem(it.ID, it)
 	}
+	for _, it := range loaded {
+		if b.items[it.ID] == it {
+			b.seedCardFiling(it)
+		}
+	}
 	return true
 }
 
@@ -136,29 +142,30 @@ func (b *inboxBook) stored(it *InboxItem) {
 	b.larkRequestAccount(it)
 	b.normalizeMainHandoffLocked(it)
 	// Normalize historical reservations in memory only. No startup writes, stops or work.
-	if a := it.Agent; !it.open() && a != nil && (a.State == AgentRunning || a.State == AgentQueued || it.Handling != nil && (it.Handling.State == HandlingLooking || it.Handling.State == HandlingAgent)) {
-		it.retireTurn(false)
+	if a := it.Agent; !it.Open() && a != nil && (a.State == AgentRunning || a.State == AgentQueued || it.Handling != nil && (it.Handling.State == HandlingLooking || it.Handling.State == HandlingAgent)) {
+		it.RetireTurn(false)
 	}
 	for _, a := range it.SuggestionAttempts {
 		if a != nil && a.Status == suggestionSending {
 			// No process-local sender survived loading this row. The original identity stays reserved, but its
 			// delivery must be checked in the source rather than retried under a new caller UUID.
-			a.Status, a.Retryable, a.active = suggestionUnknown, false, false
+			a.Status, a.Retryable = suggestionUnknown, false
+			a.SenderEnded()
 		}
 	}
 	if it.ArrivedOf == "" { // stored before arrivals were stamped
 		it.ArrivedOf, it.ArrivedAt = it.Last, it.UpdatedAt
-		it.timing.Unobserved(it.Last)
+		it.Timing().Unobserved(it.Last)
 	}
 	if len(it.Chain) == 0 { // stored before chains: received and triaged, from its fields
-		it.Chain = synthesizedChain(b.userLang(), it)
+		it.Chain = record.SynthesizedChain(b.userLang(), it)
 		it.ChainSeq = len(it.Chain)
 	}
 	// Loading a previously linked item is not a new message. Resume the process-local signal cursor at the
 	// stored snapshot; new batches collected after loading still change Last and reach the supervisor.
 	if a := it.Agent; a != nil && a.TodoID != "" {
-		_, a.signaled = receivedSince(it, 0, false)
-		a.signaledOf = it.Last
+		_, count := receivedSince(it, 0, false)
+		a.SignalUpTo(count, it.Last)
 	}
 }
 
@@ -229,6 +236,8 @@ func (s *Service) saveInboxRows(ctx context.Context, changed, silent []*InboxIte
 	b.mu.Lock()
 	b.forgetListed(changed)
 	rows := make([]db.InboxRow, 0, len(changed))
+	savedIDs := make([]string, 0, len(changed))
+	savedRows := make(map[string]*InboxItem, len(changed))
 	events := map[string][]assistantwire.ExternalInboxEvent{}
 	var reservations inboxreconcile.ReviewReceipts
 	now := time.Now()
@@ -238,7 +247,7 @@ func (s *Service) saveInboxRows(ctx context.Context, changed, silent []*InboxIte
 				continue // generic saves still refuse forgotten/replaced rows; only a typed post stages a detached candidate
 			}
 		}
-		it.arrived(now)
+		it.Arrived(now)
 		row := it
 		if prepare != nil {
 			row = prepare(it)
@@ -246,13 +255,13 @@ func (s *Service) saveInboxRows(ctx context.Context, changed, silent []*InboxIte
 			row, _ = b.filingSnapshot(it, nil)
 		}
 		if post {
-			row.arrived(now) // the staged post, never the previously committed row
+			row.Arrived(now) // the staged post, never the previously committed row
 		}
-		if i < visible && !it.externalChecking && len(it.externalMoves) != 0 {
-			events[it.ID] = slices.Clone(it.externalMoves)
+		if i < visible && !it.CheckingRoute() && len(it.CapturedMoves()) != 0 {
+			events[it.ID] = slices.Clone(it.CapturedMoves())
 			if r := row.ExternalReview; r != nil && r.SessionID == "" {
 				alt := *row
-				alt.invalidateExternalReview()
+				alt.InvalidateExternalReview()
 				data, _ := json.Marshal(&alt)
 				reservations.Reserve(r.EventKey, db.InboxRow{ID: alt.ID, Data: data, UpdatedAt: alt.UpdatedAt, DoneAt: alt.DoneAt})
 			}
@@ -268,6 +277,8 @@ func (s *Service) saveInboxRows(ctx context.Context, changed, silent []*InboxIte
 		raw, _ := json.Marshal(row)
 		receipt.Snapshot(row.SuggestSeq, len(changed) == 1 && len(raw) > 0)
 		rows = append(rows, db.InboxRow{ID: row.ID, Data: raw, UpdatedAt: row.UpdatedAt, DoneAt: row.DoneAt})
+		savedIDs = append(savedIDs, row.ID)
+		savedRows[row.ID] = row
 		if i < min(visible, 50) { // a first round's hundreds: the plugin reads the inbox if it wants them all
 			told = append(told, assistantwire.InboxChangedItem{ID: it.ID, Source: it.Source, Kind: it.Kind, Title: it.Title})
 		}
@@ -286,7 +297,7 @@ func (s *Service) saveInboxRows(ctx context.Context, changed, silent []*InboxIte
 				b.mu.Lock()
 				defer b.mu.Unlock()
 				b.stored(prior)
-				return itemState(prior)
+				return record.StateOf(prior)
 			}, s.logf)
 		} else {
 			failed = inboxreconcile.PutRows(ctx, st, reservations.Writer(routing), source, post, s.logf, rollback, rows, events, now)
@@ -295,29 +306,29 @@ func (s *Service) saveInboxRows(ctx context.Context, changed, silent []*InboxIte
 	}
 	var plans []inboxautoagent.HardBrakeTarget
 	released := false
-	if finish != nil || len(events) != 0 || len(decisions) != 0 {
-		b.mu.Lock()
-		if finish != nil {
-			finish(failed)
-			b.forgetListed(changed)
-		}
-		plans, released = b.closing.Commit(decisions, failed, &b.hardBrakes, func(it *InboxItem) (string, bool, bool, *time.Time) {
-			return it.ID, b.filing[it.ID] != nil, b.items[it.ID] == it && !it.open(), it.DoneAt
-		}, func(id string) bool { return b.items[id] == nil || b.items[id].open() })
-		for _, it := range changed {
-			if sent := events[it.ID]; len(sent) > 0 && !failed[it.ID] {
-				if reservations.Duplicate(it.ID, it.ExternalReview) {
-					it.invalidateExternalReview()
-					b.touched(it.ID)
-				}
-				it.externalMoves = slices.DeleteFunc(it.externalMoves, func(e assistantwire.ExternalInboxEvent) bool {
-					return slices.ContainsFunc(sent, func(saved assistantwire.ExternalInboxEvent) bool { return e.Key == saved.Key })
-				})
-			}
-		}
-		b.mu.Unlock()
+	b.mu.Lock()
+	if finish != nil {
+		finish(failed)
+		b.forgetListed(changed)
 	}
+	if len(decisions) != 0 {
+		plans, released = b.closing.Commit(decisions, failed, &b.hardBrakes, func(it *InboxItem) (string, bool, bool, *time.Time) {
+			return it.ID, b.filing[it.ID] != nil, b.items[it.ID] == it && !it.Open(), it.DoneAt
+		}, func(id string) bool { return b.items[id] == nil || b.items[id].Open() })
+	}
+	for _, it := range changed {
+		if sent := events[it.ID]; len(sent) > 0 && !failed[it.ID] {
+			if reservations.Duplicate(it.ID, it.ExternalReview) {
+				it.InvalidateExternalReview()
+				b.touched(it.ID)
+			}
+			it.MovesSaved(sent)
+		}
+	}
+	filedTransitions := b.commitCardFilingLocked(savedIDs, savedRows, failed)
+	b.mu.Unlock()
 	b.saving.Unlock()
+	s.broadcastFiledMessageCards(ctx, filedTransitions)
 	if len(plans) > 0 {
 		go executeInboxHardBrakes(context.WithoutCancel(ctx), s, plans)
 	}
@@ -391,8 +402,8 @@ func (s *Service) tellInboxNeedsYou() {
 				if duplicates.Hidden(it.ID) {
 					continue
 				}
-				handoffs = handoffs || (len(it.Handoffs) > 0 && it.open())
-				if it.status() == StatusAction {
+				handoffs = handoffs || (len(it.Handoffs) > 0 && it.Open())
+				if it.Section() == StatusAction {
 					n++
 					if !it.Read {
 						unread++

@@ -209,7 +209,11 @@ export interface SessionCapabilities {
   model_queue?: boolean;
   queue_edit?: boolean;
   queue_send_now?: boolean;
+  /** Set, possibly empty, where only these messages can be taken back, each by its id (interactive Claude Code). */
+  queue_withdraw?: { client_msg_id: string; text: string }[];
   approve?: boolean;
+  /** A queue edit is refused (queue_changed) when the queue is not its expected_queue, with nothing changed. */
+  queue_expected?: boolean;
   /** This session can receive replies to its native async questions. */
   answer_questions?: boolean;
   /** Native async question capability hint; absent falls back to descriptor/legacy Codex predicate. */
@@ -364,6 +368,8 @@ export interface Session {
   start_error_args?: Record<string, string>;
   state?: Extract<AgentPhase, "needs_you" | "working" | "idle"> | "unread" | "offline" | "unknown";
   view?: AgentView;
+  /** Future UTC deadline until which this Agent session is snoozed (#44352); omitted when unset or expired. */
+  snoozed_until?: string;
   /** Local seen-outbox overlay until the manager acknowledges the read. */
   locallySeen?: boolean;
   state_since?: string;
@@ -405,6 +411,9 @@ export interface Session {
   /** A Persona-managed session: the last model ID its process was started with, "" its launcher's default; absent from
    *  an observed session or an older node (docs/protocol/protocol.md, "Summary rows"). */
   requested_model?: string;
+  /** Configured provider pick -> expected upstream echoed model ID mappings for this session's launcher (#43195).
+   *  Present only when the session's launcher declares at least one ProviderModel.reported_model. */
+  reported_models?: Record<string, string>;
   permission_mode?: string;
   effort?: string;
   /** This Claude Code may switch to Allow All while it runs: it was started with a flag that allows it (#1379). */
@@ -1483,6 +1492,9 @@ export interface Interaction {
   elicitation?: Elicitation;
   /** Whether this assistant-owned operation can take a non-final owner question. */
   can_clarify?: boolean;
+  /** The manager requires the owner to open the complete card before Allow is offered (#44271); mirrored on `card`.
+   *  Absent or false: quick Allow paths keep their existing behavior. */
+  requires_review?: boolean;
   /** True when the card has no interactive computer terminal or UI to hand back to (headless assistant, command gates,
    *  manager-owned cards, headless ACP companions like AGY, Grok, and builtin OpenCode); absent/false keeps "Leave to computer". */
   no_hand_back?: boolean;

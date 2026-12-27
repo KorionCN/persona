@@ -108,7 +108,7 @@ func TestCommittedReleaseResumesConfirmationOnRestart(t *testing.T) {
 				synctest.Wait()
 				status, err = installState(dir).Inspect()
 				id, _ := installupgrade.ParseAttemptID(p.ControlledAttempt)
-				if err != nil || !status.Resolved(id) || !u.view().Confirmed || updateprogram.AdoptionUnresolved(dir) || update.HasPendingRecovery(dir) {
+				if err != nil || !status.Resolved(id) || !u.view().Confirmed || update.AdoptionUnresolved(dir) || update.HasPendingRecovery(dir) {
 					t.Fatalf("confirmation failed after the Manager handshake: %v, %v", status.Phase(), err)
 				}
 			})
@@ -122,7 +122,7 @@ func TestControlledHubConfirmsWhileExternalNodeIsOffline(t *testing.T) {
 		h.byID["box"] = newMachine(h, MachineConfig{ID: "box", Name: "Box", Kind: "ssh"})
 		h.bus.current = map[string]*busConn{busAssistant: {presence: busPresence{Version: h.version}}}
 		p := committedHubPending(t, h, []string{"box"})
-		if missing := h.upd.offline(p.Online); len(missing) != 1 {
+		if missing := (hubActivity{h}).Offline(p.Online); len(missing) != 1 {
 			t.Fatalf("offline Nodes = %v, want the sleeping Node in diagnostics", missing)
 		}
 		h.upd.confirm(t.Context(), p)

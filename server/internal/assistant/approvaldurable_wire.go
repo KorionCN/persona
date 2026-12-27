@@ -7,6 +7,7 @@ package assistant
 // internal/assistant/approvaldurable (#34788).
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -737,7 +738,6 @@ func (p replayPort) OriginalOutcomeStatus(ctx context.Context, id string) (strin
 const (
 	outboundApprovalCompositeOneShot = outboundvoice.KindCompositeOneShot
 	compositeOneShotTTL              = approvaldurable.CompositeOneShotTTL
-	compositeOneShotMaxGrants        = approvaldurable.CompositeOneShotMaxGrants
 )
 
 // The previewed message, its rendering and the single-use grant book live in
@@ -1119,6 +1119,26 @@ func (s *Service) publishDetachedPreparedCard(ctx context.Context, ix proto.Inte
 		s.armPendingReminder(ix)
 	}
 	return nil
+}
+
+// pendingSendCards are the open message_send approvals, as an outbound send fact is matched against them.
+func (f *fleetBook) pendingSendCards() []approvaldurable.PendingCardMeta {
+	return fleetstate.CollectMatchingCards(&f.mu, &f.interactions, func(p *pending) (approvaldurable.PendingCardMeta, bool) {
+		if p == nil || p.ix.ToolName != "message_send" || p.prepared == nil || p.prepared.Terminal || p.claimed {
+			return approvaldurable.PendingCardMeta{}, false
+		}
+		return approvaldurable.PendingMessageSendMeta(p.ix, cmp.Or(p.prepared.Durable, p.prepared.Op.Durable), p.prepared.Waiting || p.prepared.Clarified)
+	})
+}
+
+// preparedSourceFacts are the source facts the prepared approval id keeps; "" when it is no such card.
+func (f *fleetBook) preparedSourceFacts(id string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if p := f.interactions[id]; p != nil {
+		return approvaldurable.SourceFacts(p.prepared)
+	}
+	return ""
 }
 
 // replaceClarifiedProposalLocked delegates the superseded-proposal scan to
@@ -1665,7 +1685,7 @@ func (s *Service) assistantApprovalMirrorEligible(ctx context.Context, ix proto.
 	if ix.Kind != proto.IxPermission || ix.Private || ix.OwnerProposal || ix.SessionID == "" || ix.MirrorOf != "" {
 		return false
 	}
-	return approvaldurable.MirrorEligible(ix, s.ixPolicy(ctx, ix).DenyMainRead, s.ixInAssistant(ctx, ix))
+	return approvaldurable.MirrorEligible(ix, s.ixPolicy(ctx, ix).DeniesMainRead(), s.ixInAssistant(ctx, ix))
 }
 
 // nonMainAssistantPermission is the narrow routing boundary shared by the main

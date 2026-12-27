@@ -103,7 +103,7 @@ class CheckFastServerInputsTests(unittest.TestCase):
         # The fake go records GOOS only as check-fast's Windows vet sets it; the test binaries' DWARF switch (#26136)
         # stays at its default.
         self.env = {**{key: value for key, value in os.environ.items()
-                       if key not in ("GOOS", "GOARCH", "PERSONA_GO_TEST_DWARF")},
+                       if key not in ("GOOS", "GOARCH", "PERSONA_GO_TEST_DWARF", "PERSONA_GO_TEST_PARTITIONS_MAX")},
                     "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "FAKE_GO_LOG": str(self.go_log),
                     "FAKE_GOFMT_LOG": str(self.gofmt_log)}
 
@@ -145,6 +145,25 @@ class CheckFastServerInputsTests(unittest.TestCase):
         # filepath.Join elements name the fixtures too; a // comment that mentions them is not a reader.
         self.assertEqual(["./internal/foo/...", "./internal/joined/..."], packages, out)
         self.assertNotIn("no fast check maps to", out)
+
+    def test_the_plan_says_when_the_postgres_tests_will_skip(self):
+        note = "INFO  server go tests that need Postgres skip here: PERSONA_TEST_DATABASE_URL is not set"
+        self.write("server/internal/bar/bar_test.go", "package bar\n\n// changed\n")
+        self.env.pop("PERSONA_TEST_DATABASE_URL", None)
+        out, _ = self.check_fast(args=("--dry-run",))
+        self.assertIn(note, out)
+        out, _ = self.check_fast(args=("--dry-run",), env={"PERSONA_TEST_DATABASE_URL": "postgres://db.example.com/x_test"})
+        self.assertNotIn(note, out)
+
+    def test_the_default_budgets_leave_room_to_compile_and_to_read_every_file(self):
+        # At 300 s and 120 s a busy machine timed out on main's own compile and on the scan, whatever changed (#42752).
+        self.write("scripts/privacy_check.py", "import sys\nsys.exit(1)\n")
+        self.write("server/internal/bar/bar_test.go", "package bar\n\n// changed\n")
+        for name in ("CHECK_FAST_TIMEOUT_GO_TEST", "CHECK_FAST_TIMEOUT_PRIVACY", "CHECK_FAST_TIMEOUT_OTHER"):
+            self.env.pop(name, None)
+        out, _ = self.check_fast(code=1)
+        self.assertIn("+ python3 scripts/privacy_check.py (timeout 600s)", out)
+        self.assertIn("server|test -count=1 -timeout 1190s ./internal/bar/...", self.go_log.read_text())
 
     def test_other_spec_files_stay_unmapped(self):
         self.write("spec/other/x.json", '{"changed": true}\n')
@@ -974,6 +993,36 @@ class CheckFastServerInputsTests(unittest.TestCase):
                 if other == "server/internal/foo/x.go":
                     self.assertIn("./internal/foo/...", packages, out)  # its own row applies too
 
+    def test_storeguard_runs_once_wherever_it_is_planned(self):
+        # Its tests are the same in the hub group and in the guard job (#42752). The guard job leaves it out only when
+        # this plan tests it anyway, so no change that ran it before stops running it.
+        self.hub_repo()
+        self.write("server/internal/hub/storeguard/store_test.go", "package storeguard\n")
+        self.write("server/internal/hub/hub_doc_test.go", 'package hub\n\nconst doc = "docs/hub-page.md"\n')
+        self.write("docs/hub-page.md", "page\n")
+        self.git("add", "-A")
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "storeguard")
+        self.git("tag", "-f", "base")
+        whole, own, guard = "./internal/hub/...", "./internal/hub/storeguard/...", "./internal/hub/storeguard"
+        for changed, runs in {
+            "server/internal/hub/hub.go": [whole],  # the hub group and the guard job
+            "docs/hub-page.md": [whole],  # the hub group alone: a hub test reads the page
+            "server/internal/hub/storeguard/store_test.go": [own],  # the component rule: its own group and the guard job
+            "server/internal/hub/pushburst/push.go": [guard],  # the component rule leaves it to the guard job
+            "server/internal/node/node.go": [guard],
+        }.items():
+            with self.subTest(changed=changed):
+                self.git("checkout", "-q", "--", ".")
+                self.go_log.unlink(missing_ok=True)
+                with (self.repo / changed).open("a") as file:
+                    file.write("\n// changed\n")
+                out, _ = self.check_fast()
+                self.assertEqual(runs, [package for call in self.go_calls() if "test -count=1" in call
+                                        for package in call.split() if package in (whole, own, guard)], out)
+                if changed.startswith("server/"):  # the other whole-package guards are untouched
+                    guards = GUARD_PACKAGES if runs == [guard] else GUARD_PACKAGES.replace(" " + guard, "")
+                    self.assertTrue(any(call.endswith(" test -count=1 " + guards) for call in self.go_calls()), out)
+
     def test_a_non_hub_change_does_not_trigger_the_hub_rule(self):
         self.hub_repo()
         self.write("server/internal/node/node.go", "package node\n\n// changed\n")
@@ -1167,6 +1216,109 @@ class CheckFastServerInputsTests(unittest.TestCase):
         self.assertNotIn("9m", err)
         self.assertRegex(out, r"\nPASS     server go test \./internal/foo/\.\.\. \(\d+s, plus [1-9]\d*s waiting for a go "
                               r"slot\)\n")
+
+    @unittest.skipUnless(os.path.exists("/proc/meminfo"), "admission by load reads /proc")
+    def test_a_wait_for_the_machines_load_shows_its_reason(self):
+        # The waiting line then ends in the reason; check-fast must still take it for the helper's, or the line after
+        # it, which carries the wait, would not be shown or counted.
+        shutil.copy(ROOT / "scripts/heavy_slot.py", self.repo / "scripts/heavy_slot.py")
+        self.git("add", "-A")
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "helper")
+        self.git("tag", "-f", "base")
+        slots = Path(tempfile.mkdtemp(prefix="check-fast-slots-"))
+        self.addCleanup(shutil.rmtree, slots)
+        env = {key: value for key, value in self.env.items() if not key.startswith("PERSONA_HEAVY_SLOT")}
+        env.update(PERSONA_HEAVY_SLOT_DIR=str(slots), PERSONA_HEAVY_SLOTS_LOAD="1", PERSONA_HEAVY_SLOT_TIMEOUT="1",
+                   PERSONA_HEAVY_SLOTS_LOAD_MEMORY="1000000")  # more memory than any machine has
+        self.write("server/internal/foo/x.go", "package foo\n")
+        run = subprocess.run([host_bash.bash(), "scripts/test/check-fast.sh", "--base", "base"], cwd=self.repo, env=env,
+                             capture_output=True, text=True, timeout=300)
+        self.assertEqual(124, run.returncode, run.stdout + run.stderr)
+        # The go steps run side by side, so any of them can be first in line and name the memory.
+        self.assertRegex(run.stderr, r"check-fast: .*: waiting for a go slot \(0 busy, up to 1s\): [\d.]+ GiB of "
+                                     r"memory available, under the 1000000\.0 GiB floor\n")
+        step = r"check-fast: go test \./internal/foo/\.\.\.: "
+        self.assertRegex(run.stderr, step + r"waiting for a go slot \(0 busy, up to 1s\): .+\n")
+        self.assertRegex(run.stderr, step + r"timed out after \d+s waiting for a go slot \(0 busy; .+\); did not run ")
+
+    def start_batch(self):
+        """check-fast on 8 packages with both go slots held by this test: (process, slot directory, the held slots). It
+        returns once its first go commands are in line."""
+        shutil.copy(ROOT / "scripts/heavy_slot.py", self.repo / "scripts/heavy_slot.py")
+        self.git("add", "-A")
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "helper")
+        self.git("tag", "-f", "base")
+        slots = Path(tempfile.mkdtemp(prefix="check-fast-slots-"))
+        self.addCleanup(shutil.rmtree, slots)
+        held = [os.open(slots / f"go.{index}.lock", os.O_RDWR | os.O_CREAT, 0o600) for index in range(2)]
+        for fd in held:
+            self.addCleanup(os.close, fd)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.env = {key: value for key, value in self.env.items() if not key.startswith("PERSONA_HEAVY_SLOT")}
+        self.env.update(PERSONA_HEAVY_SLOT_DIR=str(slots), PERSONA_HEAVY_SLOTS_GO="2")
+        for index in range(8):
+            self.write(f"server/internal/batch{index}/x.go", "package batch\n")
+        output = self.go_log.parent / "check-fast.out"
+        with output.open("w") as out:
+            proc = subprocess.Popen([host_bash.bash(), "scripts/test/check-fast.sh", "--base", "base"], cwd=self.repo,
+                                    env=self.env, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+        self.addCleanup(self.stop_group, proc)
+        deadline = time.monotonic() + 60
+        while len(self.in_line(slots)) < 2:
+            self.assertIsNone(proc.poll(), output.read_text())
+            self.assertLess(time.monotonic(), deadline, output.read_text())
+            time.sleep(0.05)
+        time.sleep(2)  # long enough for any further go command to get in line
+        return proc, slots, held
+
+    def in_line(self, slots):
+        """The go tickets some process keeps locked."""
+        found = []
+        for path in slots.glob("go.ticket.*"):
+            try:
+                with path.open() as ticket:
+                    fcntl.flock(ticket, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                found.append(path.name)
+            except FileNotFoundError:
+                pass
+        return found
+
+    @unittest.skipIf(fcntl is None, "heavy build slots need fcntl (not on Windows)")
+    def test_a_large_change_leaves_room_in_the_queue_for_others(self):
+        # Every go check used to get in line at once, so another command waited for all of them.
+        proc, slots, held = self.start_batch()
+        self.assertEqual(2, len(self.in_line(slots)))
+        other = subprocess.Popen([sys.executable, str(ROOT / "scripts/heavy_slot.py"), "run", "--kind", "go", "--",
+                                  "sh", "-c", 'echo "other|other" >> "$FAKE_GO_LOG"'], env=self.env,
+                                 stderr=subprocess.DEVNULL, start_new_session=True)
+        self.addCleanup(self.stop_group, other)
+        while len(self.in_line(slots)) < 3:
+            self.assertIsNone(other.poll())
+            time.sleep(0.05)
+        fcntl.flock(held[0], fcntl.LOCK_UN)  # one slot, so the calls run in the order they came
+        self.assertEqual(0, other.wait(timeout=60))
+        output = self.go_log.parent / "check-fast.out"
+        self.assertEqual(0, proc.wait(timeout=120), output.read_text())
+        calls = self.go_calls()
+        self.assertLessEqual(calls.index("other|other"), 4, calls)
+        # Every check still ran, once, and has its line in the summary.
+        self.assertEqual([f"./internal/batch{index}/..." for index in range(8)],
+                         sorted(call.split()[-1] for call in calls if "/batch" in call and "|test " in call))
+        summary = output.read_text().split("== check-fast summary ==")[1]
+        self.assertEqual(8, len(re.findall(r"^PASS     server go test \./internal/batch", summary, re.M)), summary)
+        self.assertIn(" 0 failed, 0 timed out (OK)", summary)
+
+    @unittest.skipIf(fcntl is None, "heavy build slots need fcntl (not on Windows)")
+    def test_a_signal_stops_the_checks_that_have_not_started_too(self):
+        proc, slots, held = self.start_batch()
+        proc.send_signal(signal.SIGTERM)
+        self.assertEqual(143, proc.wait(timeout=60))
+        self.assertEqual([], self.in_line(slots))
+        for fd in held:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        time.sleep(1)
+        self.assertEqual([], self.go_calls())
 
     def stop_group(self, proc):
         if proc.poll() is None:

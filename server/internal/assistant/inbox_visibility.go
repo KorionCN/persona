@@ -358,7 +358,7 @@ func (s *Service) lookupInboxReplyPreview(channel, target, replyTo string, visCf
 			if it.Connector != nil {
 				connThread = it.Connector.Thread
 			}
-			return it.ID, it.open(), outboundChannelFamily(it.Source), inboxVisibilityWithMembersExcludedLocked(b, it, visCfg), larkFeed, connThread, it.Last, larkReplyTo, it.Summary, it.Context, it.UpdatedAt
+			return it.ID, it.Open(), outboundChannelFamily(it.Source), inboxVisibilityWithMembersExcludedLocked(b, it, visCfg), larkFeed, connThread, it.Last, larkReplyTo, it.Summary, it.Context, it.UpdatedAt
 		}, messageTarget)
 }
 
@@ -560,7 +560,7 @@ func (s *Service) ownerStyleSessionBlocked(ctx context.Context, hintMachine, sid
 		return true
 	}
 	if sp := noted[sid]; sp != "" {
-		if pol := s.trackPolicy(ctx, sp); pol.ConfirmOutbound || pol.Redact {
+		if pol := s.trackPolicy(ctx, sp); pol.ConfirmsOutbound() || pol.Redacts() {
 			return true
 		}
 	}
@@ -587,7 +587,7 @@ func (s *Service) ownerStyleTodoBlocked(ctx context.Context, t Todo) bool {
 		}
 		if ag.Cwd != "" {
 			if sp := identity.SpaceAt(ag.Cwd); sp != "" {
-				if pol := s.trackPolicy(ctx, sp); pol.ConfirmOutbound || pol.Redact {
+				if pol := s.trackPolicy(ctx, sp); pol.ConfirmsOutbound() || pol.Redacts() {
 					return true
 				}
 			}

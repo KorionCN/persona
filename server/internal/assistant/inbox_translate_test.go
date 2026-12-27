@@ -60,7 +60,7 @@ func TestNewMailIsTranslatedBeforeItIsOpened(t *testing.T) {
 	}
 	// The list carries subject and preview, not the body.
 	h.Service.inbox.mu.Lock()
-	listed := en.listed()
+	listed := en.Listed()
 	h.Service.inbox.mu.Unlock()
 	if l := listed.Translations["zh-Hans"]; l == nil || l.Subject == "" || l.Text != "" {
 		t.Fatalf("listed: %+v", l)
@@ -167,6 +167,24 @@ func TestTranslationPassOutlivesTheRefreshRequest(t *testing.T) {
 	h.translateNow(ctx)
 	if tr := en.Translations["zh-Hans"]; tr == nil || tr.Subject != "设计评审能改期吗？" {
 		t.Fatalf("pass stopped with the request: %+v", tr)
+	}
+}
+
+// Switched off, translation has no background pass; switched off during one, the pass ends before the next mail.
+func TestTranslationPassStopsWhenSwitchedOff(t *testing.T) {
+	h, en, zh, translated := translateHub(t)
+	off := func(ids ...string) { mustDo(t, h.st.PutSetting(t.Context(), models.PurposeDisabledKey, ids)) }
+	off(models.PurposeTranslate)
+	h.translateNow(t.Context())
+	if translated() != 0 || len(h.in.mail.bodyAsks) != 0 || en.Translations != nil {
+		t.Fatalf("while off: %d model calls, %d mails read", translated(), len(h.in.mail.bodyAsks))
+	}
+	off()
+	zh.Title, zh.Preview = "Another question", "Could we move the talk to Tuesday?" // foreign too
+	h.Service.inbox.trHook = func() { off(models.PurposeTranslate) }
+	h.translateNow(t.Context())
+	if translated() != 1 || len(h.in.mail.bodyAsks) != 1 || (en.Translations == nil) == (zh.Translations == nil) {
+		t.Fatalf("switched off during a pass: %d model calls, %d mails read", translated(), len(h.in.mail.bodyAsks))
 	}
 }
 
