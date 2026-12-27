@@ -101,11 +101,12 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "appearance", group: t("ui-look.nav_rail_side"), hint: words(t("ui-look.nav_rail_side_right"), t("ui-look.nav_rail_side_left"), t("ui-look.nav_rail_side_hint")), anchor: "nav-rail-side" },
   // General › Translation (its language and what it translates show once it is on)
   { tab: "general", group: t("settings-nav.tab_translate"), anchor: "settings-translation" },
+  { tab: "general", group: t("settings-translationsettings.allow"), anchor: "translate-allow" },
   { tab: "general", group: t("settings-translationsettings.auto"), anchor: "translate-auto" },
   { tab: "general", group: t("settings-translationsettings.model"), anchor: "translate-model" },
   { tab: "general", group: t("settings-translationsettings.reply_display"), hint: words(t("settings-translationsettings.reply_group"), t("chat-messageactions.translation_bilingual"), t("chat-messageactions.translation_only")), anchor: "translate-reply-display" },
   { tab: "general", group: t("settings-translationsettings.target"), hint: words(t("settings-translationsettings.mail"), t("settings-translationsettings.mail_switch"), t("settings-translationsettings.lark_chats")), anchor: "settings-translation" },
-  // General › Agents
+  // Capabilities › Agents
   // "Show Terminal in the sidebar" and "Offer Put in terminal…" are drawn only where the hub opens My terminals: found by
   // their group, always there
   { tab: "general", group: t("settings.agent_preferences"), hint: words(t("terminal-full.mode_group"), t("settings.sidebar_terminals"), t("settings.sidebar_shell"), t("settings.sidebar_shell_hint"), t("settings.put_in_terminal"), t("settings.put_in_terminal_hint")), anchor: "agent-preferences" },
@@ -189,6 +190,9 @@ const SHARED_INDEX: SearchGroup[] = [
       t("settings-assistantsettings.workspace_cleanup_retention_immediate"),
       t("settings-assistantsettings.workspace_cleanup_retention_24h"),
       t("settings-assistantsettings.workspace_cleanup_retention_168h"),
+      t("settings-assistantsettings.workspace_reclaim_on_pr_merged"),
+      t("settings-assistantsettings.workspace_reclaim_on_archive"),
+      t("settings-assistantsettings.workspace_reclaim_summary_label"),
     ),
     anchor: "workspace-cleanup-retention",
   },
@@ -285,6 +289,7 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "persona", group: t("settings-assistantsettings.default_permissions"), hint: words(t("settings-directionnotes.title"), t("settings-directionnotes.permissions")), anchor: "default-permissions" },
   { tab: "persona", group: t("settings-assistantsettings.readonly_mode"), anchor: "readonly-mode" },
   { tab: "persona", group: t("settings-assistantsettings.approval_mirror_main"), anchor: "approval-mirror-main" },
+  { tab: "persona", group: t("settings-assistantsettings.rule_suggestions"), hint: t("assistant-rulesuggestion.label"), anchor: "rule-suggestions" },
   {
     tab: "persona",
     group: t("settings-assistantsettings.owner_approval_title"),
@@ -343,7 +348,6 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "persona", group: t("settings-triagesettings.reply_reminder"), anchor: "triage-reply-reminder" },
   // the hub's
   { tab: "avatar", group: t("settings.avatar"), anchor: "avatar" },
-  { tab: "hub", group: t("workspace-board.setting_group"), anchor: "agent-group" },
   // Models' sections and Agents' sections (their element ids)
   { tab: "models", group: t("settings-nav.tab_providers"), anchor: "settings-providers" },
   // a provider's key is "API Key" in every language, and people call it a key or a secret too
@@ -386,6 +390,8 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "notifications", group: t("settings-notifications.low_distraction"), hint: t("settings-notifications.low_distraction_hint"), anchor: "low-distraction" },
   { tab: "notifications", group: t("settings-notifications.decay_title"), hint: words(t("settings-notifications.decay_toggle"), t("settings-notifications.decay_toggle_hint")), anchor: "attention-decay" },
   { tab: "notifications", group: t("settings-notifications.extension_alerts_title"), hint: t("settings-notifications.extension_alerts_footer"), anchor: "extension-alerts" },
+  // manual mark as read moved from Persona Server to Notifications (#44167); the switch is the hub's
+  { tab: "notifications", group: t("settings-manualread.group"), hint: words(t("settings-manualread.label"), t("settings-manualread.hint")), anchor: "read-group" },
   // Shortcuts: each command by its name
   { tab: "shortcuts", group: t("settings-shortcutsettings.enable_all"), anchor: "shortcuts-all" },
   ...SHORTCUTS.map((s): SearchGroup => ({ tab: "shortcuts", group: s.label, anchor: `shortcut-${s.id}` })),
@@ -434,7 +440,7 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "agents", group: t("settings-agents.unread_quiet_prefixes"), hint: t("settings-agents.unread_quiet_prefixes_hint"), anchor: "quiet-unread-prefixes" },
   { tab: "agents", group: t("settings-agents.unread_settle_hours"), hint: t("settings-agents.unread_settle_hours_hint"), anchor: "quiet-unread-settle-hours" },
   { tab: "agents", group: t("herdr-sessions.title"), hint: t("herdr-sessions.footer"), anchor: "settings-herdr-sessions" },
-  { tab: "hub", group: t("workspace-board.setting_label"), anchor: "workflow-board" },
+  { tab: "agents", group: t("workspace-board.setting_label"), hint: t("workspace-board.setting_hint"), anchor: "workflow-board" },
   { tab: "integrations", sub: "-markets", group: t("settings-hubsettings.mirrors"), hint: words(t("settings-hubsettings.registry_mirror"), t("settings-hubsettings.catalog_mirror")), anchor: "mirrors" },
   // Devices: the list (each with its own token, revoked there) and pairing a new one
   { tab: "devices", group: t("settings.device_tokens"), anchor: "devices" },

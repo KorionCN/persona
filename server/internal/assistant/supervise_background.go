@@ -237,8 +237,10 @@ type backgroundLostOpts struct { // requeue writes the durable outbox before cle
 
 func mergePendingSignalNewer(pending map[string]superviseSignal, g superviseSignal) {
 	if cur, ok := pending[g.id()]; !ok || g.At.After(cur.At) {
-		pending[g.id()] = g
-	} // older/equal never wins
+		pending[g.id()] = g.over(cur)
+	} else { // older/equal never wins
+		pending[g.id()] = cur.over(g)
+	}
 }
 func (s *Service) backgroundLostWithOpts(ctx context.Context, old, to, web string, opts backgroundLostOpts) []superviseSignal {
 	if old == "" || old == to {
@@ -291,11 +293,10 @@ func (s *Service) backgroundLostWithOpts(ctx context.Context, old, to, web strin
 			head := r.st.Queue[old][0]
 			deferOcc = goneCardOccurrence{sampled: true, card: head.Card, at: head.At, routed: head.CardRouted, createdAt: head.CardCreatedAt}
 			if head.Card != "" && head.CardCreatedAt.IsZero() {
-				s.fleet.mu.Lock() // r.mu -> fleet.mu, the order drainHeldRelays already uses
-				if p := s.fleet.interactions[head.Card]; p != nil {
-					deferOcc.createdAt = p.ix.CreatedAt
+				// r.mu -> fleet.mu, the order drainHeldRelays already uses
+				if v, ok := s.fleet.cardView(head.Card); ok {
+					deferOcc.createdAt = v.Ix().CreatedAt
 				}
-				s.fleet.mu.Unlock()
 			}
 		}
 	}
@@ -563,9 +564,10 @@ func (s *Service) requeueBackgroundLostSignals(lost []superviseSignal) {
 		if b.sent[g.id()] == g.Key {
 			delete(b.sent, g.id())
 		}
-		if _, newer := b.pending[g.id()]; !newer {
-			b.pending[g.id()] = g
+		if cur, newer := b.pending[g.id()]; newer {
+			g = cur.over(g)
 		}
+		b.pending[g.id()] = g
 	}
 	// The closure reads b.pending under b.mu; retryDigestLocked also mutates b.timer under this same lock. This is the
 	// exact boundary backgroundStranded used (b.mu held across the durable outbox update and timer re-arm).
@@ -632,7 +634,7 @@ func (s *Service) backgroundReviewerAvailable(ctx context.Context, cfg Settings,
 	if ownershipReviewProbeHook != nil {
 		ownershipReviewProbeHook()
 	}
-	if id == "" || id == cfg.Main || s.isArchived(id) {
+	if id == "" || id == cfg.Main || s.archive().Has(id) {
 		return false
 	}
 	if !s.backgroundOn(cfg) || slices.Contains(s.background.backgroundRetiredIDs(), id) {

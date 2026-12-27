@@ -151,7 +151,7 @@ func doneBatchLoader(
 				if extVis && !inboxVisibilityAllowedLocked(b, &it, visCfg, allowed) {
 					return InboxItem{}, false
 				}
-				return it.listed(), true
+				return it.Listed(), true
 			})
 		b.mu.Unlock()
 		return kept, lastAt, lastID, len(rows), nil
@@ -172,7 +172,7 @@ func (s *Service) inboxHistory(
 			done := b.doneItemsFiltered(q, extVis, visCfg, allowed)
 			out := make([]InboxItem, 0, len(done))
 			for _, it := range done {
-				out = append(out, it.listed())
+				out = append(out, it.Listed())
 			}
 			return out
 		},
@@ -231,7 +231,7 @@ func (s *Service) storedInboxItem(ctx context.Context, id string) (InboxItem, bo
 	b := &s.inbox
 	b.mu.Lock()
 	b.stored(&it)
-	c := it.shown()
+	c := it.Shown()
 	b.mu.Unlock()
 	return c, true, nil
 }
@@ -274,6 +274,7 @@ func (s *Service) restoreInbox(ctx context.Context, ids []string) {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	var restored []*InboxItem
 	for _, raw := range rows {
 		var it InboxItem
 		if json.Unmarshal(raw, &it) != nil || it.ID == "" || it.DoneAt == nil || b.has(it.ID) {
@@ -281,5 +282,9 @@ func (s *Service) restoreInbox(ctx context.Context, ids []string) {
 		}
 		b.stored(&it)
 		b.publishItem(it.ID, &it)
+		restored = append(restored, &it)
+	}
+	for _, it := range restored {
+		b.observeCardFiling(it)
 	}
 }

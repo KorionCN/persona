@@ -648,7 +648,7 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		},
 		"assistant.fold_routine_relay_replies": {
 			Title: "Fold routine relay replies",
-			About: "off by default. When background rounds are folded in the main chat, keep routine replies from other conversations in their expandable round and skip their ordinary finished notification. Explicit owner notifications and errors retain their normal behavior.",
+			About: "off by default. Skip ordinary finished notifications for routine replies from other conversations in the main chat, independently of background folding; the replies themselves stay on the timeline. Explicit owner notifications and errors retain their normal behavior.",
 			Value: "true or false",
 		},
 		"assistant.main_background_holds_turn": {
@@ -1404,6 +1404,16 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			About: "Days a closed session waits before automatic archiving (0 turns auto-archive off, default 3).",
 			Value: "integer 0 to 3650",
 		},
+		KeepOpenPRSessionsKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_keep_open_pr_sessions"),
+			About: "Keep closed Agent sessions whose associated pull request is still open out of automatic archiving (default true).",
+			Value: "true or false",
+		},
+		ArchiveMergedPRHoursKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_archive_merged_pr_hours"),
+			About: "Hours a closed Agent session waits before automatic archiving once its associated delivery pull requests have merged (0 turns fast post-merge archiving off, default 2).",
+			Value: "integer 0 to 8760",
+		},
 		StaleTodoUnstartedAfterMinutesKey: {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_stale_todo_unstarted_after_minutes"),
 			About: "Minutes an unstarted to-do without a due date waits before the early stalled reminder (default 360).",
@@ -1437,6 +1447,11 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		SchedulesPausedKey: {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_schedules_paused"),
 			About: "Pause automatic due scheduled-task dispatches while keeping saved schedules intact (default false).",
+			Value: "true or false",
+		},
+		RuleSuggestionsEnabledKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_rule_suggestions_enabled"),
+			About: "Let cards suggest a standing rule after the owner gave the same answer several times (default true). Off removes the suggestions only; authorizations and remembered kinds already made keep working.",
 			Value: "true or false",
 		},
 		SupervisionDigestEnabledKey: {

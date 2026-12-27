@@ -18,8 +18,11 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/sidebar"
 	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
+	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
+	"github.com/nwverse/persona/server/internal/assistant/task/workspace"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistant/todo/roundread"
+	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistant/todolist"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -820,9 +823,12 @@ func (s *Service) directionTreeParts(ctx context.Context, now time.Time) (*treeB
 	cards := s.todoRunCards(wantCards)
 	heldOnly := s.heldOnlySessions()
 	loc := zoneOf(cfg.Timezone)
-	tb := newTreeBuild(s, cfg.Main, leads, all, lists, cards, heldOnly, reached, now, loc, cfg, states)
+	tb, pipelineErr := newTreeBuild(ctx, s, cfg.Main, leads, all, lists, cards, heldOnly, reached, now, loc, cfg, states)
+	if pipelineErr != nil {
+		s.logf("direction tree role pipelines: %v", pipelineErr)
+	}
 	tb.result = directionTreeResult{projects: projects, names: projectNames, namesOK: namesOK,
-		partial: !settingsOK || leadersErr != nil || reviewErr != nil || stateErr != nil || startErr != nil}
+		partial: !settingsOK || leadersErr != nil || reviewErr != nil || stateErr != nil || pipelineErr != nil || startErr != nil}
 	tb.effectiveDirs = effectiveDirs
 	return tb, cfg, names
 }
@@ -1022,10 +1028,11 @@ type treeBuild struct {
 	placed        map[string]todoTriage
 	views         map[string]assistantwire.TodoSummary
 	waits         map[string]*assistantwire.TodoWait
-	reviewing     map[string]bool    // pending review in the To-dos board projection
-	carried       map[string]bool    // open PartOf steps already rolled up onto an open top-level parent
-	heldOnly      map[[2]string]bool // canonical (machine, session) waiting only on Delegating cards
-	open          []string           // the ids the To-dos page counts open, by id
+	reviewing     map[string]bool                        // pending review in the To-dos board projection
+	carried       map[string]bool                        // open PartOf steps already rolled up onto an open top-level parent
+	attention     map[string]taskview.DirectionAttention // canonical rows and pipeline-owned needs_you attention
+	heldOnly      map[[2]string]bool                     // canonical (machine, session) waiting only on Delegating cards
+	open          []string                               // the ids the To-dos page counts open, by id
 	reached       map[string]bool
 	now           time.Time
 	result        directionTreeResult
@@ -1058,8 +1065,8 @@ type treeAttach struct {
 	agent [2]string
 }
 
-func newTreeBuild(s *Service, main string, leads []string, all []listedTodo, lists map[string][]proto.Session,
-	cards map[[2]string][]proto.Interaction, heldOnly map[[2]string]bool, reached map[string]bool, now time.Time, loc *time.Location, cfg Settings, states map[string]assistantwire.TodoDisplayState) *treeBuild {
+func newTreeBuild(ctx context.Context, s *Service, main string, leads []string, all []listedTodo, lists map[string][]proto.Session,
+	cards map[[2]string][]proto.Interaction, heldOnly map[[2]string]bool, reached map[string]bool, now time.Time, loc *time.Location, cfg Settings, states map[string]assistantwire.TodoDisplayState) (*treeBuild, error) {
 	tb := &treeBuild{s: s, main: main, leads: leads, todos: map[string]listedTodo{}, views: map[string]assistantwire.TodoSummary{},
 		waits: map[string]*assistantwire.TodoWait{}, carried: map[string]bool{}, heldOnly: heldOnly, reached: reached, now: now,
 		sessions: map[[2]string]proto.Session{}, lists: lists, listed: map[string]bool{}, codexKid: map[[2]string][]proto.Session{},
@@ -1101,6 +1108,8 @@ func newTreeBuild(s *Service, main string, leads []string, all []listedTodo, lis
 		}
 		facts[i] = f
 	}
+	// Hydrate role pipelines from the sessions and cards this build already read, rather than reading runs again.
+	pipelineErr := s.projectRolePipelines(ctx, all, facts, todoRunInputs{sessions: tb.sessions, cards: cards}, now)
 	projection.VisitRows(facts, now, func(i int, v assistantwire.TodoSummary, wait *assistantwire.TodoWait, section string, _ assistantwire.TodoBlockerID) {
 		tb.views[all[i].ID] = v
 		if wait != nil {
@@ -1113,12 +1122,14 @@ func newTreeBuild(s *Service, main string, leads []string, all []listedTodo, lis
 			tb.reviewing[all[i].ID] = true
 		}
 	})
+	tb.attention = taskview.FoldDirectionAttention(tb.s.taskManagerID(), facts,
+		func(i int) *assistantwire.RolePipelineSummary { return all[i].RolePipeline }, tb.views, tb.waits, now)
 	tb.placed = make(map[string]todoTriage, len(all))
 	for _, t := range all {
 		v := tb.views[t.ID]
 		tb.index(t)
 		tb.placed[t.ID] = todoTriageFromProjectionView(t, v, look)
-		if projectionViewCountsAsOpen(v) && v.Reason != assistantwire.TodoReasonCanWait {
+		if workspace.ViewCountsAsOpen(v) && v.Reason != assistantwire.TodoReasonCanWait {
 			tb.open = append(tb.open, t.ID)
 		}
 	}
@@ -1157,16 +1168,17 @@ func newTreeBuild(s *Service, main string, leads []string, all []listedTodo, lis
 	}
 	for _, id := range tb.open {
 		t := tb.todos[id]
-		if todoCarriedByParent(t.Todo, topOpen[t.PartOf]) {
+		childNeedsYou := tb.views[id].Section == assistantwire.TodoListSectionNeedsYou || tb.attention[id].PipelineNeedsYou()
+		if workspace.ViewCarriedByParent(t.PartOf, t.ID, topOpen[t.PartOf], tb.attention[t.PartOf].Canonical(), childNeedsYou, isOutsideDecisionTodo(t.ID)) {
 			tb.carried[t.ID] = true
 		}
 	}
-	return tb
+	return tb, pipelineErr
 }
 
 // treeGoing: a Codex sub-agent session not finished (working, or waiting for the owner).
 func treeGoing(c proto.Session) bool {
-	st := triageStateOf(c)
+	st := todoruntime.ShownState(c)
 	return st == proto.StateWorking || st == proto.StateNeedsYou
 }
 
@@ -1278,7 +1290,10 @@ func (tb *treeBuild) stateWithRunning(t listedTodo, running bool) string {
 	v, hasView := tb.views[t.ID]
 	needsYou := tr.Section == triageWaiting
 	if hasView {
-		needsYou = projectionViewNeedsYou(v, t.Quiet) && !tb.carried[t.ID]
+		needsYou = workspace.ViewNeedsYou(v, t.Quiet) && !tb.carried[t.ID]
+		if !needsYou && !t.Quiet && !tb.carried[t.ID] && tb.attention[t.ID].PipelineNeedsYou() {
+			needsYou = true
+		}
 	}
 	ask := triageOpenAsk(t.Ask)
 	verifyAsk := ask != nil && (ask.Outcome == "" || ask.Outcome == outcomeDone)
@@ -1448,7 +1463,7 @@ func (tb *treeBuild) agents(id string, seen map[[2]string]bool) []treeAgent {
 func (tb *treeBuild) sessionNode(machine, id, title, agent string) treeAgent {
 	n := treeAgent{MachineID: machine, SessionID: id, Title: title, Agent: agent}
 	if c, ok := tb.sessions[[2]string{machine, id}]; ok {
-		st := triageStateOf(c)
+		st := todoruntime.ShownState(c)
 		if st == proto.StateNeedsYou && tb.heldOnly[[2]string{tb.s.canonical(machine), id}] {
 			st = proto.StateWorking
 		}
