@@ -2,7 +2,6 @@ package entry
 
 import (
 	"math/bits"
-	"slices"
 	"strings"
 )
 
@@ -80,18 +79,30 @@ type SceneRequest struct {
 }
 
 var (
-	healthTagASCII = []string{"health", "medical", "clinical", "symptom", "diagnos"}
-	healthTagCJK   = []string{"健康", "医疗"}
-	lifeCatASCII   = []string{
-		"finance", "relationship", "emotion", "legal_id", "legal", "family", "personal",
-		"spouse", "wife", "husband", "parent", "child", "sibling", "brother", "sister",
-		"relative", "friend", "alumni",
+	// Exact canonical tokens for structured domain, category, and space matching (no substring matching).
+	healthDomainExact = map[string]bool{
+		"health": true, "medical": true, "clinical": true, "健康": true, "医疗": true,
 	}
-	lifeSpaceASCII = []string{"life", "personal", "family", "visa", "private"}
-	lifeTagCJK     = []string{"财务", "金融", "关系", "情感", "情绪", "证件", "家庭", "生活", "私人"}
+	healthCatExact = map[string]bool{
+		"health": true, "medical": true, "clinical": true, "health_lifestyle": true, "健康": true, "医疗": true,
+	}
+	lifeCatExact = map[string]bool{
+		"finance": true, "relationships": true, "relationship": true, "emotion": true, "legal_id": true,
+		"legal": true, "family": true, "personal": true, "life": true,
+		"spouse": true, "wife": true, "husband": true, "parent": true, "child": true,
+		"sibling": true, "brother": true, "sister": true, "relative": true, "friend": true, "alumni": true,
+		"family_of": true, "spouse_of": true, "wife_of": true, "husband_of": true, "parent_of": true,
+		"child_of": true, "sibling_of": true, "brother_of": true, "sister_of": true, "relative_of": true,
+		"friend_of": true, "alumni_of": true, "personal_of": true,
+		"财务": true, "金融": true, "关系": true, "情感": true, "情绪": true, "证件": true, "家庭": true, "生活": true, "私人": true,
+	}
+	lifeSpaceExact = map[string]bool{
+		"life": true, "personal": true, "family": true, "visa": true, "private": true,
+		"生活": true, "私人": true, "家庭": true,
+	}
 
-	// Pre-relabel transitional health-text guard (unchanged 12 ASCII + 8 CJK markers;
-	// consulted ONLY when LegacyHealthFallback is true).
+	// Pre-relabel transitional health-text guard (unchanged 12 ASCII + 8 CJK markers from main;
+	// consulted ONLY in memory.recall while State.DomainRelabelVersion < 1).
 	healthASCIIMarkers = []string{
 		"apple health", "blood pressure", "heart rate", "resting heart",
 		"blood oxygen", "medication", "prescription", "clinic visit",
@@ -173,29 +184,32 @@ func MatchesLegacyHealthText(hay string) bool {
 	return false
 }
 
-func hasAnyFoldOrCJK(s string, ascii, cjk []string) bool {
+func spaceSegmentMatches(sp string, exact map[string]bool) bool {
+	s := strings.ToLower(strings.TrimSpace(sp))
 	if s == "" {
 		return false
 	}
-	low := strings.ToLower(strings.TrimSpace(s))
-	for _, tok := range ascii {
-		if strings.Contains(low, tok) {
-			return true
-		}
+	if exact[s] {
+		return true
 	}
-	for _, tok := range cjk {
-		if strings.Contains(s, tok) {
+	for _, seg := range strings.FieldsFunc(s, func(r rune) bool {
+		return r == '/' || r == '-' || r == '_' || r == ':' || r == ' ' || r == '\t'
+	}) {
+		if exact[seg] {
 			return true
 		}
 	}
 	return false
 }
 
-// IsHealthTag reports whether a structured domain, space, or category tag denotes health.
-func IsHealthTag(s string) bool { return hasAnyFoldOrCJK(s, healthTagASCII, healthTagCJK) }
+// IsHealthTag reports whether a structured domain or category token is an exact health tag.
+func IsHealthTag(s string) bool { return healthCatExact[strings.ToLower(strings.TrimSpace(s))] }
 
-// IsPersonalSpaceTag reports whether a structured origin space denotes a personal/life space.
-func IsPersonalSpaceTag(s string) bool { return hasAnyFoldOrCJK(s, lifeSpaceASCII, lifeTagCJK) }
+// IsHealthSpaceTag reports whether a structured origin space slug has an exact health segment.
+func IsHealthSpaceTag(s string) bool { return spaceSegmentMatches(s, healthDomainExact) }
+
+// IsPersonalSpaceTag reports whether a structured origin space slug has an exact personal/life segment.
+func IsPersonalSpaceTag(s string) bool { return spaceSegmentMatches(s, lifeSpaceExact) }
 
 // IsKnownPublicDomain reports whether raw is empty or a known non-private domain.
 func IsKnownPublicDomain(raw string) bool {
@@ -220,12 +234,20 @@ func ClassifyPrivacy(in PrivacyInput) PrivacyTier {
 		}
 	}
 	knownPublic := IsKnownPublicDomain(in.Domain)
-	if !knownPublic && IsHealthTag(in.Domain) {
+	explicitDomain := strings.TrimSpace(in.Domain) != ""
+	// Transitional pre-relabel guard: OriginSpaces heuristics (segment-exact match on main's
+	// existing space tokens) apply ONLY when Domain is absent; never overwrite an explicit
+	// model/relabeled Domain. Delete together with LegacyHealthFallback once #43227 stock
+	// relabeling completes.
+	useOriginSpace := !explicitDomain
+	if !knownPublic && healthDomainExact[strings.ToLower(strings.TrimSpace(in.Domain))] {
 		return PrivacyOwnerHealth
 	}
-	for _, sp := range in.OriginSpaces {
-		if sp != "" && IsHealthTag(sp) {
-			return PrivacyOwnerHealth
+	if useOriginSpace {
+		for _, sp := range in.OriginSpaces {
+			if sp != "" && IsHealthSpaceTag(sp) {
+				return PrivacyOwnerHealth
+			}
 		}
 	}
 	for _, c := range in.Categories {
@@ -237,11 +259,12 @@ func ClassifyPrivacy(in PrivacyInput) PrivacyTier {
 		tier = MaxPrivacyTier(tier, PrivacyOwnerLife)
 	}
 	for _, c := range in.Categories {
-		if c != "" && (CategoryOf(c) != "" || hasAnyFoldOrCJK(c, lifeCatASCII, lifeTagCJK)) {
+		low := strings.ToLower(strings.TrimSpace(c))
+		if low != "" && (CategoryOf(low) != "" || lifeCatExact[low]) {
 			tier = MaxPrivacyTier(tier, PrivacyOwnerLife)
 		}
 	}
-	if !in.WorkMethod {
+	if useOriginSpace && !in.WorkMethod {
 		for _, sp := range in.OriginSpaces {
 			if sp != "" && IsPersonalSpaceTag(sp) {
 				tier = MaxPrivacyTier(tier, PrivacyOwnerLife)
@@ -276,9 +299,15 @@ func matchesAnyHealth(ss ...string) bool {
 	return false
 }
 
-// ClassifyEntryPrivacy classifies one Entry through ClassifyPrivacy, including pre-relabel
-// health text fallback and optional backing source/member entries.
+// ClassifyEntryPrivacy classifies one Entry through ClassifyPrivacy, honoring CatsRemoved
+// (via e.Cats()) and GuardrailExempt, with optional backing source/member entries.
 func ClassifyEntryPrivacy(e *Entry, legacyHealthFallback bool, extraSources ...*Entry) PrivacyTier {
+	return ClassifyEntryPrivacyWithAnchors(e, legacyHealthFallback, nil, extraSources...)
+}
+
+// ClassifyEntryPrivacyWithAnchors is ClassifyEntryPrivacy with optional recall entity anchors
+// (consulted ONLY when legacyHealthFallback is true).
+func ClassifyEntryPrivacyWithAnchors(e *Entry, legacyHealthFallback bool, extraEntities []string, extraSources ...*Entry) PrivacyTier {
 	if e == nil {
 		return PrivacyUnset
 	}
@@ -289,16 +318,25 @@ func ClassifyEntryPrivacy(e *Entry, legacyHealthFallback bool, extraSources ...*
 	}
 	var texts, ents []string
 	if legacyHealthFallback && !exempt {
-		texts = []string{e.Text, e.Choice, e.Situation, e.Pitfall, e.Fix, e.TaskHint, e.Impact.Action, e.Impact.Moment}
+		texts = []string{e.Text, e.Choice, e.Situation, e.Object, e.Pitfall, e.Fix, e.TaskHint, e.Impact.Action, e.Impact.Moment}
 		if e.Commitment != nil {
 			texts = append(texts, e.Commitment.What)
 		}
 		if e.User != nil {
 			texts = append(texts, e.User.Text)
 		}
-		ents = []string{e.ID, e.OriginSpace, e.Type, e.Subject, e.Target, e.Object}
+		if len(e.Steps) > 0 {
+			texts = append(texts, e.Steps...)
+		}
+		if len(e.AntiPatterns) > 0 {
+			texts = append(texts, e.AntiPatterns...)
+		}
+		ents = []string{e.ID, e.OriginSpace, e.Type, e.Subject, e.Target, e.Object, e.Impact.Object, e.WorkflowKind, e.LedgerRef}
 		for _, sc := range e.Scopes {
 			ents = append(ents, sc.Name)
+		}
+		if len(extraEntities) > 0 {
+			ents = append(ents, extraEntities...)
 		}
 	}
 	return ClassifyPrivacy(PrivacyInput{
@@ -345,32 +383,6 @@ func PrivacyTierToWireDomain(rawDomain string, tier PrivacyTier) string {
 			return Work
 		}
 		return General
-	}
-}
-
-// EnsureHubSensitiveCategories ensures life/health wire entries carry an existing Hub
-// sceneuse category (health/finance/relationships/emotion/legal_id; no new values) so
-// legacy Hubs checking only len(Categories) > 0 still gate them on unfiltered full sync.
-func EnsureHubSensitiveCategories(cats []string, tier PrivacyTier) []string {
-	switch tier {
-	case PrivacyOwnerHealth:
-		if slices.Contains(cats, CatHealth) {
-			return cats
-		}
-		out := append(slices.Clone(cats), CatHealth)
-		slices.Sort(out)
-		return out
-	case PrivacyOwnerLife:
-		for _, c := range cats {
-			if CategoryOf(c) != "" {
-				return cats
-			}
-		}
-		out := append(slices.Clone(cats), CatRelationships)
-		slices.Sort(out)
-		return out
-	default:
-		return cats
 	}
 }
 

@@ -2987,7 +2987,7 @@ func StandingEntriesWithContext(ctx context.Context, st *store.State, sum *profi
 	}
 
 	var renderCtx pageRenderCtx
-	out := make([]Entry, 0, len(standingItems))
+	out := make(rawStandingEntries, 0, len(standingItems))
 	for _, it := range standingItems {
 		ent := entryOfWithCtx(st, it, &renderCtx)
 		if wireState != nil {
@@ -3001,9 +3001,10 @@ func StandingEntriesWithContext(ctx context.Context, st *store.State, sum *profi
 		if profileName == StandingProfileCore15 {
 			ent.Subjects = Core15WeldSubjects(ent.Subjects)
 		}
+		ent = stampWireEntryPrivacy(st, ent, it.e)
 		out = append(out, ent)
 	}
-	return out, nil
+	return sealStandingEntries(out), nil
 }
 
 func pageWithCtx(ctx context.Context, st *store.State, sum *profile.Summary, extras []Extra, p Params, hub bool) (Result, Counts, error) {
@@ -3099,23 +3100,28 @@ func pageWithCtx(ctx context.Context, st *store.State, sum *profile.Summary, ext
 		}
 	}
 	// Self-card/atlas consumption surface: when the app supplies a compiled frozen
-	// self-card + core + atlas surface, emit it as the standing prefix. The
-	// default (no self-card surface supplied) is the untouched legacy/core15 path.
+	// self-card + core + atlas surface, emit it as the standing prefix. Both this
+	// path and the standard paging path produce rawPageResult and exit through
+	// sealPageResult.
 	if selfCardSurfaceActive {
-		return pageWithSelfCardSurface(ctx, st, base, view, p, p.SelfCardSurface, hub, wireOpts, selfCardWireKey)
+		raw, counts, err := pageWithSelfCardSurface(ctx, st, base, view, p, p.SelfCardSurface, hub, wireOpts, selfCardWireKey)
+		if err != nil {
+			return Result{}, Counts{}, err
+		}
+		return sealPageResult(raw, p), counts, nil
 	}
 	// Every entry's categories and space are decided (Tags), so the page keeps the protocol's promise: tagged.
-	res := Result{Entries: make([]Entry, 0, min(limit, 64)), Tagged: true}
+	raw := rawPageResult{entries: make([]Entry, 0, min(limit, 64)), tagged: true}
 	// core15 declares 8192 B; applicability declares the hub's maximum 32768 B tier
 	// so the hub carries up to the owner's selected standing tier; legacy leaves
 	// StandingBytes 0 so omitempty drops the field and the wire answer is unchanged.
 	switch profile {
 	case StandingProfileCore15:
-		res.StandingBytes = Core15TotalBudgetBytes
+		raw.standingBytes = Core15TotalBudgetBytes
 	case StandingProfileApplicability:
-		res.StandingBytes = ApplicabilityMaxResidentBytes
+		raw.standingBytes = ApplicabilityMaxResidentBytes
 	case StandingProfileNucleus4K:
-		res.StandingBytes = Nucleus4KTotalBudgetBytes
+		raw.standingBytes = Nucleus4KTotalBudgetBytes
 	}
 	size := 64
 	emittedKeys := make([]key, 0, min(limit, 64))
@@ -3126,17 +3132,17 @@ func pageWithCtx(ctx context.Context, st *store.State, sum *profile.Summary, ext
 		if profile == StandingProfileCore15 {
 			x.Subjects = Core15WeldSubjects(x.Subjects)
 		}
-		if len(res.Entries) == limit {
-			res.HasMore = true
+		if len(raw.entries) == limit {
+			raw.hasMore = true
 			return false
 		}
 		entryLen := exactEntryJSONLen(x)
-		if size+entryLen+1 > MaxBytes && len(res.Entries) > 0 {
-			res.HasMore = true
+		if size+entryLen+1 > MaxBytes && len(raw.entries) > 0 {
+			raw.hasMore = true
 			return false
 		}
 		size += entryLen + 1
-		res.Entries = append(res.Entries, x)
+		raw.entries = append(raw.entries, x)
 		k.H = wantSceneHash
 		emittedKeys = append(emittedKeys, k)
 		return true
@@ -3240,7 +3246,7 @@ func pageWithCtx(ctx context.Context, st *store.State, sum *profile.Summary, ext
 			}
 			if hasScene {
 				if sceneScanned >= sceneScanCap && hasLastScanned {
-					res.HasMore = true
+					raw.hasMore = true
 					k := lastScannedKey
 					k.H = wantSceneHash
 					scanStopKey = &k
@@ -3307,7 +3313,7 @@ func pageWithCtx(ctx context.Context, st *store.State, sum *profile.Summary, ext
 				goto done
 			}
 		}
-		if remaining := limit - len(res.Entries); remaining > 0 && wireState != nil && wireState.lazy != nil {
+		if remaining := limit - len(raw.entries); remaining > 0 && wireState != nil && wireState.lazy != nil {
 			wireState.lazy.prefetchPageWindow(ctx, 0, view.baseEnd, view.promotedIDs, remaining+1, ensurePageReadCache)
 		}
 		if !scanBaseRange(0) {
@@ -3323,18 +3329,18 @@ func pageWithCtx(ctx context.Context, st *store.State, sum *profile.Summary, ext
 		}
 	}
 done:
-	if !res.HasMore {
-		res.After = ""
+	if !raw.hasMore {
+		raw.after = ""
 	} else if scanStopKey != nil {
 		kb, _ := json.Marshal(*scanStopKey)
 		if a := base64.RawURLEncoding.EncodeToString(kb); len(a) <= MaxAfter {
-			res.After = a
+			raw.after = a
 		}
 	} else {
 		for i := len(emittedKeys) - 1; i >= 0; i-- {
 			kb, _ := json.Marshal(emittedKeys[i])
 			if a := base64.RawURLEncoding.EncodeToString(kb); len(a) <= MaxAfter {
-				res.After = a
+				raw.after = a
 				break
 			}
 		}
@@ -3350,7 +3356,7 @@ done:
 			*p.WireAudit = snapAudit.Clone()
 		}
 	}
-	return res, counts, nil
+	return sealPageResult(raw, p), counts, nil
 }
 
 // exactEntryJSONLen computes the exact byte length of encoding/json.Marshal(x)
@@ -6669,6 +6675,10 @@ func portraitPoolItemsWithAuditOpts(st *store.State, views []*entry.PortraitExpo
 
 	// Pre-synthesis privacy filter on portrait:overview: remove any sentence backed by
 	// a life/health claim (e.g. non_work_interests or health) before emitting portrait:overview.
+	// Legacy plain-text BioOverview without BioSentences cannot be sentence-filtered, so tag
+	// it as PrivacyOwnerLife (or PrivacyOwnerHealth if portrait holds any health claim);
+	// sealPageResult then drops the whole block in non-owner scenes while allowing owner on-demand reads.
+	overviewTier := entry.PrivacyWorkOrGeneral
 	if bioOverview != "" && len(bioSentences) > 0 {
 		var publicSents []entry.PortraitBioSentence
 		for _, bs := range bioSentences {
@@ -6693,6 +6703,14 @@ func portraitPoolItemsWithAuditOpts(st *store.State, views []*entry.PortraitExpo
 			}
 			bioOverview = strings.Join(parts, " ")
 		}
+	} else if bioOverview != "" {
+		overviewTier = entry.PrivacyOwnerLife
+		for _, cl := range sensClaims {
+			if classifyPortraitClaimPrivacy(st, cl) == entry.PrivacyOwnerHealth {
+				overviewTier = entry.PrivacyOwnerHealth
+				break
+			}
+		}
 	}
 
 	// Unified synthesis filtering for portrait:overview under claims_read=on
@@ -6708,13 +6726,17 @@ func portraitPoolItemsWithAuditOpts(st *store.State, views []*entry.PortraitExpo
 			overviewSubjs = collectBoundedSubjects(overviewSubjs, []string{"个人", "生活", "life", "画像", TrackPortrait})
 		}
 		e := Entry{
-			ID:       "portrait:overview",
-			Text:     trimPortraitOverviewBytes("我的画像总览：", bioOverview, PortraitOverviewMaxBytes),
-			Facet:    string(entry.Persona),
-			Status:   "active",
-			Standing: false,
-			Rank:     990,
-			Subjects: overviewSubjs,
+			ID:          "portrait:overview",
+			Text:        trimPortraitOverviewBytes("我的画像总览：", bioOverview, PortraitOverviewMaxBytes),
+			Facet:       string(entry.Persona),
+			Status:      "active",
+			Standing:    false,
+			Rank:        990,
+			Subjects:    overviewSubjs,
+			PrivacyTier: overviewTier,
+		}
+		if overviewTier != entry.PrivacyWorkOrGeneral {
+			e.Domain = entry.PrivacyTierToWireDomain("", overviewTier)
 		}
 		out = append(out, item{x: &e, standing: false, rank: e.Rank, last: day})
 	}
@@ -6880,7 +6902,7 @@ func portraitPoolItemsWithAuditOpts(st *store.State, views []*entry.PortraitExpo
 			}
 		}
 		sensTier := classifyPortraitClaimPrivacy(st, cl)
-		sensCats := entry.EnsureHubSensitiveCategories(cats[:min(len(cats), MaxCats)], sensTier)
+		sensCats := cats[:min(len(cats), MaxCats)]
 		e := Entry{
 			ID:          id,
 			Text:        clip(title+"："+claimText, MaxText),
@@ -6888,7 +6910,7 @@ func portraitPoolItemsWithAuditOpts(st *store.State, views []*entry.PortraitExpo
 			Status:      "active",
 			Domain:      entry.PrivacyTierToWireDomain("", sensTier),
 			OriginSpace: validSpace(cl.OriginSpace),
-			Categories:  sensCats[:min(len(sensCats), MaxCats)],
+			Categories:  sensCats,
 			Standing:    false, // HARD INVARIANT: sensitive portrait claims NEVER stand
 			Rank:        920,
 			Subjects:    collectBoundedSubjects(meta.subjects, []string{cat}, cl.Subjects, sensRecallExtras),
@@ -7201,14 +7223,13 @@ func profileItems(st *store.State, sum *profile.Summary, extras []Extra, tombsto
 		points  []profile.Point
 		dropped bool
 	}
-	legacyGuard := legacyHealthGuardForState(st)
 	pointPrivacyOK := func(pt profile.Point) bool {
 		if st != nil && pt.ID != "" {
 			if e := st.Entries[pt.ID]; e != nil {
-				return entry.ClassifyEntryInMap(st.Entries, e, legacyGuard) == entry.PrivacyWorkOrGeneral
+				return entry.ClassifyEntryInMap(st.Entries, e, false) == entry.PrivacyWorkOrGeneral
 			}
 		}
-		return entry.ClassifyPrivacy(entry.PrivacyInput{LegacyHealthFallback: legacyGuard, Texts: []string{pt.Text}}) == entry.PrivacyWorkOrGeneral
+		return true
 	}
 
 	anyDropped := false
@@ -7262,8 +7283,7 @@ func profileItems(st *store.State, sum *profile.Summary, extras []Extra, tombsto
 		}
 	} else if !anyDropped {
 		for _, r := range sum.Recent {
-			if !profileTextMatchesTombstone(r, tombstones) &&
-				entry.ClassifyPrivacy(entry.PrivacyInput{LegacyHealthFallback: legacyGuard, Texts: []string{r}}) == entry.PrivacyWorkOrGeneral {
+			if !profileTextMatchesTombstone(r, tombstones) {
 				keptRecent = append(keptRecent, r)
 			}
 		}

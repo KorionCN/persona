@@ -715,7 +715,6 @@ func compileStandingWithOptions(st *store.State, extras []Extra, room int, wantT
 			})
 			continue
 		}
-		legacyGuard := legacyHealthGuardForState(st)
 		standingReq := entry.SceneRequest{Mode: entry.InjectStanding}
 		ledgerCats := ledgerEffectiveCategories(r)
 		var ledgerSpaces []string
@@ -723,12 +722,10 @@ func compileStandingWithOptions(st *store.State, extras []Extra, room int, wantT
 			ledgerSpaces = []string{sp}
 		}
 		ledgerTier := entry.ClassifyPrivacy(entry.PrivacyInput{
-			Categories:           ledgerCats,
-			OriginSpaces:         ledgerSpaces,
-			GuardrailExempt:      r.GuardrailExempt,
-			LegacyHealthFallback: legacyGuard,
-			Texts:                []string{rawText},
-			Sources:              lookupEvidenceEntries(st, r.CoveredIDs),
+			Categories:      ledgerCats,
+			OriginSpaces:    ledgerSpaces,
+			GuardrailExempt: r.GuardrailExempt,
+			Sources:         lookupEvidenceEntries(st, r.CoveredIDs),
 		})
 		if !entry.AllowInScene(ledgerTier, standingReq) || (!r.GuardrailExempt && (len(ledgerCats) > 0 || len(ledgerSpaces) > 0)) {
 			recordLedgerPre(entry.ExitTraceItem{
@@ -1373,15 +1370,12 @@ func compileStandingWithOptions(st *store.State, extras []Extra, room int, wantT
 			l1Spaces = []string{sp}
 		}
 		l1Tier := entry.ClassifyPrivacy(entry.PrivacyInput{
-			Domain:               e.Domain,
-			Categories:           e.Categories,
-			OriginSpaces:         l1Spaces,
-			WorkMethod:           entry.IsWorkMethodFacet(entry.Facet(e.Facet)),
-			GuardrailExempt:      x.GuardrailExempt,
-			LegacyHealthFallback: legacyHealthGuardForState(st),
-			Texts:                []string{e.Text},
-			Entities:             e.Subjects,
-			Sources:              lookupEvidenceEntries(st, x.Evidence),
+			Domain:          e.Domain,
+			Categories:      e.Categories,
+			OriginSpaces:    l1Spaces,
+			WorkMethod:      entry.IsWorkMethodFacet(entry.Facet(e.Facet)),
+			GuardrailExempt: x.GuardrailExempt,
+			Sources:         lookupEvidenceEntries(st, x.Evidence),
 		})
 		if !entry.AllowInScene(l1Tier, entry.SceneRequest{Mode: entry.InjectStanding}) || (!x.GuardrailExempt && (len(e.Categories) > 0 || e.OriginSpace != "")) {
 			recordPre(entry.ExitTraceItem{

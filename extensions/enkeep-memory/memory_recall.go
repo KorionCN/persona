@@ -151,10 +151,10 @@ func (s *recallSessionState) commitLocked(items []memsrc.RecallItem, trigger str
 // the hot projection: no model call, deterministic, far below the first-token
 // budget. An optional async light-model refiner is intentionally not wired in
 // this slice (capacity confirmation is pending); see recall_refine.go.
-func (a *app) memoryRecall(ctx context.Context, raw json.RawMessage) (any, error) {
+func (a *app) memoryRecall(ctx context.Context, raw json.RawMessage) (rawMemoryRPC, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return rawMemoryRPC{}, err
 		}
 	}
 	var req memsrc.RecallRequest
@@ -162,32 +162,32 @@ func (a *app) memoryRecall(ctx context.Context, raw json.RawMessage) (any, error
 		raw = json.RawMessage(`{}`)
 	}
 	if err := json.Unmarshal(raw, &req); err != nil {
-		return nil, &ext.Error{Code: "invalid", Message: "invalid memory.recall parameters: " + err.Error()}
+		return rawMemoryRPC{}, &ext.Error{Code: "invalid", Message: "invalid memory.recall parameters: " + err.Error()}
 	}
 	if req.Contribution != memorySourceID {
-		return nil, ext.NoContribution(req.Contribution)
+		return rawMemoryRPC{}, ext.NoContribution(req.Contribution)
 	}
 	req.Trigger = strings.TrimSpace(req.Trigger)
 	if !memsrc.ValidRecallTrigger(req.Trigger) {
-		return nil, &ext.Error{Code: "invalid", Message: "trigger must be one of turn_open|phase_shift|tool_error|miss_retry"}
+		return rawMemoryRPC{}, &ext.Error{Code: "invalid", Message: "trigger must be one of turn_open|phase_shift|tool_error|miss_retry"}
 	}
 	if len(req.SessionID) > 128 {
-		return nil, &ext.Error{Code: "invalid", Message: "session_id at most 128 bytes"}
+		return rawMemoryRPC{}, &ext.Error{Code: "invalid", Message: "session_id at most 128 bytes"}
 	}
 	if len(req.Query) > 1024 {
-		return nil, &ext.Error{Code: "invalid", Message: "query at most 1024 bytes"}
+		return rawMemoryRPC{}, &ext.Error{Code: "invalid", Message: "query at most 1024 bytes"}
 	}
 	if len(req.ToolScopes) > 8 || len(req.Kinds) > 8 || len(req.ItemIDs) > 16 || len(req.ExcludeIDs) > 64 || len(req.Entities) > 16 || len(req.Projects) > 16 || len(req.AuthorizedTiers) > 8 {
-		return nil, &ext.Error{Code: "invalid", Message: "too many recall list items"}
+		return rawMemoryRPC{}, &ext.Error{Code: "invalid", Message: "too many recall list items"}
 	}
 	if len(req.CallerScene) > 64 {
-		return nil, &ext.Error{Code: "invalid", Message: "caller_scene at most 64 bytes"}
+		return rawMemoryRPC{}, &ext.Error{Code: "invalid", Message: "caller_scene at most 64 bytes"}
 	}
 	if len(req.CatalogHandle) > 128 {
-		return nil, &ext.Error{Code: "invalid", Message: "catalog_handle at most 128 bytes"}
+		return rawMemoryRPC{}, &ext.Error{Code: "invalid", Message: "catalog_handle at most 128 bytes"}
 	}
 	if req.MaxBytes != 0 && (req.MaxBytes < 128 || req.MaxBytes > memsrc.RecallDefaultTotalBytes) {
-		return nil, &ext.Error{Code: "invalid", Message: "max_bytes out of range"}
+		return rawMemoryRPC{}, &ext.Error{Code: "invalid", Message: "max_bytes out of range"}
 	}
 	bundle := a.recallIndex.Load()
 	if bundle == nil || bundle.hot == nil {
@@ -195,7 +195,7 @@ func (a *app) memoryRecall(ctx context.Context, raw json.RawMessage) (any, error
 		// rebuild from the query path: startup and publish drive construction.
 		// Return a structured not_ready error before any snapshot, derived-state,
 		// or exit-quarantine work.
-		return nil, &ext.Error{Code: "not_ready", Message: "enkeep recall index is still warming up"}
+		return rawMemoryRPC{}, &ext.Error{Code: "not_ready", Message: "enkeep recall index is still warming up"}
 	}
 	idx := bundle.hot
 	if req.ExitQuarantine == nil {
@@ -236,15 +236,15 @@ func (a *app) memoryRecall(ctx context.Context, raw json.RawMessage) (any, error
 				liveExtras, corpusStats = queryLiveRecallCandidatesWithIndex(ctx, liveIdx, liveIn, derived, req, liveOpts)
 			}
 		} else {
-			return nil, &ext.Error{Code: "not_ready", Message: "enkeep memory has not loaded its entries yet"}
+			return rawMemoryRPC{}, &ext.Error{Code: "not_ready", Message: "enkeep memory has not loaded its entries yet"}
 		}
 	} else {
-		return nil, &ext.Error{Code: "not_ready", Message: "enkeep memory has not loaded its entries yet"}
+		return rawMemoryRPC{}, &ext.Error{Code: "not_ready", Message: "enkeep memory has not loaded its entries yet"}
 	}
 
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return rawMemoryRPC{}, err
 		}
 	}
 
@@ -264,7 +264,7 @@ func (a *app) memoryRecall(ctx context.Context, raw json.RawMessage) (any, error
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
 				book.mu.Unlock()
-				return nil, err
+				return rawMemoryRPC{}, err
 			}
 		}
 		if req.Trigger == memsrc.RecallTriggerToolError && resp.TotalBytes > 0 &&
@@ -294,7 +294,7 @@ func (a *app) memoryRecall(ctx context.Context, raw json.RawMessage) (any, error
 		a.appendRecallFeedback(fb)
 	}
 
-	return &resp, nil
+	return rawMemoryRPC{kind: rpcKindRecall, recall: &resp, recallReq: req}, nil
 }
 
 func (a *app) newRecallFeedback(req memsrc.RecallRequest, resp memsrc.RecallResponse) memsrc.RecallFeedback {
@@ -1068,66 +1068,21 @@ func recallSourceFromEntry(st *store.State, e *entry.Entry) memsrc.RecallSource 
 	return recallSourceFromEntryWithLookup(st, e, buildRecallEntityNameLookup(st, excluded), excluded)
 }
 
-// classifySingleEntryPrivacy delegates directly to memsrc.ClassifyRecallPrivacy
-// using stack-backed buffers so 60k-entry live scans allocate zero heap per entry.
-func classifySingleEntryPrivacy(e *entry.Entry, entityNames map[string][]string, legacyGuard bool) memsrc.RecallPrivacyClass {
+// classifyEntryPrivacy delegates directly to the single entry.ClassifyEntryPrivacyWithAnchors
+// entry point (honoring CatsRemoved via e.Cats() and GuardrailExempt; nil returns PrivacyUnset)
+// across e and all live, non-excluded-contact direct members.
+func classifyEntryPrivacy(st *store.State, e *entry.Entry, entityNames map[string][]string, excluded excludedContactSet) memsrc.RecallPrivacyClass {
 	if e == nil {
-		return memsrc.RecallPrivacyPublicOrWork
+		return entry.PrivacyUnset
 	}
-	spBuf := [1]string{e.OriginSpace}
-	var spaces []string
-	if e.OriginSpace != "" && !(entry.IsGuardrailExempt(e) && entry.CanExemptGuardrail(e)) {
-		spaces = spBuf[:]
-	}
-	cats := e.Cats()
-	for i := range e.Categories {
-		if e.Categories[i].Name != "" {
-			cats = append(cats, e.Categories[i].Name)
-		}
-	}
-	if e.Sensitive != "" {
-		cats = append(cats, e.Sensitive)
-	}
-	in := memsrc.RecallPrivacyInput{
-		Domain:                e.Domain,
-		Categories:            cats,
-		OriginSpaces:          spaces,
-		WorkMethod:            entry.IsWorkMethodFacet(e.Facet),
-		LegacyHealthTextGuard: legacyGuard,
-	}
+	legacyGuard := legacyHealthGuardForState(st)
+	var extraEnts []string
 	if legacyGuard {
 		var entBuf [16]string
-		ents := entBuf[:0]
-		for _, s := range [...]string{e.ID, e.Type, e.OriginVersion, e.WorkflowKind, e.LedgerRef, e.Updated, e.Last, e.Impact.Object} {
-			if s != "" {
-				ents = append(ents, s)
-			}
-		}
-		ents = memsrc.AppendEntryEntityAnchors(ents, e, entityNames)
-		textBuf := [8]string{e.Text, e.Situation, e.Choice, e.Object, e.TaskHint, e.Pitfall, e.Fix}
-		texts := textBuf[:7]
-		if e.User != nil && e.User.Text != "" {
-			textBuf[7] = e.User.Text
-			texts = textBuf[:8]
-		}
-		if len(e.Steps) > 0 {
-			texts = append(texts, e.Steps...)
-		}
-		if len(e.AntiPatterns) > 0 {
-			texts = append(texts, e.AntiPatterns...)
-		}
-		in.Entities = ents
-		in.Texts = texts
+		extraEnts = memsrc.AppendEntryEntityAnchors(entBuf[:0], e, entityNames)
 	}
-	return memsrc.ClassifyRecallPrivacy(in)
-}
-
-// classifyEntryPrivacy returns the strictest privacy tier across e and all live,
-// non-excluded-contact direct members.
-func classifyEntryPrivacy(st *store.State, e *entry.Entry, entityNames map[string][]string, excluded excludedContactSet) memsrc.RecallPrivacyClass {
-	legacyGuard := legacyHealthGuardForState(st)
-	cls := classifySingleEntryPrivacy(e, entityNames, legacyGuard)
-	if cls == memsrc.RecallPrivacyOwnerHealth || e == nil || len(e.Members) == 0 || st == nil {
+	cls := entry.ClassifyEntryPrivacyWithAnchors(e, legacyGuard, extraEnts)
+	if cls == entry.PrivacyOwnerHealth || len(e.Members) == 0 || st == nil {
 		return cls
 	}
 	for _, mid := range e.Members {
@@ -1135,9 +1090,14 @@ func classifyEntryPrivacy(st *store.State, e *entry.Entry, entityNames map[strin
 		if me == nil || !me.Live() || excluded.matchEntry(me) {
 			continue
 		}
-		if mcls := classifySingleEntryPrivacy(me, entityNames, legacyGuard); mcls > cls {
+		var mEnts []string
+		if legacyGuard {
+			var mBuf [16]string
+			mEnts = memsrc.AppendEntryEntityAnchors(mBuf[:0], me, entityNames)
+		}
+		if mcls := entry.ClassifyEntryPrivacyWithAnchors(me, legacyGuard, mEnts); mcls > cls {
 			cls = mcls
-			if cls == memsrc.RecallPrivacyOwnerHealth {
+			if cls == entry.PrivacyOwnerHealth {
 				return cls
 			}
 		}
@@ -1180,15 +1140,7 @@ func recallSourceFromEntryWithLookup(st *store.State, e *entry.Entry, entityName
 			}
 		}
 	}
-	var cats []string
-	for _, c := range e.Categories {
-		if c.Name != "" {
-			cats = append(cats, c.Name)
-		}
-	}
-	if e.Sensitive != "" {
-		cats = append(cats, e.Sensitive)
-	}
+	cats := e.Cats()
 	cls := classifyEntryPrivacy(st, e, entityNames, excluded)
 	dom := memsrc.RecallPrivacyToWireDomain(e.Domain, cls)
 
@@ -1933,8 +1885,7 @@ func recallSourcesFromLedger(led *ledger.State, tombstones []entry.LineageTombst
 		if strings.HasPrefix(sc, "project:") || strings.HasPrefix(sc, "runtime:") {
 			rawDom = memsrc.WireDomainWork
 		}
-		cats := append(append(append([]string(nil), r.Categories...), r.Subjects...), r.ScenarioTags...)
-		cls := memsrc.ClassifyRecallPrivacy(memsrc.RecallPrivacyInput{Domain: rawDom, Categories: cats, OriginSpaces: []string{r.OriginSpace}, Texts: []string{text, r.Situation, r.Scope}, LegacyHealthTextGuard: legacyGuard})
+		cls := memsrc.ClassifyRecallPrivacy(memsrc.RecallPrivacyInput{Domain: rawDom, Categories: r.Categories, OriginSpaces: []string{r.OriginSpace}, Texts: []string{text, r.Situation, r.Scope}, LegacyHealthTextGuard: legacyGuard})
 		if len(tombstones) > 0 && matchesAnyLineageTombstone(r.ID, appendSidecarTombstoneIDs(r.EvidenceIDs, r.ID, "led:"+r.ID), []string{text, r.Text}, tombstones) {
 			continue
 		}
@@ -2027,7 +1978,7 @@ func recallSourcesFromStances(views []entry.StanceExportView, tombstones []entry
 				spaces = append(spaces, pl.ID, pl.Name)
 			}
 		}
-		cls := memsrc.ClassifyRecallPrivacy(memsrc.RecallPrivacyInput{Domain: v.Domain, Categories: v.Subjects, OriginSpaces: spaces, Texts: []string{text, v.Topic}, LegacyHealthTextGuard: legacyGuard})
+		cls := memsrc.ClassifyRecallPrivacy(memsrc.RecallPrivacyInput{Domain: v.Domain, OriginSpaces: spaces, Texts: []string{text, v.Topic}, LegacyHealthTextGuard: legacyGuard})
 		if len(tombstones) > 0 && matchesAnyLineageTombstone(v.ID, []string{v.ID, "st:" + v.ID}, []string{text, summary}, tombstones) {
 			continue
 		}

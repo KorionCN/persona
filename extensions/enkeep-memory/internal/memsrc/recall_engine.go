@@ -503,7 +503,7 @@ func filterHotRecallItems(items []RecallItem, filterHot func(RecallItem) (Recall
 	var out []RecallItem
 	for i, it := range items {
 		next, ok := filterHot(it)
-		if ok && next.Domain == it.Domain && next.OriginSpace == it.OriginSpace {
+		if ok && next.PrivacyTier == it.PrivacyTier && next.Domain == it.Domain && next.OriginSpace == it.OriginSpace {
 			if out != nil {
 				out = append(out, next)
 			}

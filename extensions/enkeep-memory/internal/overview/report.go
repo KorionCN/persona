@@ -87,32 +87,52 @@ func privateInState(st *store.State, p *Pattern) bool {
 			}
 		}
 	}
-	legacyGuard := st == nil || st.DomainRelabelVersion < 1
 	tier := entry.ClassifyPrivacy(entry.PrivacyInput{
-		Categories:           p.Categories,
-		OriginSpaces:         spaces,
-		WorkMethod:           entry.IsWorkMethodFacet(entry.Facet(p.Facet)),
-		LegacyHealthFallback: legacyGuard,
-		Texts:                []string{p.Text, p.Situation, p.Choice},
-		Entities:             p.Subjects,
-		Sources:              srcs,
+		Categories:   p.Categories,
+		OriginSpaces: spaces,
+		WorkMethod:   entry.IsWorkMethodFacet(entry.Facet(p.Facet)),
+		Sources:      srcs,
 	})
 	return !entry.AllowInScene(tier, entry.SceneRequest{CallerScene: entry.SceneLockscreenPush, Mode: entry.InjectOnDemand, AllowLife: true})
 }
 
-// FilterForLockscreen returns a shallow State clone with every life/health pattern
-// (checked against both p's metadata and backing st.Entries) marked private before
-// rendering Section or Summary notifications.
+// FilterForLockscreen returns a detached State clone with every life/health pattern
+// removed BEFORE synthesizing Section, Summary, counts, or push-change decisions.
+// Prunes removed pattern IDs from Weeks[*].Changed and Months[*].Changed so an
+// all-private week produces zero changed IDs and triggers zero lockscreen pushes.
 func FilterForLockscreen(s *State, st *store.State) *State {
 	if s == nil {
 		return nil
 	}
 	cp := s.Clone()
+	removed := map[string]bool{}
 	for id, p := range cp.Patterns {
 		if privateInState(st, p) {
 			delete(cp.Patterns, id)
+			removed[id] = true
 		}
 	}
+	if len(removed) == 0 {
+		return cp
+	}
+	pruneRuns := func(runs map[string]*Run) {
+		for k, r := range runs {
+			if r == nil || len(r.Changed) == 0 {
+				continue
+			}
+			rc := *r
+			var kept []string
+			for _, id := range r.Changed {
+				if !removed[id] {
+					kept = append(kept, id)
+				}
+			}
+			rc.Changed = kept
+			runs[k] = &rc
+		}
+	}
+	pruneRuns(cp.Weeks)
+	pruneRuns(cp.Months)
 	return cp
 }
 

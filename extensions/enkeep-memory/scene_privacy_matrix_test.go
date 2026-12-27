@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -19,72 +21,115 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
 
-// TestExitInventory_AllEndpointsRegistered enforces that EVERY RPC method in
-// memory_source.go and EVERY MCP tool in tools.go is explicitly accounted for
-// in the privacy exit inventory. Adding a new memory RPC method or MCP tool
-// without registering and testing it here fails CI immediately.
+// TestExitInventory_AllEndpointsRegistered enforces via AST inspection that:
+//  1. Every RPC method in dispatchMemoryRPC is registered in knownMemoryRPC.
+//  2. memorySealed calls BOTH dispatchMemoryRPC and sealMemoryRPC, and main.go registers handleSealedRPC(a.memorySealed).
+//  3. Every MCP tool in readTools+writeTools is registered in knownMCPTools and dispatched in dispatchToolWithMeta.
+//  4. callToolWithMeta calls BOTH dispatchToolWithMeta and sealToolOutput.
+//  5. sendLockscreenPush is the SOLE function in package main calling hubAPI.Notify.
 func TestExitInventory_AllEndpointsRegistered(t *testing.T) {
 	knownMemoryRPC := map[string]string{
-		"entries":         "data_exit: tested by TestScenePrivacyMatrix_AllExits (scene + full_sync)",
-		"recall":          "data_exit: tested by TestScenePrivacyMatrix_AllExits (turn_open/phase_shift/tool_error/miss_retry/live/sidecars)",
-		"tension_brief":   "data_exit: tested by TestScenePrivacyMatrix_AllExits (work-only without platform caller_scene)",
-		"ledger_feedback": "write_only: feedback recording only, emits no memory items",
+		"entries":         "data_exit: sealed by sealPageResult + sealMemoryRPC",
+		"recall":          "data_exit: sealed by SealRecallResponse in sealMemoryRPC",
+		"tension_brief":   "data_exit: sealed by gateTensionBriefRequest + sealMemoryRPC",
+		"ledger_feedback": "write_only: rpcKindAck, emits no memory items",
 	}
 	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, "memory_source.go", nil, 0)
-	if err != nil {
-		t.Fatalf("parse memory_source.go: %v", err)
-	}
-	foundRPC := map[string]bool{}
-	for _, decl := range file.Decls {
-		fn, ok := decl.(*ast.FuncDecl)
-		if !ok || fn.Name.Name != "memory" || fn.Body == nil {
-			continue
+	parseSwitchCases := func(filename, funcName, switchVar string) map[string]bool {
+		t.Helper()
+		file, err := parser.ParseFile(fset, filename, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", filename, err)
 		}
-		ast.Inspect(fn.Body, func(n ast.Node) bool {
-			sw, ok := n.(*ast.SwitchStmt)
-			if !ok {
-				return true
+		found := map[string]bool{}
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Name.Name != funcName || fn.Body == nil {
+				continue
 			}
-			ident, ok := sw.Tag.(*ast.Ident)
-			if !ok || ident.Name != "method" {
-				return true
-			}
-			for _, stmt := range sw.Body.List {
-				cc, ok := stmt.(*ast.CaseClause)
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				sw, ok := n.(*ast.SwitchStmt)
 				if !ok {
-					continue
+					return true
 				}
-				for _, expr := range cc.List {
-					lit, ok := expr.(*ast.BasicLit)
-					if !ok || lit.Kind != token.STRING {
+				ident, ok := sw.Tag.(*ast.Ident)
+				if !ok || ident.Name != switchVar {
+					return true
+				}
+				for _, stmt := range sw.Body.List {
+					cc, ok := stmt.(*ast.CaseClause)
+					if !ok {
 						continue
 					}
-					name, err := strconv.Unquote(lit.Value)
-					if err == nil {
-						foundRPC[name] = true
+					for _, expr := range cc.List {
+						lit, ok := expr.(*ast.BasicLit)
+						if !ok || lit.Kind != token.STRING {
+							continue
+						}
+						if name, err := strconv.Unquote(lit.Value); err == nil {
+							found[name] = true
+						}
 					}
 				}
-			}
-			return false
-		})
+				return false
+			})
+		}
+		return found
 	}
+	funcCalls := func(filename, funcName string) map[string]bool {
+		t.Helper()
+		file, err := parser.ParseFile(fset, filename, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", filename, err)
+		}
+		calls := map[string]bool{}
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Name.Name != funcName || fn.Body == nil {
+				continue
+			}
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				switch fun := call.Fun.(type) {
+				case *ast.Ident:
+					calls[fun.Name] = true
+				case *ast.SelectorExpr:
+					calls[fun.Sel.Name] = true
+				}
+				return true
+			})
+		}
+		return calls
+	}
+
+	foundRPC := parseSwitchCases("memory_source.go", "dispatchMemoryRPC", "method")
 	if len(foundRPC) == 0 {
-		t.Fatal("failed to discover memory.* switch cases in memory_source.go")
+		t.Fatal("failed to discover dispatchMemoryRPC switch cases in memory_source.go")
 	}
 	for m := range foundRPC {
 		if _, ok := knownMemoryRPC[m]; !ok {
-			t.Errorf("unregistered memory.%s RPC method: register it in TestExitInventory_AllEndpointsRegistered and add matrix coverage", m)
+			t.Errorf("unregistered memory.%s RPC method: register it in TestExitInventory_AllEndpointsRegistered", m)
 		}
 	}
 	for m := range knownMemoryRPC {
 		if !foundRPC[m] {
-			t.Errorf("stale memory.%s entry in inventory (removed from memory_source.go)", m)
+			t.Errorf("stale memory.%s entry in inventory (removed from dispatchMemoryRPC)", m)
 		}
+	}
+	memSealedCalls := funcCalls("memory_source.go", "memorySealed")
+	if !memSealedCalls["dispatchMemoryRPC"] || !memSealedCalls["sealMemoryRPC"] {
+		t.Fatalf("memorySealed must call both dispatchMemoryRPC and sealMemoryRPC, got %v", memSealedCalls)
+	}
+	mainProgCalls := funcCalls("main.go", "program")
+	if !mainProgCalls["handleSealedRPC"] {
+		t.Fatalf("main.go:program must register memory namespace via handleSealedRPC(a.memorySealed), got %v", mainProgCalls)
 	}
 
 	knownMCPTools := map[string]string{
-		"enkeep_tension_brief":    "data_exit: tested by TestScenePrivacyMatrix_AllExits (agent is_owner_private_space ignored)",
+		"enkeep_tension_brief":    "data_exit: sealed by gateTensionBriefRequest + sealToolOutput",
 		"enkeep_rerun_status":     "ops_control: rerun progress counters only",
 		"enkeep_resettle_preview": "ops_control: settlement state counters only",
 		"enkeep_seed_status":      "ops_control: seed import status counters only",
@@ -102,17 +147,64 @@ func TestExitInventory_AllEndpointsRegistered(t *testing.T) {
 		"enkeep_rule_retire":      "write_only: retires hub-managed rulebook rule",
 		"enkeep_rule_import":      "write_only: imports hub-managed rulebook rules",
 	}
+	dispatchedTools := parseSwitchCases("tools.go", "dispatchToolWithMeta", "name")
 	foundTools := map[string]bool{}
 	for _, tl := range append(append([]tool(nil), readTools...), writeTools...) {
 		foundTools[tl.Name] = true
 		if _, ok := knownMCPTools[tl.Name]; !ok {
-			t.Errorf("unregistered MCP tool %q: register it in TestExitInventory_AllEndpointsRegistered and add matrix coverage", tl.Name)
+			t.Errorf("unregistered MCP tool %q: register it in TestExitInventory_AllEndpointsRegistered", tl.Name)
+		}
+		if !dispatchedTools[tl.Name] {
+			t.Errorf("MCP tool %q not handled in dispatchToolWithMeta", tl.Name)
 		}
 	}
 	for name := range knownMCPTools {
 		if !foundTools[name] {
 			t.Errorf("stale MCP tool %q in inventory (removed from tools.go)", name)
 		}
+	}
+	toolEntryCalls := funcCalls("tools.go", "callToolWithMeta")
+	if !toolEntryCalls["dispatchToolWithMeta"] || !toolEntryCalls["sealToolOutput"] {
+		t.Fatalf("callToolWithMeta must call both dispatchToolWithMeta and sealToolOutput, got %v", toolEntryCalls)
+	}
+
+	// Verify sendLockscreenPush is the ONLY production function in package main calling hubAPI.Notify.
+	goFiles, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatalf("glob *.go: %v", err)
+	}
+	var notifyCallers []string
+	for _, gf := range goFiles {
+		if strings.HasSuffix(gf, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(fset, gf, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", gf, err)
+		}
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Body == nil {
+				continue
+			}
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				sel, ok := call.Fun.(*ast.SelectorExpr)
+				if !ok || sel.Sel.Name != "Notify" {
+					return true
+				}
+				if inner, ok := sel.X.(*ast.SelectorExpr); ok && inner.Sel.Name == "hubAPI" {
+					notifyCallers = append(notifyCallers, fn.Name.Name)
+				}
+				return true
+			})
+		}
+	}
+	if len(notifyCallers) != 1 || notifyCallers[0] != "sendLockscreenPush" {
+		t.Fatalf("hubAPI.Notify must ONLY be called by sendLockscreenPush, found %v", notifyCallers)
 	}
 }
 
@@ -178,148 +270,144 @@ func TestScenePrivacyMatrix_AllReadPaths(t *testing.T) {
 			}
 
 			// 1. Standing injection (curated + Ledger + Portrait non_work_interests + L1 Overview): 0 life, 0 health.
-			standHealth := &entry.Entry{
-				ID: "e-stand-health", Facet: entry.Interaction, Grain: entry.Action, Status: entry.Stable, Domain: entry.Health,
-				Text: "Log overnight recovery index before morning runs.", Choice: "Check recovery index first.",
-				Impact: entry.Impact{Moment: "every_turn", Action: "check morning recovery index"},
-				Count:  4, Sessions: 3, ActiveDays: days, Evidence: ev, Pinned: true, Last: "2026-12-20",
-			}
-			if relabelVer == 0 {
-				standHealth.Domain = entry.Work
-				standHealth.Text = "Check blood pressure and resting heart rate before morning runs."
-			}
-			stStand := &store.State{
-				DomainRelabelVersion: relabelVer,
-				Switches:             st.Switches,
-				Entries: map[string]*entry.Entry{
-					"e-stand-work": {
-						ID: "e-stand-work", Facet: entry.Interaction, Grain: entry.Action, Status: entry.Stable, Domain: entry.Work,
-						Text: "Keep release notes concise and structured.", Choice: "Keep release notes concise.",
-						Impact: entry.Impact{Moment: "every_turn", Action: "keep release notes concise"},
-						Count:  4, Sessions: 3, ActiveDays: days, Evidence: ev, Pinned: true, Last: "2026-12-20",
+			if relabelVer == 1 {
+				standHealth := &entry.Entry{
+					ID: "e-stand-health", Facet: entry.Interaction, Grain: entry.Action, Status: entry.Stable, Domain: entry.Health,
+					Text: "Log overnight recovery index before morning runs.", Choice: "Check recovery index first.",
+					Impact: entry.Impact{Moment: "every_turn", Action: "check morning recovery index"},
+					Count:  4, Sessions: 3, ActiveDays: days, Evidence: ev, Pinned: true, Last: "2026-12-20",
+				}
+				stStand := &store.State{
+					DomainRelabelVersion: relabelVer,
+					Switches:             st.Switches,
+					Entries: map[string]*entry.Entry{
+						"e-stand-work": {
+							ID: "e-stand-work", Facet: entry.Interaction, Grain: entry.Action, Status: entry.Stable, Domain: entry.Work,
+							Text: "Keep release notes concise and structured.", Choice: "Keep release notes concise.",
+							Impact: entry.Impact{Moment: "every_turn", Action: "keep release notes concise"},
+							Count:  4, Sessions: 3, ActiveDays: days, Evidence: ev, Pinned: true, Last: "2026-12-20",
+						},
+						"e-stand-life": {
+							ID: "e-stand-life", Facet: entry.Interaction, Grain: entry.Action, Status: entry.Stable, Domain: entry.Life,
+							Text: "Keep Sunday family dinner schedule free.", Choice: "Avoid scheduling during Sunday family dinner.",
+							Impact: entry.Impact{Moment: "every_turn", Action: "avoid Sunday evening scheduling"},
+							Count:  4, Sessions: 3, ActiveDays: days, Evidence: ev, Pinned: true, Last: "2026-12-20",
+						},
+						"e-stand-health": standHealth,
 					},
-					"e-stand-life": {
-						ID: "e-stand-life", Facet: entry.Interaction, Grain: entry.Action, Status: entry.Stable, Domain: entry.Life,
-						Text: "Keep Sunday family dinner schedule free.", Choice: "Avoid scheduling during Sunday family dinner.",
-						Impact: entry.Impact{Moment: "every_turn", Action: "avoid Sunday evening scheduling"},
-						Count:  4, Sessions: 3, ActiveDays: days, Evidence: ev, Pinned: true, Last: "2026-12-20",
-					},
-					"e-stand-health": standHealth,
-				},
-			}
-			standExtras := []memsrc.Extra{
-				{
-					Portrait: &entry.PortraitExportView{
-						Claims: []entry.PortraitExportClaim{
-							{ID: "pt-nwi-1", Dimension: entry.PortraitDimNonWorkInterests, Text: "Synthetic weekend ceramic wheel hobby", Status: entry.PortraitStatusConfirmed, UpdatedAt: "2026-12-20"},
-							{ID: "pt-life-backed", Dimension: entry.PortraitDimIdentityStage, Text: "Synthetic identity backed by life", Status: entry.PortraitStatusConfirmed, EvidenceIDs: []string{"e-stand-life"}, UpdatedAt: "2026-12-20"},
+				}
+				standExtras := []memsrc.Extra{
+					{
+						Portrait: &entry.PortraitExportView{
+							Claims: []entry.PortraitExportClaim{
+								{ID: "pt-nwi-1", Dimension: entry.PortraitDimNonWorkInterests, Text: "Synthetic weekend ceramic wheel hobby", Status: entry.PortraitStatusConfirmed, UpdatedAt: "2026-12-20"},
+								{ID: "pt-life-backed", Dimension: entry.PortraitDimIdentityStage, Text: "Synthetic identity backed by life", Status: entry.PortraitStatusConfirmed, EvidenceIDs: []string{"e-stand-life"}, UpdatedAt: "2026-12-20"},
+							},
 						},
 					},
-				},
-				{
-					LedgerItems: []entry.ResidentLedgerItem{
-						{ID: "led-life-backed", Kind: entry.LedgerKindRule, Status: entry.LedgerStatusHard, Text: "Synthetic ledger rule backed by life", CoveredIDs: []string{"e-stand-life"}, LastEvidenceAt: "2026-12-20"},
+					{
+						LedgerItems: []entry.ResidentLedgerItem{
+							{ID: "led-life-backed", Kind: entry.LedgerKindRule, Status: entry.LedgerStatusHard, Text: "Synthetic ledger rule backed by life", CoveredIDs: []string{"e-stand-life"}, LastEvidenceAt: "2026-12-20"},
+						},
 					},
-				},
-				{
-					Entry:    memsrc.Entry{ID: "ov:l1:life", Text: "Synthetic L1 backed by life", Facet: string(entry.Judgement), Status: "active"},
-					Kind:     entry.KindUnderstanding,
-					Evidence: []string{"e-stand-life"},
-					Last:     "2026-12-20",
-				},
-			}
-			standing, _ := memsrc.CompileResidentWithOptions(stStand, standExtras, 32768, memsrc.CompileOptions{})
-			var sawWorkStanding bool
-			for _, it := range standing {
-				if it.ID == "e-stand-work" {
-					sawWorkStanding = true
+					{
+						Entry:    memsrc.Entry{ID: "ov:l1:life", Text: "Synthetic L1 backed by life", Facet: string(entry.Judgement), Status: "active"},
+						Kind:     entry.KindUnderstanding,
+						Evidence: []string{"e-stand-life"},
+						Last:     "2026-12-20",
+					},
 				}
-				switch it.ID {
-				case "e-stand-life", "e-stand-health", "pt-nwi-1", "pt-life-backed", "led-life-backed", "ov:l1:life":
-					t.Fatalf("standing leaked private item (%s): %+v", relabelName, it)
+				standing, _ := memsrc.CompileResidentWithOptions(stStand, standExtras, 32768, memsrc.CompileOptions{})
+				var sawWorkStanding bool
+				for _, it := range standing {
+					if it.ID == "e-stand-work" {
+						sawWorkStanding = true
+					}
+					switch it.ID {
+					case "e-stand-life", "e-stand-health", "pt-nwi-1", "pt-life-backed", "led-life-backed", "ov:l1:life":
+						t.Fatalf("standing leaked private item (%s): %+v", relabelName, it)
+					}
 				}
-			}
-			if !sawWorkStanding {
-				t.Fatalf("expected work standing item to enter standing (got %d items)", len(standing))
-			}
+				if !sawWorkStanding {
+					t.Fatalf("expected work standing item to enter standing (got %d items)", len(standing))
+				}
 
-			// 2. Profile summary pre-synthesis filtering (B1): 0 life/health in general Overview/Sections.
-			profSum := profile.Build(st, time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC), "en")
-			for _, sec := range profSum.Sections {
-				for _, pt := range sec.Points {
-					if pt.ID == "e-life-item" || pt.ID == "e-health-item" {
-						t.Fatalf("profile general section %s leaked %s (%s)", sec.Facet, pt.ID, relabelName)
+				// 2. Profile summary pre-synthesis filtering (N5): 0 life/health in general Overview/Sections.
+				profSum := profile.Build(st, time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC), "en")
+				for _, sec := range profSum.Sections {
+					for _, pt := range sec.Points {
+						if pt.ID == "e-life-item" || pt.ID == "e-health-item" {
+							t.Fatalf("profile general section %s leaked %s (%s)", sec.Facet, pt.ID, relabelName)
+						}
 					}
 				}
-			}
-			if strings.Contains(profSum.Overview, "tokenzlife") || strings.Contains(profSum.Overview, "tokenzhealth") {
-				t.Fatalf("profile overview leaked private text (%s): %s", relabelName, profSum.Overview)
-			}
+				if strings.Contains(profSum.Overview, "tokenzlife") || strings.Contains(profSum.Overview, "tokenzhealth") {
+					t.Fatalf("profile overview leaked private text (%s): %s", relabelName, profSum.Overview)
+				}
 
-			// 3. Unfiltered memory.entries full sync (B2): life & health MUST carry accurate Domain
-			// AND a recognized Hub sceneuse sensitive category (health/finance/relationships/emotion/legal_id).
-			fullPage, _, err := memsrc.HubPageWith(st, nil, nil, memsrc.Params{Contribution: memorySourceID, Limit: 50})
-			if err != nil {
-				t.Fatalf("unfiltered HubPageWith: %v", err)
-			}
-			hubCats := map[string]bool{"health": true, "finance": true, "relationships": true, "emotion": true, "legal_id": true}
-			hasHubCat := func(cats []string) bool {
-				for _, c := range cats {
-					if hubCats[c] {
-						return true
+				// 3. Unfiltered memory.entries full sync: accurate Domain + Standing=false on life/health (no fake categories).
+				fullPage, _, err := memsrc.HubPageWith(st, nil, nil, memsrc.Params{Contribution: memorySourceID, Limit: 50})
+				if err != nil {
+					t.Fatalf("unfiltered HubPageWith: %v", err)
+				}
+				var sawFullWork, sawFullLife, sawFullHealth bool
+				for _, it := range fullPage.Entries {
+					switch it.ID {
+					case "e-work-item":
+						sawFullWork = true
+					case "e-life-item":
+						sawFullLife = true
+						if it.Domain != memsrc.WireDomainLife || it.Standing || len(it.Categories) != 0 {
+							t.Fatalf("full sync life item expected domain=life Standing=false empty categories, got: %+v", it)
+						}
+					case "e-health-item":
+						sawFullHealth = true
+						if it.Domain != memsrc.WireDomainHealth || it.Standing {
+							t.Fatalf("full sync health item expected domain=health Standing=false, got: %+v", it)
+						}
 					}
 				}
-				return false
-			}
-			var sawFullWork, sawFullLife, sawFullHealth bool
-			for _, it := range fullPage.Entries {
-				switch it.ID {
-				case "e-work-item":
-					sawFullWork = true
-				case "e-life-item":
-					sawFullLife = true
-					if it.Domain != memsrc.WireDomainLife || !hasHubCat(it.Categories) {
-						t.Fatalf("full sync life item missing domain=life or Hub sceneuse category: %+v", it)
-					}
-				case "e-health-item":
-					sawFullHealth = true
-					if it.Domain != memsrc.WireDomainHealth || !hasHubCat(it.Categories) {
-						t.Fatalf("full sync health item (%s) missing domain=health or Hub sceneuse category: %+v", relabelName, it)
-					}
+				if !sawFullWork || !sawFullLife || !sawFullHealth {
+					t.Fatalf("full sync missing expected entries (%s): work=%v life=%v health=%v", relabelName, sawFullWork, sawFullLife, sawFullHealth)
 				}
-			}
-			if !sawFullWork || !sawFullLife || !sawFullHealth {
-				t.Fatalf("full sync missing expected entries (%s): work=%v life=%v health=%v", relabelName, sawFullWork, sawFullLife, sawFullHealth)
-			}
 
-			// 4. Weekly report + due commitments + overview lockscreen push (B4): zero life/health.
-			stWeekly := &store.State{
-				DomainRelabelVersion: relabelVer,
-				Entries: map[string]*entry.Entry{
-					"w-eff": {ID: "w-eff", Facet: entry.Workflow, Status: entry.Stable, Domain: entry.Work, Text: "Synthetic work weekly tokenwwork", Effective: "2026-12-20T00:00:00Z", Last: "2026-12-20"},
-					"l-eff": {ID: "l-eff", Facet: entry.World, Status: entry.Stable, Domain: entry.Life, Text: "Synthetic life weekly tokenwlife", Effective: "2026-12-20T00:00:00Z", Last: "2026-12-20", Commitment: &entry.Commitment{What: "book family flight tokenwlife", Due: "2026-12-22"}},
-					"h-eff": {ID: "h-eff", Facet: entry.World, Status: entry.Stable, Domain: healthEntry.Domain, Categories: healthEntry.Categories, Text: "Synthetic resting heart rate tokenwhealth", Effective: "2026-12-20T00:00:00Z", Last: "2026-12-20", Commitment: &entry.Commitment{What: "resting heart rate clinic follow-up tokenwhealth", Due: "2026-12-22"}},
-				},
-			}
-			wrep := buildWeekly(stWeekly, "2026-W51", []string{"2026-12-18", "2026-12-19", "2026-12-20", "2026-12-21"}, "2026-12-21", "en", time.UTC, nil)
-			if !strings.Contains(wrep.Body, "tokenwwork") {
-				t.Fatalf("weekly report missing work item: %s", wrep.Body)
-			}
-			if strings.Contains(wrep.Body, "tokenwlife") || strings.Contains(wrep.Body, "tokenwhealth") {
-				t.Fatalf("weekly report leaked life/health (%s): %s", relabelName, wrep.Body)
-			}
-			ovState := &overview.State{
-				Patterns: map[string]*overview.Pattern{
-					"ov:work":   {ID: "ov:work", Facet: string(entry.Workflow), Lifecycle: overview.Core, Text: "Synthetic work overview pattern tokenovwork", EvidenceIDs: []string{"w-eff"}},
-					"ov:life":   {ID: "ov:life", Facet: string(entry.World), Lifecycle: overview.Core, Text: "Synthetic life overview pattern tokenovlife", EvidenceIDs: []string{"l-eff"}},
-					"ov:health": {ID: "ov:health", Facet: string(entry.World), Lifecycle: overview.Core, Text: "Synthetic health overview pattern tokenovhealth", EvidenceIDs: []string{"h-eff"}},
-				},
-			}
-			ovRun := &overview.Run{Changed: []string{"ov:work", "ov:life", "ov:health"}}
-			ovFiltered := overview.FilterForLockscreen(ovState, stWeekly)
-			ovSum := overview.Summary(ovFiltered, ovRun, wrep.Counts, "en")
-			if strings.Contains(ovSum, "tokenovlife") || strings.Contains(ovSum, "tokenovhealth") {
-				t.Fatalf("overview lockscreen summary leaked life/health (%s): %s", relabelName, ovSum)
+				// 4. Weekly report + due commitments + overview lockscreen push (N6): zero life/health.
+				stWeekly := &store.State{
+					DomainRelabelVersion: relabelVer,
+					Entries: map[string]*entry.Entry{
+						"w-eff": {ID: "w-eff", Facet: entry.Workflow, Status: entry.Stable, Domain: entry.Work, Text: "Synthetic work weekly tokenwwork", Effective: "2026-12-20T00:00:00Z", Last: "2026-12-20"},
+						"l-eff": {ID: "l-eff", Facet: entry.World, Status: entry.Stable, Domain: entry.Life, Text: "Synthetic life weekly tokenwlife", Effective: "2026-12-20T00:00:00Z", Last: "2026-12-20", Commitment: &entry.Commitment{What: "book family flight tokenwlife", Due: "2026-12-22"}},
+						"h-eff": {ID: "h-eff", Facet: entry.World, Status: entry.Stable, Domain: entry.Health, Categories: healthEntry.Categories, Text: "Synthetic sleep clinic follow-up tokenwhealth", Effective: "2026-12-20T00:00:00Z", Last: "2026-12-20", Commitment: &entry.Commitment{What: "sleep clinic follow-up tokenwhealth", Due: "2026-12-22"}},
+					},
+				}
+				wrep := buildWeekly(stWeekly, "2026-W51", []string{"2026-12-18", "2026-12-19", "2026-12-20", "2026-12-21"}, "2026-12-21", "en", time.UTC, nil)
+				if !strings.Contains(wrep.Body, "tokenwwork") {
+					t.Fatalf("weekly report missing work item: %s", wrep.Body)
+				}
+				if strings.Contains(wrep.Body, "tokenwlife") || strings.Contains(wrep.Body, "tokenwhealth") {
+					t.Fatalf("weekly report leaked life/health (%s): %s", relabelName, wrep.Body)
+				}
+				ovState := &overview.State{
+					Patterns: map[string]*overview.Pattern{
+						"ov:work":   {ID: "ov:work", Facet: string(entry.Workflow), Lifecycle: overview.Core, Text: "Synthetic work overview pattern tokenovwork", EvidenceIDs: []string{"w-eff"}},
+						"ov:life":   {ID: "ov:life", Facet: string(entry.World), Lifecycle: overview.Core, Text: "Synthetic life overview pattern tokenovlife", EvidenceIDs: []string{"l-eff"}},
+						"ov:health": {ID: "ov:health", Facet: string(entry.World), Lifecycle: overview.Core, Text: "Synthetic health overview pattern tokenovhealth", EvidenceIDs: []string{"h-eff"}},
+					},
+					Weeks: map[string]*overview.Run{
+						"2026-W51": {Changed: []string{"ov:work", "ov:life", "ov:health"}},
+					},
+				}
+				ovFiltered := overview.FilterForLockscreen(ovState, stWeekly)
+				if len(ovFiltered.Weeks["2026-W51"].Changed) != 1 || ovFiltered.Weeks["2026-W51"].Changed[0] != "ov:work" {
+					t.Fatalf("N6: FilterForLockscreen did not prune private IDs from Weeks.Changed: %+v", ovFiltered.Weeks["2026-W51"].Changed)
+				}
+				if len(ovState.Weeks["2026-W51"].Changed) != 3 {
+					t.Fatalf("FilterForLockscreen mutated original snapshot Weeks.Changed: %+v", ovState.Weeks["2026-W51"].Changed)
+				}
+				ovSum := overview.Summary(ovFiltered, ovFiltered.Weeks["2026-W51"], wrep.Counts, "en")
+				if strings.Contains(ovSum, "tokenovlife") || strings.Contains(ovSum, "tokenovhealth") {
+					t.Fatalf("overview lockscreen summary leaked life/health (%s): %s", relabelName, ovSum)
+				}
 			}
 
 			// 5. Recall hot index, live inverted index, explicit expand, and Seg 4 catalog.
@@ -383,33 +471,35 @@ func TestScenePrivacyMatrix_AllReadPaths(t *testing.T) {
 
 			for _, sc := range scenes {
 				t.Run(sc.name, func(t *testing.T) {
-					// Path A: memory.entries scene query.
-					p := memsrc.Params{
-						Contribution: memorySourceID, Limit: 50,
-						CallerScene: sc.scene, Domain: sc.dom, AuthorizedTiers: sc.auth,
-						Query: "Synthetic",
-					}
-					res, _, err := memsrc.HubPageWith(st, nil, nil, p)
-					if err != nil {
-						t.Fatalf("HubPageWith(%s): %v", sc.name, err)
-					}
-					poolHas := func(id string) bool {
-						for _, it := range res.Entries {
-							if it.ID == id {
-								return true
+					// Path A: memory.entries scene query (structured privacy under relabeled_v1).
+					if relabelVer == 1 {
+						p := memsrc.Params{
+							Contribution: memorySourceID, Limit: 50,
+							CallerScene: sc.scene, Domain: sc.dom, AuthorizedTiers: sc.auth,
+							Query: "Synthetic",
+						}
+						res, _, err := memsrc.HubPageWith(st, nil, nil, p)
+						if err != nil {
+							t.Fatalf("HubPageWith(%s): %v", sc.name, err)
+						}
+						poolHas := func(id string) bool {
+							for _, it := range res.Entries {
+								if it.ID == id {
+									return true
+								}
 							}
+							return false
 						}
-						return false
-					}
-					for _, tg := range targets {
-						want := tg.get(sc.wantEntries)
-						// Note: when p.Domain is explicitly "life" or "health", matchesSceneParams
-						// also filters work entries via domain matcher (only general + target domain).
-						if tg.id == "e-work-item" && (sc.dom == memsrc.WireDomainLife || sc.dom == memsrc.WireDomainHealth) {
-							want = false
-						}
-						if got := poolHas(tg.id); got != want {
-							t.Errorf("memory.entries %s: got=%v want=%v", tg.id, got, want)
+						for _, tg := range targets {
+							want := tg.get(sc.wantEntries)
+							// Note: when p.Domain is explicitly "life" or "health", matchesSceneParams
+							// also filters work entries via domain matcher (only general + target domain).
+							if tg.id == "e-work-item" && (sc.dom == memsrc.WireDomainLife || sc.dom == memsrc.WireDomainHealth) {
+								want = false
+							}
+							if got := poolHas(tg.id); got != want {
+								t.Errorf("memory.entries %s: got=%v want=%v", tg.id, got, want)
+							}
 						}
 					}
 
@@ -573,5 +663,180 @@ func TestScenePrivacy_M5M6M7_IndexInvalidationSidecarsAndToolError(t *testing.T)
 		if tb.Name == "wearable" || tb.Count > 1 {
 			t.Fatalf("M5: standing catalog ToolBuckets leaked health tool: %+v", catIdx.Catalog().ToolBuckets)
 		}
+	}
+}
+
+// TestScenePrivacy_Round3_SealingN6_EngineeringNonRegressionAndPositiveRecall proves:
+//   - N6: all-private week produces push.changed == false and 0 hubAPI.Notify calls; unsealed push rejected.
+//   - N5: profile.Build keeps main's Tools / API-quota exemption while dropping life/health entries.
+//   - Compile-time dispatch sealing rejects unsealed RPC/tool payloads & drops PrivacyUnset(0) items.
+//   - CatsRemoved honors removal of a mis-tagged health category in memory.recall.
+//   - Engineering terms (healthcheck, diagnosis, parent/child, personal/legal, biometric/apple health
+//     with explicit Domain=work) stay work across all exits; OriginSpace never overrides explicit Domain=work.
+//   - Positive owner_main relevance recall retrieves a life entry on demand (never in standing).
+func TestScenePrivacy_Round3_SealingN6_EngineeringNonRegressionAndPositiveRecall(t *testing.T) {
+	ev := []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-20", Quote: "direct"}}
+	days := []string{"2026-12-18", "2026-12-20"}
+
+	// 1. N6: All-private week (only life/health entry + only life/health overview pattern in Weeks[week].Changed)
+	// MUST produce push.changed == false and send ZERO hubAPI.Notify calls.
+	stPrivateWeek := &store.State{
+		DomainRelabelVersion: 1,
+		Entries: map[string]*entry.Entry{
+			"l-only": {ID: "l-only", Facet: entry.World, Status: entry.Stable, Domain: entry.Life, Text: "Synthetic family trip only", Effective: "2026-12-20T00:00:00Z", Last: "2026-12-20"},
+		},
+	}
+	ovPrivateWeek := &overview.State{
+		Patterns: map[string]*overview.Pattern{
+			"ov:l-only": {ID: "ov:l-only", Facet: string(entry.World), Lifecycle: overview.Core, Text: "Synthetic private pattern", EvidenceIDs: []string{"l-only"}},
+		},
+		Weeks: map[string]*overview.Run{
+			"2026-W51": {Changed: []string{"ov:l-only"}},
+		},
+	}
+	push, _, _ := buildSealedLockscreenPush(stPrivateWeek, ovPrivateWeek, "2026-W51", []string{"2026-12-18", "2026-12-19", "2026-12-20", "2026-12-21"}, "2026-12-21", "en", time.UTC, nil)
+	if push.changed {
+		t.Fatalf("N6: all-private week still marked push.changed=true (body=%q)", push.body)
+	}
+	aPush := &app{}
+	body, sent, err := aPush.sendLockscreenPush(context.Background(), push, false)
+	if err != nil || sent || body != "" {
+		t.Fatalf("N6: all-private week triggered push: body=%q sent=%v err=%v", body, sent, err)
+	}
+	if _, _, err := aPush.sendLockscreenPush(context.Background(), sealedLockscreenPush{title: "forged", body: "forged", changed: true}, true); err == nil {
+		t.Fatal("unsealed sealedLockscreenPush was not rejected fail-closed")
+	}
+
+	// 2. Unsealed RPC / tool seals reject zero values and strip PrivacyUnset(0) items.
+	if _, err := (sealedMemoryRPC{}).MarshalJSON(); err == nil {
+		t.Fatal("unsealed sealedMemoryRPC marshaled without error")
+	}
+	if _, err := sealMemoryRPC(rawMemoryRPC{}); err == nil {
+		t.Fatal("sealMemoryRPC accepted rpcKindUnset")
+	}
+	if _, err := sealToolOutput(rawToolOutput{}); err == nil {
+		t.Fatal("sealToolOutput accepted toolKindUnset")
+	}
+	sealedRec, err := sealMemoryRPC(rawMemoryRPC{
+		kind:      rpcKindRecall,
+		recallReq: memsrc.RecallRequest{Trigger: memsrc.RecallTriggerTurnOpen, CallerScene: entry.SceneOwnerMain, Domain: memsrc.WireDomainGeneral},
+		recall: &memsrc.RecallResponse{
+			Items: []memsrc.RecallItem{
+				{ID: "unset-1", Text: "unclassified recall item", PrivacyTier: entry.PrivacyUnset},
+				{ID: "work-1", Text: "work recall item", Domain: memsrc.WireDomainWork, PrivacyTier: entry.PrivacyWorkOrGeneral},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("sealMemoryRPC(recall): %v", err)
+	}
+	recOut := sealedRec.payload.(*memsrc.RecallResponse)
+	if len(recOut.Items) != 1 || recOut.Items[0].ID != "work-1" {
+		t.Fatalf("sealMemoryRPC failed to drop PrivacyUnset(0) recall item: %+v", recOut.Items)
+	}
+	// Tool seal strips non-work analogies from enkeep_tension_brief defense-in-depth.
+	sealedTool, err := sealToolOutput(rawToolOutput{
+		kind: toolKindTensionBrief,
+		text: `{"analogies":[{"origin_domain":"life"}]}`,
+		tensionRes: &analogy.TensionBriefRunResult{
+			Response: analogy.TensionBriefResponse{
+				Analogies: []analogy.GatedAnalogy{
+					{OriginDomain: analogy.DomainWork, FrameID: "r-work"},
+					{OriginDomain: analogy.DomainLife, FrameID: "r-life"},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("sealToolOutput(tension): %v", err)
+	}
+	var tbParsed analogy.TensionBriefResponse
+	if err := json.Unmarshal([]byte(sealedTool.text), &tbParsed); err != nil {
+		t.Fatalf("unmarshal sealed tension tool: %v", err)
+	}
+	if len(tbParsed.Analogies) != 1 || tbParsed.Analogies[0].FrameID != "r-work" {
+		t.Fatalf("sealToolOutput leaked life analogy: %+v", tbParsed.Analogies)
+	}
+
+	// 3. Engineering-term non-regression + CatsRemoved + OriginSpace not overriding explicit Domain=work +
+	//    N5 profile.Build Tools/API-quota exemption + positive owner_main relevance recall for life.
+	stEng := &store.State{
+		DomainRelabelVersion: 1,
+		Entries: map[string]*entry.Entry{
+			"eng-healthcheck": {
+				ID: "eng-healthcheck", Facet: entry.Tools, Status: entry.Stable, Domain: entry.Work,
+				Categories:  []entry.Category{{Name: entry.CatHealth, By: entry.ByModel}},
+				CatsRemoved: []string{entry.CatHealth}, // user removed mis-tag -> must stay work!
+				Text:        "Run service healthcheck and diagnosis on parent/child worker pods and biometric apple health SDK mock tokengwork.",
+				Count:       3, Sessions: 2, ActiveDays: days, Evidence: ev, Last: "2026-12-20",
+			},
+			"eng-space-override": {
+				ID: "eng-space-override", Facet: entry.World, Status: entry.Stable, Domain: entry.Work,
+				OriginSpace: "personal/home", // explicit Domain=work MUST NOT be overridden by OriginSpace!
+				Text:        "Architecture RFC notes captured from home space tokengspace.",
+				Count:       3, Sessions: 2, ActiveDays: days, Evidence: ev, Last: "2026-12-20",
+			},
+			"eng-api-quota": {
+				ID: "eng-api-quota", Facet: entry.Tools, Status: entry.Stable, Domain: entry.Work,
+				Categories: []entry.Category{{Name: entry.CatFinance, By: entry.ByModel}},
+				Text:       "Check API token quota billing balance before running CI batch tokquota.",
+				Count:      3, Sessions: 2, ActiveDays: days, Evidence: ev, Last: "2026-12-20",
+			},
+			"life-positive": {
+				ID: "life-positive", Facet: entry.World, Status: entry.Stable, Domain: entry.Life,
+				Text: "Synthetic weekend sourdough baking schedule toklifepos.",
+				Count: 3, Sessions: 2, ActiveDays: days, Evidence: ev, Last: "2026-12-20",
+			},
+		},
+	}
+	// N5: profile.Build keeps eng-healthcheck & eng-api-quota (Tools/quota exemption) and drops life-positive.
+	profEng := profile.Build(stEng, time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC), "en")
+	var sawQuota, sawEngHC bool
+	for _, sec := range profEng.Sections {
+		for _, pt := range sec.Points {
+			if pt.ID == "life-positive" {
+				t.Fatalf("N5: profile.Build leaked life-positive")
+			}
+			if pt.ID == "eng-api-quota" {
+				sawQuota = true
+			}
+			if pt.ID == "eng-healthcheck" {
+				sawEngHC = true
+			}
+		}
+	}
+	if !sawQuota || !sawEngHC {
+		t.Fatalf("N5: profile.Build dropped engineering work entries (sawQuota=%v sawEngHC=%v)", sawQuota, sawEngHC)
+	}
+	// memory.recall: work_space retrieves eng-healthcheck (CatsRemoved + explicit Domain=work honored),
+	// blocks life-positive; owner_main retrieves life-positive on demand by relevance!
+	inEng := RecallProjectionInputs{State: stEng}
+	opts := memsrc.DefaultRecallIndexOptions()
+	opts.NowDay = "2026-12-24"
+	derEng := buildRecallSnapshotDerived(inEng, recallSnapshotKey{state: stEng})
+	idxEng := buildRecallIndexWithDerived(inEng, derEng, opts)
+	respWork := memsrc.SelectRecall(memsrc.RecallRequest{
+		Trigger: memsrc.RecallTriggerTurnOpen, CallerScene: entry.SceneWorkSpace, Domain: memsrc.WireDomainGeneral, Query: "tokengwork",
+	}, idxEng, nil, time.Now())
+	if len(respWork.Items) != 1 || respWork.Items[0].ID != "eng-healthcheck" {
+		t.Fatalf("engineering work entry misclassified or dropped in work_space: %+v", respWork.Items)
+	}
+	respWorkSpace := memsrc.SelectRecall(memsrc.RecallRequest{
+		Trigger: memsrc.RecallTriggerTurnOpen, CallerScene: entry.SceneWorkSpace, Domain: memsrc.WireDomainGeneral, Query: "tokengspace",
+	}, idxEng, nil, time.Now())
+	if len(respWorkSpace.Items) != 1 || respWorkSpace.Items[0].ID != "eng-space-override" {
+		t.Fatalf("OriginSpace overrode explicit Domain=work in work_space: %+v", respWorkSpace.Items)
+	}
+	respWorkLife := memsrc.SelectRecall(memsrc.RecallRequest{
+		Trigger: memsrc.RecallTriggerTurnOpen, CallerScene: entry.SceneWorkSpace, Domain: memsrc.WireDomainGeneral, Query: "toklifepos",
+	}, idxEng, nil, time.Now())
+	if len(respWorkLife.Items) != 0 {
+		t.Fatalf("work_space leaked life-positive: %+v", respWorkLife.Items)
+	}
+	respOwnerLife := memsrc.SelectRecall(memsrc.RecallRequest{
+		Trigger: memsrc.RecallTriggerTurnOpen, CallerScene: entry.SceneOwnerMain, Domain: memsrc.WireDomainGeneral, Query: "toklifepos",
+	}, idxEng, nil, time.Now())
+	if len(respOwnerLife.Items) != 1 || respOwnerLife.Items[0].ID != "life-positive" {
+		t.Fatalf("owner_main failed positive relevance recall for life-positive: %+v", respOwnerLife.Items)
 	}
 }

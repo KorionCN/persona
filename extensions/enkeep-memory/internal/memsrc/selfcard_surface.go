@@ -133,37 +133,40 @@ func CompileSelfCardSurface(in SurfaceCompileInput) *SelfCardSurface {
 			continue
 		}
 		coreEntries = append(coreEntries, Entry{
-			ID:       c.ID,
-			Text:     text,
-			Facet:    c.Facet,
-			Status:   "active",
-			Standing: true,
-			Rank:     SurfaceCoreRankBase - i,
-			Subjects: Core15WeldSubjects(c.Subjects, c.AnchorTerms),
+			ID:          c.ID,
+			Text:        text,
+			Facet:       c.Facet,
+			Status:      "active",
+			Standing:    true,
+			Rank:        SurfaceCoreRankBase - i,
+			Subjects:    Core15WeldSubjects(c.Subjects, c.AnchorTerms),
+			PrivacyTier: entry.PrivacyWorkOrGeneral,
 		})
 	}
 
 	selfEntries := make([]Entry, 0, len(card.Lines))
 	for _, l := range card.Lines {
 		selfEntries = append(selfEntries, Entry{
-			ID:       "w2:selfcard:" + l.Slot,
-			Text:     l.Text,
-			Facet:    string(entry.Persona),
-			Status:   "active",
-			Standing: true,
-			Rank:     l.Rank,
+			ID:          "w2:selfcard:" + l.Slot,
+			Text:        l.Text,
+			Facet:       string(entry.Persona),
+			Status:      "active",
+			Standing:    true,
+			Rank:        l.Rank,
+			PrivacyTier: entry.PrivacyWorkOrGeneral,
 		})
 	}
 
 	atlasEntries := make([]Entry, 0, len(atlas.Lines))
 	for i, l := range atlas.Lines {
 		atlasEntries = append(atlasEntries, Entry{
-			ID:       fmt.Sprintf("w2:atlas:%s:%02d", l.Section, i),
-			Text:     l.Text,
-			Facet:    "overview",
-			Status:   "active",
-			Standing: true,
-			Rank:     AtlasRankBase - i,
+			ID:          fmt.Sprintf("w2:atlas:%s:%02d", l.Section, i),
+			Text:        l.Text,
+			Facet:       "overview",
+			Status:      "active",
+			Standing:    true,
+			Rank:        AtlasRankBase - i,
+			PrivacyTier: entry.PrivacyWorkOrGeneral,
 		})
 	}
 
@@ -445,22 +448,31 @@ func truncateGateDetail(s string, maxRunes int) string {
 // items come from the same cached base view as the legacy path, skipping both
 // the legacy promoted IDs and the surface IDs (the surface core segment reuses rule
 // candidate IDs that may also be promoted by the underlying view).
-func pageWithSelfCardSurface(ctx context.Context, st *store.State, base *poolBase, view *poolRoomView, p Params, selfCardSurface *SelfCardSurface, hub bool, wireOpts *WireFoldOptions, selfCardWireKey string) (Result, Counts, error) {
+func pageWithSelfCardSurface(ctx context.Context, st *store.State, base *poolBase, view *poolRoomView, p Params, selfCardSurface *SelfCardSurface, hub bool, wireOpts *WireFoldOptions, selfCardWireKey string) (rawPageResult, Counts, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
-			return Result{}, Counts{}, err
+			return rawPageResult{}, Counts{}, err
 		}
 	}
+	wantSceneHash := sceneParamHash(p)
 	var from *key
 	if p.After != "" {
 		b, err := base64.RawURLEncoding.DecodeString(p.After)
-		if err != nil || json.Unmarshal(b, &from) != nil || from.I == "" {
-			return Result{}, Counts{}, ErrBadAfter
+		var k key
+		if err != nil || json.Unmarshal(b, &k) != nil || k.I == "" {
+			return rawPageResult{}, Counts{}, ErrBadAfter
 		}
+		if k.H != wantSceneHash {
+			return rawPageResult{}, Counts{}, ErrBadAfter
+		}
+		from = &k
 	}
 	limit := min(max(p.Limit, 1), MaxLimit)
-	effectiveUnified := p.UnifiedLine || NormalizeStandingProfile(p.StandingProfile) == StandingProfileApplicability
-	res := Result{Entries: make([]Entry, 0, min(limit, 64)), Tagged: true, StandingBytes: Core15TotalBudgetBytes}
+	profile := NormalizeStandingProfile(p.StandingProfile)
+	effectiveUnified := p.UnifiedLine || profile == StandingProfileApplicability
+	emitContract2Meta := profile == StandingProfileNucleus4K || p.HasSceneParams()
+	hasScene := p.HasSceneParams()
+	raw := rawPageResult{entries: make([]Entry, 0, min(limit, 64)), tagged: true, standingBytes: Core15TotalBudgetBytes}
 
 	selfCardItems := make([]item, 0, len(selfCardSurface.Entries))
 	selfCardIDs := make(map[string]bool, len(selfCardSurface.Entries))
@@ -481,17 +493,18 @@ func pageWithSelfCardSurface(ctx context.Context, st *store.State, base *poolBas
 		if hub {
 			x.Subjects = Core15WeldSubjects(x.Subjects)
 		}
-		if len(res.Entries) == limit {
-			res.HasMore = true
+		if len(raw.entries) == limit {
+			raw.hasMore = true
 			return false
 		}
 		entryLen := exactEntryJSONLen(x)
-		if size+entryLen+1 > MaxBytes && len(res.Entries) > 0 {
-			res.HasMore = true
+		if size+entryLen+1 > MaxBytes && len(raw.entries) > 0 {
+			raw.hasMore = true
 			return false
 		}
 		size += entryLen + 1
-		res.Entries = append(res.Entries, x)
+		raw.entries = append(raw.entries, x)
+		k.H = wantSceneHash
 		emittedKeys = append(emittedKeys, k)
 		return true
 	}
@@ -517,11 +530,23 @@ func pageWithSelfCardSurface(ctx context.Context, st *store.State, base *poolBas
 			var err error
 			wireState, err = view.getOrBuildSelfCardWireStateCtx(ctx, ck, buildWire)
 			if err != nil {
-				return Result{}, Counts{}, err
+				return rawPageResult{}, Counts{}, err
 			}
 		} else {
 			wireState = buildWire()
 		}
+	}
+
+	stampAndMatch := func(ent Entry, backing *entry.Entry, last string) (Entry, bool) {
+		if emitContract2Meta {
+			ent = enrichContract2WireEntry(st, ent, backing, last)
+		} else {
+			ent = stampWireEntryPrivacy(st, ent, backing)
+		}
+		if hasScene && !matchesSceneParams(ent, p) {
+			return Entry{}, false
+		}
+		return ent, true
 	}
 
 	renderCtx := newPageRenderCtx(base)
@@ -533,7 +558,7 @@ func pageWithSelfCardSurface(ctx context.Context, st *store.State, base *poolBas
 		for i := startStand; i < len(selfCardItems); i++ {
 			if ctx != nil {
 				if err := ctx.Err(); err != nil {
-					return Result{}, Counts{}, err
+					return rawPageResult{}, Counts{}, err
 				}
 			}
 			it := selfCardItems[i]
@@ -545,6 +570,14 @@ func pageWithSelfCardSurface(ctx context.Context, st *store.State, base *poolBas
 					continue
 				}
 			}
+			var backing *entry.Entry
+			if st != nil {
+				backing = st.Entries[ent.ID]
+			}
+			ent, ok := stampAndMatch(ent, backing, it.last)
+			if !ok {
+				continue
+			}
 			if !emit(ent, it.key()) {
 				goto done
 			}
@@ -552,7 +585,7 @@ func pageWithSelfCardSurface(ctx context.Context, st *store.State, base *poolBas
 		for i := 0; i < view.baseEnd; i++ {
 			if ctx != nil {
 				if err := ctx.Err(); err != nil {
-					return Result{}, Counts{}, err
+					return rawPageResult{}, Counts{}, err
 				}
 			}
 			ci := base.items[i]
@@ -566,6 +599,10 @@ func pageWithSelfCardSurface(ctx context.Context, st *store.State, base *poolBas
 				if !keep {
 					continue
 				}
+			}
+			ent, ok := stampAndMatch(ent, ci.e, ci.last())
+			if !ok {
+				continue
 			}
 			if !emit(ent, ci.key()) {
 				goto done
@@ -576,7 +613,7 @@ func pageWithSelfCardSurface(ctx context.Context, st *store.State, base *poolBas
 		for i := startBase; i < view.baseEnd; i++ {
 			if ctx != nil {
 				if err := ctx.Err(); err != nil {
-					return Result{}, Counts{}, err
+					return rawPageResult{}, Counts{}, err
 				}
 			}
 			ci := base.items[i]
@@ -591,19 +628,23 @@ func pageWithSelfCardSurface(ctx context.Context, st *store.State, base *poolBas
 					continue
 				}
 			}
+			ent, ok := stampAndMatch(ent, ci.e, ci.last())
+			if !ok {
+				continue
+			}
 			if !emit(ent, ci.key()) {
 				goto done
 			}
 		}
 	}
 done:
-	if !res.HasMore {
-		res.After = ""
+	if !raw.hasMore {
+		raw.after = ""
 	} else {
 		for i := len(emittedKeys) - 1; i >= 0; i-- {
 			kb, _ := json.Marshal(emittedKeys[i])
 			if a := base64.RawURLEncoding.EncodeToString(kb); len(a) <= MaxAfter {
-				res.After = a
+				raw.after = a
 				break
 			}
 		}
@@ -644,5 +685,5 @@ done:
 			*p.WireAudit = snapAudit.Clone()
 		}
 	}
-	return res, n, nil
+	return raw, n, nil
 }

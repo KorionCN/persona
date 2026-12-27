@@ -14,14 +14,22 @@ func TestClassifyPrivacy_StructuredPrecedence(t *testing.T) {
 		{"health_domain", PrivacyInput{Domain: Health}, PrivacyOwnerHealth},
 		{"health_category_beats_work", PrivacyInput{Domain: Work, Categories: []string{CatHealth}}, PrivacyOwnerHealth},
 		{"health_category_beats_life", PrivacyInput{Domain: Life, Categories: []string{CatFinance, CatHealth}}, PrivacyOwnerHealth},
-		{"health_space_beats_work", PrivacyInput{Domain: Work, OriginSpaces: []string{"apple-health"}}, PrivacyOwnerHealth},
+		{"health_space_when_domain_absent", PrivacyInput{OriginSpaces: []string{"apple-health"}}, PrivacyOwnerHealth},
+		{"health_space_pre_relabel_fallback", PrivacyInput{Domain: Work, OriginSpaces: []string{"apple-health"}, LegacyHealthFallback: true}, PrivacyOwnerHealth},
+		{"explicit_work_domain_not_overridden_by_origin_space", PrivacyInput{Domain: Work, OriginSpaces: []string{"personal/home"}}, PrivacyWorkOrGeneral},
+		{"explicit_work_domain_not_overridden_by_health_space", PrivacyInput{Domain: Work, OriginSpaces: []string{"apple-health"}}, PrivacyWorkOrGeneral},
 		{"life_domain", PrivacyInput{Domain: Life}, PrivacyOwnerLife},
 		{"unknown_domain_fail_closed", PrivacyInput{Domain: "custom_unlisted"}, PrivacyOwnerLife},
 		{"life_category_beats_work", PrivacyInput{Domain: Work, Categories: []string{CatLegalID}}, PrivacyOwnerLife},
-		{"life_space_non_work_method", PrivacyInput{Domain: Work, OriginSpaces: []string{"personal/home"}}, PrivacyOwnerLife},
-		{"work_method_ignores_life_space", PrivacyInput{Domain: Work, OriginSpaces: []string{"personal/home"}, WorkMethod: true}, PrivacyWorkOrGeneral},
+		{"life_space_non_work_method_absent_domain", PrivacyInput{OriginSpaces: []string{"personal/home"}}, PrivacyOwnerLife},
+		{"work_method_ignores_life_space", PrivacyInput{OriginSpaces: []string{"personal/home"}, WorkMethod: true}, PrivacyWorkOrGeneral},
 		{"work_method_keeps_explicit_life_domain", PrivacyInput{Domain: Life, OriginSpaces: []string{"eng/core"}, WorkMethod: true}, PrivacyOwnerLife},
-		{"work_method_keeps_health_space", PrivacyInput{Domain: Work, OriginSpaces: []string{"apple-health"}, WorkMethod: true}, PrivacyOwnerHealth},
+		{"work_method_keeps_health_space_absent_domain", PrivacyInput{OriginSpaces: []string{"apple-health"}, WorkMethod: true}, PrivacyOwnerHealth},
+		// Exact matching: engineering compound terms must NOT trigger substring false positives.
+		{"eng_healthcheck_category_stays_work", PrivacyInput{Domain: Work, Categories: []string{"healthcheck"}}, PrivacyWorkOrGeneral},
+		{"eng_diagnosis_category_stays_work", PrivacyInput{Domain: Work, Categories: []string{"diagnosis", "parent_child", "personal_access_token", "legal_review"}}, PrivacyWorkOrGeneral},
+		{"eng_healthcheck_space_stays_work", PrivacyInput{OriginSpaces: []string{"service/healthcheck"}}, PrivacyWorkOrGeneral},
+		{"eng_health_text_without_fallback_stays_work", PrivacyInput{Domain: Work, Texts: []string{"service diagnosis and biometric apple health SDK"}, LegacyHealthFallback: false}, PrivacyWorkOrGeneral},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/analogy"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/exitline"
@@ -580,10 +581,98 @@ func decodeMemoryParams(raw json.RawMessage, out *memsrc.Params) error {
 	return nil
 }
 
-// memory answers the hub's memory_sources calls (memory.entries, 0.2.0-beta.42): one page of the curated entries,
-// read from the last published snapshot, never from the live state (a run holds the store's lock for its whole pass,
-// and the call has 5 seconds). Read-only. Before the first snapshot it answers not_ready.
-func (a *app) memory(ctx context.Context, method string, raw json.RawMessage) (any, error) {
+type memoryRPCKind uint8
+
+const (
+	rpcKindUnset memoryRPCKind = iota
+	rpcKindEntries
+	rpcKindRecall
+	rpcKindTensionBrief
+	rpcKindAck
+)
+
+// rawMemoryRPC is the unsealed carrier returned by every memory.* RPC handler;
+// memorySealed MUST pass it through sealMemoryRPC to produce sealedMemoryRPC.
+type rawMemoryRPC struct {
+	kind          memoryRPCKind
+	entries       memsrc.Result
+	entriesParams memsrc.Params
+	recall        *memsrc.RecallResponse
+	recallReq     memsrc.RecallRequest
+	tension       *analogy.TensionBriefResponse
+	tensionScene  string
+	tensionTiers  []string
+	tensionDomain string
+	ack           any
+}
+
+// sealedMemoryRPC is the ONLY outbound type accepted by the Hub memory.* namespace.
+type sealedMemoryRPC struct {
+	sealed  bool
+	payload any
+}
+
+func (s sealedMemoryRPC) MarshalJSON() ([]byte, error) {
+	if !s.sealed {
+		return nil, errors.New("unsealed memory RPC response")
+	}
+	return json.Marshal(s.payload)
+}
+
+func handleSealedRPC(fn func(context.Context, string, json.RawMessage) (sealedMemoryRPC, error)) ext.Handler {
+	return func(ctx context.Context, method string, raw json.RawMessage) (any, error) { return fn(ctx, method, raw) }
+}
+
+func classifyGatedAnalogyPrivacy(ag analogy.GatedAnalogy) entry.PrivacyTier {
+	var spaces []string
+	if sp := strings.TrimSpace(ag.OriginSpace); sp != "" {
+		spaces = []string{sp}
+	}
+	dom := ag.OriginDomain
+	if ag.LifePersonalOnly && entry.IsKnownPublicDomain(dom) {
+		dom = entry.Life
+	}
+	return entry.ClassifyPrivacy(entry.PrivacyInput{Domain: dom, OriginSpaces: spaces})
+}
+
+// sealMemoryRPC is the SINGLE dispatch-point privacy seal for all memory.* RPCs.
+func sealMemoryRPC(raw rawMemoryRPC) (sealedMemoryRPC, error) {
+	switch raw.kind {
+	case rpcKindEntries:
+		return sealedMemoryRPC{sealed: true, payload: memsrc.SealResult(raw.entries, raw.entriesParams)}, nil
+	case rpcKindRecall:
+		if raw.recall == nil {
+			return sealedMemoryRPC{}, errors.New("nil recall response")
+		}
+		sealed := memsrc.SealRecallResponse(raw.recallReq, *raw.recall)
+		return sealedMemoryRPC{sealed: true, payload: &sealed}, nil
+	case rpcKindTensionBrief:
+		if raw.tension == nil {
+			return sealedMemoryRPC{}, errors.New("nil tension brief response")
+		}
+		resp := *raw.tension
+		if len(resp.Analogies) > 0 {
+			req := entry.SceneRequest{
+				CallerScene: raw.tensionScene, Domain: raw.tensionDomain, AuthorizedTiers: raw.tensionTiers,
+				Mode: entry.InjectOnDemand, AllowLife: true,
+			}
+			kept := make([]analogy.GatedAnalogy, 0, len(resp.Analogies))
+			for _, ag := range resp.Analogies {
+				if entry.AllowInScene(classifyGatedAnalogyPrivacy(ag), req) {
+					kept = append(kept, ag)
+				}
+			}
+			resp.Analogies = kept
+		}
+		return sealedMemoryRPC{sealed: true, payload: &resp}, nil
+	case rpcKindAck:
+		return sealedMemoryRPC{sealed: true, payload: raw.ack}, nil
+	default:
+		return sealedMemoryRPC{}, errors.New("unsealed memory RPC kind")
+	}
+}
+
+func (a *app) dispatchMemoryRPC(ctx context.Context, method string, raw json.RawMessage) (rawMemoryRPC, error) {
 	switch method {
 	case "tension_brief":
 		return a.memoryTensionBrief(ctx, raw)
@@ -592,29 +681,53 @@ func (a *app) memory(ctx context.Context, method string, raw json.RawMessage) (a
 	case "recall":
 		return a.memoryRecall(ctx, raw)
 	case "entries":
+		return a.memoryEntriesRPC(ctx, raw)
 	default:
-		return nil, ext.UnknownMethod("memory." + method)
+		return rawMemoryRPC{}, ext.UnknownMethod("memory." + method)
 	}
+}
+
+func (a *app) memoryEntriesRPC(ctx context.Context, raw json.RawMessage) (rawMemoryRPC, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return rawMemoryRPC{}, err
 		}
 	}
 	var p memsrc.Params
 	if err := decodeMemoryParams(raw, &p); err != nil {
-		return nil, &ext.Error{Code: "invalid", Message: err.Error()}
+		return rawMemoryRPC{}, &ext.Error{Code: "invalid", Message: err.Error()}
 	}
 	if p.Contribution != memorySourceID {
-		return nil, ext.NoContribution(p.Contribution)
+		return rawMemoryRPC{}, ext.NoContribution(p.Contribution)
 	}
 	if p.Limit < 1 || p.Limit > memsrc.MaxLimit || len(p.After) > memsrc.MaxAfter {
-		return nil, &ext.Error{Code: "invalid", Message: fmt.Sprintf("limit is 1 to %d, after at most %d bytes", memsrc.MaxLimit, memsrc.MaxAfter)}
+		return rawMemoryRPC{}, &ext.Error{Code: "invalid", Message: fmt.Sprintf("limit is 1 to %d, after at most %d bytes", memsrc.MaxLimit, memsrc.MaxAfter)}
 	}
 	res, _, err := a.memoryPageCtx(ctx, p)
 	if errors.Is(err, memsrc.ErrBadAfter) {
-		return nil, &ext.Error{Code: "invalid", Message: err.Error()}
+		return rawMemoryRPC{}, &ext.Error{Code: "invalid", Message: err.Error()}
 	}
-	return res, err
+	if err != nil {
+		return rawMemoryRPC{}, err
+	}
+	return rawMemoryRPC{kind: rpcKindEntries, entries: res, entriesParams: p}, nil
+}
+
+// memorySealed is the typed dispatch exit registered on the Hub memory.* namespace.
+func (a *app) memorySealed(ctx context.Context, method string, raw json.RawMessage) (sealedMemoryRPC, error) {
+	unsealed, err := a.dispatchMemoryRPC(ctx, method, raw)
+	if err != nil {
+		return sealedMemoryRPC{}, err
+	}
+	return sealMemoryRPC(unsealed)
+}
+
+func (a *app) memory(ctx context.Context, method string, raw json.RawMessage) (any, error) {
+	sealed, err := a.memorySealed(ctx, method, raw)
+	if err != nil {
+		return nil, err
+	}
+	return sealed.payload, nil
 }
 
 // exportPersonPortraitsFromStateWithClaims builds Focus Roster dual-channel exports purely from a read-only state snapshot.
@@ -2329,6 +2442,11 @@ func selfCardSlotInputsFromStateWithSharedClaims(st *store.State, dir, day strin
 		if !ok || !res.Core {
 			continue
 		}
+		if spec, found := settle.CoreSlot(settle.StripNamespace(res.Slot)); found && spec.ProjectToSelfCard {
+			if !entry.AllowInScene(entry.ClassifyEntryInMap(st.Entries, e, false), entry.SceneRequest{Mode: entry.InjectStanding}) {
+				continue
+			}
+		}
 		e = st.HydrateEntryView(e)
 		if useClaims {
 			if okSynth, _ := exitline.CheckSynthesisSources(claimsIn.Source, claimsIn.Base, day, exitline.SynthesisSourceSpec{
@@ -2403,6 +2521,17 @@ func atlasRuleClusters(led *ledger.State, lang string) []memsrc.AtlasRuleCluster
 				continue
 			}
 			if r.Status != ledger.StatusActive && r.Status != ledger.StatusHard {
+				continue
+			}
+			var rSpaces []string
+			if sp := strings.TrimSpace(r.OriginSpace); sp != "" && !r.GuardrailExempt {
+				rSpaces = []string{sp}
+			}
+			if !entry.AllowInScene(entry.ClassifyPrivacy(entry.PrivacyInput{
+				Categories:      r.Categories,
+				OriginSpaces:    rSpaces,
+				GuardrailExempt: r.GuardrailExempt,
+			}), entry.SceneRequest{Mode: entry.InjectStanding}) {
 				continue
 			}
 			scope := strings.TrimSpace(r.Scope)

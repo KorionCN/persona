@@ -114,10 +114,9 @@ func buildWeekly(st *store.State, week string, days []string, today, lang string
 	var b strings.Builder
 	line := func(s string) { b.WriteString(s + "\n") }
 
-	legacyGuard := st == nil || st.DomainRelabelVersion < 1
 	lockReq := entry.SceneRequest{CallerScene: entry.SceneLockscreenPush, Mode: entry.InjectOnDemand, AllowLife: true}
 	allowWeeklyEntry := func(e *entry.Entry) bool {
-		return entry.AllowInScene(entry.ClassifyEntryInMap(st.Entries, e, legacyGuard), lockReq)
+		return entry.AllowInScene(entry.ClassifyEntryInMap(st.Entries, e, false), lockReq)
 	}
 
 	// 1. New in effect this week: what went into an exit for the first time.
@@ -303,6 +302,47 @@ func (a *app) weeklyTick(ctx context.Context, now time.Time) error {
 	return err
 }
 
+// sealedLockscreenPush is the ONLY payload accepted by sendLockscreenPush (the sole
+// hubAPI.Notify caller in this extension). Its fields are unexported and can only be
+// constructed by buildSealedLockscreenPush after SceneLockscreenPush pre-filtering.
+type sealedLockscreenPush struct {
+	sealed  bool
+	title   string
+	body    string
+	changed bool
+}
+
+func buildSealedLockscreenPush(st *store.State, ovSnap *overview.State, week string, days []string, today, lang string, loc *time.Location, led *weeklyLedger) (sealedLockscreenPush, weeklyReport, string) {
+	rep := buildWeekly(st, week, days, today, lang, loc, led)
+	ovs := (&overview.State{}).Clone() // the overview off: its section says so, the push is still the short summary
+	if ovSnap != nil {
+		ovs = overview.FilterForLockscreen(ovSnap, st)
+	}
+	run := ovs.Weeks[week]
+	full := "# " + rep.Title + "\n\n" + overview.Section(ovs, run, lang) + "\n\n" + rep.Body + "\n"
+	body := overview.Summary(ovs, run, rep.Counts, lang)
+	changed := rep.Changed || (run != nil && len(run.Changed) > 0)
+	return sealedLockscreenPush{sealed: true, title: rep.Title, body: body, changed: changed}, rep, full
+}
+
+// sendLockscreenPush is the SOLE function in enkeep-memory that calls a.hubAPI.Notify.
+// It only accepts a sealedLockscreenPush produced by buildSealedLockscreenPush.
+func (a *app) sendLockscreenPush(ctx context.Context, push sealedLockscreenPush, force bool) (string, bool, error) {
+	if !push.sealed {
+		return "", false, errors.New("unsealed lockscreen push payload")
+	}
+	if !push.changed && !force {
+		return "", false, nil
+	}
+	if a.hubAPI == nil {
+		return push.body, false, errors.New("no hub")
+	}
+	if err := a.hubAPI.Notify(ctx, push.title, push.body); err != nil {
+		return push.body, false, err
+	}
+	return push.body, true, nil
+}
+
 // weeklySend writes week's full report (the overview's section and the curation's) for the page and pushes its short
 // summary (overview.Summary: at most 300 characters; the hub refuses a body over 1000). force sends it even when the
 // ledger says the week was already looked at (a failed push sent again). It returns the summary pushed, "" when the
@@ -326,43 +366,31 @@ func (a *app) weeklySend(ctx context.Context, week string, now time.Time, force 
 		loc = a.c.Loc
 	}
 	st, done := a.readWithLedgers(store.LedgerDomainTelemetry)
-	rep := buildWeekly(st, week, days, now.In(loc).Format("2006-01-02"), lang, loc, led)
-	ovs := (&overview.State{}).Clone() // the overview off: its section says so, the push is still the short summary
+	var ovSnap *overview.State
 	if a.ov != nil {
-		ovs = overview.FilterForLockscreen(a.ov.Snapshot(), st)
+		ovSnap = a.ov.Snapshot()
 	}
+	push, rep, full := buildSealedLockscreenPush(st, ovSnap, week, days, now.In(loc).Format("2006-01-02"), lang, loc, led)
 	done()
-	run := ovs.Weeks[week]
-	full := "# " + rep.Title + "\n\n" + overview.Section(ovs, run, lang) + "\n\n" + rep.Body + "\n"
 	if err := overview.SaveReportIn(dir, "weekly", week, full); err != nil {
 		a.logf("enkeep-memory: weekly report %s not saved: %v", week, err)
 	}
-	body := overview.Summary(ovs, run, rep.Counts, lang)
-	changed := rep.Changed || run != nil && len(run.Changed) > 0
 	if led.Week != week {
 		led.Pushed = false
 	}
 	led.Week, led.At, led.Err, led.Counts = week, now.UTC().Format(time.RFC3339), "", rep.Counts
-	led.Counts["summary_chars"] = len([]rune(body))
+	led.Counts["summary_chars"] = len([]rune(push.body))
 	led.Counts["full_chars"] = len([]rune(full))
-	if changed || force {
-		if a.hubAPI == nil {
-			err = errors.New("no hub")
-		} else {
-			err = a.hubAPI.Notify(ctx, rep.Title, body)
+	body, sent, err := a.sendLockscreenPush(ctx, push, force)
+	if err != nil {
+		led.Err = err.Error()
+		a.logf("enkeep-memory: weekly report %s not sent: %v", week, err)
+	} else if sent {
+		led.Pushed = true
+		led.Asked = append(led.Asked, rep.Asked...)
+		if rep.Counts["cards_note"] > 0 {
+			led.ToldCards = true
 		}
-		if err != nil {
-			led.Err = err.Error()
-			a.logf("enkeep-memory: weekly report %s not sent: %v", week, err)
-		} else {
-			led.Pushed = true
-			led.Asked = append(led.Asked, rep.Asked...)
-			if rep.Counts["cards_note"] > 0 {
-				led.ToldCards = true
-			}
-		}
-	} else {
-		body = ""
 	}
 	sort.Strings(led.Asked)
 	led.Asked = slices.Compact(led.Asked)

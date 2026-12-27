@@ -200,45 +200,51 @@ func gateTensionBriefRequest(req *analogy.TensionBriefRequest, callerScene strin
 	}
 }
 
-func (a *app) memoryTensionBrief(ctx context.Context, raw json.RawMessage) (any, error) {
+func (a *app) memoryTensionBrief(ctx context.Context, raw json.RawMessage) (rawMemoryRPC, error) {
 	var p tensionBriefRPCRequest
 	if err := strictDecode(raw, &p); err != nil {
-		return nil, &ext.Error{Code: "invalid", Message: err.Error()}
+		return rawMemoryRPC{}, &ext.Error{Code: "invalid", Message: err.Error()}
 	}
 	if p.Contribution != memorySourceID {
-		return nil, ext.NoContribution(p.Contribution)
+		return rawMemoryRPC{}, ext.NoContribution(p.Contribution)
 	}
 	if err := analogy.ValidateAndNormalizeTensionBriefRequest(&p.TensionBriefRequest); err != nil {
-		return nil, &ext.Error{Code: "invalid", Message: err.Error()}
+		return rawMemoryRPC{}, &ext.Error{Code: "invalid", Message: err.Error()}
 	}
 	gateTensionBriefRequest(&p.TensionBriefRequest, p.CallerScene, p.AuthorizedTiers)
 	res, err := a.execTensionBrief(ctx, p.TensionBriefRequest)
 	if err != nil {
-		return nil, &ext.Error{Code: "invalid", Message: err.Error()}
+		return rawMemoryRPC{}, &ext.Error{Code: "invalid", Message: err.Error()}
 	}
-	return &res.Response, nil
+	return rawMemoryRPC{
+		kind:          rpcKindTensionBrief,
+		tension:       &res.Response,
+		tensionScene:  p.CallerScene,
+		tensionTiers:  p.AuthorizedTiers,
+		tensionDomain: p.Domain,
+	}, nil
 }
 
-func (a *app) tensionBriefTool(ctx context.Context, raw json.RawMessage) (string, error) {
+func (a *app) tensionBriefTool(ctx context.Context, raw json.RawMessage) (rawToolOutput, error) {
 	var p analogy.TensionBriefRequest
 	if err := strictDecode(raw, &p); err != nil {
-		return "", err
+		return rawToolOutput{}, err
 	}
 	if strings.TrimSpace(p.Contribution) == "" {
 		p.Contribution = memorySourceID
 	} else if p.Contribution != memorySourceID {
-		return "", ext.NoContribution(p.Contribution)
+		return rawToolOutput{}, ext.NoContribution(p.Contribution)
 	}
 	if err := analogy.ValidateAndNormalizeTensionBriefRequest(&p); err != nil {
-		return "", err
+		return rawToolOutput{}, err
 	}
-	// Agent MCP tool calls carry no authoritative platform caller_scene: force work-only.
-	gateTensionBriefRequest(&p, "", nil)
+	// Agent MCP tool calls carry no authoritative platform caller_scene: force SceneWorkSpace.
+	gateTensionBriefRequest(&p, entry.SceneWorkSpace, nil)
 	res, err := a.execTensionBrief(ctx, p)
 	if err != nil {
-		return "", err
+		return rawToolOutput{}, err
 	}
-	return string(res.RawJSON), nil
+	return rawToolOutput{kind: toolKindTensionBrief, text: string(res.RawJSON), tensionRes: &res}, nil
 }
 
 func (a *app) execTensionBrief(ctx context.Context, req analogy.TensionBriefRequest) (analogy.TensionBriefRunResult, error) {
@@ -366,18 +372,18 @@ func (a *app) execTensionBrief(ctx context.Context, req analogy.TensionBriefRequ
 	})
 }
 
-func (a *app) memoryLedgerFeedback(ctx context.Context, raw json.RawMessage) (any, error) {
+func (a *app) memoryLedgerFeedback(ctx context.Context, raw json.RawMessage) (rawMemoryRPC, error) {
 	doneWrite := a.beginWrite()
 	defer doneWrite()
 	var p analogy.LedgerFeedbackRequest
 	if err := strictDecode(raw, &p); err != nil {
-		return nil, &ext.Error{Code: "invalid", Message: err.Error()}
+		return rawMemoryRPC{}, &ext.Error{Code: "invalid", Message: err.Error()}
 	}
 	if p.Contribution != memorySourceID {
-		return nil, ext.NoContribution(p.Contribution)
+		return rawMemoryRPC{}, ext.NoContribution(p.Contribution)
 	}
 	if err := analogy.ValidateLedgerFeedbackRequest(&p); err != nil {
-		return nil, &ext.Error{Code: "invalid", Message: err.Error()}
+		return rawMemoryRPC{}, &ext.Error{Code: "invalid", Message: err.Error()}
 	}
 
 	cfg := curate.Defaults()
@@ -387,7 +393,7 @@ func (a *app) memoryLedgerFeedback(ctx context.Context, raw json.RawMessage) (an
 	mode := cfg.EffectiveStanceV2Mode()
 	if mode == curate.StanceV2Off {
 		resp := analogy.RejectAllFeedbackModeOff(p)
-		return &resp, nil
+		return rawMemoryRPC{kind: rpcKindAck, ack: &resp}, nil
 	}
 
 	dir := a.tensionBriefDataDir()
@@ -396,7 +402,7 @@ func (a *app) memoryLedgerFeedback(ctx context.Context, raw json.RawMessage) (an
 		Now:             a.tensionBriefNow(),
 	})
 	if err != nil {
-		return nil, &ext.Error{Code: "internal", Message: err.Error()}
+		return rawMemoryRPC{}, &ext.Error{Code: "internal", Message: err.Error()}
 	}
-	return &res, nil
+	return rawMemoryRPC{kind: rpcKindAck, ack: &res}, nil
 }

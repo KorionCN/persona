@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
-	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/people"
 )
 
 // TestDomainReconciliation_NeverDowngradesLifeOrHealth catches M8:
@@ -58,42 +57,28 @@ func TestDomainReconciliation_NeverDowngradesLifeOrHealth(t *testing.T) {
 	}
 }
 
-// TestKBPersonCardWriteback_ExcludesLifeAndHealth proves B4:
-// KB person pages are shared across all scenes, so cardProfile MUST exclude all life,
-// health, and pre-relabel health-text entries (even when K22 switches are enabled).
+// TestKBPersonCardWriteback_ExcludesLifeAndHealth proves KB person pages (shared across all scenes)
+// pre-filter all life and health entries before synthesizing the card via sealKBCardInput -> cardProfile
+// (even when K22 switches are enabled), while retaining legitimate work entries (including engineering
+// terms like "healthcheck" / "diagnosis") and rejecting an unsealed sealedKBCard{} fail-closed.
 func TestKBPersonCardWriteback_ExcludesLifeAndHealth(t *testing.T) {
 	ev := []entry.Evidence{{Source: entry.SrcChat, Ref: "chats/g1/messages/2026-12-20.md", Day: "2026-12-20", Who: entry.WhoSelf, Quote: "direct note"}}
-	for _, relabelVer := range []int{1, 0} {
-		c, _ := newCurator(t, nil, "shadow")
-		s := c.St.S
-		s.DomainRelabelVersion = relabelVer
-		s.Switches["K22"] = entry.SwitchSetting{Value: "on", By: "user"}
-		s.Switches["K22.health"] = entry.SwitchSetting{Value: "on", By: "user"}
-		s.Switches["K22.relationships"] = entry.SwitchSetting{Value: "on", By: "user"}
+	c, _ := newCurator(t, nil, "shadow")
+	s := c.St.S
+	s.Switches["K22"] = entry.SwitchSetting{Value: "on", By: "user"}
+	s.Switches["K22.health"] = entry.SwitchSetting{Value: "on", By: "user"}
+	s.Switches["K22.relationships"] = entry.SwitchSetting{Value: "on", By: "user"}
 
-		healthDom := entry.Health
-		healthText := "Synthetic clinic follow-up tokenkbhealth"
-		if relabelVer == 0 {
-			healthDom = entry.Work
-			healthText = "Synthetic blood pressure clinic visit tokenkbhealth"
-		}
-		s.Entries["p-work"] = &entry.Entry{ID: "p-work", Facet: entry.People, Person: "person:alice", Status: entry.Stable, Domain: entry.Work, Text: "Leads platform rollout tokenkbwork", Evidence: ev, Last: "2026-12-20"}
-		s.Entries["p-life"] = &entry.Entry{ID: "p-life", Facet: entry.People, Person: "person:alice", Status: entry.Stable, Domain: entry.Life, Text: "Attends family dinner tokenkblife", Evidence: ev, Last: "2026-12-20"}
-		s.Entries["p-health"] = &entry.Entry{ID: "p-health", Facet: entry.People, Person: "person:alice", Status: entry.Stable, Domain: healthDom, Text: healthText, Evidence: ev, Last: "2026-12-20"}
+	s.Entries["p-work"] = &entry.Entry{ID: "p-work", Facet: entry.People, Grain: entry.Class, Part: entry.PartFact, Person: "person:alice", Status: entry.Stable, Domain: entry.Work, Text: "Leads service healthcheck diagnosis rollout tokenkbwork", Evidence: ev, Count: 1, Last: "2026-12-20"}
+	s.Entries["p-life"] = &entry.Entry{ID: "p-life", Facet: entry.People, Grain: entry.Class, Part: entry.PartFact, Person: "person:alice", Status: entry.Stable, Domain: entry.Life, Text: "Attends family dinner tokenkblife", Evidence: ev, Count: 1, Last: "2026-12-20"}
+	s.Entries["p-health"] = &entry.Entry{ID: "p-health", Facet: entry.People, Grain: entry.Class, Part: entry.PartFact, Person: "person:alice", Status: entry.Stable, Domain: entry.Health, Text: "Synthetic clinic follow-up tokenkbhealth", Evidence: ev, Count: 1, Last: "2026-12-20"}
 
-		card := &people.Card{
-			Persons: []string{"person:alice"},
-			Parts: map[string][]people.Line{
-				people.SecFacts: {
-					{ID: "p-work", Text: s.Entries["p-work"].Text, Evidence: 1},
-					{ID: "p-life", Text: s.Entries["p-life"].Text, Evidence: 1},
-					{ID: "p-health", Text: s.Entries["p-health"].Text, Evidence: 1},
-				},
-			},
-		}
-		prof, _ := c.cardProfile(card, true)
-		if len(prof.Facts) != 1 || !strings.Contains(prof.Facts[0].Text, "tokenkbwork") {
-			t.Fatalf("relabelVer=%d KB cardProfile leaked or dropped facts: %+v", relabelVer, prof.Facts)
-		}
+	prof, _ := c.cardProfile(c.sealedPersonCard("person:alice", "2026-12-20"), true)
+	if len(prof.Facts) != 1 || !strings.Contains(prof.Facts[0].Text, "tokenkbwork") {
+		t.Fatalf("KB cardProfile leaked or dropped facts: %+v", prof.Facts)
+	}
+	// Unsealed zero-value sealedKBCard must fail closed even if card pointer is populated.
+	if unsealed, _ := c.cardProfile(sealedKBCard{card: c.PersonCard("person:alice", "2026-12-20")}, true); !unsealed.Empty() {
+		t.Fatalf("unsealed sealedKBCard was not rejected fail-closed: %+v", unsealed)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"log"
 	"slices"
 	"sort"
 	"strings"
@@ -195,10 +196,6 @@ func deriveWireLayer(st *store.State, e *entry.Entry, x Entry) string {
 	}
 }
 
-func legacyHealthGuardForState(st *store.State) bool {
-	return st == nil || st.DomainRelabelVersion < 1
-}
-
 func stateEntriesMap(st *store.State) map[string]*entry.Entry {
 	if st == nil {
 		return nil
@@ -212,14 +209,11 @@ func classifyPortraitClaimPrivacy(st *store.State, cl entry.PortraitExportClaim)
 		spaces = []string{sp}
 	}
 	return entry.ClassifyPrivacy(entry.PrivacyInput{
-		PortraitDim:          cl.Dimension,
-		Categories:           portraitClaimCategories(cl),
-		OriginSpaces:         spaces,
-		GuardrailExempt:      cl.GuardrailExempt,
-		LegacyHealthFallback: legacyHealthGuardForState(st),
-		Texts:                []string{cl.Text},
-		Entities:             cl.Subjects,
-		Sources:              lookupEvidenceEntries(st, cl.EvidenceIDs),
+		PortraitDim:     cl.Dimension,
+		Categories:      portraitClaimCategories(cl),
+		OriginSpaces:    spaces,
+		GuardrailExempt: cl.GuardrailExempt,
+		Sources:         lookupEvidenceEntries(st, cl.EvidenceIDs),
 	})
 }
 
@@ -243,14 +237,19 @@ func wireDomainHint(e *entry.Entry, x Entry) string {
 	if strings.TrimSpace(x.Domain) != "" {
 		return x.Domain
 	}
-	hasWork, hasLife := false, false
+	hasWork, hasLife, hasHealth := false, false, false
 	for _, s := range x.Subjects {
 		switch strings.ToLower(strings.TrimSpace(s)) {
+		case "track:health", "domain:health", "cat:health":
+			hasHealth = true
 		case "track:work", "domain:work":
 			hasWork = true
 		case "track:life", "domain:life":
 			hasLife = true
 		}
+	}
+	if hasHealth {
+		return WireDomainHealth
 	}
 	if hasWork && !hasLife {
 		return WireDomainWork
@@ -262,39 +261,20 @@ func wireDomainHint(e *entry.Entry, x Entry) string {
 }
 
 func classifyWireEntryPrivacy(st *store.State, e *entry.Entry, x Entry) entry.PrivacyTier {
-	legacyGuard := legacyHealthGuardForState(st)
 	tier := x.PrivacyTier
 	if e != nil {
-		tier = entry.MaxPrivacyTier(tier, entry.ClassifyEntryInMap(stateEntriesMap(st), e, legacyGuard))
+		tier = entry.MaxPrivacyTier(tier, entry.ClassifyEntryInMap(stateEntriesMap(st), e, false))
 	}
 	var spaces []string
 	if sp := strings.TrimSpace(x.OriginSpace); sp != "" {
 		spaces = []string{sp}
 	}
-	var texts, ents []string
-	if legacyGuard {
-		texts = []string{x.Text}
-		ents = append([]string{x.ID, x.OriginSpace, x.Layer}, x.Subjects...)
-	}
-	// Check x.Categories (and structured space/domain subjects, NOT arbitrary prose keywords
-	// like "health" from "docker container health") for structured health/life markers.
-	cats := x.Categories
-	for _, s := range x.Subjects {
-		ls := strings.ToLower(strings.TrimSpace(s))
-		if (strings.HasPrefix(ls, "space:") || strings.HasPrefix(ls, "domain:") || strings.HasPrefix(ls, "track:") || strings.HasPrefix(ls, "cat:")) && entry.IsHealthTag(ls) {
-			cats = append(slices.Clone(cats), entry.CatHealth)
-			break
-		}
-	}
 	wireTier := entry.ClassifyPrivacy(entry.PrivacyInput{
-		Domain:               wireDomainHint(e, x),
-		Categories:           cats,
-		OriginSpaces:         spaces,
-		WorkMethod:           e != nil && entry.IsWorkMethodFacet(e.Facet),
-		GuardrailExempt:      e != nil && entry.IsGuardrailExempt(e) && entry.CanExemptGuardrail(e),
-		LegacyHealthFallback: legacyGuard,
-		Texts:                texts,
-		Entities:             ents,
+		Domain:          wireDomainHint(e, x),
+		Categories:      x.Categories,
+		OriginSpaces:    spaces,
+		WorkMethod:      e != nil && entry.IsWorkMethodFacet(e.Facet),
+		GuardrailExempt: e != nil && entry.IsGuardrailExempt(e) && entry.CanExemptGuardrail(e),
 	})
 	return entry.MaxPrivacyTier(tier, wireTier)
 }
@@ -433,15 +413,13 @@ func cleanWireTopicToken(raw string) string {
 // SpeakerVerified remains nil by default (omitted on wire) unless explicitly
 // set by a caller or downstream stance layer.
 // stampWireEntryPrivacy unconditionally computes PrivacyTier via the single
-// entry.ClassifyPrivacy entry point, guarantees existing Hub sceneuse sensitive
-// Categories and accurate Domain on life/health entries (even on legacy unfiltered
-// full sync), and strips Standing from any non-work entry.
+// entry.ClassifyPrivacy entry point, stamps accurate Domain on life/health entries
+// (no synthetic categories injected), and strips Standing from any non-work entry.
 func stampWireEntryPrivacy(st *store.State, x Entry, e *entry.Entry) Entry {
 	tier := classifyWireEntryPrivacy(st, e, x)
 	x.PrivacyTier = tier
 	if tier != entry.PrivacyWorkOrGeneral {
 		x.Domain = entry.PrivacyTierToWireDomain(wireDomainHint(e, x), tier)
-		x.Categories = entry.EnsureHubSensitiveCategories(x.Categories, tier)
 		x.Standing = false
 	}
 	return x
@@ -748,6 +726,117 @@ func cheapBaseItemMayMatchScene(st *store.State, ci compactItem, p Params) bool 
 		}
 	}
 	return true
+}
+
+type rawPageResult struct {
+	entries       []Entry
+	hasMore       bool
+	after         string
+	tagged        bool
+	standingBytes int
+}
+
+type rawStandingEntries []Entry
+
+var logUnclassifiedDrop = log.Printf
+
+// sealPageResult is the SINGLE outbound privacy seal for memory.entries pages
+// (standard paging and selfcard_atlas). Drops PrivacyUnset(0) on all requests
+// (logging count + kind only, never content), strips Standing on non-work items,
+// and enforces entry.AllowInScene on scene-filtered requests.
+func sealPageResult(raw rawPageResult, p Params) Result {
+	hasScene := p.HasSceneParams()
+	kept := make([]Entry, 0, len(raw.entries))
+	var unsetDropped int
+	var droppedKinds map[string]int
+	for _, x := range raw.entries {
+		if x.PrivacyTier == entry.PrivacyUnset {
+			unsetDropped++
+			if droppedKinds == nil {
+				droppedKinds = map[string]int{}
+			}
+			k := strings.TrimSpace(x.Layer)
+			if k == "" {
+				k = strings.TrimSpace(x.Facet)
+			}
+			if k == "" {
+				k = "unknown"
+			}
+			droppedKinds[k]++
+			continue
+		}
+		if x.PrivacyTier != entry.PrivacyWorkOrGeneral {
+			x.Standing = false
+			x.Domain = entry.PrivacyTierToWireDomain(x.Domain, x.PrivacyTier)
+		}
+		if hasScene {
+			mode := entry.InjectOnDemand
+			if x.Standing {
+				mode = entry.InjectStanding
+			}
+			if !entry.AllowInScene(x.PrivacyTier, entry.SceneRequest{
+				CallerScene: p.CallerScene, Domain: p.Domain, AuthorizedTiers: p.AuthorizedTiers,
+				Mode: mode, AllowLife: recallAllowLifeDomain,
+			}) {
+				continue
+			}
+		}
+		kept = append(kept, x)
+	}
+	if unsetDropped > 0 {
+		ks := make([]string, 0, len(droppedKinds))
+		for k := range droppedKinds {
+			ks = append(ks, k)
+		}
+		sort.Strings(ks)
+		for i, k := range ks {
+			ks[i] = fmt.Sprintf("%s=%d", k, droppedKinds[k])
+		}
+		logUnclassifiedDrop("enkeep-memory: dropped %d unclassified memory.entries item(s) without PrivacyTier (kinds=%s)", unsetDropped, strings.Join(ks, ","))
+	}
+	return Result{Entries: kept, HasMore: raw.hasMore, After: raw.after, Tagged: raw.tagged, StandingBytes: raw.standingBytes}
+}
+
+// SealResult applies sealPageResult at the RPC dispatch boundary.
+func SealResult(res Result, p Params) Result {
+	return sealPageResult(rawPageResult{entries: res.Entries, hasMore: res.HasMore, after: res.After, tagged: res.Tagged, standingBytes: res.StandingBytes}, p)
+}
+
+func sealStandingEntries(raw rawStandingEntries) []Entry {
+	if len(raw) == 0 {
+		return nil
+	}
+	req := entry.SceneRequest{Mode: entry.InjectStanding}
+	out := make([]Entry, 0, len(raw))
+	for _, x := range raw {
+		if entry.AllowInScene(x.PrivacyTier, req) {
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
+// SealRecallResponse is the dispatch-boundary privacy seal for memory.recall.
+func SealRecallResponse(req RecallRequest, resp RecallResponse) RecallResponse {
+	if len(resp.Items) == 0 {
+		return resp
+	}
+	sceneReq := req.SceneRequest(recallAllowLifeDomain)
+	kept := make([]RecallItem, 0, len(resp.Items))
+	for _, it := range resp.Items {
+		if entry.AllowInScene(it.PrivacyTier, sceneReq) {
+			kept = append(kept, it)
+		}
+	}
+	if len(kept) == len(resp.Items) {
+		return resp
+	}
+	resp.Items = kept
+	resp.TotalBytes = 0
+	for _, it := range kept {
+		resp.TotalBytes += len(it.Text) + 32
+	}
+	return resp
 }
 
 // activeSourcesFingerprint computes a short deterministic cache key over the

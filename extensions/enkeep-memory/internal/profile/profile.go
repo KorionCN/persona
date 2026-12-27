@@ -114,21 +114,38 @@ func (EntriesProvider) Items(st *store.State) []CandidateItem {
 	for _, c := range people.Ranked(st.Contacts) {
 		contactScore[c.Person] = c.Score
 	}
-	legacyGuard := st.DomainRelabelVersion < 1
 	var out []CandidateItem
 	for _, e := range st.Entries {
 		if !eligible(st, e) {
 			continue
 		}
-		tier := entry.ClassifyEntryInMap(st.Entries, e, legacyGuard)
 		cats := entryCategories(e)
+		if e.Facet == entry.Tools && !hasUserSensitiveCategory(e, cats) {
+			cats = nil
+		}
+		var spaces []string
+		if sp := strings.TrimSpace(e.OriginSpace); sp != "" && !entry.IsGuardrailExempt(e) && !(len(cats) == 0 && entry.IsWorkMethodFacet(e.Facet)) {
+			spaces = []string{sp}
+		}
+		var members []*entry.Entry
+		for _, mid := range e.Members {
+			if m := st.Entries[mid]; m != nil && m.Live() {
+				members = append(members, m)
+			}
+		}
+		tier := entry.ClassifyPrivacy(entry.PrivacyInput{
+			Domain:       e.Domain,
+			Categories:   cats,
+			OriginSpaces: spaces,
+			WorkMethod:   entry.IsWorkMethodFacet(e.Facet),
+			Sources:      members,
+		})
 		// Someone else's sensitive facts (a colleague's loan, a friend's diet) are not the user's profile: they stay in
 		// the person's card and the sensitive review list, never in profile:cat:* nor in the general sections.
 		if e.Facet == entry.People && (len(cats) > 0 || tier != entry.PrivacyWorkOrGeneral) {
 			continue
 		}
-		// Pre-synthesis privacy filter: life/health entries (including pre-relabel health text
-		// fallback and conflicting tags) MUST NEVER enter general profile overview/sections.
+		// Pre-synthesis privacy filter: life/health entries MUST NEVER enter general profile overview/sections.
 		if tier != entry.PrivacyWorkOrGeneral && len(cats) == 0 {
 			continue
 		}
@@ -607,19 +624,43 @@ func BuildWith(st *store.State, src InputProvider, now time.Time, lang string) *
 	var allUsed []CandidateItem
 	maxLast := ""
 
-	legacyGuard := st == nil || st.DomainRelabelVersion < 1
 	for _, it := range items {
 		it.Text = clipRunes(cleanLine(it.Text), 160)
 		if it.Text == "" {
 			continue
 		}
+		// Normalize categories: any sensitive category goes strictly to Sensitive, never into general sections or overview.
+		// Work-methodology facets (interaction, tools, workflow, judgement) undergo strict Payload-First re-verification
+		// so mis-tagged rules (e.g. generic fact-verification or ops rules carrying stale finance/emotion tags from
+		// any InputProvider) are cleaned back into general sections and stripped of unrelated sensitive OriginSpace.
 		var cats []string
 		for _, c := range it.Categories {
 			if cn := entry.CategoryOf(c); cn != "" && !slices.Contains(cats, cn) {
 				cats = append(cats, cn)
 			}
 		}
-		if !entry.IsWorkMethodFacet(it.Facet) {
+		if entry.IsWorkMethodFacet(it.Facet) {
+			if !it.UserTaggedSensitive {
+				if it.Facet == entry.Tools {
+					cats = nil
+				} else if len(cats) > 0 {
+					ownPayload := entry.PayloadCategories(it.Facet, it.Text)
+					filtered := cats[:0]
+					for _, cn := range cats {
+						if slices.Contains(ownPayload, cn) {
+							if cn == entry.CatHealth && profileAPIQuotaRe.MatchString(it.Text) {
+								continue
+							}
+							filtered = append(filtered, cn)
+						}
+					}
+					cats = filtered
+				}
+			}
+			if len(cats) == 0 {
+				it.OriginSpace = ""
+			}
+		} else {
 			for _, c := range entry.SpaceDefaults(it.OriginSpace) {
 				if !slices.Contains(cats, c) {
 					cats = append(cats, c)
@@ -630,17 +671,13 @@ func BuildWith(st *store.State, src InputProvider, now time.Time, lang string) *
 		if sp := strings.TrimSpace(it.OriginSpace); sp != "" {
 			spaces = []string{sp}
 		}
-		// Pre-synthesis privacy filter through the single entry.ClassifyPrivacy entry point:
-		// life/health items (including conflicting work+health tags and pre-relabel health text)
-		// MUST NEVER enter general overview/sections/recent.
+		// Pre-synthesis privacy filter through entry.ClassifyPrivacy (structured fields only;
+		// no text fallback outside memory.recall): life/health items never enter general overview/sections.
 		tier := entry.ClassifyPrivacy(entry.PrivacyInput{
-			Domain:               it.Domain,
-			Categories:           cats,
-			OriginSpaces:         spaces,
-			WorkMethod:           entry.IsWorkMethodFacet(it.Facet),
-			LegacyHealthFallback: legacyGuard,
-			Texts:                []string{it.Text},
-			Entities:             it.Subjects,
+			Domain:       it.Domain,
+			Categories:   cats,
+			OriginSpaces: spaces,
+			WorkMethod:   entry.IsWorkMethodFacet(it.Facet),
 		})
 		if tier != entry.PrivacyWorkOrGeneral && len(cats) == 0 {
 			continue

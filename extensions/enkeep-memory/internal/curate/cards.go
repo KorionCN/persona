@@ -1634,6 +1634,71 @@ func (c *Curator) proposePeople(ctx context.Context, today string, run *store.Ru
 	c.proposePeopleWithKnown(today, nil, func() *known { return c.knownEntities(ctx) }, run)
 }
 
+// sealedKBCardInput holds a people.Input pre-filtered for SceneOutward KB writeback.
+type sealedKBCardInput struct {
+	sealed bool
+	in     people.Input
+}
+
+// sealedKBCard holds a people.Card built strictly from sealedKBCardInput;
+// cardProfile ONLY accepts sealedKBCard (compile-time enforced).
+type sealedKBCard struct {
+	sealed bool
+	card   *people.Card
+}
+
+func sealKBCardInput(s *store.State, in people.Input) sealedKBCardInput {
+	kbReq := entry.SceneRequest{CallerScene: entry.SceneOutward, Mode: entry.InjectOnDemand, AllowLife: true}
+	allEntries := in.Entries
+	if s != nil && s.Entries != nil {
+		allEntries = s.Entries
+	}
+	allow := func(e *entry.Entry) bool {
+		return entry.AllowInScene(entry.ClassifyEntryInMap(allEntries, e, false), kbReq)
+	}
+	filtered := make(map[string]*entry.Entry, len(in.Entries))
+	for id, e := range in.Entries {
+		if allow(e) {
+			filtered[id] = e
+		}
+	}
+	in.Entries = filtered
+	if origCold := in.ColdForPerson; origCold != nil {
+		in.ColdForPerson = func(persons []string, aliasTokens map[string]bool) []*entry.Entry {
+			raw := origCold(persons, aliasTokens)
+			out := make([]*entry.Entry, 0, len(raw))
+			for _, e := range raw {
+				if allow(e) {
+					out = append(out, e)
+				}
+			}
+			return out
+		}
+	}
+	return sealedKBCardInput{sealed: true, in: in}
+}
+
+func (si sealedKBCardInput) newIndex() *people.CardIndex {
+	if !si.sealed {
+		return nil
+	}
+	return people.NewCardIndex(si.in)
+}
+
+func (si sealedKBCardInput) sealCard(idx *people.CardIndex, key string) sealedKBCard {
+	if !si.sealed || idx == nil {
+		return sealedKBCard{}
+	}
+	return sealedKBCard{sealed: true, card: idx.BuildCard(key)}
+}
+
+func (c *Curator) sealedPersonCard(person, today string) sealedKBCard {
+	in, _, cleanup := c.cardInputWithClaims(today, nil)
+	defer cleanup()
+	si := sealKBCardInput(c.St.S, in)
+	return si.sealCard(si.newIndex(), person)
+}
+
 // proposePeopleWithKnown proposes writing Focus Roster cards using pre-fetched known entities (zero RPCs when k != nil).
 func (c *Curator) proposePeopleWithKnown(today string, k *known, loadKnown func() *known, run *store.Run) {
 	s := c.St.S
@@ -1650,26 +1715,12 @@ func (c *Curator) proposePeopleWithKnown(today string, k *known, loadKnown func(
 		c.logf("propose people skipped: applicability-corrections.jsonl unreadable under claims_read=on (skipped=%d)", run.Counts["people_writeback_skipped_log_unreadable"])
 		return
 	}
-	kbAllowEntry := func(e *entry.Entry) bool {
-		return entry.AllowInScene(
-			entry.ClassifyEntryInMap(s.Entries, e, s == nil || s.DomainRelabelVersion < 1),
-			entry.SceneRequest{CallerScene: entry.SceneOutward, Mode: entry.InjectOnDemand, AllowLife: true},
-		)
-	}
 	if loader := s.NewColdPersonLoader(); loader != nil {
 		defer loader.Close()
-		in.ColdForPerson = func(persons []string, aliasTokens map[string]bool) []*entry.Entry {
-			raw := loader.ForPerson(persons, aliasTokens)
-			out := make([]*entry.Entry, 0, len(raw))
-			for _, e := range raw {
-				if kbAllowEntry(e) {
-					out = append(out, e)
-				}
-			}
-			return out
-		}
+		in.ColdForPerson = loader.ForPerson
 	}
-	idx := people.NewCardIndex(in)
+	si := sealKBCardInput(s, in)
+	idx := si.newIndex()
 	inferred := entry.On(s.Switches, entry.K15Inferred)
 	for _, ct := range people.FocusRoster(s.Contacts, c.Config().FocusLimit(), today) {
 		key := idx.Key(ct.Person)
@@ -1677,15 +1728,16 @@ func (c *Curator) proposePeopleWithKnown(today string, k *known, loadKnown func(
 			continue
 		}
 		seen[key] = true
-		card := idx.BuildCard(key)
-		if card.LocalOnly {
+		sc := si.sealCard(idx, key)
+		card := sc.card
+		if card == nil || card.LocalOnly {
 			continue // plugin-local contacts have no KB person page to write back to
 		}
 		asOf := cardAsOf(card)
 		if asOf == "" && !slices.ContainsFunc(card.Persons, func(p string) bool { return c.profileWritten("people/" + speaker.PersonID(p)) }) {
 			continue // nothing folded yet, and nothing written to take down
 		}
-		prof, st := c.cardProfile(card, inferred)
+		prof, st := c.cardProfile(sc, inferred)
 		run.Counts["profile_no_source"] += st.NoSource
 		run.Counts["profile_dropped"] += st.Dropped
 		if k == nil && loadKnown != nil {
@@ -1802,7 +1854,11 @@ type ProfileStats = kbsrc.FitStats
 // Every item names where it comes from (profileSource); one with no source the hub can follow is left out. Lines not
 // folded yet are left out. Over the hub's bounds the inferences with least evidence go first, then commitments
 // (done first), then facts, the user's words last (kbsrc.FitProfile).
-func (c *Curator) cardProfile(card *people.Card, inferred bool) (kbsrc.PersonProfile, ProfileStats) {
+func (c *Curator) cardProfile(sc sealedKBCard, inferred bool) (kbsrc.PersonProfile, ProfileStats) {
+	if !sc.sealed || sc.card == nil {
+		return kbsrc.PersonProfile{}, ProfileStats{}
+	}
+	card := sc.card
 	s := c.St.S
 	zh := !strings.HasPrefix(c.language(), "en") && !strings.HasPrefix(c.language(), "ja")
 	say := func(z, e string) string {
@@ -1896,25 +1952,12 @@ func (c *Curator) cardProfile(card *people.Card, inferred bool) (kbsrc.PersonPro
 		add(kbsrc.ProfileCandidate{Part: kbsrc.PartInferences, Item: kbsrc.ProfileItem{Text: l.Text, Basis: strings.Join(b, say("；", "; "))}, ReportedBy: repBy, Keep: keep},
 			lineSources(s, l.ID))
 	}
-	legacyGuard := s == nil || s.DomainRelabelVersion < 1
-	kbReq := entry.SceneRequest{CallerScene: entry.SceneOutward, Mode: entry.InjectOnDemand, AllowLife: true}
-	kbLineAllowed := func(id, fallbackText string) bool {
-		if s != nil {
-			if e := s.Entries[id]; e != nil {
-				return entry.AllowInScene(entry.ClassifyEntryInMap(s.Entries, e, legacyGuard), kbReq)
-			}
-		}
-		return entry.AllowInScene(entry.ClassifyPrivacy(entry.PrivacyInput{LegacyHealthFallback: legacyGuard, Texts: []string{fallbackText}}), kbReq)
-	}
 	for _, l := range card.Parts[people.SecFacts] {
-		if !l.Pending && kbLineAllowed(l.ID, l.Text) {
+		if !l.Pending {
 			fact(l)
 		}
 	}
 	for _, l := range card.Parts[people.SecCollab] {
-		if !kbLineAllowed(l.ID, l.Text) {
-			continue
-		}
 		switch {
 		case l.Pending:
 		case !l.Inferred:
@@ -1924,7 +1967,7 @@ func (c *Curator) cardProfile(card *people.Card, inferred bool) (kbsrc.PersonPro
 		}
 	}
 	for _, l := range card.Parts[people.SecUserEval] {
-		if l.Pending || !kbLineAllowed(l.ID, l.Text) {
+		if l.Pending {
 			continue
 		}
 		if l.UserEdited {
@@ -1955,7 +1998,7 @@ func (c *Curator) cardProfile(card *people.Card, inferred bool) (kbsrc.PersonPro
 		}
 	}
 	if inferred {
-		if card.PortraitSummaryID != "" && strings.TrimSpace(card.PortraitSummary) != "" && kbLineAllowed(card.PortraitSummaryID, card.PortraitSummary) {
+		if card.PortraitSummaryID != "" && strings.TrimSpace(card.PortraitSummary) != "" {
 			srcs := lineSources(s, card.PortraitSummaryID)
 			if len(srcs) > 0 {
 				add(kbsrc.ProfileCandidate{
@@ -1969,14 +2012,14 @@ func (c *Curator) cardProfile(card *people.Card, inferred bool) (kbsrc.PersonPro
 			}
 		}
 		for _, l := range card.Parts[people.SecInferred] {
-			if !l.Pending && kbLineAllowed(l.ID, l.Text) {
+			if !l.Pending {
 				guess(l)
 			}
 		}
 	}
 	for _, l := range card.Parts[people.SecCommitments] {
 		cm := l.Commitment
-		if cm == nil || !kbLineAllowed(l.ID, cm.What) {
+		if cm == nil {
 			continue
 		}
 		repBy := reportedSpeaker(l)

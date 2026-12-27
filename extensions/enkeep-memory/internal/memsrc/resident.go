@@ -3288,7 +3288,7 @@ func standingForbidden(st *store.State, e *entry.Entry) bool {
 		entry.IsAdhocIncidentShell(e) || entry.IsAssistantReportingScript(e) {
 		return true
 	}
-	if !entry.AllowInScene(entry.ClassifyEntryInMap(stateEntriesMap(st), e, legacyHealthGuardForState(st)), entry.SceneRequest{Mode: entry.InjectStanding}) {
+	if !entry.AllowInScene(entry.ClassifyEntryInMap(stateEntriesMap(st), e, false), entry.SceneRequest{Mode: entry.InjectStanding}) {
 		return true
 	}
 	if entry.IsGuardrailExempt(e) && entry.CanExemptGuardrail(e) {
