@@ -56,6 +56,8 @@ const (
 	ErrKindOther              = wire.ErrKindOther
 	LinkObjWiki               = wire.LinkObjWiki
 	TierDocs                  = wire.TierDocs
+	DecideNewer               = wire.DecideNewer
+	DecideSame                = wire.DecideSame
 	SignalMentions            = wire.SignalMentions
 	SignalAuthored            = wire.SignalAuthored
 	SignalViewed              = wire.SignalViewed
