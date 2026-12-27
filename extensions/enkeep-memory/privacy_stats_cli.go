@@ -160,7 +160,16 @@ func runPrivacyStats(dir, outPath string, explicit map[string]string, frozen, qu
 	}
 	record := func(r privacyStatsRow) {
 		r.InFrozen140, r.InQuarantine13 = frozen.Has(r.ID), quar.Has(r.ID)
-		r.NewWorkAllowed = entry.AllowInScene(r.Tier, r.OriginSpace, entry.SceneRequest{CallerScene: entry.SceneWorkSpace, Mode: entry.InjectOnDemand})
+		isLive := true
+		switch r.Kind {
+		case "rule":
+			isLive = r.Status == string(ledger.StatusActive) || r.Status == string(ledger.StatusHard)
+		case "pattern":
+			isLive = r.Status == overview.Core || r.Status == overview.Scoped
+		case "portrait_claim":
+			isLive = r.Status == entry.PortraitStatusConfirmed
+		}
+		r.NewWorkAllowed = isLive && entry.AllowInScene(r.Tier, r.OriginSpace, entry.SceneRequest{CallerScene: entry.SceneWorkSpace, Mode: entry.InjectOnDemand})
 		if r.OriginSpace != "" {
 			r.NewOwnSpaceAllowed = entry.AllowInScene(r.Tier, r.OriginSpace, entry.SceneRequest{CallerScene: entry.SceneWorkSpace, Space: r.OriginSpace, Mode: entry.InjectOnDemand})
 		}
