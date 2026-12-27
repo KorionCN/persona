@@ -566,3 +566,11 @@ func TestBatchOwnsOperationAndFollowHandoffsRace(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func (s *statefulSingleSwitch) Admit(_ context.Context, machine, _ string, p LogicalSwitchRequest) (string, LogicalSwitchRequest, error) {
+	return machine, p, nil
+}
+
+func (s *statefulSingleSwitch) Withhold(context.Context, OperationKey, LogicalSwitchRequest, string) error {
+	return nil
+}

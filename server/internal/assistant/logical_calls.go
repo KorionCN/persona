@@ -598,6 +598,13 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 		if a2aMachine != "" && active.MachineID != a2aMachine {
 			return logicalRefusal(ctx, "busy")
 		}
+		if a2aMachine != "" { // its sender tries again, and finds the connection the person chose
+			if waits, err := s.convswitch().HoldsInput(ctx, machine, id); err != nil {
+				return err
+			} else if waits != "" {
+				return logicalRefusal(ctx, "busy")
+			}
+		}
 		if method == "session.interrupt" || method == assistantwire.DeviceSessionRewind && p["stop"] == true {
 			sideEffect = true
 			if err := turnresume.RecordStop(ctx, s.turnResumeHost(), machine, id); err != nil {
@@ -651,7 +658,11 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 					p["client_msg_id"] = client
 				}
 			}
-			needsQueue := current.Switch != nil || pending
+			waits, err := s.convswitch().HoldsInput(ctx, machine, id)
+			if err != nil {
+				return err
+			}
+			needsQueue := current.Switch != nil || pending || waits != ""
 			if _, external := ctx.Value(logicalTransportKey{}).(devicewire.NodeCall); !needsQueue && queued && current.Epoch > 1 && (client != "" || !external) {
 				// The handoff an idle acceptance kept goes with this input (#14488): the queue attaches it once. A node's
 				// own send without a message id cannot be queued, and goes on without it as before.
@@ -680,6 +691,9 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 				if seen != "" || needsQueue {
 					if seen == "" {
 						payload, e := marshalQueuedInput(ctx, method, logicalhistory.QueuedInputParams(p), false)
+						if e == nil {
+							payload, e = convswitch.KeepForSwitch(payload, waits)
+						}
 						if e != nil {
 							return e
 						}

@@ -31,6 +31,11 @@ type ConversationSwitch interface {
 	Observe(context.Context, OperationKey) (Receipt, error)
 	CancelBeforeActivation(context.Context, OperationKey, string) (Receipt, error)
 	AcceptIdle(context.Context, OperationKey) (Receipt, error)
+	// Admit makes every check Begin makes of a target, except that the conversation is settled, and answers its public
+	// machine and the resolved request. The conversation has a durable input queue from then on.
+	Admit(context.Context, string, string, LogicalSwitchRequest) (string, LogicalSwitchRequest, error)
+	// Withhold sets aside the messages still queued for a switch that failed for reason. Only their owner sends them.
+	Withhold(context.Context, OperationKey, LogicalSwitchRequest, string) error
 }
 
 // SwitchModels supplies declarations and policy for planning. Only the conversation can change a pick.

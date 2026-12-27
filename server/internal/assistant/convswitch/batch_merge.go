@@ -188,9 +188,23 @@ func (c *Component) Advance(ctx context.Context, state *ConversationSwitchState)
 	for i := range next.Batches {
 		batch := &next.Batches[i]
 		for j := range batch.Items {
-			if c.runConversationSwitchItem(ctx, switches, &next, batch, &batch.Items[j]) {
-				changed = true
+			item := &batch.Items[j]
+			before := *item
+			if !c.runConversationSwitchItem(ctx, switches, &next, batch, item) {
+				continue
 			}
+			if batch.UserQueued && item.Outcome == Refused {
+				if !c.conversationSwitches.tryStart(item.OperationID) {
+					*item = before
+					continue
+				}
+				defer c.conversationSwitches.finishStart(item.OperationID) // until this pass is saved
+				if !c.settleQueued(ctx, switches, batch.ID, before, item) {
+					*item = before
+					continue
+				}
+			}
+			changed = true
 		}
 	}
 	now := time.Now()

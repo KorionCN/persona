@@ -29,6 +29,33 @@ const (
 // It keeps the input for the same owner retry and delete actions as an expired attempt.
 const ConversationDeliveryStartupRefused = "startup_refused"
 
+// ConversationDeliverySwitchFailed sets aside an input kept for a queued switch that failed: it was meant for the other
+// connection, so only its owner sends it. It is kept as a startup refusal is.
+const ConversationDeliverySwitchFailed = "switch_failed"
+
+// ConversationInputAfterSwitch is the payload field naming the queued switch an input was kept for.
+const ConversationInputAfterSwitch = "after_switch"
+
+// WithholdConversationInputs sets aside every input of the conversation still waiting in its queue after the switch they
+// waited for failed, and answers their IDs. None was ever dispatched, so a retry cannot send one twice.
+func (d *DB) WithholdConversationInputs(ctx context.Context, machine, session string) (kept []string, err error) {
+	err = conversationTransaction(ctx, d, func(ctx context.Context, tx pgx.Tx) error {
+		if err := checkFencedWriterTx(ctx, tx, "logical_conversations"); err != nil {
+			return err
+		}
+		if err := lockConversationRootForDelivery(ctx, tx, machine, session); err != nil {
+			return err
+		}
+		rows, err := tx.Query(ctx, `UPDATE conversation_inputs SET state='expired',expired_at=now(),blocked_reason=$3,last_reconciled_at=now(),delivery_version=delivery_version+1 WHERE logical_machine=$1 AND logical_session=$2 AND state='queued' RETURNING client_msg_id`, machine, session, ConversationDeliverySwitchFailed)
+		if err != nil {
+			return err
+		}
+		kept, err = pgx.CollectRows(rows, pgx.RowTo[string])
+		return err
+	})
+	return kept, err
+}
+
 // Actors recorded in conversation_input_resolutions for deadline transitions.
 const (
 	conversationInputDeadlineActor = "delivery_deadline"
@@ -118,7 +145,7 @@ func (d *DB) ConversationUndeliveredInputs(ctx context.Context, limit int) ([]Co
 SELECT i.logical_machine,i.logical_session,i.client_msg_id,i.position,i.state,
  left(coalesce(i.doc#>>'{params,text}',''),$2),
  CASE WHEN jsonb_typeof(i.doc#>'{params,images}')='array' THEN jsonb_array_length(i.doc#>'{params,images}') ELSE 0 END,
- i.created_at,coalesce(i.claimed_at,i.created_at),coalesce(i.expired_at,i.created_at),i.blocked_reason,coalesce(w.phase,'')
+ i.created_at,coalesce(i.claimed_at,i.created_at),coalesce(i.expired_at,i.created_at),i.blocked_reason,coalesce(w.phase,''),i.doc ? 'after_switch'
 FROM i LEFT JOIN conversation_switches w ON w.logical_machine=i.logical_machine AND w.logical_session=i.logical_session AND w.phase IN ('preparing','prepared','active','in_doubt')
 ORDER BY i.logical_machine,i.logical_session,i.position LIMIT $1`, limit, conversationUndeliveredTextMax)
 	if err != nil {
@@ -127,8 +154,9 @@ ORDER BY i.logical_machine,i.logical_session,i.position LIMIT $1`, limit, conver
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (ConversationUndeliveredInput, error) {
 		var u ConversationUndeliveredInput
 		var phase string
-		err := row.Scan(&u.LogicalMachine, &u.LogicalSession, &u.Input.ClientMsgID, &u.Input.Position, &u.Input.State, &u.Text, &u.Images, &u.CreatedAt, &u.Input.ClaimedAt, &u.ExpiredAt, &u.Input.BlockedReason, &phase)
-		u.SwitchPending = phase != "" && phase != "active"
+		var kept bool
+		err := row.Scan(&u.LogicalMachine, &u.LogicalSession, &u.Input.ClientMsgID, &u.Input.Position, &u.Input.State, &u.Text, &u.Images, &u.CreatedAt, &u.Input.ClaimedAt, &u.ExpiredAt, &u.Input.BlockedReason, &phase, &kept)
+		u.SwitchPending = phase != "" && phase != "active" || phase == "" && kept
 		return u, err
 	})
 }
@@ -192,7 +220,7 @@ func (d *DB) ResolveExpiredConversationInput(ctx context.Context, machine, sessi
 		if retry {
 			// Tail, not the original position: later input already went in, and the
 			// owner sends it again now. The next claim records a new dispatch identity.
-			_, err = tx.Exec(ctx, `UPDATE conversation_inputs SET state='queued',position=DEFAULT,epoch=$4,created_at=now(),claimed_at=NULL,expired_at=NULL,blocked_reason='',last_reconciled_at=NULL,dispatch_segment='',dispatch_machine='',dispatch_session='',dispatch_epoch=0,delivery_version=delivery_version+1 WHERE logical_machine=$1 AND logical_session=$2 AND client_msg_id=$3`, machine, session, id, epoch)
+			_, err = tx.Exec(ctx, `UPDATE conversation_inputs SET state='queued',position=DEFAULT,epoch=$4,created_at=now(),claimed_at=NULL,expired_at=NULL,blocked_reason='',last_reconciled_at=NULL,dispatch_segment='',dispatch_machine='',dispatch_session='',dispatch_epoch=0,delivery_version=delivery_version+1,payload=CASE WHEN blocked_reason=$5 THEN convert_to((convert_from(payload,'UTF8')::jsonb-'after_switch')::text,'UTF8') ELSE payload END WHERE logical_machine=$1 AND logical_session=$2 AND client_msg_id=$3`, machine, session, id, epoch, ConversationDeliverySwitchFailed)
 		} else {
 			_, err = tx.Exec(ctx, `UPDATE conversation_inputs SET state='dismissed',payload='{}'::bytea,delivery_version=delivery_version+1 WHERE logical_machine=$1 AND logical_session=$2 AND client_msg_id=$3`, machine, session, id)
 		}
