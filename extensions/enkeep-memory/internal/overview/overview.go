@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"slices"
 	"os"
 	"path/filepath"
 	"sort"
@@ -138,8 +139,30 @@ type Pattern struct {
 	Created         string   `json:"created"`
 	UpdatedAt       string   `json:"updated_at"`
 	// Principle v2 shadow fields (empty under overview_principle_v2=off).
-	ContrastQuoteRef string   `json:"contrast_quote_ref,omitempty"`
-	SubSituations    []string `json:"sub_situations,omitempty"`
+	ContrastQuoteRef string            `json:"contrast_quote_ref,omitempty"`
+	SubSituations    []string          `json:"sub_situations,omitempty"`
+	PrivacyTier      entry.PrivacyTier `json:"privacy_tier,omitempty"`
+}
+
+// ComputePatternPrivacyTier computes p's tier, reason, and whether work-method mixed work+life kept it work.
+func ComputePatternPrivacyTier(p *Pattern, lookup entry.PrivacyLookup, relabelVer int, explicit map[string]string) (entry.PrivacyTier, string, bool) {
+	if p == nil {
+		return entry.PrivacyUnset, "nil_pattern", false
+	}
+	own, ownReason := entry.ClassifyOwnMeta("", "", p.OriginSpace, p.Categories, explicit, false, relabelVer, p.Text, p.Situation, p.Choice, p.Exception)
+	mode := entry.DerivedStrict
+	if entry.IsWorkMethodFacet(entry.Facet(p.Facet)) {
+		mode = entry.DerivedWorkMethod
+	}
+	return entry.ResolveDerivedTier(own, ownReason, mode, append(slices.Clone(p.EvidenceIDs), p.CoveredIDs...), "", "", lookup, nil)
+}
+
+func StampPrivacyTiers(patterns []*Pattern, lookup entry.PrivacyLookup, relabelVer int, explicit map[string]string) {
+	for _, p := range patterns {
+		if p != nil {
+			p.PrivacyTier, _, _ = ComputePatternPrivacyTier(p, lookup, relabelVer, explicit)
+		}
+	}
 }
 
 // KindOf returns the pattern's L1 kind (profile_core, principle, contract, or ops_runbook), inferring from Facet for

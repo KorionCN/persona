@@ -507,6 +507,7 @@ type State struct {
 	// Entry.ObservedUserWeeks, Entry.ObservedSceneTypes, and MemberSummary.
 	SessionBackfillVersion int `json:"session_backfill_version,omitempty"`
 	ProvenanceCacheVersion int `json:"provenance_cache_version,omitempty"`
+	DomainRelabelVersion   int `json:"domain_relabel_version,omitempty"`
 
 	// quotes resolves externalized entry.Evidence.QuoteRef on demand from quotes-v3.jsonl (never serialized).
 	quotes *QuoteSidecar
@@ -557,6 +558,25 @@ type State struct {
 	quoteHints         map[string]entry.SessionQuoteHint
 	quoteHintsWarmed   bool
 	s3ReadIssues       []S3SessionReadIssue
+	privacyIdx         *PrivacyIndex
+}
+
+func (s *State) PrivacyIndex() *PrivacyIndex {
+	if s == nil {
+		return nil
+	}
+	return s.privacyIdx
+}
+func (s *State) SetPrivacyIndex(idx *PrivacyIndex) {
+	if s != nil {
+		s.privacyIdx = idx
+	}
+}
+func (s *State) ColdGeneration() uint64 {
+	if s != nil && s.coldStore != nil && s.coldStore.Manifest() != nil {
+		return s.coldStore.Manifest().Generation
+	}
+	return 0
 }
 
 // IsProjection reports whether s is an immutable CoW snapshot returned by Store.ReadProjection.

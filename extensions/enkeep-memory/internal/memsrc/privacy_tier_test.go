@@ -1,0 +1,46 @@
+package memsrc
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
+)
+
+func TestCompileSelfCardSurface_O3AtlasWorkTierAndWireJSONUnchanged(t *testing.T) {
+	surf := CompileSelfCardSurface(SurfaceCompileInput{
+		AsOfDay: "2026-12-27",
+		Lang:    "en",
+		Atlas: AtlasInput{
+			Lang: "en",
+			Timeline: []AtlasTimelineRow{
+				{Year: 2026, Count: 5, Summary: "storage engine upgrades"},
+			},
+			Projects: []AtlasProjectRow{
+				{Name: "alpha-service", Summary: "core build pipeline"},
+			},
+		},
+	})
+	var atlasCount int
+	for _, e := range surf.Entries {
+		if strings.HasPrefix(e.ID, "w2:atlas:") || strings.HasPrefix(e.ID, "w2:selfcard:") {
+			if e.PrivacyTier != entry.PrivacyWorkOrGeneral {
+				t.Errorf("surface entry %s PrivacyTier = %q, want %q", e.ID, e.PrivacyTier, entry.PrivacyWorkOrGeneral)
+			}
+			raw, err := json.Marshal(e)
+			if err != nil {
+				t.Fatalf("json.Marshal(%s): %v", e.ID, err)
+			}
+			if strings.Contains(string(raw), "privacy_tier") || strings.Contains(string(raw), "PrivacyTier") {
+				t.Errorf("wire JSON for %s must omit PrivacyTier: %s", e.ID, string(raw))
+			}
+		}
+		if strings.HasPrefix(e.ID, "w2:atlas:") {
+			atlasCount++
+		}
+	}
+	if atlasCount == 0 {
+		t.Fatalf("expected at least one w2:atlas:* entry in compiled surface")
+	}
+}

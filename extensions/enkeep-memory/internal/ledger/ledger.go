@@ -260,7 +260,30 @@ type LedgerRule struct {
 
 	// v0.7 (omitempty; ignored by 0.6 readers): up to MaxBoundClasses depth-1 classes the rule rests on in place of an
 	// abstract umbrella entry, each checked against the rule's wording on its own (BindClasses).
-	BoundClasses []string `json:"bound_classes,omitempty"`
+	BoundClasses []string          `json:"bound_classes,omitempty"`
+	PrivacyTier  entry.PrivacyTier `json:"privacy_tier,omitempty"`
+}
+
+// ComputeRulePrivacyTier computes r's tier and reason from own metadata and backing entries.
+func ComputeRulePrivacyTier(r *LedgerRule, lookup entry.PrivacyLookup, relabelVer int, explicit map[string]string) (entry.PrivacyTier, string) {
+	if r == nil {
+		return entry.PrivacyUnset, "nil_rule"
+	}
+	own, ownReason := entry.ClassifyOwnMeta("", "", r.OriginSpace, r.Categories, explicit, r.GuardrailExempt, relabelVer, r.Text, r.CompactText, r.Exception, r.Situation)
+	mode := entry.DerivedRuleAuto
+	if r.UserEdited || r.Origin == "user_authored" || r.Origin == "seed_confirmed" || r.ConfirmedBy == "user" {
+		mode = entry.DerivedRuleUserOwned
+	}
+	t, reason, _ := entry.ResolveDerivedTier(own, ownReason, mode, append(slices.Clone(r.EvidenceIDs), r.BoundClasses...), "", "", lookup, nil)
+	return t, reason
+}
+
+func StampPrivacyTiers(rules []*LedgerRule, lookup entry.PrivacyLookup, relabelVer int, explicit map[string]string) {
+	for _, r := range rules {
+		if r != nil {
+			r.PrivacyTier, _ = ComputeRulePrivacyTier(r, lookup, relabelVer, explicit)
+		}
+	}
 }
 
 // EffectiveText returns CompactText when present, otherwise Text.

@@ -1772,6 +1772,12 @@ func formatLineWithReported(text string, l Line) string {
 //   - Reported mentions retain explicit [转述 · 来自 <SpeakerName>] in Facts, Commitments, Inferred, and ReportedMentions.
 //   - PortraitSummary carries the "仅供参考" / "for reference only" marker.
 func ExportPersonPortrait(c *Card, lang string) entry.PersonPortraitExport {
+	return ExportPersonPortraitWithPrivacy(c, lang, nil)
+}
+
+// ExportPersonPortraitWithPrivacy builds a dual-channel person export and computes
+// FactPrivacyTier and PrivatePrivacyTier independently when lookup is provided.
+func ExportPersonPortraitWithPrivacy(c *Card, lang string, lookup entry.PrivacyLookup) entry.PersonPortraitExport {
 	if c == nil {
 		return entry.PersonPortraitExport{}
 	}
@@ -1798,10 +1804,17 @@ func ExportPersonPortrait(c *Card, lang string) entry.PersonPortraitExport {
 	}
 
 	evSet := map[string]bool{}
+	var factIDs, privateIDs []string
 	addEvID := func(id string) {
 		if id != "" && !evSet[id] {
 			evSet[id] = true
 			exp.EvidenceIDs = append(exp.EvidenceIDs, id)
+		}
+	}
+	addPartID := func(dst *[]string, id string) {
+		addEvID(id)
+		if id != "" {
+			*dst = append(*dst, id)
 		}
 	}
 	latest := ""
@@ -1814,10 +1827,10 @@ func ExportPersonPortrait(c *Card, lang string) entry.PersonPortraitExport {
 		noteDay(c.Contact.Last)
 	}
 	if c.AdviceID != "" {
-		addEvID(c.AdviceID)
+		addPartID(&factIDs, c.AdviceID)
 	}
 	if c.PortraitSummaryID != "" {
-		addEvID(c.PortraitSummaryID)
+		addPartID(&privateIDs, c.PortraitSummaryID)
 	}
 
 	addReportedMention := func(l Line) {
@@ -1840,7 +1853,7 @@ func ExportPersonPortrait(c *Card, lang string) entry.PersonPortraitExport {
 	}
 
 	for _, l := range c.Parts[SecFacts] {
-		addEvID(l.ID)
+		addPartID(&factIDs, l.ID)
 		noteDay(l.Last)
 		addReportedMention(l)
 		if l.Pending {
@@ -1849,7 +1862,11 @@ func ExportPersonPortrait(c *Card, lang string) entry.PersonPortraitExport {
 		exp.Facts = append(exp.Facts, formatLineWithReported(l.Text, l))
 	}
 	for _, l := range c.Parts[SecCollab] {
-		addEvID(l.ID)
+		if l.Inferred {
+			addPartID(&privateIDs, l.ID)
+		} else {
+			addPartID(&factIDs, l.ID)
+		}
 		noteDay(l.Last)
 		addReportedMention(l)
 		if l.Pending {
@@ -1866,7 +1883,7 @@ func ExportPersonPortrait(c *Card, lang string) entry.PersonPortraitExport {
 		}
 	}
 	for _, l := range c.Parts[SecInferred] {
-		addEvID(l.ID)
+		addPartID(&privateIDs, l.ID)
 		noteDay(l.Last)
 		addReportedMention(l)
 		if l.Pending {
@@ -1880,7 +1897,7 @@ func ExportPersonPortrait(c *Card, lang string) entry.PersonPortraitExport {
 		exp.Inferred = append(exp.Inferred, formatLineWithReported(txt, l))
 	}
 	for _, l := range c.Parts[SecUserEval] {
-		addEvID(l.ID)
+		addPartID(&privateIDs, l.ID)
 		noteDay(l.Last)
 		if l.Pending {
 			continue
@@ -1898,7 +1915,7 @@ func ExportPersonPortrait(c *Card, lang string) entry.PersonPortraitExport {
 		}
 	}
 	for _, l := range c.Parts[SecCommitments] {
-		addEvID(l.ID)
+		addPartID(&factIDs, l.ID)
 		noteDay(l.Last)
 		addReportedMention(l)
 		if l.Commitment == nil || l.Commitment.Done != "" {
@@ -1917,6 +1934,9 @@ func ExportPersonPortrait(c *Card, lang string) entry.PersonPortraitExport {
 
 	sort.Strings(exp.EvidenceIDs)
 	exp.UpdatedAt = latest
+	if lookup != nil {
+		exp.FactPrivacyTier, exp.PrivatePrivacyTier = entry.ClassifyPersonExportTiers(factIDs, privateIDs, lookup)
+	}
 	return exp
 }
 

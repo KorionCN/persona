@@ -243,6 +243,7 @@ func toResidentItemWithBatch(s *State, st *store.State, r *LedgerRule, asOfDay s
 		LastEvidenceAt:             r.LastEvidenceAt,
 		LastViolationAt:            r.LastViolationAt,
 		UserEdited:                 r.UserEdited,
+		PrivacyTier:                r.PrivacyTier,
 		StandingDisqualified:       standingDisqualified,
 		StandingDisqualifiedReason: standingDisqualifiedReason,
 		HotSlotEligible:            hotEligible,

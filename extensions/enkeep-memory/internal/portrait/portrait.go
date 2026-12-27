@@ -232,7 +232,26 @@ type PortraitClaim struct {
 	UserEdit        *entry.UserEdit `json:"user_edit,omitempty"`
 	UpdatedAt       string          `json:"updated_at"`
 	// LedgerRef links this claim to its backing ledger rule ID (omitempty for 0.5.4 compatibility).
-	LedgerRef string `json:"ledger_ref,omitempty"`
+	LedgerRef   string            `json:"ledger_ref,omitempty"`
+	PrivacyTier entry.PrivacyTier `json:"privacy_tier,omitempty"`
+}
+
+// ComputeClaimPrivacyTier computes c's tier and reason from dimension, metadata, backing entries, and linked rule.
+func ComputeClaimPrivacyTier(c PortraitClaim, lookup, ruleLookup entry.PrivacyLookup, relabelVer int, explicit map[string]string) (entry.PrivacyTier, string) {
+	own, ownReason := entry.ClassifyOwnMeta("", c.Dimension, c.OriginSpace, c.Categories, explicit, c.GuardrailExempt, relabelVer, c.Shown())
+	t, reason, _ := entry.ResolveDerivedTier(own, ownReason, entry.DerivedStrict, c.EvidenceIDs, c.ID, c.LedgerRef, lookup, ruleLookup)
+	return t, reason
+}
+
+func StampPrivacyTiers(p *Portrait, lookup, ruleLookup entry.PrivacyLookup, relabelVer int, explicit map[string]string) {
+	if p == nil {
+		return
+	}
+	for i := range p.Sections {
+		for j := range p.Sections[i].Claims {
+			p.Sections[i].Claims[j].PrivacyTier, _ = ComputeClaimPrivacyTier(p.Sections[i].Claims[j], lookup, ruleLookup, relabelVer, explicit)
+		}
+	}
 }
 
 // Shown returns the user's edited wording when set, otherwise Text.

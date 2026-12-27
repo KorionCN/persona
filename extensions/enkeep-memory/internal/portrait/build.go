@@ -376,6 +376,19 @@ func buildWithKeep(st *store.State, opts BuildOptions, collectKeep bool) (*Portr
 	p.BioOverview, p.BioSentences = buildDeterministicBio(p, zh)
 	p.recount()
 	p.BasisHash = computeBasisHash(lang, basisClaims, p.RejectedLineages)
+	if st != nil && st.PrivacyIndex() != nil {
+		ruleTiers := map[string]entry.PrivacyTier{}
+		for _, it := range opts.LedgerItems {
+			if it.ID != "" && it.PrivacyTier.Valid() {
+				ruleTiers[it.ID] = it.PrivacyTier
+			}
+		}
+		var ruleLookup entry.PrivacyLookup
+		if len(ruleTiers) > 0 {
+			ruleLookup = func(id string) (entry.PrivacyTier, bool) { t, ok := ruleTiers[id]; return t, ok }
+		}
+		StampPrivacyTiers(p, st.PrivacyIndex().Lookup, ruleLookup, st.DomainRelabelVersion, nil)
+	}
 	if mode == ApplicabilityMergeShadow {
 		p.shadowBuilt = true
 	}
