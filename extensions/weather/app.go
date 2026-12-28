@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"math"
 	"strings"
@@ -43,16 +45,36 @@ func newApp() *app {
 }
 
 func (a *app) init(_ context.Context, in *ext.Init, _ *ext.Hub) (map[string]any, error) {
+	if a == nil {
+		return nil, errors.New("missing weather initialization parameters")
+	}
+	if in == nil {
+		err := errors.New("missing weather initialization parameters")
+		a.reset(err)
+		return nil, err
+	}
 	var cfg Config
 	if err := in.Config(&cfg); err != nil {
-		return nil, fmt.Errorf("config: %w", err)
+		err = fmt.Errorf("config: %w", err)
+		a.reset(err)
+		return nil, err
 	}
 	good, bad := cleanCities(cfg.cities())
 	a.mu.Lock()
 	a.cfg = cfg
 	a.cities, a.badCities = good, bad
+	a.lastErr, a.lastErrAt = nil, time.Time{}
 	a.mu.Unlock()
 	return nil, nil
+}
+
+func (a *app) reset(err error) {
+	a.mu.Lock()
+	a.cfg = Config{}
+	a.cities, a.badCities = nil, nil
+	a.lastOK = time.Time{}
+	a.lastErr, a.lastErrAt = err, time.Now()
+	a.mu.Unlock()
 }
 
 func (a *app) snapshotConfig() (Config, []City, []City) {
@@ -110,7 +132,9 @@ func (a *app) recordRead(rd reading, err error) (reading, error) {
 		// about one city, or the caller gave up: not the connector's state
 	default:
 		a.lastErr, a.lastErrAt = err, time.Now()
-		a.logf("weather: %s", clip(oneLine(err.Error()), 200))
+		if a.logf != nil {
+			a.logf("weather: %s", clip(oneLine(err.Error()), 200))
+		}
 	}
 	return rd, err
 }
@@ -145,9 +169,16 @@ func (a *app) connector(ctx context.Context, method string, raw json.RawMessage)
 		Name         string          `json:"name"`
 		Args         json.RawMessage `json:"args"`
 	}
-	if len(raw) > 0 {
-		if err := json.Unmarshal(raw, &p); err != nil {
+	if trimmed := bytes.TrimSpace(raw); len(trimmed) > 0 {
+		if trimmed[0] != '{' {
+			return nil, &ext.Error{Code: "invalid", Message: "connector parameters must be a JSON object"}
+		}
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		if err := dec.Decode(&p); err != nil {
 			return nil, &ext.Error{Code: "invalid", Message: err.Error()}
+		}
+		if _, err := dec.Token(); err != io.EOF {
+			return nil, &ext.Error{Code: "invalid", Message: "connector parameters contain trailing JSON"}
 		}
 	}
 	if p.Contribution != "" && p.Contribution != connectorID {
