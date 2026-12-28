@@ -235,7 +235,7 @@ func nucleus4KResident(cands []Candidate, _ int, asOfDay string, wantTrace bool,
 			profilePool = append(profilePool, c)
 			continue
 		}
-		recordExcl(c, entry.ExitDispRecallOnly, "nucleus4k_eligibility_recall_only", "")
+		recordExcl(c, entry.ExitDispRecallOnly, "nucleus4k_non_nucleus_recall_only", "")
 	}
 
 	sortPool := func(pool []Candidate, hotOrder bool) {
@@ -284,7 +284,7 @@ func nucleus4KResident(cands []Candidate, _ int, asOfDay string, wantTrace bool,
 	sortPool(profilePool, false)
 	sortPool(hardPool, true)
 	for _, c := range profilePool[1:] {
-		recordExcl(c, entry.ExitDispRecallOnly, "nucleus4k_other_profile_recall_only", "")
+		recordExcl(c, entry.ExitDispRecallOnly, "nucleus4k_non_nucleus_recall_only", "")
 	}
 
 	dedup := newApplicabilityGlobalDedup(32)
@@ -343,7 +343,7 @@ func nucleus4KResident(cands []Candidate, _ int, asOfDay string, wantTrace bool,
 			tr.CoveredBy = excludedCoveredBy[c.ID]
 		} else {
 			tr.Disposition = entry.ExitDispRecallOnly
-			tr.ExcludeReason = "nucleus4k_eligibility_recall_only"
+			tr.ExcludeReason = "nucleus4k_non_nucleus_recall_only"
 		}
 		traces = append(traces, tr)
 	}
@@ -351,7 +351,7 @@ func nucleus4KResident(cands []Candidate, _ int, asOfDay string, wantTrace bool,
 }
 
 // nucleus4KCheckPhase0Admission applies the shared Phase 0 generic admission
-// filters to both primary candidates and short-carrier fallbacks.
+// filters to standing candidates.
 func nucleus4KCheckPhase0Admission(c Candidate, asOfDay string, opts ResidentOptions, retiredIdx *entry.RetiredSourceIndex) (disp, reason, covBy string, ok bool) {
 	// Shared lineage tombstone gate.
 	if len(opts.Tombstones) > 0 && matchesLineageTombstone(c, opts.Tombstones) {
