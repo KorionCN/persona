@@ -431,6 +431,37 @@ class ServingReceiptTests(unittest.TestCase):
             self.assertTrue((state / "web/assets/main-v1.js").is_file())
             self.assertTrue(action.installed_web_matches(built_no_assets, state / "web"))
 
+    def test_write_json_private_creates_parent_and_web_recovers_from_corrupt_receipt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            nested_evidence = root / "nested" / "sub" / "evidence.json"
+            action.write_json_private(nested_evidence, {"ok": True})
+            self.assertEqual(json.loads(nested_evidence.read_text(encoding="utf-8")), {"ok": True})
+            file_modes.assert_mode(self, nested_evidence, 0o600)
+
+            worktree = root / "worktree"
+            state = root / "state"
+            self._write_web_tree(worktree / "web/dist", {"index.html": "fresh"})
+            self._write_web_tree(state / "web", {"index.html": "stale"})
+            corrupt_receipt = root / "corrupt.json"
+            corrupt_receipt.write_text("{truncated", encoding="utf-8")
+            deployed = []
+
+            def fake_deploy_call(cmd, cwd=None):
+                deployed.append(cmd)
+                self._write_web_tree(state / "web", {"index.html": "fresh"})
+                return 0
+
+            with patch.dict(os.environ, {"PERSONA_OPERATION_DEPLOY_LOCKED": "1"}, clear=False), \
+                    patch.object(action, "state_root", return_value=state), \
+                    patch.object(action.subprocess, "call", side_effect=fake_deploy_call), \
+                    patch.object(sys, "argv", ["hub_action.py", "web", "--commit", COMMIT,
+                                               "--worktree", str(worktree),
+                                               "--receipt", str(corrupt_receipt)]):
+                self.assertEqual(action.main(), 0)
+            self.assertEqual(len(deployed), 1)
+            self.assertEqual(deployed[0][1:], ["scripts/deploy/deploy.sh", "web"])
+
 
 if __name__ == "__main__":
     unittest.main()

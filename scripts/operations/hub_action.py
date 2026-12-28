@@ -154,6 +154,7 @@ def verify(commit, worktree):
 
 def write_json_private(path, value):
     path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(value, indent=2) + "\n"
     fd, name = tempfile.mkstemp(prefix="." + path.name + ".", suffix=".tmp", dir=path.parent)
     temporary = Path(name)
@@ -212,7 +213,12 @@ def main():
     built_web = args.worktree / "web/dist"
     installed_web = state_root() / "web"
     if args.action == "web":
-        receipt = json.loads(args.receipt.read_text()) if args.receipt and args.receipt.exists() else {}
+        receipt = {}
+        if args.receipt and args.receipt.exists():
+            try:
+                receipt = json.loads(args.receipt.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                receipt = {}
         if bundled_web_matches(receipt, args.commit, built_web, installed_web):
             print("web deployment SUCCESS commit=" + args.commit + " matching bundled artifact", flush=True)
             return 0
