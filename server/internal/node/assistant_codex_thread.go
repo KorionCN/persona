@@ -15,6 +15,7 @@ import (
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -64,10 +65,9 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 	if err := c.send(map[string]any{"jsonrpc": "2.0", "method": "initialized"}); err != nil {
 		return err
 	}
-	if c.p.agent == "codex" && c.p.model.Model == "" && (c.p.launcher == "" || c.p.launcher == "codex") {
-		if err := validateCodexConfigModel(firstNonEmpty(init.CodexHome, n.codexHome())); err != nil {
-			return err
-		}
+	startModel, err := nodeassistant.ResolveCodexStartModel(ctx, c.p.agent, c.p.launcher, c.p.model.Model, resume, firstNonEmpty(init.CodexHome, n.codexHome()), c.p.cmd, validateCodexConfigModel, n.managedLauncher, managedEnv, c.call)
+	if err != nil {
+		return err
 	}
 	if !c.p.visitor {
 		// The extensions' skills are installed for Claude under .claude/skills (assistantLarkEnv); Codex reads the same format.
@@ -132,25 +132,27 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 			params["approvalPolicy"], params["sandbox"] = "on-request", "workspace-write"
 		}
 	}
-	if c.p.model.Model != "" {
-		params["model"] = c.p.model.Model
+	if startModel != "" {
+		params["model"] = startModel
 	}
 	if !c.p.visitor {
-		// AGENTS.md supplies the bounded entry. Codex has no native .agents/rules loader, so the exact remainder
-		// travels on both start and resume through its authoritative developer-instruction channel.
-		remainder, err := assistantInstructionRemainder(cwd, true)
+		remainder, err := nodeassistant.CodexFallbackRemainder(c.p.model.FixedInstructions, cwd)
 		if err != nil {
 			return err
 		}
 		memoryPrompt := ""
-		if c.p.origin != originInbox && n.assistantOrigin(id) != originInbox && !(oneMemory(cwd) && n.assistantLark(ctx).AutoMemoryOff) {
-			memoryPrompt = codexMemoryPrompt(c.memDir)
+		if c.p.origin != originInbox && n.assistantOrigin(id) != originInbox {
+			var cfg proto.AssistantLark
+			if oneMemory(cwd) {
+				cfg = n.assistantLark(ctx)
+			}
+			memoryPrompt = sessionassistant.CodexMemoryPrompt(c.memDir, cfg)
 		}
 		system := c.p.model.systemLayer()
 		if c.p.agent == "codex" && c.p.origin != originInbox {
 			system = n.localSystemLayer(cwd, c.p.model)
 		}
-		if dev := prompts.RenderCodexInstructions(memoryPrompt, joinInstructionRemainderAndPolicy(remainder, system)); dev != "" {
+		if dev := prompts.RenderCodexInstructions(memoryPrompt, nodeassistant.JoinInstructionRemainderAndPolicy(remainder, system)); dev != "" {
 			params["developerInstructions"] = dev
 		}
 	}
@@ -315,28 +317,6 @@ func codexPolicy(mode string) (approval, sandbox string) {
 	return codex.ThreadPolicy(mode)
 }
 
-// The legacy turn builder and its source-permission attestor consume the same
-// parameter map. Only this boundary converts the typed native sandbox.
-func codexTurnPayload(policy codex.Turn) (string, map[string]any) {
-	approval, s := policy.ProjectTurn()
-	sandbox := map[string]any{"type": s.Type}
-	if s.NetworkAccess != nil {
-		sandbox["networkAccess"] = *s.NetworkAccess
-	}
-	if s.WritableRoots != nil {
-		sandbox["writableRoots"] = *s.WritableRoots
-		sandbox["excludeSlashTmp"] = *s.ExcludeSlashTmp
-		sandbox["excludeTmpdirEnvVar"] = *s.ExcludeTmpdirEnvVar
-	}
-	return approval, sandbox
-}
-
-func applyCodexTurn(params map[string]any, policy codex.Turn) {
-	if approval, sandbox := codexTurnPayload(policy); approval != "" {
-		params["approvalPolicy"], params["sandboxPolicy"] = approval, sandbox
-	}
-}
-
 // Validate the live Codex model, not the launcher's name or the model of
 // the previous rollout. A stopped conversation is checked again at delivery.
 func (n *Node) checkCodexAssistantPick(ctx context.Context, id, mode, effort string) error {
@@ -450,7 +430,8 @@ func (c *codexConn) deliver(ctx context.Context, live, text string, images []pro
 	if err != nil {
 		return err
 	}
-	inputRaw := nodeassistant.W123BuildCodexInput(live, text, skills, paths)
+	wireText := n.attachOriginalImageNotes(text, images)
+	inputRaw := nodeassistant.W123BuildCodexInput(live, wireText, skills, paths)
 	var input []map[string]any
 	if err := json.Unmarshal(inputRaw, &input); err != nil {
 		return err

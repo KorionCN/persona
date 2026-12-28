@@ -25,21 +25,21 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// sessions.search's own bounds. SearchDefaultLimit and SearchMaxLimit bound how
-// many sessions a scan returns; SearchDefaultBudget and SearchMaxBudget bound
+// sessions.search's own bounds. SearchDefaultLimit and searchMaxLimit bound how
+// many sessions a scan returns; searchDefaultBudget and SearchMaxBudget bound
 // how long one scan runs before answering partial; SearchMaxHitsPerSession and
-// SearchResultCap bound the answer's size.
+// searchResultCap bound the answer's size.
 const (
 	SearchDefaultLimit      = 20
-	SearchMaxLimit          = 50
-	SearchDefaultBudget     = 2500 * time.Millisecond
+	searchMaxLimit          = 50
+	searchDefaultBudget     = 2500 * time.Millisecond
 	SearchMaxBudget         = 5000 * time.Millisecond
 	SearchMaxHitsPerSession = 3
-	// SearchMaxHitsScoped is the hit cap of a search scoped to one session
+	// searchMaxHitsScoped is the hit cap of a search scoped to one session
 	// (SessionsSearchParams.SessionID): the list search in chat shows.
-	SearchMaxHitsScoped = 100
-	SearchResultCap     = 64 << 10 // 64 KiB of snippet text, across every session
-	SearchMaxQueryRunes = 200
+	searchMaxHitsScoped = 100
+	searchResultCap     = 64 << 10 // 64 KiB of snippet text, across every session
+	searchMaxQueryRunes = 200
 )
 
 // CodeSearchSuperseded is sessions.search's refusal when a newer search on the
@@ -66,7 +66,7 @@ func PrepareSearch(query, harness string, limit int, budgetMS int) (PreparedSear
 	if query == "" {
 		return PreparedSearch{}, errors.New("sessions.search: query is required")
 	}
-	if len([]rune(query)) > SearchMaxQueryRunes {
+	if len([]rune(query)) > searchMaxQueryRunes {
 		return PreparedSearch{}, errors.New("sessions.search: query is too long")
 	}
 	if !searchHarnesses[harness] {
@@ -78,12 +78,12 @@ func PrepareSearch(query, harness string, limit int, budgetMS int) (PreparedSear
 	}
 	if limit <= 0 {
 		limit = SearchDefaultLimit
-	} else if limit > SearchMaxLimit {
-		limit = SearchMaxLimit
+	} else if limit > searchMaxLimit {
+		limit = searchMaxLimit
 	}
 	budget := time.Duration(budgetMS) * time.Millisecond
 	if budget <= 0 {
-		budget = SearchDefaultBudget
+		budget = searchDefaultBudget
 	} else if budget > SearchMaxBudget {
 		budget = SearchMaxBudget
 	}
@@ -106,12 +106,21 @@ func NewSearchSlot(cancel context.CancelFunc) *SearchSlot { return &SearchSlot{c
 
 // Supersede marks the slot as replaced and cancels its scan.
 func (s *SearchSlot) Supersede() {
+	if s == nil {
+		return
+	}
 	s.superseded.Store(true)
-	s.cancel()
+	if s.cancel != nil {
+		s.cancel()
+	}
 }
 
 // Cancel stops the slot's scan without marking it superseded.
-func (s *SearchSlot) Cancel() { s.cancel() }
+func (s *SearchSlot) Cancel() {
+	if s != nil && s.cancel != nil {
+		s.cancel()
+	}
+}
 
 // Superseded reports whether a newer search replaced this one.
 func (s *SearchSlot) Superseded() bool { return s.superseded.Load() }
@@ -131,9 +140,9 @@ type searchCandidate struct {
 // rollouts of the same logical Codex thread, searched only for their own hits.
 type SearchCandidate = searchCandidate
 
-// CandidateMatchesFilters reports whether c passes the project, harness and
+// candidateMatchesFilters reports whether c passes the project, harness and
 // since filters. Project matches as a case-folded substring of the cwd.
-func CandidateMatchesFilters(c SearchCandidate, project, harness string, since time.Time) bool {
+func candidateMatchesFilters(c SearchCandidate, project, harness string, since time.Time) bool {
 	if harness != "" && c.Harness != harness {
 		return false
 	}
@@ -146,9 +155,9 @@ func CandidateMatchesFilters(c SearchCandidate, project, harness string, since t
 	return true
 }
 
-// SortCandidatesNewestFirst orders candidates by mtime descending, stable for
+// sortCandidatesNewestFirst orders candidates by mtime descending, stable for
 // equal mtimes (the original discovery order).
-func SortCandidatesNewestFirst(cs []SearchCandidate) {
+func sortCandidatesNewestFirst(cs []SearchCandidate) {
 	slices.SortStableFunc(cs, func(a, b SearchCandidate) int {
 		if a.Mtime.Equal(b.Mtime) {
 			return 0
@@ -160,9 +169,9 @@ func SortCandidatesNewestFirst(cs []SearchCandidate) {
 	})
 }
 
-// AddUncovered records one source that could not be searched and returns the
+// addUncovered records one source that could not be searched and returns the
 // map (initialized when nil).
-func AddUncovered(m map[string]int, program string) map[string]int {
+func addUncovered(m map[string]int, program string) map[string]int {
 	if m == nil {
 		m = map[string]int{}
 	}
@@ -191,9 +200,18 @@ type SearchSource interface {
 // cap and the session limit exactly as the node scan did.
 func Scan(ctx context.Context, src SearchSource, words []string, p devicewire.SessionsSearchParams, limit int) devicewire.SessionsSearchReply {
 	reply := devicewire.SessionsSearchReply{Backend: "scan", Scoped: p.SessionID != ""}
-	scopeFound := false
+	if src == nil || limit <= 0 {
+		return reply
+	}
 	candidates := src.Candidates(ctx)
-	SortCandidatesNewestFirst(candidates)
+	if reply.Scoped {
+		candidates = slices.DeleteFunc(candidates, func(c SearchCandidate) bool { return c.ID != string(p.SessionID) })
+		if len(candidates) == 0 {
+			// The session asked for is not one this node searches: say so, never "no hits".
+			reply.Uncovered = addUncovered(reply.Uncovered, "session")
+		}
+	}
+	sortCandidatesNewestFirst(candidates)
 	if ctx.Err() != nil {
 		reply.Partial = true // discovery ran out of budget before any candidate was searched
 	}
@@ -204,13 +222,7 @@ func Scan(ctx context.Context, src SearchSource, words []string, p devicewire.Se
 			reply.Partial = true
 			break
 		}
-		if p.SessionID != "" {
-			if c.ID != string(p.SessionID) {
-				continue
-			}
-			scopeFound = true
-		}
-		if !CandidateMatchesFilters(c, p.Project, p.Harness, p.Since) {
+		if !candidateMatchesFilters(c, p.Project, p.Harness, p.Since) {
 			continue
 		}
 		if c.Harness == "codex_app" {
@@ -219,7 +231,7 @@ func Scan(ctx context.Context, src SearchSource, words []string, p devicewire.Se
 				continue
 			}
 			if !ok || ctx.Err() != nil {
-				reply.Uncovered = AddUncovered(reply.Uncovered, "codex_app")
+				reply.Uncovered = addUncovered(reply.Uncovered, "codex_app")
 				continue
 			}
 			c.Path = path
@@ -230,7 +242,10 @@ func Scan(ctx context.Context, src SearchSource, words []string, p devicewire.Se
 		if !ok {
 			continue
 		}
-		if usedBytes+hitBytes > SearchResultCap {
+		if reply.Scoped {
+			hitBytes = trimHits(&sess, hitBytes, searchResultCap-usedBytes)
+		}
+		if usedBytes+hitBytes > searchResultCap {
 			reply.More = true
 			break
 		}
@@ -238,24 +253,35 @@ func Scan(ctx context.Context, src SearchSource, words []string, p devicewire.Se
 		sess.Partial = sess.Partial || sessionPartial
 		reply.Sessions = append(reply.Sessions, sess)
 		if len(reply.Sessions) >= limit {
-			if i+1 < len(candidates) {
-				reply.More = true
+			for j := i + 1; j < len(candidates); j++ {
+				if candidateMatchesFilters(candidates[j], p.Project, p.Harness, p.Since) {
+					reply.More = true
+					break
+				}
 			}
 			break
 		}
 	}
-	// A scoped search whose session is not among this node's candidates searched nothing: say so, never "no hits".
-	if reply.Scoped && !scopeFound {
-		reply.Uncovered = AddUncovered(reply.Uncovered, "session")
-	}
 	return reply
 }
 
-// MaxHitsFor is the per-session hit cap of one search: SearchMaxHitsScoped when
+// trimHits drops sess's last hits, counting them in MoreHits, until the snippets fit room; it returns what they
+// take. A search of one session has no other session to answer with, so its answer is cut, not dropped whole.
+func trimHits(sess *devicewire.SearchSession, hitBytes, room int) int {
+	for hitBytes > room && len(sess.Hits) > 0 {
+		last := len(sess.Hits) - 1
+		hitBytes -= len(sess.Hits[last].Snippet)
+		sess.Hits = sess.Hits[:last]
+		sess.MoreHits++
+	}
+	return hitBytes
+}
+
+// MaxHitsFor is the per-session hit cap of one search: searchMaxHitsScoped when
 // it is scoped to a single session, SearchMaxHitsPerSession across sessions.
 func MaxHitsFor(p devicewire.SessionsSearchParams) int {
 	if p.SessionID != "" {
-		return SearchMaxHitsScoped
+		return searchMaxHitsScoped
 	}
 	return SearchMaxHitsPerSession
 }

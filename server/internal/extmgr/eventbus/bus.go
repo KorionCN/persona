@@ -49,8 +49,9 @@ var (
 // GapError is the explicit signal that events were not retained for a
 // subscriber. From and To are delivery sequence numbers, both inclusive.
 type GapError struct {
-	from, to uint64
-	topics   []string
+	from, to      uint64
+	topics        []string
+	unknownTopics bool
 }
 
 // From is the first sequence number that is no longer retained.
@@ -73,11 +74,17 @@ func (e *GapError) clone() *GapError {
 	if e == nil {
 		return nil
 	}
-	return &GapError{from: e.from, to: e.to, topics: append([]string(nil), e.topics...)}
+	return &GapError{
+		from:          e.from,
+		to:            e.to,
+		topics:        append([]string(nil), e.topics...),
+		unknownTopics: e.unknownTopics,
+	}
 }
 
 func (e *GapError) addTopic(topic string) {
 	if topic == "" {
+		e.unknownTopics = true
 		return
 	}
 	for _, existing := range e.topics {
@@ -229,10 +236,16 @@ func (s *subscription) wants(topic string) bool {
 // starting. The subscription is not in b.subs until Store.Load, restore and
 // the initial save finish, so Publish buffers matching events here instead of
 // dropping them. Once done is set, Publish records directly into s.
+//
+// The buffer is bounded like the live delivery queue: overflow drops the
+// oldest buffered event and counts it, with its topic, so the drop becomes a
+// gap once Store.Load supplies the restored sequence numbers.
 type startingSub struct {
 	s        *subscription
 	mu       sync.Mutex
 	buffered []bufferedEvent
+	dropped  int
+	topics   []string
 	done     bool
 	failed   bool
 }
@@ -252,7 +265,88 @@ func (st *startingSub) fail() {
 	st.mu.Lock()
 	st.failed = true
 	st.buffered = nil
+	st.dropped = 0
+	st.topics = nil
 	st.mu.Unlock()
+}
+
+// bufferLocked adds one event to the bounded startup buffer. Like the live
+// queue, a full buffer drops its oldest waiting event and records the drop for
+// the gap reported once startup commits. The caller holds st.mu.
+func (st *startingSub) bufferLocked(ev bufferedEvent) {
+	limit := st.s.capacity
+	if len(st.buffered) >= limit {
+		if len(st.buffered) > 0 {
+			dropped := st.buffered[0]
+			st.buffered[0] = bufferedEvent{}
+			st.buffered = st.buffered[1:]
+			st.recordDropLocked(dropped.topic)
+			st.buffered = append(st.buffered, ev)
+		} else {
+			st.recordDropLocked(ev.topic)
+		}
+		return
+	}
+	st.buffered = append(st.buffered, ev)
+}
+
+// recordDropLocked counts one overflowed startup event and keeps its topic for
+// the gap signal. Startup sequence numbers are assigned when the buffer drains
+// after Store.Load, so only the count and distinct topics are kept here. The
+// caller holds st.mu.
+func (st *startingSub) recordDropLocked(topic string) {
+	st.dropped++
+	if topic == "" {
+		return
+	}
+	for _, existing := range st.topics {
+		if existing == topic {
+			return
+		}
+	}
+	st.topics = append(st.topics, topic)
+}
+
+// drainLocked moves the startup buffer into s. When startup overflowed, the
+// buffer is full, so every existing pending event is older than the retained
+// startup events and is evicted first. Overflowed startup events then take the
+// next contiguous sequence range and are recorded in one step, and retained
+// events are appended through the live queue's bounded overflow rule. Startup
+// topics are added after restored pending drops so gap topics follow sequence
+// order. The caller holds st.mu and s.mu. It returns how many startup events
+// were accounted for.
+func (st *startingSub) drainLocked() int {
+	s := st.s
+	if st.dropped > 0 {
+		for len(s.pending) > 0 {
+			dropped := s.pending[0]
+			s.pending[0] = Record{}
+			s.pending = s.pending[1:]
+			s.recordDropLocked(dropped)
+		}
+		s.pending = nil
+		from := s.nextSeq
+		to := from + uint64(st.dropped) - 1
+		s.recordDropRangeLocked(from, to)
+		s.nextSeq = to + 1
+	}
+	moved := st.dropped
+	for _, ev := range st.buffered {
+		s.appendLocked(ev.topic, ev.payload, ev.at)
+		moved++
+	}
+	if st.dropped > 0 && s.gap != nil {
+		if len(st.topics) == 0 {
+			s.gap.unknownTopics = true
+		}
+		for _, topic := range st.topics {
+			s.gap.addTopic(topic)
+		}
+	}
+	st.buffered = nil
+	st.dropped = 0
+	st.topics = nil
+	return moved
 }
 
 func (s *subscription) kick() {
@@ -268,9 +362,11 @@ func (s *subscription) kick() {
 // (errors.Is(err, ErrGap)) and the subscriber still runs: it is first told
 // with event.gap, then receives what is retained.
 //
-// Events published while Load, restore and the initial save run are buffered
-// and recorded after the restored state, with the restored nextSeq, before the
-// worker starts. A failed start drops them and frees the ID for another call.
+// Events published while Load, restore and the initial save run are buffered in
+// a bounded queue the size of the subscription's queue and recorded after the
+// restored state, with the restored nextSeq, before the worker starts. Overflow
+// drops the oldest buffered event and is reported as a gap. A failed start
+// drops them and frees the ID for another call.
 func (b *Bus) Subscribe(ctx context.Context, cfg Subscriber) error {
 	if err := validate(cfg); err != nil {
 		return err
@@ -335,10 +431,7 @@ func (b *Bus) Subscribe(ctx context.Context, cfg Subscriber) error {
 		// Record events published while Load ran after the restored state.
 		st.mu.Lock()
 		s.mu.Lock()
-		for _, ev := range st.buffered {
-			s.appendLocked(ev.topic, ev.payload, ev.at)
-		}
-		st.buffered = nil
+		st.drainLocked()
 		s.mu.Unlock()
 		st.mu.Unlock()
 		if err := b.save(s); err != nil {
@@ -362,11 +455,7 @@ func (b *Bus) Subscribe(ctx context.Context, cfg Subscriber) error {
 	}
 	st.mu.Lock()
 	s.mu.Lock()
-	for _, ev := range st.buffered {
-		s.appendLocked(ev.topic, ev.payload, ev.at)
-	}
-	drained := len(st.buffered)
-	st.buffered = nil
+	drained := st.drainLocked()
 	if s.gap != nil {
 		gapErr = s.gap.clone()
 	} else {
@@ -449,6 +538,18 @@ func (s *subscription) restore(state Subscription) {
 		}
 	}
 	s.rebuildGap()
+	// A restored queue can exceed the current capacity after a capacity
+	// change. Keep the newest events and record the oldest as dropped, matching
+	// the live queue's bounded overflow rule.
+	for len(s.pending) > s.capacity {
+		dropped := s.pending[0]
+		s.pending[0] = Record{}
+		s.pending = s.pending[1:]
+		s.recordDropLocked(dropped)
+	}
+	if len(s.pending) == 0 {
+		s.pending = nil
+	}
 }
 
 // rebuildGap derives the unreported dropped range from the retained state.
@@ -469,7 +570,7 @@ func (s *subscription) rebuildGap() {
 		i++
 	}
 	if start <= s.floor {
-		s.gap = &GapError{from: start, to: s.floor}
+		s.gap = &GapError{from: start, to: s.floor, unknownTopics: true}
 	}
 }
 
@@ -539,7 +640,7 @@ func (b *Bus) publishStarting(starting []*startingSub, topic string, payload map
 			st.mu.Unlock()
 			b.enqueueRaw(s, topic, raw, now)
 		default:
-			st.buffered = append(st.buffered, bufferedEvent{topic: topic, payload: raw, at: now})
+			st.bufferLocked(bufferedEvent{topic: topic, payload: raw, at: now})
 			st.mu.Unlock()
 		}
 	}
@@ -596,18 +697,24 @@ func (s *subscription) appendLocked(topic string, raw json.RawMessage, at time.T
 	if limit < 0 {
 		limit = 0
 	}
-	if len(s.pending) >= limit {
-		if len(s.pending) > 0 {
+	if limit == 0 {
+		for len(s.pending) > 0 {
 			dropped := s.pending[0]
+			s.pending[0] = Record{}
 			s.pending = s.pending[1:]
 			s.recordDropLocked(dropped)
-			s.pending = append(s.pending, rec)
-		} else {
-			s.recordDropLocked(rec)
 		}
-	} else {
-		s.pending = append(s.pending, rec)
+		s.pending = nil
+		s.recordDropLocked(rec)
+		return
 	}
+	for len(s.pending) >= limit {
+		dropped := s.pending[0]
+		s.pending[0] = Record{}
+		s.pending = s.pending[1:]
+		s.recordDropLocked(dropped)
+	}
+	s.pending = append(s.pending, rec)
 }
 
 // recordDropLocked advances floor and widens the unreported gap for one
@@ -629,6 +736,27 @@ func (s *subscription) recordDropLocked(dropped Record) {
 		s.gap.to = s.floor
 	}
 	s.gap.addTopic(dropped.topic)
+}
+
+// recordDropRangeLocked advances floor and widens the unreported gap for a
+// contiguous range of dropped sequences [from, to], matching recording each
+// sequence in order in O(1). The caller holds s.mu.
+func (s *subscription) recordDropRangeLocked(from, to uint64) {
+	if to > s.floor {
+		s.floor = to
+	}
+	if s.gap == nil {
+		s.gap = &GapError{from: from, to: s.floor}
+	}
+	if from < s.gap.from {
+		s.gap.from = from
+	}
+	if to > s.gap.to {
+		s.gap.to = to
+	}
+	if s.floor > s.gap.to {
+		s.gap.to = s.floor
+	}
 }
 
 func (b *Bus) deliverLive(s *subscription, topic string, payload map[string]any) {
@@ -677,6 +805,11 @@ func (b *Bus) run(s *subscription) {
 				activateErr := s.cfg.activate(b.ctx)
 				switch {
 				case activateErr == nil:
+					if b.guard(s, rec.topic) != nil || !b.generationAllowed(s) {
+						s.drop(rec.seq)
+						b.persist(s, "a dropped event")
+						continue
+					}
 					err = s.cfg.notify(b.ctx, eventName(rec.topic), decode(rec.payload))
 				case errors.Is(activateErr, ErrRevoked), errors.Is(activateErr, ErrStaleGeneration):
 					s.drop(rec.seq)
@@ -708,12 +841,32 @@ func (b *Bus) persist(s *subscription, what string) {
 }
 
 func (b *Bus) deliverGap(s *subscription, gap *GapError) bool {
-	params := map[string]any{"from": int(gap.from), "to": int(gap.to)}
-	if len(gap.topics) > 0 {
-		params["topics"] = gap.topics
-	}
 	for {
-		if err := s.cfg.notify(b.ctx, "event.gap", params); err == nil {
+		topics, allowed := b.gapTopicsAllowed(s, gap)
+		if !allowed || !b.gapGenerationAllowed(s) {
+			s.ackGap(gap.to)
+			b.persist(s, "a dropped gap")
+			return true
+		}
+		err := s.cfg.notify(b.ctx, "event.gap", gapParams(gap, topics))
+		if err != nil && s.cfg.activate != nil && b.ctx.Err() == nil {
+			activateErr := s.cfg.activate(b.ctx)
+			switch {
+			case activateErr == nil:
+				topics, allowed = b.gapTopicsAllowed(s, gap)
+				if !allowed || !b.gapGenerationAllowed(s) {
+					s.ackGap(gap.to)
+					b.persist(s, "a dropped gap")
+					return true
+				}
+				err = s.cfg.notify(b.ctx, "event.gap", gapParams(gap, topics))
+			case errors.Is(activateErr, ErrRevoked), errors.Is(activateErr, ErrStaleGeneration):
+				s.ackGap(gap.to)
+				b.persist(s, "a dropped gap")
+				return true
+			}
+		}
+		if err == nil {
 			break
 		}
 		select {
@@ -725,6 +878,64 @@ func (b *Bus) deliverGap(s *subscription, gap *GapError) bool {
 	s.ackGap(gap.to)
 	b.persist(s, "the gap offset")
 	return true
+}
+
+func gapParams(gap *GapError, topics []string) map[string]any {
+	params := map[string]any{"from": int(gap.from), "to": int(gap.to)}
+	if len(topics) > 0 {
+		params["topics"] = topics
+	}
+	return params
+}
+
+// gapTopicsAllowed filters gap.topics through the subscription guard and reports
+// whether any relevant topic remains permitted for delivery. When part of the
+// gap has unknown topics (for example a range reconstructed after a restart and
+// widened by over-capacity pending evictions), revoking only the known topics
+// falls back to checking all configured topics so allowed missing events still
+// trigger resynchronization without leaking revoked topic names.
+func (b *Bus) gapTopicsAllowed(s *subscription, gap *GapError) ([]string, bool) {
+	if s.cfg.guard == nil {
+		return gap.topics, true
+	}
+	var allowed []string
+	for _, topic := range gap.topics {
+		if b.guard(s, topic) == nil {
+			allowed = append(allowed, topic)
+		}
+	}
+	if len(allowed) > 0 {
+		return allowed, true
+	}
+	if len(gap.topics) > 0 && !gap.unknownTopics {
+		return nil, false
+	}
+	if len(s.cfg.topics) == 0 {
+		return nil, b.guard(s, "") == nil
+	}
+	for _, topic := range s.cfg.topics {
+		if b.guard(s, topic) == nil {
+			return nil, true
+		}
+	}
+	return nil, false
+}
+
+// gapGenerationAllowed checks whether the current process generation is still
+// compatible with an already-bound generation without latching a new generation
+// on event.gap (preserving DeliverGapStart's unchanged-gen invariant).
+func (b *Bus) gapGenerationAllowed(s *subscription) bool {
+	if s.cfg.generation == nil {
+		return true
+	}
+	current := s.cfg.generation()
+	if current == 0 {
+		return s.cfg.activate != nil
+	}
+	s.mu.Lock()
+	gen := s.gen
+	s.mu.Unlock()
+	return gen == 0 || gen == current
 }
 
 func (b *Bus) guard(s *subscription, topic string) error {

@@ -306,7 +306,7 @@ func (s *Service) recoverAdmissionQueueClaimsIn(ctx context.Context, plans []*Ta
 			}
 			pt.planID, pt.planIndex = p.ID, i
 			if todo, ok := s.todoNow(pt.TodoID); !ok || todo.DoneAt != nil || todo.Cancelled() || db.TodoPutOff(todo.SomedayUntil) ||
-				slices.ContainsFunc(todo.Agents, func(a TodoAgent) bool { return a.active() }) ||
+				pt.hasOtherAgent(todo) ||
 				s.planRequestGate(pt) != "" {
 				s.replaceTaskQueue(ctx, pt, nil, queueCAS)
 				continue
@@ -495,15 +495,17 @@ func (s *Service) admissionLineClear(ctx context.Context, now time.Time, pt Plan
 		"assistant-tasks.admission_stale",
 		"assistant-tasks.admission_no_metrics",
 		"assistant-tasks.admission_no_cores",
-		"assistant-tasks.admission_memory_ambiguous":
+		"assistant-tasks.admission_memory_ambiguous",
+		admissionline.ResourceLockBusyKey:
 		if gateOff {
 			return true
 		}
 		lim := s.limitsForAt(ctx, now, pt.Machine, direction, pt.Project, cfg)
 		if pt.PlacementConstraints != nil {
 			lim.Workload = pt.PlacementConstraints.Workload
+			lim.ResourceLock = pt.PlacementConstraints.ResourceLock
 		}
-		return s.machineViolation(ctx, pt.Machine, lim) == nil
+		return s.machineViolation(ctx, pt.Machine, lim) == nil && s.resourceLockViolation(ctx, pt.Machine, lim.ResourceLock) == nil
 	}
 	return false
 }
@@ -558,7 +560,7 @@ func (s *Service) releaseOrphanedQueueClaim(pt PlanTask, prev TaskQueue, launchA
 	ctx, cancel := context.WithTimeout(context.Background(), taskFailTimeout)
 	defer cancel()
 	if todo, ok := s.todoNow(pt.TodoID); !ok || todo.DoneAt != nil || todo.Cancelled() || db.TodoPutOff(todo.SomedayUntil) ||
-		slices.ContainsFunc(todo.Agents, func(a TodoAgent) bool { return a.active() }) ||
+		pt.hasOtherAgent(todo) ||
 		s.planRequestGate(pt) != "" {
 		s.replaceTaskQueue(ctx, pt, nil, queueCAS)
 		return
@@ -603,7 +605,7 @@ func (s *Service) failQueuedStart(ctx context.Context, p *TaskPlan, i int, pt Pl
 	if observed == nil {
 		err = s.queuePlanTodo(ctx, &pt)
 	}
-	if todo, _ := s.todoNow(pt.TodoID); err == nil && todoHasActiveAgent(todo) {
+	if todo, _ := s.todoNow(pt.TodoID); err == nil && pt.hasOtherAgent(todo) {
 		err = db.ErrTodoStateConflict // linked meanwhile: not a failed start
 	} else if err == nil {
 		err = s.failTodo(ctx, pt.TodoID, reason, pt.run) // whatever the to-do waits on by now
@@ -617,6 +619,7 @@ func (s *Service) failQueuedStart(ctx context.Context, p *TaskPlan, i int, pt Pl
 		s.logf("task %s: admission queue: fail: %v", pt.TodoID, err)
 		return
 	}
+	s.rejectPlannedHandoff(ctx, &pt, errors.New(reason))
 	var failedPlacement *placement
 	if err := s.patchPlanTask(ctx, p.ID, i, func(t *PlanTask) {
 		t.Queue = nil

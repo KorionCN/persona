@@ -26,7 +26,9 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/hubttft"
 	"github.com/nwverse/persona/server/internal/hub/publicshare"
 	"github.com/nwverse/persona/server/internal/hub/sessioncache"
+	"github.com/nwverse/persona/server/internal/hub/taskcaps"
 	"github.com/nwverse/persona/server/internal/hub/taskcaps/phonefallback"
+	"github.com/nwverse/persona/server/internal/hub/updateprogram"
 	"github.com/nwverse/persona/server/internal/hubedge"
 	"github.com/nwverse/persona/server/internal/identity"
 	recoveryops "github.com/nwverse/persona/server/internal/operations/recovery"
@@ -77,7 +79,7 @@ type Hub struct {
 	// quiesce and assistantProc pause the hub's own writers for a Web
 	// development snapshot (quiesce.go).
 	quiesce       writeQuiescer
-	assistantProc assistantGate
+	assistantProc updateprogram.AssistantGate
 	healthMon     healthMonitor // readiness & four-threshold self-heal circuit (#18578)
 	// deviceFinishes: device sessions that ended while a snapshot paused
 	// writes, written on resume (devicesessions.go).
@@ -221,18 +223,17 @@ type Hub struct {
 
 	deletedConversationContent map[[2]string]bool // Manager/conversation transport tombstones; guarded by mu.
 
-	secret          secretState                         // secretkey.go
-	devtok          devTokens                           // device token lookups (devicetokens.go)
-	readonlyMu      sync.Mutex                          // serializes active-cap checks on read-only session issuance (readonly_sessions.go)
-	viewLinks       viewLinkStore                       // short-lived read-only view link tokens (view_links.go)
-	shareIngress    shareIngress                        // anonymous admission limits; no sharing business state
-	sharingService  atomic.Pointer[publicshare.Sharing] // SHARE-1 stateful sharing/site takeover (lazy; see sharing_host.go)
-	review          reviewRuntimeState                  // isolated external snapshot review rate limits & IP salt (review_shares.go)
-	artifacts       artifactsRuntimeState               // published static pages runtime state (artifacts_*.go)
-	shareTurnProofs turnStartProofBook                  // short-lived one-time start proofs for delegated sharing claims
-	public          publicState                         // TLS identity, listener and advertised addresses (public.go)
-	sends           sendLog                             // messages being / just sent, by client_msg_id (send.go)
-	fresh           freshStarts                         // agents started for a todo without a prompt, until their first message (assistant_todos.go)
+	secret         secretState                         // secretkey.go
+	devtok         devTokens                           // device token lookups (devicetokens.go)
+	readonlyMu     sync.Mutex                          // serializes active-cap checks on read-only session issuance (readonly_sessions.go)
+	viewLinks      viewLinkStore                       // short-lived read-only view link tokens (view_links.go)
+	shareIngress   shareIngress                        // anonymous admission limits; no sharing business state
+	sharingService atomic.Pointer[publicshare.Sharing] // SHARE-1 stateful sharing/site/delegation takeover (lazy; see sharing_host.go)
+	review         reviewRuntimeState                  // isolated external snapshot review rate limits & IP salt (review_shares.go)
+	artifacts      artifactsRuntimeState               // published static pages runtime state (artifacts_*.go)
+	public         publicState                         // TLS identity, listener and advertised addresses (public.go)
+	sends          sendLog                             // messages being / just sent, by client_msg_id (send.go)
+	fresh          freshStarts                         // agents started for a todo without a prompt, until their first message (assistant_todos.go)
 	// ext is what the hub keeps of the extensions, connectors and bots, the manager's (extensions_link.go).
 	ext   extLink
 	admin adminState // the admin UI (admin.go, docs/operations/admin.md)
@@ -320,21 +321,22 @@ func Run(ctx context.Context, b update.Build) error {
 	claimInherited() // before anything can start a process: runHub starts the manager before it listens (listen.go)
 	logger := log.New(os.Stderr, "", log.LstdFlags)
 	// An update that keeps failing goes back before anything else can fail, the config included (selfupdate.go).
-	boot := newUpdater(&Hub{build: b, version: b.Version, logger: logger})
-	updating, err := boot.boot()
+	boot := newPreHubBoot(b, logger, nil)
+	updating, err := boot.Recover()
 	if err != nil {
 		return fmt.Errorf("update recovery: %w", err)
 	}
-	cfg, err := boot.loadStartupConfig()
+	controlled := boot.ControlledBoot()
+	cfg, err := loadStartupConfig(controlled)
 	if err != nil {
-		if boot.controlledBoot != nil {
-			return boot.failedControlledStart(*boot.controlledBoot, err)
+		if controlled != nil {
+			return boot.FailedControlledStart(*controlled, err)
 		}
 		return err
 	}
-	err = runConfigured(ctx, b, cfg, updating, nil, boot.controlledBoot)
-	if err != nil && boot.controlledBoot != nil {
-		return boot.failedControlledStart(*boot.controlledBoot, err)
+	err = runConfigured(ctx, b, cfg, updating, nil, controlled)
+	if err != nil && controlled != nil {
+		return boot.FailedControlledStart(*controlled, err)
 	}
 	return err
 }
@@ -381,12 +383,12 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	h.upd = newUpdater(h)
 	h.upd.controlledBoot = controlled
 	h.upd.requestCutoverStop = requestStop
-	h.upd.confirmed.Store(!updating) // an update under way is confirmed by this process (its watchdog waits for that)
-	h.upd.logSource()
+	h.upd.SetConfirmed(!updating) // an update under way is confirmed by this process (its watchdog waits for that)
+	h.upd.LogSource()
 	var replayCutover func()
 	if controlled != nil {
 		var err error
-		replayCutover, err = h.upd.executeControlled(stop, *controlled)
+		replayCutover, err = h.upd.ExecuteControlled(stop, *controlled)
 		if err != nil {
 			return err
 		}
@@ -407,7 +409,7 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 			if !h.stopping.Load() {
 				stopped = errors.Join(stopped, errors.New("controlled switch requires a planned Hub shutdown"))
 			}
-			runErr = errors.Join(runErr, h.upd.finishControlledShutdown(*p, errors.Join(runErr, stopped)))
+			runErr = errors.Join(runErr, h.upd.FinishControlledShutdown(*p, errors.Join(runErr, stopped)))
 		}
 	}()
 	h.store = database
@@ -678,23 +680,7 @@ func (h *Hub) writePhoneTools(registration db.PhoneToolRegistration) {
 	}
 	registration.UpdatedAt = time.Now()
 	h.phoneTools[registration.DeviceID] = registration
-	dropReplacedPhoneToolsLocked(h.phoneTools, registration)
-}
-
-// dropReplacedPhoneToolsLocked forgets the registrations a device's newer one replaces: the same credential under
-// another device id. A reinstall keeps the credential (the keychain) but starts a new push id (UserDefaults), so the
-// old id's tools stayed listed for the model and drew its wakes, though no app offered them any more: a phone_* call
-// then answered that the iPhone was not connected while it was (ReplacePhoneTools deletes the same rows). The caller
-// holds h.mu.
-func dropReplacedPhoneToolsLocked(registrations map[string]db.PhoneToolRegistration, newer db.PhoneToolRegistration) {
-	if newer.CredentialID == "" {
-		return
-	}
-	for id, r := range registrations {
-		if id != newer.DeviceID && r.CredentialID == newer.CredentialID {
-			delete(registrations, id)
-		}
-	}
+	taskcaps.DropReplacedRegistrations(h.phoneTools, registration)
 }
 
 // phoneToolList is the phones' tools, one of each name (the longest description wins): what the manager lists
@@ -838,10 +824,8 @@ func (h *Hub) callPhoneWithWaitAutonomousV2(ctx context.Context, name string, ar
 			return phonefallback.Response(h.enqueuePhoneWrite(ctx, name, args), nil)
 		case phoneOnScreenTools[name]:
 			if c == nil {
-				if isPhoneHealthTool(name) {
-					if ipadName, onlyIPad := h.onlyIPadConnectedForHealth(); onlyIPad {
-						return phonefallback.NoIOSDeviceResponse(prompts.RenderPhoneHealthNoIOSDevice(prompts.PhoneHealthNoIOSDevice{Device: ipadName, Tool: name}))
-					}
+				if answer, none := h.healthNoIPhone(name); none {
+					return answer
 				}
 				return phonefallback.Response(proto.TextResult(phoneNotOnScreen, true), nil)
 			}
@@ -865,10 +849,8 @@ func (h *Hub) callPhoneWithWaitAutonomousV2(ctx context.Context, name string, ar
 			if device, connected := h.connectedPhoneWithout(name); connected {
 				return phonefallback.NotOfferedResponse(prompts.RenderPhoneToolNotOffered(prompts.PhoneToolNotOffered{Device: device, Tool: name}))
 			}
-			if isPhoneHealthTool(name) {
-				if ipadName, onlyIPad := h.onlyIPadConnectedForHealth(); onlyIPad {
-					return phonefallback.NoIOSDeviceResponse(prompts.RenderPhoneHealthNoIOSDevice(prompts.PhoneHealthNoIOSDevice{Device: ipadName, Tool: name}))
-				}
+			if answer, none := h.healthNoIPhone(name); none {
+				return answer
 			}
 		}
 		creds, auth := h.activeIOSFallbackCreds(ctx, hints)
@@ -946,14 +928,14 @@ const (
 )
 
 // connectedPhoneWithout is the connected phone a call would pick were it not for the tool (real devices before
-// simulators, skipping iPadOS and preferring iOS for Health/workout tools, then the one active last): its name ("" when
+// simulators, skipping iPadOS and preferring iOS for the tools that do, then the one active last): its name ("" when
 // it gave none), and whether it is connected without tool.
 func (h *Hub) connectedPhoneWithout(tool string) (string, bool) {
 	hints := h.phoneDeviceHints()
-	health := isPhoneHealthTool(tool)
+	skipIPad := phoneToolSkipsIPad(tool)
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	c := h.phoneClientMatchingLocked("", "", hints, health, health)
+	c := h.phoneClientMatchingLocked("", "", hints, skipIPad, skipIPad)
 	if c == nil || c.phoneToolNames[tool] {
 		return "", false
 	}
@@ -989,7 +971,7 @@ func (h *Hub) requestPhoneWake(name string) bool {
 		return false
 	}
 	hints := h.phoneDeviceHints()
-	health := isPhoneHealthTool(name)
+	skipIPad := phoneToolSkipsIPad(name)
 	h.mu.Lock()
 	primary, offers := h.primaryPhoneLocked(name, hints)
 	connected := h.connectedPhoneIDsLocked()
@@ -998,8 +980,8 @@ func (h *Hub) requestPhoneWake(name string) bool {
 		if r.Platform != "" && r.Platform != "ios" {
 			continue
 		}
-		if health && h.isRegIPadLocked(r, hints) {
-			continue // never wake an iPadOS device for Health/workout tools
+		if skipIPad && h.isRegIPadLocked(r, hints) {
+			continue // never wake an iPad for a tool that skips them
 		}
 		if connected[r.DeviceID] || (r.CredentialID != "" && connected[r.CredentialID]) {
 			continue // already connected without the tool: a wake changes nothing, and the call would wait 20 s for it
@@ -1015,7 +997,7 @@ func (h *Hub) requestPhoneWake(name string) bool {
 		}
 	}
 	sort.Slice(candidates, func(i, j int) bool {
-		if health {
+		if skipIPad {
 			iosI, iosJ := h.isRegIOSPhoneLocked(candidates[i], hints), h.isRegIOSPhoneLocked(candidates[j], hints)
 			if iosI != iosJ {
 				return iosI

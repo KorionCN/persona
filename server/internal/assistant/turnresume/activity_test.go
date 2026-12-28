@@ -1,13 +1,16 @@
 package turnresume
 
 import (
+	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 // longTurn is an owner turn admitted age before the manager started, whose last
@@ -25,7 +28,7 @@ func longTurn(started time.Time, age, idle time.Duration) *resumeHarness {
 func (h *resumeHarness) sweepTwice(t *testing.T, started time.Time) {
 	t.Helper()
 	for range 2 {
-		New(h.host).Sweep(t.Context(), started)
+		New(h.host, WithFinishRestart(h.fh.FinishRestart)).Sweep(t.Context(), started)
 	}
 }
 
@@ -123,6 +126,44 @@ func TestSweepSettlesTurnThatReachedOwner(t *testing.T) {
 	h.expect(t, db.TurnResuming, 1, 0)
 }
 
+// An answer the owner already has is not given again because a later request of the turn failed. The
+// end of the turn can be missed, or carry no error or another one.
+func TestSweepDoesNotAnswerAgainAfterAFailedRound(t *testing.T) {
+	started := time.Now()
+	turn := func(failure string, between ...proto.Item) *resumeHarness {
+		h := longTurn(started, 5*time.Minute, time.Minute)
+		at := started.Add(-30 * time.Second)
+		h.fh.items = append(h.fh.items, proto.Item{ID: "a#0", Seq: 13, Role: "assistant", Kind: proto.KindText, Text: "The logs are clean.", TS: at})
+		h.fh.items = append(h.fh.items, between...)
+		h.fh.items = append(h.fh.items, proto.Item{ID: "e#0", Seq: 16, Role: "assistant", Kind: proto.KindText, Text: failure, TS: at})
+		return h
+	}
+	const refused = "API Error: 503 Service Unavailable"
+	ended := proto.Item{ID: "d#0", Seq: 14, Role: "system", Kind: "turn_duration"}
+	note := proto.Item{ID: "n#0", Seq: 15, Role: "system", Kind: proto.KindNotice, Text: "Background command completed", Wake: true}
+	for name, end := range map[string]*proto.Session{
+		"end missed":      nil,
+		"no error":        {SessionID: "s1"},
+		"another error":   {SessionID: "s1", TurnError: "upstream unavailable", TurnErrorKind: proto.TurnErrorTransient},
+		"restart":         {SessionID: "s1", TurnError: refused, Capabilities: &proto.SessionCapabilities{StopCause: proto.StopRestart}},
+		"settled by then": {SessionID: "s1", TurnError: refused, TurnErrorKind: proto.TurnErrorTransient},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := turn(refused, ended, note)
+			if end != nil {
+				h.comp.SettleLedger(t.Context(), "m1", *end)
+			}
+			h.sweepTwice(t, started)
+			h.expect(t, db.TurnNeedsManual, 0, 0)
+		})
+	}
+	t.Run("the answer itself broke off", func(t *testing.T) {
+		h := turn("API Error: Connection lost mid-response. The response above may be incomplete.")
+		h.sweepTwice(t, started)
+		h.expect(t, db.TurnResuming, 1, 0)
+	})
+}
+
 // Rows the sweep cannot judge stay open. They must not keep later rows out of the batch.
 func TestSweepReachesRowsBehindAFullUnreadableBatch(t *testing.T) {
 	started := time.Now()
@@ -153,4 +194,37 @@ func TestSweepNotifiesTurnAfterRepeatedFollowUps(t *testing.T) {
 	}
 	h.sweepTwice(t, started)
 	h.expect(t, db.TurnNeedsManual, 0, 1)
+}
+
+// Only a turn at work when the restart killed its command is continued, never an old one.
+func TestSweepResumesKilledCommandOnlyWhenRecent(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		rest, stopped time.Duration // before the manager started: the last recorded work, the restart that stopped it
+		state         string
+		sends, notice int
+	}{
+		{"at work", time.Minute, time.Minute, db.TurnResuming, 1, 0},
+		{"at work on one long command", 41 * time.Minute, time.Second, db.TurnResuming, 1, 0},
+		{"at rest for hours", 3 * time.Hour, 3 * time.Hour, db.TurnNeedsManual, 0, 1},
+		{"at rest for days", 72 * time.Hour, 72 * time.Hour, db.TurnNeedsManual, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			started := time.Now()
+			h := longTurn(started, tc.rest+time.Hour, tc.rest)
+			h.fh.execution.StopCause = proto.StopRestart
+			code, ran, at := -1, max(9*time.Second, tc.rest-tc.stopped).Milliseconds(), started.Add(-tc.stopped)
+			h.fh.items = append(h.fh.items,
+				proto.Item{ID: "abort", Seq: 13, TS: at, Role: "system", Kind: proto.KindNotice, Text: transcript.InterruptedNotice},
+				proto.Item{ID: "c#0", Seq: 14, TS: at, Role: "assistant", Kind: proto.KindToolUse, ToolName: "Bash", ToolUseID: "c", ToolInput: json.RawMessage(`{"command":"make report"}`)},
+				proto.Item{ID: "c#1", Seq: 14, TS: at, Role: "user", Kind: proto.KindToolResult, ToolUseID: "c", Outcome: &proto.ToolOutcome{ExitCode: &code, DurationMS: &ran}})
+			h.sweepTwice(t, started)
+			h.expect(t, tc.state, tc.sends, tc.notice)
+			if tc.sends == 1 {
+				if text, _ := h.fh.sentParams[0]["text"].(string); !strings.Contains(text, "make report") {
+					t.Fatalf("the continuation does not name the command: %q", text)
+				}
+			}
+		})
+	}
 }

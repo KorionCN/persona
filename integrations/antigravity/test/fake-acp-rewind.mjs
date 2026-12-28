@@ -1,5 +1,5 @@
 import { join } from 'node:path'
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { createInterface } from 'node:readline'
 import { DatabaseSync } from 'node:sqlite'
@@ -17,6 +17,11 @@ if (process.argv.includes('models')) {
 }
 
 const directory = process.argv[2]
+// Two workers of one fixture read this file at any time, so it is swapped in whole.
+const saveTrajectory = (snapshot) => {
+  writeFileSync(`${directory}/trajectory.${process.pid}`, JSON.stringify(snapshot))
+  renameSync(`${directory}/trajectory.${process.pid}`, `${directory}/trajectory.json`)
+}
 const log = process.argv[process.argv.indexOf('--log-file') + 1]
 const calls = `${directory}/calls.jsonl`
 const loaded = new Set()
@@ -45,7 +50,7 @@ const server = createServer(async (req, res) => {
     const hold = snapshot.holdTrajectoryOnce
     if (hold) {
       delete snapshot.holdTrajectoryOnce
-      writeFileSync(`${directory}/trajectory.json`, JSON.stringify(snapshot))
+      saveTrajectory(snapshot)
       writeFileSync(`${directory}/trajectory-held`, '')
       while (!existsSync(`${directory}/release-trajectory`)) {
         await new Promise((resolve) => setTimeout(resolve, 20))
@@ -55,7 +60,7 @@ const server = createServer(async (req, res) => {
     if (holdAfter) {
       delete snapshot.holdAfterRevertOnce
       delete snapshot.afterRevertArmed
-      writeFileSync(`${directory}/trajectory.json`, JSON.stringify(snapshot))
+      saveTrajectory(snapshot)
       writeFileSync(`${directory}/after-trajectory-held`, '')
       while (!existsSync(`${directory}/release-after-trajectory`)) {
         await new Promise((resolve) => setTimeout(resolve, 20))
@@ -65,7 +70,7 @@ const server = createServer(async (req, res) => {
     if (snapshot.afterRevertBadLength) {
       delete snapshot.afterRevertBadLength
       const response = { ...snapshot, trajectory: { ...snapshot.trajectory, steps: [...(snapshot.trajectory.steps || []), { type: 'CORTEX_STEP_TYPE_SYSTEM_MESSAGE' }] } }
-      writeFileSync(`${directory}/trajectory.json`, JSON.stringify(snapshot))
+      saveTrajectory(snapshot)
       res.end(JSON.stringify(response))
       return
     }
@@ -135,8 +140,8 @@ const server = createServer(async (req, res) => {
     snapshot.trajectory.steps = (snapshot.trajectory.steps || []).slice(0, params.stepIndex + 1)
     if (snapshot.holdAfterRevertOnce) snapshot.afterRevertArmed = true
     if (snapshot.badAfterRevertLength) snapshot.afterRevertBadLength = true
-    writeFileSync(`${directory}/trajectory.json`, JSON.stringify(snapshot))
-    const db = new DatabaseSync(`${directory}/config/conversation_summaries.db`)
+    saveTrajectory(snapshot)
+    const db = new DatabaseSync(`${directory}/config/conversation_summaries.db`, { timeout: 5_000 })
     db.prepare('UPDATE conversation_summaries SET step_count = ?, last_modified_time = ? WHERE conversation_id = ?')
       .run(params.stepIndex + 1, new Date().toISOString(), params.cascadeId)
     db.close()
@@ -198,18 +203,18 @@ input.on('line', (line) => {
   }
   if (req.method === 'session/set_model' && snapshot.invalidSessionOnModelOnce) {
     delete snapshot.invalidSessionOnModelOnce
-    writeFileSync(`${directory}/trajectory.json`, JSON.stringify(snapshot))
+    saveTrajectory(snapshot)
     send({ id: req.id, error: { code: -32602, message: 'Session not found. Load it with session/load' } })
     return
   }
   if (req.method === 'session/set_model' && snapshot.exitOnModelOnce) {
     delete snapshot.exitOnModelOnce
-    writeFileSync(`${directory}/trajectory.json`, JSON.stringify(snapshot))
+    saveTrajectory(snapshot)
     process.exit(1)
   }
   if (req.method === 'session/set_model' && Array.isArray(snapshot.failModelsOnce) && snapshot.failModelsOnce[0] === req.params?.modelId) {
     snapshot.failModelsOnce.shift()
-    writeFileSync(`${directory}/trajectory.json`, JSON.stringify(snapshot))
+    saveTrajectory(snapshot)
     send({ id: req.id, error: { code: -32603, message: `Transient model switch failure: ${req.params.modelId}` } })
     return
   }
@@ -270,13 +275,13 @@ input.on('line', (line) => {
   }
   if (req.method === 'session/set_config_option' && snapshot.invalidSessionOnConfigOnce) {
     delete snapshot.invalidSessionOnConfigOnce
-    writeFileSync(`${directory}/trajectory.json`, JSON.stringify(snapshot))
+    saveTrajectory(snapshot)
     send({ id: req.id, error: { code: -32602, message: 'Session not found. Load it with session/load' } })
     return
   }
   if (req.method === 'session/set_config_option' && snapshot.exitOnConfigOnce) {
     delete snapshot.exitOnConfigOnce
-    writeFileSync(`${directory}/trajectory.json`, JSON.stringify(snapshot))
+    saveTrajectory(snapshot)
     process.exit(1)
   }
   if (req.method === 'session/set_config_option' && Array.isArray(snapshot.rejectConfigOptions) && snapshot.rejectConfigOptions.includes(req.params?.configId)) {
@@ -285,7 +290,7 @@ input.on('line', (line) => {
   }
   if (req.method === 'session/resume' && Array.isArray(snapshot.resumePlan) && snapshot.resumePlan.length) {
     const step = snapshot.resumePlan.shift()
-    writeFileSync(`${directory}/trajectory.json`, JSON.stringify(snapshot))
+    saveTrajectory(snapshot)
     if (step?.error) {
       send({ id: req.id, error: { code: -32603, message: step.error } })
       return
@@ -370,43 +375,63 @@ input.on('line', (line) => {
     let plan
     if (Array.isArray(snapshot.promptQueue)) {
       plan = snapshot.promptQueue.shift() || {}
-      writeFileSync(`${directory}/trajectory.json`, JSON.stringify(snapshot))
+      saveTrajectory(snapshot)
     } else {
       plan = snapshot.promptPlan[prompts++] || {}
     }
     const sessionId = req.params.sessionId
     const update = (value) => send({ method: 'session/update', params: { sessionId, update: value } })
     if (plan.thinking) update({ sessionUpdate: 'agent_thought_chunk', content: { text: plan.thinking } })
-    const tool = { sessionUpdate: 'tool_call_update', toolCallId: 'test-tool', status: plan.toolFailed ? 'failed' : 'completed' }
+    const toolCallId = plan.toolId ?? 'test-tool'
+    const tool = { sessionUpdate: 'tool_call_update', toolCallId, status: plan.toolFailed ? 'failed' : 'completed' }
     if (plan.toolStart || plan.toolStartOnly) {
-      update({ sessionUpdate: 'tool_call', toolCallId: 'test-tool', name: 'run_command', status: 'in_progress' })
+      update({ sessionUpdate: 'tool_call', toolCallId, name: plan.liveName ?? 'run_command',
+        kind: plan.liveKind, rawInput: plan.liveInput, status: 'in_progress' })
       if (!plan.toolStartOnly) update(tool)
     }
     if (plan.reply && !plan.exportOnly) update({ sessionUpdate: 'agent_message_chunk', content: { text: plan.reply } })
     if (plan.tool && !plan.toolStart && !plan.toolStartOnly) update(tool)
     if (plan.lateTool) setTimeout(() => update(tool), plan.lateTool)
     if (plan.wakeOnFile) {
-      const appendWakeExport = (reply) => {
-        const transcript = `${directory}/config/brain/${sessionId}/.system_generated/logs/transcript_full.jsonl`
-        let index = readFileSync(transcript, 'utf8').trim().split('\n').length
+      const wakeTranscript = `${directory}/config/brain/${sessionId}/.system_generated/logs/transcript_full.jsonl`
+      const wakeStepList = (reply, wakePlan) => [
+        ...(wakePlan.wakeCheckpoint ? [{ type: 'CHECKPOINT', source: 'SYSTEM' }] : []),
+        ...(wakePlan.wakeNotice ? [{ type: 'SYSTEM_MESSAGE', content: wakePlan.wakeNotice }] : []),
+        { type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'run_command', args: { CommandLine: 'echo wake' } }] },
+        { type: 'GENERIC', content: 'done', status: 'DONE' },
+        { type: 'PLANNER_RESPONSE', content: reply || 'Wake answer.' },
+      ]
+      const appendWakeExport = (reply, wakePlan, from = 0, to) => {
+        let index = readFileSync(wakeTranscript, 'utf8').trim().split('\n').length
         const now = new Date().toISOString()
-        for (const step of [
-          { type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'run_command', args: { CommandLine: 'echo wake' } }] },
-          { type: 'GENERIC', content: 'done', status: 'DONE' },
-          { type: 'PLANNER_RESPONSE', content: reply || 'Wake answer.' },
-        ]) {
-          appendFileSync(transcript, JSON.stringify({ ...step, step_index: index++, status: 'DONE', created_at: now }) + '\n')
+        for (const step of wakeStepList(reply, wakePlan).slice(from, to)) {
+          appendFileSync(wakeTranscript, JSON.stringify({ ...step, step_index: index++, status: 'DONE', created_at: now }) + '\n')
         }
       }
+      let wakeIndex = 0
+      let wakeRunning = false
       const waitWake = () => {
-        if (existsSync(`${directory}/${plan.wakeOnFile}`)) {
-          if (!plan.wakeAskPermission) {
+        const wakePlan = { ...plan, ...(plan.wakes?.[wakeIndex] || {}) }
+        if (wakeRunning || !existsSync(`${directory}/${wakePlan.wakeOnFile}`)) {
+          setTimeout(waitWake, 20)
+          return
+        }
+        wakeRunning = true
+        // Antigravity can write some steps of its wake answer before the runtime receives the first update.
+        const early = wakePlan.wakeStepsFirst || 0
+        if (early > 0) appendWakeExport(wakePlan.wakeReply, wakePlan, 0, early)
+        const sendWakeUpdate = () => {
+          if (wakePlan.wakeNoticedOnFile && !existsSync(`${directory}/${wakePlan.wakeNoticedOnFile}`)) {
+            setTimeout(sendWakeUpdate, 20)
+            return
+          }
+          if (!wakePlan.wakeAskPermission) {
             update({ sessionUpdate: 'tool_call', toolCallId: 'wake-tool', name: 'run_command', status: 'in_progress' })
           }
-          if (plan.wakeAskPermission) {
+          if (wakePlan.wakeAskPermission) {
             update({ sessionUpdate: 'tool_call', toolCallId: 'wake-tool', name: 'run_command', status: 'in_progress' })
             const permId = `wake-perm-${++prompts}`
-            pendingPermission = { permId, promptId: null, wakeExport: plan.wakeExport, wakeReply: plan.wakeReply, sessionId }
+            pendingPermission = { permId, promptId: null, wakeExport: wakePlan.wakeExport, wakeReply: wakePlan.wakeReply, sessionId }
             send({
               id: permId,
               method: 'session/request_permission',
@@ -421,11 +446,18 @@ input.on('line', (line) => {
             })
             return
           }
-          if (plan.wakeReply) update({ sessionUpdate: 'agent_message_chunk', content: { text: plan.wakeReply } })
-          if (plan.wakeExport) appendWakeExport(plan.wakeReply)
-          return
+          if (wakePlan.wakeReply) update({ sessionUpdate: 'agent_message_chunk', content: { text: wakePlan.wakeReply } })
+          if (wakePlan.wakeExport) appendWakeExport(wakePlan.wakeReply, wakePlan, early)
+          try { rmSync(`${directory}/${wakePlan.wakeOnFile}`) } catch { /* the test owns the trigger file */ }
+          if (wakeIndex + 1 < (plan.wakes?.length || 0)) {
+            wakeIndex += 1
+            wakeRunning = false
+            setTimeout(waitWake, 20)
+          } else {
+            wakeRunning = false
+          }
         }
-        setTimeout(waitWake, 20)
+        sendWakeUpdate()
       }
       setTimeout(waitWake, 20)
     }
@@ -435,7 +467,7 @@ input.on('line', (line) => {
       const now = new Date().toISOString()
       const created_at = plan.wholeSeconds ? now.replace(/\.\d{3}Z$/, 'Z') : now
       const append = (type, fields) => appendFileSync(transcript,
-        JSON.stringify({ type, ...fields, step_index: index++, status: 'DONE', created_at }) + '\n')
+        JSON.stringify({ type, status: 'DONE', ...fields, step_index: index++, created_at }) + '\n')
       if (plan.flushReply) {
         append('USER_INPUT', { content: plan.flushReply.prompt })
         append('PLANNER_RESPONSE', { content: plan.flushReply.reply })
@@ -446,6 +478,7 @@ input.on('line', (line) => {
           JSON.stringify({ type: 'SYSTEM_MESSAGE', content: 'System notice.', step_index: index++, status: 'DONE' }) + '\n')
         if (plan.checkpoint) append('CHECKPOINT', { source: 'SYSTEM' })
         if (plan.error) append('ERROR_MESSAGE', { content: plan.error })
+        if (plan.errorField) append('ERROR_MESSAGE', { error: plan.errorField })
         if ((plan.reply !== undefined && !plan.streamOnly) || plan.thinking || plan.calls) {
           let content = plan.streamOnly ? undefined : plan.reply
           const extra = {}
@@ -455,17 +488,19 @@ input.on('line', (line) => {
             content = `${head}\n<truncated ${omitted} bytes>\n${tail}`
             extra.truncated_fields = ['content']
           }
-          append('PLANNER_RESPONSE', { content, thinking: plan.thinking, tool_calls: plan.calls, ...extra })
+          append('PLANNER_RESPONSE', { content, thinking: plan.thinking, tool_calls: plan.calls,
+            status: plan.plannerStatus || 'DONE', error: plan.plannerError, ...extra })
         }
         if (plan.toolOutput !== undefined) {
           append('GENERIC', { content: plan.toolOutput, status: plan.toolStatus || 'DONE' })
         }
       }
+      if (plan.separateWarning) append('PLANNER_RESPONSE', { content: plan.reply })
       if (snapshot.trackNative) {
         const steps = readFileSync(transcript, 'utf8').trim().split('\n').map(JSON.parse)
         snapshot.trajectory.steps = steps
-        writeFileSync(`${directory}/trajectory.json`, JSON.stringify(snapshot))
-        const db = new DatabaseSync(`${directory}/config/conversation_summaries.db`)
+        saveTrajectory(snapshot)
+        const db = new DatabaseSync(`${directory}/config/conversation_summaries.db`, { timeout: 5_000 })
         db.prepare('UPDATE conversation_summaries SET step_count = ?, last_modified_time = ? WHERE conversation_id = ?')
           .run(steps.length, now, sessionId)
         db.close()
@@ -477,10 +512,29 @@ input.on('line', (line) => {
     else if (plan.holdUntil) {
       // a reply that runs until the test lets it end (or cancels it)
       heldPrompt = finish
+      let late = plan.lateReplyOn, more = plan.moreOn
       const wait = () => {
         if (heldPrompt !== finish) return
+        if (late && existsSync(`${directory}/${late}`)) { // the stream brings the reply after the record
+          late = undefined
+          update({ sessionUpdate: 'agent_message_chunk', content: { text: plan.lateText ?? plan.reply } })
+          if (plan.lateAsk) {
+            pendingPermission = { permId: 'late-perm', promptId: null, sessionId }
+            send({ id: 'late-perm', method: 'session/request_permission', params: {
+              sessionId, toolCall: { toolCallId: 'late-tool', name: 'run_command', rawInput: { CommandLine: 'echo late' } },
+              options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }, { optionId: 'reject', name: 'Reject', kind: 'reject_once' }],
+            } })
+          }
+        }
+        if (more && existsSync(`${directory}/${more}`)) { // it goes on after its reply
+          more = undefined
+          update({ sessionUpdate: 'tool_call', toolCallId: 'one-more', title: 'view_file', rawInput: { AbsolutePath: '/tmp/a' } })
+          update({ sessionUpdate: 'tool_call_update', toolCallId: 'one-more', status: 'completed' })
+        }
         if (existsSync(`${directory}/${plan.holdUntil}`)) {
           heldPrompt = undefined
+          if (plan.endExit) process.exit(1)
+          if (plan.endError) return send({ id: req.id, error: { code: -32000, message: plan.endError } })
           finish()
           return
         }

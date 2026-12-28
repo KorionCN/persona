@@ -23,8 +23,9 @@ import (
 // ErrInputStopped: the message was sent before the owner pressed Stop, so it is not typed.
 var ErrInputStopped = errors.New("it was sent before the conversation was stopped")
 
-// unconfirmedKeep is how long an unconfirmed input stays in the journal after its report, for a read that shows later.
-const unconfirmedKeep = 24 * time.Hour
+// lateReadKeep is how long after its send an unconfirmed or cancelled input stays in the journal once the hub has its
+// outcome, for a read that shows later.
+const lateReadKeep = 24 * time.Hour
 
 func acceptedDir(path string) string { return strings.TrimSuffix(path, ".json") + ".accepted" }
 
@@ -36,20 +37,41 @@ func acceptedFile(path, id string) string {
 // ownedInput reads the identity the node gave an owner's message; false for any other line.
 func ownedInput(line []byte) (tuiPendingInput, bool) {
 	var u struct {
-		ID   string    `json:"client_msg_id"`
-		UUID string    `json:"uuid"`
-		Sent time.Time `json:"sent_at"`
+		ID    string    `json:"client_msg_id"`
+		UUID  string    `json:"uuid"`
+		Sent  time.Time `json:"sent_at"`
+		HubAt time.Time `json:"hub_input_at"`
 	}
 	if json.Unmarshal(line, &u) != nil || u.ID == "" || u.UUID == "" || u.Sent.IsZero() {
 		return tuiPendingInput{}, false
 	}
-	return tuiPendingInput{ID: u.ID, Token: u.UUID, Line: slices.Clone(line), Sent: u.Sent}, true
+	return tuiPendingInput{ID: u.ID, Token: u.UUID, Line: slices.Clone(line), Sent: u.Sent, HubAt: u.HubAt}, true
+}
+
+// Compare attempts on the same clock. When the hub time survives a
+// rewrite, a new local write cannot promote an older receipt.
+func (in tuiPendingInput) olderThan(prior tuiPendingInput) bool {
+	if !in.HubAt.IsZero() && !prior.HubAt.IsZero() {
+		return in.HubAt.Before(prior.HubAt)
+	}
+	return in.Sent.Before(prior.Sent)
+}
+
+func (in tuiPendingInput) behindAccepted(path string) bool {
+	held, ok := readAccepted(path, in.ID)
+	return ok && in.olderThan(held)
+}
+
+func (in tuiPendingInput) releaseAccepted(path string) {
+	if held, ok := readAccepted(path, in.ID); ok && held.Token == in.Token {
+		ReleaseOwner(path, in.ID)
+	}
 }
 
 // AcceptInput makes an owner's message durable before anything answers for it. Another line is left alone.
 func AcceptInput(path string, line []byte) error {
 	in, ok := ownedInput(line)
-	if path == "" || !ok {
+	if path == "" || !ok || in.behindAccepted(path) {
 		return nil
 	}
 	if err := os.MkdirAll(acceptedDir(path), 0o700); err != nil {
@@ -65,8 +87,8 @@ func AcceptInput(path string, line []byte) error {
 // ReleaseInput forgets an accepted message that is answered for elsewhere: refused, or handed to a process that tracks
 // nothing.
 func ReleaseInput(path string, line []byte) {
-	if in, ok := ownedInput(line); ok {
-		ReleaseOwner(path, in.ID)
+	if in, ok := ownedInput(line); ok && path != "" {
+		in.releaseAccepted(path)
 	}
 }
 
@@ -137,8 +159,11 @@ func readInputMark(name string) (time.Time, error) {
 	if err != nil {
 		return time.Time{}, err
 	}
-	ns, err := strconv.ParseInt(string(raw), 10, 64)
-	return time.Unix(0, ns), err
+	ns, err := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return time.Unix(0, ns), nil
 }
 
 // raiseInputMark never moves a mark back, and leaves a later one alone.
@@ -161,6 +186,8 @@ func StopInputs(path string, at time.Time) error {
 	if _, err := os.Stat(path + ".lock"); errors.Is(err, os.ErrNotExist) && !HasInputs(path) {
 		return nil
 	}
+	stopMu.Lock()
+	defer stopMu.Unlock()
 	return raiseInputMark(path+".stop", at)
 }
 
@@ -178,41 +205,52 @@ func (j *InputJournal) passed(in tuiPendingInput) bool {
 	return err == nil && !in.Sent.After(at)
 }
 
-// Settle gives up on messages the owner was told about: they are not replayed after newer ones.
+// Settle gives up on messages the owner was told about: they are not replayed, now or after newer ones. A new send under
+// the delivery ID of a settled one is an attempt of its own, and takes that one's place.
 func (j *InputJournal) Settle(lines [][]byte) ([]devicewire.ModelInputReport, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	next := slices.Clone(j.inputs)
-	var settled []tuiPendingInput
+	var settled, told []tuiPendingInput
 	for _, line := range lines {
 		in, ok := ownedInput(line)
 		if !ok {
 			continue
 		}
+		told = append(told, in)
 		i := slices.IndexFunc(next, func(p tuiPendingInput) bool { return p.ID == in.ID })
+		if i >= 0 && in.olderThan(next[i]) || in.behindAccepted(j.path) {
+			continue
+		}
 		if i < 0 {
 			in.Waiting = true
 			next, i = append(next, in), len(next)
 		}
+		if prior := next[i]; prior.Token != in.Token && (prior.Status == tuiInputUnconfirmed || prior.Status == tuiInputCancelled) {
+			in.Waiting = true
+			next[i] = in.after(prior)
+		}
 		if next[i].Status == "" {
 			next[i].Status, next[i].Line = tuiInputUnconfirmed, nil
+			if j.stopped(next[i]) {
+				next[i].Status = tuiInputCancelled
+			}
 			settled = append(settled, next[i])
 		}
 	}
-	if len(settled) == 0 {
-		return nil, nil
+	if len(settled) != 0 {
+		if err := j.save(next); err != nil {
+			return nil, err
+		}
 	}
-	if err := j.save(next); err != nil {
-		return nil, err
-	}
-	for _, in := range settled {
-		_ = os.Remove(acceptedFile(j.path, in.ID))
+	for _, in := range told {
+		in.releaseAccepted(j.path)
 	}
 	return inputReports(settled), nil
 }
 
-// Reinspect looks again for reads of unconfirmed inputs: the process before may have read one after Recover looked and
-// before this one began to watch the transcript.
+// Reinspect looks again for reads of unconfirmed and cancelled inputs: the process before may have read one after Recover
+// looked and before this one began to watch the transcript.
 func (j *InputJournal) Reinspect() []devicewire.ModelInputReport {
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -226,7 +264,7 @@ func (j *InputJournal) Reinspect() []devicewire.ModelInputReport {
 
 func upgradeReads(inputs []tuiPendingInput) (found []tuiPendingInput) {
 	for i, in := range inputs {
-		if in.Status != tuiInputUnconfirmed || in.Path == "" {
+		if !in.lateRead() {
 			continue
 		}
 		if read, _, _ := in.inspect(); read != "" {

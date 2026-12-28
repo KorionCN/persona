@@ -66,6 +66,7 @@ class ConversationDeleteRulesTest {
 
         assertFalse(conversationDeleteAllowed(side, supported = false, main = mainKey))
         assertTrue(conversationDeleteAllowed(side, supported = true, main = mainKey))
+        assertFalse(conversationDeleteAllowed(side.copy(unlisted = true), supported = true, main = mainKey))
         assertTrue(conversationDeleteAllowed(side.copy(archived = true), supported = true, main = mainKey))
         assertFalse(conversationDeleteAllowed(side, supported = true, main = mainKey, pinned = true))
         assertFalse(conversationDeleteAllowed(side, supported = true, main = mainKey, leader = true))
@@ -113,6 +114,50 @@ class ConversationDeleteRulesTest {
             main = mainKey,
             pinned = isConversationPinnedForDelete(side, unpinnedSnap),
             leader = isConversationLeaderForDelete(side, unpinnedSnap),
+        ))
+    }
+
+    @Test fun sidebarGroupedConversationsAreProtectedUntilRemovedFromGroupWhileLooseTagsRemainDeletable() {
+        val grouped = Session("hub", "grp-1", title = "Grouped", status = "idle", tags = listOf("Planning"))
+        val looseTagged = Session("hub", "loose-1", title = "Loose", status = "idle", tags = listOf("budget"))
+        val archivedGrouped = Session("hub", "arch-1", title = "Archived", status = "idle", archived = true, tags = listOf("Planning"))
+        val snap = AssistantSnapshot(
+            mainSession = mainKey,
+            conversations = listOf(grouped, looseTagged, archivedGrouped),
+            conversationGroups = persona.core.contracts.api.ConversationGroupsSetting(
+                entries = listOf(persona.core.contracts.api.ConversationGroup("Planning", "blue")),
+                supported = true,
+            ),
+            conversationGroupsConditional = true,
+        )
+        assertTrue(isConversationGroupedForDelete(grouped, snap))
+        assertFalse(conversationDeleteAllowed(
+            grouped,
+            supported = true,
+            main = mainKey,
+            grouped = isConversationGroupedForDelete(grouped, snap),
+        ))
+        assertFalse(isConversationGroupedForDelete(looseTagged, snap))
+        assertTrue(conversationDeleteAllowed(
+            looseTagged,
+            supported = true,
+            main = mainKey,
+            grouped = isConversationGroupedForDelete(looseTagged, snap),
+        ))
+        assertFalse(isConversationGroupedForDelete(archivedGrouped, snap))
+        assertTrue(conversationDeleteAllowed(
+            archivedGrouped,
+            supported = true,
+            main = mainKey,
+            grouped = isConversationGroupedForDelete(archivedGrouped, snap),
+        ))
+        val ungroupedChat = grouped.copy(tags = emptyList())
+        assertFalse(isConversationGroupedForDelete(ungroupedChat, snap))
+        assertTrue(conversationDeleteAllowed(
+            ungroupedChat,
+            supported = true,
+            main = mainKey,
+            grouped = isConversationGroupedForDelete(ungroupedChat, snap),
         ))
     }
 

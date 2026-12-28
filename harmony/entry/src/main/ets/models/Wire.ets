@@ -233,7 +233,8 @@ export class ResourceRow {
   private cachedData(): Record<string, Object> {
     const cached = parsedRowCache.get(this);
     if (cached && cached.raw === this.raw) return cached.parsed;
-    const parsed = Wire.parse(this.raw);
+    const trimmed = this.raw.trim();
+    const parsed: Record<string, Object> = trimmed ? Wire.record(JSON.parse(trimmed) as Object) : Wire.payload([], []);
     parsedRowCache.set(this, new ParsedRowCache(this.raw, parsed));
     return parsed;
   }
@@ -351,10 +352,10 @@ export class ResourceRow {
     row.machine = Wire.text(data, 'machine_id', Wire.text(data, 'machine'));
     row.session = Wire.text(data, 'session_id', kind === 'session' ? row.id : '');
     row.path = Wire.text(data, 'cwd', Wire.text(data, 'path'));
-    row.raw = JSON.stringify(data);
-    const snapshot = cloneJsonRecord(data);
-    parsedRowCache.set(row, new ParsedRowCache(row.raw, snapshot));
-    if (kind === 'session') sessionBadgeFields.set(row, new SessionBadgeFields(row.raw, snapshot));
+    const raw = JSON.stringify(data);
+    row.raw = raw;
+    const parsed = cloneJsonRecord(Wire.record(data));
+    parsedRowCache.set(row, new ParsedRowCache(raw, parsed));
     return row;
   }
   isInstallingManager(): boolean {

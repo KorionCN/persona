@@ -4,14 +4,17 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // TurnResumeReason says why an owner turn may or may not be resumed. It is a string alias, not a
@@ -47,6 +50,8 @@ type TurnResumeBoundary struct {
 	dangling          []TurnResumeDanglingCall
 	ownerFailure      string
 	hasFinalAnswer    bool
+	failedAfterAnswer bool
+	failedBefore      bool
 	continuationEnded bool
 	continuationSeen  bool
 	lastActivity      time.Time
@@ -61,16 +66,45 @@ func (b TurnResumeBoundary) HasFinalAnswer() bool    { return b.hasFinalAnswer }
 func (b TurnResumeBoundary) ContinuationEnded() bool { return b.continuationEnded }
 func (b TurnResumeBoundary) ContinuationSeen() bool  { return b.continuationSeen }
 
+// FailedAfterAnswer reports that the last reply ended its round and only a later round failed, such
+// as the one a finished background task starts.
+func (b TurnResumeBoundary) FailedAfterAnswer() bool { return b.failedAfterAnswer }
+
+// FailedBefore reports that the owner's message joined a running turn and is recorded behind the error that ended this
+// turn, with no work after it (#41397). It failed with that turn.
+func (b TurnResumeBoundary) FailedBefore() bool { return b.failedBefore }
+
 // LastActivity is when the turn last showed work of its own: the owner's input, model
 // output, a tool call or its result. Notices, errors, placeholders and results written for
 // killed calls do not count, since a restarted runtime can add them to a long-dead turn.
+// The interruption by the restart itself does: the turn was at work until then.
 // It is zero when the transcript carries no time for any of these.
 func (b TurnResumeBoundary) LastActivity() time.Time { return b.lastActivity }
 
-// MatchesOwnerFailure ties a settled session's error to the owner's own
-// transcript segment. Runtimes can add an API Error prefix to the transcript.
+// MatchesOwnerFailure ties a settled session's error to the owner's own transcript segment. Runtimes can add an API
+// Error prefix to the transcript. Either side can be cut: a node that says the error only as the row's last words has
+// them as a preview on one line, and a page shortens a very long item. A cut text ends with an ellipsis.
 func (b TurnResumeBoundary) MatchesOwnerFailure(text string) bool {
-	return b.ownerFailure != "" && b.ownerFailure == resumeFailureText(text)
+	own, said := textfmt.OneLine(b.ownerFailure), textfmt.OneLine(resumeFailureText(text))
+	return own != "" && (own == said || cutFrom(own, said) || cutFrom(said, own))
+}
+
+// minCutFailure is how much of an error a cut text must hold to tell it from another one that starts alike.
+const minCutFailure = 100
+
+// cutFrom: short is the cut start of whole, which can be cut itself further on.
+func cutFrom(short, whole string) bool {
+	start, cut := strings.CutSuffix(short, "…")
+	return cut && utf8.RuneCountInString(start) >= minCutFailure && strings.HasPrefix(strings.TrimSuffix(whole, "…"), start)
+}
+
+// failureText is the error an item says, as MatchesOwnerFailure compares it.
+func failureText(it proto.Item) string {
+	text := resumeFailureText(Unclipped(it))
+	if it.FullSize > 0 {
+		text += "…"
+	}
+	return text
 }
 
 func resumeFailureText(text string) string {
@@ -132,14 +166,20 @@ func AssessTurnResume(items []proto.Item, hasMore bool, ownerID string, ownerHas
 	if len(ownerHash) > 0 {
 		hash = ownerHash[0]
 	}
-	return assessTurnResume(items, ownerID, hash, false, 0, "")
+	return AssessTurnResumeWithCause(items, ownerID, hash, proto.StopUnknown, false)
+}
+
+// AssessTurnResumeWithCause checks a pending turn at claim and again at send.
+// The manager may include a settled missing-reply round for the same owner.
+func AssessTurnResumeWithCause(items []proto.Item, ownerID string, ownerHash []byte, cause proto.StopCause, settled bool) (TurnResumeBoundary, TurnResumeReason) {
+	return assessTurnResume(items, ownerID, ownerHash, cause, settled, 0, "")
 }
 
 // AssessTurnResumeSettled allows the single exact continuation prompt emitted by this feature
 // after the original checkpoint. It is used only to observe the continuation's terminal state,
 // never to dispatch another attempt.
 func AssessTurnResumeSettled(items []proto.Item, ownerID string, checkpointSeq int, ownerHash []byte, continuationID string) (TurnResumeBoundary, TurnResumeReason) {
-	return assessTurnResume(items, ownerID, ownerHash, true, checkpointSeq, continuationID)
+	return assessTurnResume(items, ownerID, ownerHash, proto.StopUnknown, true, checkpointSeq, continuationID)
 }
 
 // AutoResumeClientIDPrefix marks the ordinary "continue" message the one-shot
@@ -184,12 +224,17 @@ func IsSystemTurnID(id string) bool {
 // unexported so the verdict adds no exported record to the frozen transcript package;
 // the assistant layer reads it through the accessors.
 type TurnResumeDanglingCall struct {
-	name    string
-	summary string
+	name      string
+	summary   string
+	atRestart bool
 }
 
 func (c TurnResumeDanglingCall) Name() string    { return c.name }
 func (c TurnResumeDanglingCall) Summary() string { return c.summary }
+
+// EndedAtRestart reports that the runtime recorded the end of this command behind the
+// interruption of the restart: it was at work in the turn when the restart killed it.
+func (c TurnResumeDanglingCall) EndedAtRestart() bool { return c.atRestart }
 
 // The scan phase separates the owner's own interrupted segment from Persona-generated rounds that
 // may have been inserted after the kill and from the single fenced continuation prompt. Untyped
@@ -200,7 +245,7 @@ const (
 	phaseContinuation
 )
 
-func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, settled bool, checkpointSeq int, continuationID string) (TurnResumeBoundary, TurnResumeReason) {
+func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, cause proto.StopCause, settled bool, checkpointSeq int, continuationID string) (TurnResumeBoundary, TurnResumeReason) {
 	var out TurnResumeBoundary
 	if len(items) == 0 || ownerID == "" {
 		return out, TurnResumeTruncated
@@ -257,6 +302,10 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, settl
 	// owner input itself for a turn killed before any model output.
 	out.lastSeq, out.lastItemID = owner.Seq, owner.ID
 	out.lastActivity = owner.TS
+	if owner.Queued {
+		out.ownerFailure = failureBeforeInput(items[:ownerIndex], owner.TS)
+		out.failedBefore = out.ownerFailure != ""
+	}
 	uses := make(map[string]proto.Item)
 	results := make(map[string]proto.Item)
 	contUses := make(map[string]proto.Item)
@@ -264,19 +313,44 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, settl
 	inOwnerOpening := true
 	continuationPrompts := 0
 	ownerAnswered := false
+	answerEnded := false
 	continuationAnswered := false
 	silentFinish := false
-	for _, it := range items[ownerIndex+1:] {
+	reactionFinish := -1
+	interruptedAt := 0 // the notice of the restart that stopped the turn
+	if systemTurn {
+		reactionFinish = silentReactionIndex(items[ownerIndex:])
+	}
+	for offset, it := range items[ownerIndex+1:] {
 		if phase != phaseInserted && it.Kind == proto.KindNotice && it.Text == InterruptedNotice {
 			if ownerAnswered || continuationAnswered || silentFinish {
 				// A short-circuit cancel/interrupt emitted after a completed silent
 				// supervision_finish or final answer does not undo the completed turn.
+				// Nor does the end of a command the restart killed behind it.
+				if phase == phaseOwner && cause == proto.StopRestart && restartTail(it, items[ownerIndex+offset+2:], uses, results) {
+					break
+				}
 				continue
 			}
-			// Only the normalized user-Stop notice is terminal here. API/network
-			// errors may quote "interrupted" and are exactly the killed-request
-			// case this feature resumes; the durable Stop generation is separate.
-			return out, TurnResumeStopped
+			// A runtime can report the restart itself as an interrupt. Only the
+			// trailing notice can belong to this stop. Keep it as the checkpoint
+			// so settlement recognizes it after the process clears its stop cause.
+			atRestart := cause == proto.StopRestart && restartTail(it, items[ownerIndex+offset+2:], uses, results)
+			atClaim := continuationID != "" && checkpointSeq > 0 && it.Seq == checkpointSeq
+			if phase != phaseOwner || (!atClaim && !atRestart) {
+				return out, TurnResumeStopped
+			}
+			out.lastSeq, out.lastItemID = it.Seq, it.ID
+			if atRestart {
+				interruptedAt = it.Seq
+				// The runtime interrupts only a turn at work, however long ago the
+				// transcript last showed any of it: one command can run for an hour.
+				if it.TS.After(out.lastActivity) {
+					out.lastActivity = it.TS
+				}
+				break
+			} // maintenance after the abort is not another checkpoint
+			continue
 		}
 		if it.Role == "user" && it.ToolUseID == "" && (it.Kind == proto.KindText || it.Kind == proto.KindImage) {
 			injected := prompts.ParseInjected(it.Text)
@@ -332,17 +406,24 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, settl
 		}
 		switch phase {
 		case phaseOwner:
+			failed := isTurnFailure(it)
+			if failed || it.Role == "assistant" || it.Kind == proto.KindToolResult {
+				out.failedBefore = false
+			}
 			switch {
-			case (it.Role == "assistant" || it.Role == "system") &&
-				(it.Kind == proto.KindText || it.Kind == proto.KindNotice) &&
-				(it.IsError || assistantwire.CutOff(it.Text)):
+			case failed:
+				// Only the end of the round proves a reply whole: Claude Code records stop_reason
+				// end_turn on most replies that broke off, too.
+				out.failedAfterAnswer = out.failedAfterAnswer || ownerAnswered && answerEnded
 				ownerAnswered = false
-				out.ownerFailure = resumeFailureText(it.Text)
+				out.ownerFailure = failureText(it)
+			case it.Kind == "turn_duration":
+				answerEnded = true
 			case it.Role == "assistant" || it.Kind == proto.KindToolResult:
 				out.ownerFailure = ""
 			}
-			if clearsResumeAnswer(it) {
-				ownerAnswered = false
+			if !failed && clearsResumeAnswer(it) {
+				ownerAnswered, out.failedAfterAnswer = false, false
 			}
 			switch it.Kind {
 			case proto.KindToolUse:
@@ -362,14 +443,14 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, settl
 				}
 				results[it.ToolUseID] = it
 				if use, ok := uses[it.ToolUseID]; systemTurn && ok {
-					if name, _ := supervisionToolCall(use); silentSupervisionFinish(name, it) {
+					if name, _ := supervisionToolCall(use); silentSupervisionFinish(name, it) || offset+1 == reactionFinish {
 						silentFinish = true
 					}
 				}
 			}
 			out.lastSeq, out.lastItemID = it.Seq, it.ID
 			if isFinalResumeAnswer(it) {
-				ownerAnswered = true
+				ownerAnswered, answerEnded, out.failedAfterAnswer = true, false, false
 			}
 		case phaseContinuation:
 			// The automatic continuation is an ordinary fully-tooled turn (the
@@ -389,7 +470,7 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, settl
 				}
 			case proto.KindToolResult:
 				if use, ok := contUses[it.ToolUseID]; systemTurn && ok {
-					if name, _ := supervisionToolCall(use); silentSupervisionFinish(name, it) {
+					if name, _ := supervisionToolCall(use); silentSupervisionFinish(name, it) || offset+1 == reactionFinish {
 						silentFinish = true
 					}
 				}
@@ -410,8 +491,9 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, settl
 		result, ok := results[id]
 		if !ok || result.Seq < use.Seq || unknownToolOutcome(result) {
 			dangling = append(dangling, TurnResumeDanglingCall{
-				name:    canonicalAutoResumeToolName(use.ToolName),
-				summary: summarizeToolInput(use.ToolInput),
+				name:      canonicalAutoResumeToolName(use.ToolName),
+				summary:   summarizeToolInput(use.ToolInput),
+				atRestart: ok && interruptedAt > 0 && result.Seq > interruptedAt,
 			})
 		}
 	}
@@ -424,6 +506,27 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, settl
 	out.toolCalls = len(uses)
 	out.dangling = dangling
 	return out, TurnResumeEligible
+}
+
+// isTurnFailure: it is the error a turn broke off with.
+func isTurnFailure(it proto.Item) bool {
+	return (it.Role == "assistant" || it.Role == "system") && (it.Kind == proto.KindText || it.Kind == proto.KindNotice) &&
+		(it.IsError || assistantwire.CutOff(it.Text))
+}
+
+// failureBeforeInput is the error a turn ended with before an input it had absorbed was recorded: the last thing the
+// turn did in before, and no older than the input, sent at.
+func failureBeforeInput(before []proto.Item, at time.Time) string {
+	for _, it := range slices.Backward(before) {
+		switch {
+		case it.Role == "user" && it.ToolUseID == "" && it.Queued, it.Kind == "turn_duration":
+			continue // other messages that joined the turn, and its end mark
+		case !isTurnFailure(it) || at.IsZero() || it.TS.Before(at):
+			return ""
+		}
+		return failureText(it)
+	}
+	return ""
 }
 
 // Results a runtime writes for a call it cut off, as seen in its transcripts. They say how the
@@ -455,7 +558,7 @@ func unknownToolOutcome(result proto.Item) bool {
 	}
 	if o.ExitCode != nil {
 		switch *o.ExitCode {
-		case 130, 137, 143: // ended by SIGINT, SIGKILL or SIGTERM
+		case -1, 130, 137, 143: // Codex ended it, or SIGINT, SIGKILL or SIGTERM did
 			return true
 		}
 	}
@@ -608,4 +711,41 @@ func isPlainHumanFollowup(it proto.Item) bool {
 		return true
 	}
 	return strings.TrimSpace(compat.StripSnapshotBlocks(it.Text)) != ""
+}
+
+// A restart may leave bookkeeping after the interruption, and the end of a command
+// it killed (#8868). A second stop, new work or an unrecognized notice cannot attest
+// the same interruption. The commands join the turn's calls, so the caller still
+// judges what an unfinished one may have done.
+func restartTail(notice proto.Item, items []proto.Item, uses, results map[string]proto.Item) bool {
+	open := map[string]bool{} // commands first recorded here, by their end
+	for _, it := range items {
+		switch it.Kind {
+		case proto.KindToolUse:
+			if _, seen := uses[it.ToolUseID]; seen || it.ToolUseID == "" || it.ToolName != "Bash" {
+				return false
+			}
+			uses[it.ToolUseID], open[it.ToolUseID] = it, true
+		case proto.KindToolResult:
+			_, called := uses[it.ToolUseID]
+			if _, ended := results[it.ToolUseID]; !called || ended || open[it.ToolUseID] && !ranBefore(it, notice.TS) {
+				return false
+			}
+			results[it.ToolUseID] = it
+			delete(open, it.ToolUseID)
+		default:
+			if meta, _ := IsCompactionMetaItem(it); !meta && !IsServerRestartNotice(it) {
+				return false
+			}
+		}
+	}
+	return len(open) == 0
+}
+
+// ranBefore reports that the call result ends had started by at. A result without a
+// recorded duration does not tell.
+func ranBefore(result proto.Item, at time.Time) bool {
+	o := result.Outcome
+	return o != nil && o.DurationMS != nil && !at.IsZero() && !result.TS.IsZero() &&
+		!result.TS.Add(-time.Duration(*o.DurationMS)*time.Millisecond).After(at)
 }

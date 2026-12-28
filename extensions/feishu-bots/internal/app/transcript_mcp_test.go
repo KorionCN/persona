@@ -96,6 +96,7 @@ func TestMCPMeetingTranscriptToolAndUIRendering(t *testing.T) {
 		MeetingNo:     "111222333",
 		Topic:         "Design Sync",
 		Status:        "ended",
+		EndReason:     "event:vc.bot.meeting_ended_v1",
 		JoinedAt:      t0,
 		EndedAt:       t0.Add(30 * time.Minute),
 		LinesCount:    4,
@@ -112,7 +113,7 @@ func TestMCPMeetingTranscriptToolAndUIRendering(t *testing.T) {
 		JoinedAt:      t0.Add(time.Hour),
 		LinesCount:    2,
 		PollPageToken: "secret_cursor_2",
-		Error:         "poll: feishu bot_meeting_events: code=99991672 msg=missing scope api_key=sk-abcdefghijklmnopqrstuvwx",
+		Error:         `poll: Get "https://open.feishu.cn/open-apis/vc/v1/bots/events?meeting_id=vc_222&page_token=secret_cursor_2": code=99991672 msg=missing scope api_key=sk-abcdefghijklmnopqrstuvwx`,
 	}
 	if err := svc.store.SaveMeeting(m1); err != nil {
 		t.Fatal(err)
@@ -155,8 +156,11 @@ func TestMCPMeetingTranscriptToolAndUIRendering(t *testing.T) {
 		t.Fatalf("unexpected latest meeting output: %+v", latestOut)
 	}
 	rawLatest, _ := json.Marshal(latestOut)
-	if strings.Contains(string(rawLatest), "super-secret") || strings.Contains(string(rawLatest), "secret_cursor") {
+	if strings.Contains(string(rawLatest), "super-secret") || strings.Contains(string(rawLatest), "secret_cursor") || strings.Contains(string(rawLatest), "sk-abcdefghijklmnopqrstuvwx") {
 		t.Fatalf("transcript output leaked secret or internal cursor: %s", string(rawLatest))
+	}
+	if errStr, _ := latestOut["error"].(string); !strings.Contains(errStr, "[REDACTED]") {
+		t.Fatalf("expected secret in meeting error to be redacted in MCP output, got %q", errStr)
 	}
 
 	// 4. Query by mt_ ID with tail=true & limit=2.
@@ -187,7 +191,7 @@ func TestMCPMeetingTranscriptToolAndUIRendering(t *testing.T) {
 	if err != nil {
 		t.Fatalf("by meeting_no failed: %v", err)
 	}
-	if byNo["id"] != "mt_first" || byNo["summary"] != "Agreed on persistence layout." || byNo["truncated"] != false {
+	if byNo["id"] != "mt_first" || byNo["summary"] != "Agreed on persistence layout." || byNo["end_reason"] != "event:vc.bot.meeting_ended_v1" || byNo["truncated"] != false {
 		t.Fatalf("unexpected meeting_no result: %+v", byNo)
 	}
 
@@ -203,8 +207,8 @@ func TestMCPMeetingTranscriptToolAndUIRendering(t *testing.T) {
 	if err != nil {
 		t.Fatalf("feishubots_list failed: %v", err)
 	}
-	if strings.Contains(listRes.(wire.MCPToolCallResult).Text, "secret_cursor") {
-		t.Fatalf("feishubots_list leaked PollPageToken: %s", listRes.(wire.MCPToolCallResult).Text)
+	if strings.Contains(listRes.(wire.MCPToolCallResult).Text, "secret_cursor") || strings.Contains(listRes.(wire.MCPToolCallResult).Text, "sk-abcdefghijklmnopqrstuvwx") {
+		t.Fatalf("feishubots_list leaked PollPageToken or secret in error: %s", listRes.(wire.MCPToolCallResult).Text)
 	}
 
 	// 8. UI rendering: verify meetings section displays status, lines count, summary indicator,

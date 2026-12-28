@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/livesnapshot"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistant/task/workspace"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -62,7 +63,7 @@ func (s *Service) snapshotOpenTodos(ctx context.Context, web string) ([]prompts.
 	})
 	out := make([]prompts.SnapshotOpenTodo, 0, len(list))
 	for _, t := range list {
-		out = append(out, livesnapshot.SnapshotOpenTodoRow(t.ID, t.Title, todoLink(web, t.ID), todoOwner(t), t.DoneAt != nil))
+		out = append(out, livesnapshot.SnapshotOpenTodoRow(t.ID, t.Title, todoLink(web, t.ID), todoOwner(t), t.failedStart() && !t.hasPriorAgentRound()))
 	}
 	return out, len(out)
 }
@@ -90,22 +91,18 @@ func snapshotFailedStartsWithConfig(failed []Todo, all []listedTodo, now time.Ti
 			applyTodoProjectionSettings(&f, cfg)
 			v = projection.View(f, now)
 		}
-		if projectionViewCountsAsOpen(v) {
+		if workspace.ViewCountsAsOpen(v) {
 			open[t.ID] = true
 		}
 	}
 	return open
 }
 
-// askedInSnapshot are the question to-dos the snapshot's own line (snapshotAsked) shows. Only those stay out of the
-// roster and the task list: one whose ask record was pruned (askround.Keep, askround.Max), or that line no longer shows, is
-// an ordinary to-do and is listed like any other, so no open to-do drops out of both.
+// askedInSnapshot excludes every eligible open ask from the ordinary rosters, not only the bounded
+// snapshot lines; a pruned ask record is listed as an ordinary to-do but closing it needs confirmation.
 func (s *Service) askedInSnapshot(ctx context.Context) map[string]bool {
-	out := map[string]bool{}
-	for _, a := range s.snapshotAsked(ctx) {
-		out[a.TodoID] = true
-	}
-	return out
+	lines, _ := s.snapshotAskedLines(ctx, 0, false)
+	return livesnapshot.AskedIDs(lines)
 }
 
 // snapshotTasks are the open todos plus recent conversation tasks that have ended, the highest-priority first: all of
@@ -407,14 +404,7 @@ func (s *Service) taskStartInFlight(id string) bool {
 	if busy {
 		return true
 	}
-	s.rolePipelines.mu.Lock()
-	defer s.rolePipelines.mu.Unlock()
-	for k, on := range s.rolePipelines.starting {
-		if on && k.todoID == id {
-			return true
-		}
-	}
-	return false
+	return s.rolePipelines.StartingFor(id)
 }
 
 func snapshotTask(t Todo, st string, agents []proto.Session, now time.Time) prompts.SnapshotTask {
@@ -435,7 +425,7 @@ func reported(task *prompts.SnapshotTask, p *TaskProgress, lead proto.Session, l
 }
 
 func taskState(t Todo, agents []proto.Session) string {
-	return livesnapshot.TaskStatus(t.failedStart(), t.DoneAt != nil, t.Cancelled(), t.Supervision.state(t), reviewTimedOut, agents, time.Now())
+	return livesnapshot.TaskStatus(t.failedStart() && !t.hasPriorAgentRound(), t.closedForGood(), t.Cancelled(), t.Supervision.state(t), reviewTimedOut, agents, time.Now())
 }
 
 // snapshotDoneRule reuses the clients' triage decision table for owner decisions and the two open-at-rest Done
@@ -480,6 +470,5 @@ const taskStateSeenOpen = "seen_open"
 var (
 	snapshotPlan   = livesnapshot.Plan
 	taskLead       = livesnapshot.Lead
-	agentWaits     = livesnapshot.AgentWaits
 	taskStateLabel = livesnapshot.TaskStateLabel
 )

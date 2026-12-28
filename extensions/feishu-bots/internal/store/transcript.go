@@ -11,6 +11,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona-extensions/pluginkit"
 )
 
 const (
@@ -25,15 +27,29 @@ const (
 	maxTranscriptLineBytes = 256 * 1024
 )
 
+type transcriptFileStats struct {
+	lines int
+	bytes int64
+}
+
 var validMeetingRecordID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
+
+// TranscriptMention persists an explicit @mention (name -> open_id) observed in an
+// in-meeting chat message so participant mappings survive process restarts.
+type TranscriptMention struct {
+	Name   string `json:"name,omitempty"`
+	OpenID string `json:"open_id,omitempty"`
+}
 
 // TranscriptEntry is a single persisted speech caption or in-meeting chat line.
 type TranscriptEntry struct {
-	Speaker string    `json:"speaker,omitempty"`
-	Text    string    `json:"text"`
-	IsChat  bool      `json:"is_chat,omitempty"`
-	At      time.Time `json:"at"`
-	EventID string    `json:"event_id,omitempty"`
+	Speaker       string              `json:"speaker,omitempty"`
+	SpeakerOpenID string              `json:"speaker_open_id,omitempty"`
+	Mentions      []TranscriptMention `json:"mentions,omitempty"`
+	Text          string              `json:"text"`
+	IsChat        bool                `json:"is_chat,omitempty"`
+	At            time.Time           `json:"at"`
+	EventID       string              `json:"event_id,omitempty"`
 }
 
 // TranscriptQuery configures paginated or tail reading of a meeting transcript.
@@ -68,10 +84,11 @@ func (s *Store) transcriptPath(recordID string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	dir := s.meetingsDir()
-	full := filepath.Join(dir, safeID+".jsonl")
-	if filepath.Dir(full) != dir {
-		return "", fmt.Errorf("store: unsafe transcript path for %q", recordID)
+	// JoinUnder keeps the file below the meetings directory even if the stem
+	// ever carries a separator, ".." segment, or an escaping symlink.
+	full, err := pluginkit.JoinUnder(s.meetingsDir(), safeID+".jsonl")
+	if err != nil {
+		return "", fmt.Errorf("store: unsafe transcript path for %q: %w", recordID, err)
 	}
 	return full, nil
 }
@@ -86,8 +103,21 @@ func (s *Store) AppendMeetingTranscript(recordID string, entry TranscriptEntry) 
 		return err
 	}
 	entry.Speaker = strings.TrimSpace(entry.Speaker)
+	entry.SpeakerOpenID = strings.TrimSpace(entry.SpeakerOpenID)
 	entry.Text = strings.TrimSpace(entry.Text)
 	entry.EventID = strings.TrimSpace(entry.EventID)
+	if len(entry.Mentions) > 0 {
+		cleaned := make([]TranscriptMention, 0, len(entry.Mentions))
+		for _, m := range entry.Mentions {
+			name := strings.TrimSpace(m.Name)
+			oid := strings.TrimSpace(m.OpenID)
+			if name == "" || oid == "" {
+				continue
+			}
+			cleaned = append(cleaned, TranscriptMention{Name: name, OpenID: oid})
+		}
+		entry.Mentions = cleaned
+	}
 	if entry.Text == "" {
 		return nil
 	}
@@ -132,10 +162,10 @@ func (s *Store) AppendMeetingTranscript(recordID string, entry TranscriptEntry) 
 	if cerr != nil {
 		return cerr
 	}
-	return s.enforceTranscriptBoundsLocked(path)
+	return s.trackAndEnforceTranscriptBoundsLocked(path, int64(len(line)))
 }
 
-func (s *Store) enforceTranscriptBoundsLocked(path string) error {
+func (s *Store) trackAndEnforceTranscriptBoundsLocked(path string, appendedBytes int64) error {
 	maxLines := s.maxTranscriptLines
 	if maxLines <= 0 {
 		maxLines = MaxTranscriptEntriesPerMeeting
@@ -144,19 +174,46 @@ func (s *Store) enforceTranscriptBoundsLocked(path string) error {
 	if maxBytes <= 0 {
 		maxBytes = MaxTranscriptBytesPerMeeting
 	}
-	st, err := os.Stat(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return err
+	if s.transcriptStats == nil {
+		s.transcriptStats = map[string]transcriptFileStats{}
 	}
 
-	// Fast-path: check byte size first; if bytes exceed maxBytes we must compact.
-	// Also count lines only when file is large enough to potentially exceed maxLines
-	// (each JSONL entry is at least ~30 bytes) or when a small test limit is configured.
-	minBytesForMaxLines := int64(maxLines) * 24
-	if st.Size() <= int64(maxBytes) && st.Size() < minBytesForMaxLines {
+	stats, ok := s.transcriptStats[path]
+	if !ok {
+		st, err := os.Stat(path)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		if st.Size() == appendedBytes {
+			stats = transcriptFileStats{lines: 1, bytes: appendedBytes}
+		} else {
+			// Initialize counter once from disk on first append after restart.
+			rawLines, rerr := readRawJSONLLines(path)
+			if rerr != nil {
+				return rerr
+			}
+			var total int64
+			for _, l := range rawLines {
+				total += int64(len(l) + 1)
+			}
+			stats = transcriptFileStats{lines: len(rawLines), bytes: total}
+		}
+		s.transcriptStats[path] = stats
+	} else {
+		stats.lines++
+		stats.bytes += appendedBytes
+		s.transcriptStats[path] = stats
+	}
+
+	// Amortize compaction: only rewrite when slack past the cap is exceeded, and trim
+	// down to targetLines / targetBytes (strictly <= cap, with ~10% headroom for large caps)
+	// so steady-state appends are O(1) rather than quadratic full-file rewrites.
+	lineSlack := maxLines / 10
+	byteSlack := maxBytes / 10
+	if stats.lines <= maxLines+lineSlack && stats.bytes <= int64(maxBytes+byteSlack) {
 		return nil
 	}
 
@@ -164,27 +221,36 @@ func (s *Store) enforceTranscriptBoundsLocked(path string) error {
 	if err != nil {
 		return err
 	}
-	totalBytes := 0
+	totalBytes := int64(0)
 	for _, l := range rawLines {
-		totalBytes += len(l) + 1
+		totalBytes += int64(len(l) + 1)
 	}
-	if len(rawLines) <= maxLines && totalBytes <= maxBytes {
+	if len(rawLines) <= maxLines && totalBytes <= int64(maxBytes) {
+		s.transcriptStats[path] = transcriptFileStats{lines: len(rawLines), bytes: totalBytes}
 		return nil
+	}
+
+	targetLines := maxLines
+	if lineSlack > 0 && maxLines-lineSlack >= 1 {
+		targetLines = maxLines - lineSlack
+	}
+	targetBytes := int64(maxBytes)
+	if byteSlack > 0 && maxBytes-byteSlack >= 1024 {
+		targetBytes = int64(maxBytes - byteSlack)
 	}
 
 	// Trim from the oldest end until both line count and byte budget fit.
 	start := 0
-	if len(rawLines) > maxLines {
-		start = len(rawLines) - maxLines
+	if len(rawLines) > targetLines {
+		start = len(rawLines) - targetLines
 	}
-	// Keep at least the newest single line if it alone fits or even if oversized.
 	kept := rawLines[start:]
-	keptBytes := 0
+	var keptBytes int64
 	for _, l := range kept {
-		keptBytes += len(l) + 1
+		keptBytes += int64(len(l) + 1)
 	}
-	for len(kept) > 1 && keptBytes > maxBytes {
-		keptBytes -= len(kept[0]) + 1
+	for len(kept) > 1 && keptBytes > targetBytes {
+		keptBytes -= int64(len(kept[0]) + 1)
 		kept = kept[1:]
 	}
 
@@ -215,7 +281,11 @@ func (s *Store) enforceTranscriptBoundsLocked(path string) error {
 		_ = os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	s.transcriptStats[path] = transcriptFileStats{lines: len(kept), bytes: keptBytes}
+	return nil
 }
 
 func readRawJSONLLines(path string) ([][]byte, error) {
@@ -324,6 +394,7 @@ func (s *Store) DeleteMeetingTranscript(recordID string) error {
 	}
 	s.transcriptMu.Lock()
 	defer s.transcriptMu.Unlock()
+	delete(s.transcriptStats, path)
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 		return err
 	}

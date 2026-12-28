@@ -223,12 +223,14 @@ nonisolated struct ConversationProjectWriteBody: Encodable, Sendable {
     var project: String
 }
 
-/// One conversation eligible for standing-notes editing in Settings (pinned chats + active direction leads, deduplicated).
+/// One conversation eligible for standing-notes editing in Settings (pinned chats, sidebar-grouped chats,
+/// and active direction leads, deduplicated).
 nonisolated struct ConversationNotesEntry: Identifiable, Hashable, Sendable {
     var id: String
     var title: String
     var isPinned: Bool
     var isDirection: Bool
+    var isGrouped: Bool = false
     var notes: String
     var notesAt: String?
 }
@@ -242,6 +244,7 @@ nonisolated enum ConversationNotesLogic {
         assistant: Bool,
         deleted: Bool = false,
         archived: Bool = false,
+        unlisted: Bool = false,
         space: String? = nil,
         origin: String? = nil,
         isSpaceSupervisor: Bool = false,
@@ -249,7 +252,7 @@ nonisolated enum ConversationNotesLogic {
         backgroundSupervisor: String?
     ) -> Bool {
         let trimmed = sessionID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard assistant, !deleted, !archived, !trimmed.isEmpty,
+        guard assistant, !deleted, !archived, !unlisted, !trimmed.isEmpty,
               trimmed != mainID, trimmed != backgroundSupervisor else { return false }
         if let space {
             let cleanSpace = space.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -272,6 +275,7 @@ nonisolated enum ConversationNotesLogic {
             assistant: row.assistant,
             deleted: row.deleted == true,
             archived: row.archived == true,
+            unlisted: row.unlisted,
             space: row.assistantSpace,
             origin: row.origin,
             isSpaceSupervisor: isSpaceSupervisor,
@@ -281,10 +285,12 @@ nonisolated enum ConversationNotesLogic {
     }
 
     /// Builds the deduplicated list of conversations for Settings standing notes:
-    /// pinned conversations first (in pin order), followed by remaining active conversation-backed direction leads
-    /// (in leader order), excluding main, background supervisor, and outside directions with no Persona chat.
+    /// pinned conversations first (in pin order), followed by sidebar-grouped resident chats (in group order),
+    /// followed by remaining active conversation-backed direction leads (in leader order), excluding main,
+    /// background supervisor, and outside directions with no Persona chat.
     static func settingsEntries(
         pinnedIDs: [String],
+        groupedIDs: [String] = [],
         leaderIDs: [String],
         leaders: [APIClient.LeaderInfo],
         conversations: [Session],
@@ -295,6 +301,7 @@ nonisolated enum ConversationNotesLogic {
         let leaderInfoByID = Dictionary(leaders.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let conversationByID = Dictionary(conversations.map { ($0.sessionID, $0) }, uniquingKeysWith: { first, _ in first })
         let pinnedSet = Set(pinnedIDs)
+        let groupedSet = Set(groupedIDs)
         let leaderSet = Set(leaderIDs)
 
         var seen = Set<String>()
@@ -306,7 +313,7 @@ nonisolated enum ConversationNotesLogic {
                   seen.insert(trimmed).inserted else { return }
             let info = leaderInfoByID[trimmed]
             if info?.external == true { return }
-            if let chat = conversationByID[trimmed], chat.deleted == true || chat.archived == true { return }
+            if let chat = conversationByID[trimmed], chat.unlisted || chat.deleted == true || chat.archived == true { return }
             let resolvedTitle: String = {
                 if let name = directionNames[trimmed]?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
                     return name
@@ -325,12 +332,14 @@ nonisolated enum ConversationNotesLogic {
                 title: resolvedTitle,
                 isPinned: pinnedSet.contains(trimmed),
                 isDirection: leaderSet.contains(trimmed),
+                isGrouped: groupedSet.contains(trimmed),
                 notes: info?.notes ?? "",
                 notesAt: info?.notesAt
             ))
         }
 
         for id in pinnedIDs { appendIfEligible(id) }
+        for id in groupedIDs { appendIfEligible(id) }
         for id in leaderIDs { appendIfEligible(id) }
         for info in leaders where info.ended != true && info.external != true { appendIfEligible(info.id) }
         return out

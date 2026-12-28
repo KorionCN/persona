@@ -24,6 +24,8 @@ import (
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/modelhttp/sourceproxy"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/launchhook"
 	"github.com/nwverse/persona/server/internal/node/netdiag"
@@ -296,7 +298,7 @@ const codexHeaderBindingsEnv = "PERSONA_CODEX_HEADER_BINDINGS"
 // withCodexHeaders carries provider header values in generated environment variables. The separate bindings value
 // contains only header and variable names; codexProviderArgs turns it into Codex's env_http_headers configuration.
 func withCodexHeaders(env []string, raw string) []string {
-	headers := piHeaders(raw)
+	headers := light.Headers(raw)
 	if len(headers) == 0 {
 		return env
 	}
@@ -431,7 +433,7 @@ func agentExecutableOnDisk(bin string) string {
 			if local := os.Getenv("LOCALAPPDATA"); filepath.IsAbs(local) {
 				candidates = append(candidates, filepath.Join(local, "Programs", "OpenAI", "Codex", "bin", "codex.exe"))
 			}
-			candidates = append(candidates, bundledCodexAppCLI())
+			candidates = append(candidates, codexstart.BundledAppCLI())
 		}
 	}
 	for _, dir := range agentSystemDirs {
@@ -442,9 +444,7 @@ func agentExecutableOnDisk(bin string) string {
 		filepath.Join(home, ".volta", "bin", bin),
 	)
 	for _, dir := range nvmVersionsDirs(home) {
-		paths, _ := filepath.Glob(filepath.Join(dir, "*", "bin", bin))
-		slices.Reverse(paths)
-		candidates = append(candidates, paths...)
+		candidates = append(candidates, nvmBinPaths(dir, bin)...)
 	}
 	for _, np := range commonNodePaths() {
 		candidates = append(candidates, filepath.Join(filepath.Dir(np), bin))
@@ -724,7 +724,7 @@ func Launch(ctx context.Context, name string, args []string, ticket string) erro
 	if agent == "codex" {
 		// The provider wrapper is another native process boundary. Resolve npm's
 		// shim too; never let cmd.exe parse the first message on this final hop.
-		exe, env, err = codexStartProgram(exe, true, env)
+		exe, env, err = codexstart.StartProgram(exe, true, env)
 		if err != nil {
 			return fmt.Errorf("%s %w", codexStartError, err)
 		}
@@ -751,7 +751,7 @@ func Launch(ctx context.Context, name string, args []string, ticket string) erro
 		return fmt.Errorf("personad launch %s: %w", name, err)
 	}
 	if agent == "codex" {
-		if err := codexStartCommandLine(argv); err != nil {
+		if err := codexstart.CheckCommandLine(argv); err != nil {
 			return fmt.Errorf("%s %w", codexStartError, err)
 		}
 	}
@@ -923,56 +923,16 @@ func gatewayModelArgsFor(args, env []string, disableSuffix bool, warn func(strin
 // Launch leaves it out for a session model the gateway says takes none (launchEffort, #8798).
 // codexCatalog is the model catalog URL of a Codex provider's gateway, "" for none (codexProviderArgs).
 func launchArgv(agent string, args, respArgs []string, respEffort, respModel string, respEnv []string, codexCatalog string) []string {
-	if agent == agyAgent && slices.Equal(args, []string{"models"}) {
-		// Discovery needs the same provider settings as a start, with no model selected.
-		respArgs = agentexec.WithoutModelArgs(respArgs)
-		respModel = ""
-	}
-	hasModelArg := false
-	hasSettingsArg := false
-	cleanRespArgs := slices.Clone(respArgs)
-	for _, arg := range args {
-		if arg == "--" {
-			break
-		}
-		if arg == "-m" || arg == "--model" || strings.HasPrefix(arg, "--model=") {
-			hasModelArg = true
-			cleanRespArgs = agentexec.WithoutModelArgs(cleanRespArgs)
-		}
-		if arg == "--settings" || strings.HasPrefix(arg, "--settings=") {
-			hasSettingsArg = true
-		}
-	}
-	for _, arg := range cleanRespArgs {
-		if arg == "--" {
-			break
-		}
-		if arg == "-m" || arg == "--model" || strings.HasPrefix(arg, "--model=") {
-			hasModelArg = true
-		}
-		if arg == "--settings" || strings.HasPrefix(arg, "--settings=") {
-			hasSettingsArg = true
-		}
-	}
-	launchArgs := append([]string{agent}, cleanRespArgs...)
-	if agent == "claude" {
-		return claudeEffortArgs(append(launchArgs, args...), len(launchArgs), respEffort)
-	} else if agent == "codex" {
-		launchArgs = insertBeforeDashDash(launchArgs, codexProviderArgs(append(slices.Clone(cleanRespArgs), args...), respEnv, codexCatalog))
-		if respModel != "" && !hasModelArg {
-			launchArgs = insertBeforeDashDash(launchArgs, []string{"-m", respModel})
-		}
-	} else if agent == "agy" {
-		if respModel != "" && !hasModelArg {
-			launchArgs = append(launchArgs, "--model", respModel)
-		}
-		// The provider this launcher's channel implies goes to this process only, never to agy's settings.json; a
-		// --settings the arguments carry (a pane's own, or a model run's settings file, which names it) is kept.
-		if provider := agyLauncherProvider(respEnv); provider != "" && !hasSettingsArg {
-			launchArgs = append(launchArgs, "--settings", agyProviderSettings(provider))
-		}
-	}
-	return append(launchArgs, args...)
+	return codexstart.BuildManagedLaunchArgv(agent, args, respArgs, respEffort, respModel,
+		agentexec.WithoutModelArgs, claudeEffortArgs,
+		func(merged []string) []string { return codexProviderArgs(merged, respEnv, codexCatalog) },
+		codexValueFlags,
+		func() string {
+			if provider := agyLauncherProvider(respEnv); provider != "" {
+				return agyProviderSettings(provider)
+			}
+			return ""
+		})
 }
 
 func claudeEffortArgs(argv []string, callerStart int, effort string) []string {
@@ -1001,19 +961,8 @@ func claudeEffortArgs(argv []string, callerStart int, effort string) []string {
 // what they always were.
 func codexProviderArgs(args, env []string, catalog string) []string {
 	base := envValue(env, "OPENAI_BASE_URL")
-	if base == "" {
+	if base == "" || modelpool.ChoosesProvider(args) {
 		return nil
-	}
-	if modelpool.ChoosesProvider(args) { // the same reading as a model run's (#37664)
-		return nil
-	}
-	q := func(s string) string { b, _ := json.Marshal(s); return string(b) } // a JSON string is a TOML basic string
-	provider := "{name=" + q("Persona launcher") + ",base_url=" + q(base) + `,wire_api="responses"`
-	if envValue(env, "OPENAI_API_KEY") != "" {
-		provider += `,env_key="OPENAI_API_KEY"`
-		if catalog != "" { // keyless, codex would not fetch it and would list nothing
-			provider += ",model_catalog_url=" + q(catalog)
-		}
 	}
 	bindings := codexHeaderBindings(env)
 	if modelhttp.OpenCodeGo(base) && envValue(env, openCodeSessionEnv) != "" {
@@ -1028,19 +977,7 @@ func codexProviderArgs(args, env []string, catalog string) []string {
 			bindings[modelhttp.OpenCodeSessionHeader] = openCodeSessionEnv
 		}
 	}
-	if len(bindings) > 0 {
-		names := make([]string, 0, len(bindings))
-		for name := range bindings {
-			names = append(names, name)
-		}
-		sort.Strings(names)
-		entries := make([]string, 0, len(names))
-		for _, name := range names {
-			entries = append(entries, q(name)+"="+q(bindings[name]))
-		}
-		provider += `,env_http_headers={` + strings.Join(entries, ",") + `}`
-	}
-	return []string{"-c", `model_provider="persona-launcher"`, "-c", "model_providers.persona-launcher=" + provider + "}"}
+	return codexstart.ProviderArgs(base, envValue(env, "OPENAI_API_KEY") != "", catalog, bindings)
 }
 
 // codexValueFlags are Codex's options that take the next argument as their value, so that value is no option itself.
@@ -1192,7 +1129,7 @@ func (n *Node) launcherDefinition(ctx context.Context, name string) (string, err
 	if runtime.GOOS == "windows" {
 		script = "(Get-Command -Name " + powerShellQuote(name) + " -ErrorAction Stop).Definition"
 	}
-	out, err := loginShell(ctx, script).Output()
+	out, err := oneShot(loginShell(ctx, script)).Output()
 	if err != nil && len(out) == 0 {
 		return "", fmt.Errorf("no launcher %s on this machine", name)
 	}

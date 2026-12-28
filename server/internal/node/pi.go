@@ -45,9 +45,6 @@ func (n *Node) claimVisitor(before map[string]bool, id string, st sessionState) 
 // piResumeWait is how long a resume in the engine waits for the pi it started to list the session (its extension).
 var piResumeWait = 30 * time.Second
 
-// validPane: a pane id a runtime may name.
-func validPane(p string) bool { return light.ValidPane(p) }
-
 // piSession is the session the pi in pane a runs: what herdr's pi integration reported (its session file), else what
 // the extension in it said (the pane in its list), else the pane a resume of ours started it in.
 func (n *Node) piSession(a host.Agent) string {
@@ -59,7 +56,7 @@ func (n *Node) piSession(a host.Agent) string {
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	return n.panes[a.PaneID]
+	return n.panes.Session(a.PaneID)
 }
 
 func (n *Node) mergePiRow(s *proto.Session) {
@@ -136,7 +133,7 @@ func (n *Node) resumeInTerminal(ctx context.Context, cwd string, argv []string, 
 		n.closeNewTab(ctx, launch, created, ws)
 		return nil, fmt.Errorf("run %s: %w", argv[0], err)
 	}
-	n.bindPane(pane, id) // the pane is this session's before herdr or the extension says so
+	n.bindPaneSeen(pane, id, func() time.Time { return time.Time{} }) // the pane is this session's before herdr or the extension says so
 	owner, err := light.WaitForExtension(ctx, piResumeWait, func() (*runtimeConn, bool) {
 		r, owner, ok := n.runtimes.rowOf(id)
 		return owner, ok && isNewOwner(owner) && r.Status != proto.StatusOffline

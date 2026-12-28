@@ -1,12 +1,15 @@
 package store
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona-extensions/pluginkit"
 )
 
 func TestMeetingTranscriptPersistencePaginationTailAndValidation(t *testing.T) {
@@ -130,9 +133,25 @@ func TestMeetingTranscriptBoundsAndRollingEvictionCleanup(t *testing.T) {
 		t.Fatalf("expected newest 4 entries [msg-4..msg-7], got %+v", all)
 	}
 
-	// Test rolling eviction when saving >100 meetings cleans up evicted JSONL files.
+	// Test rolling eviction when saving >100 meetings cleans up evicted finished JSONL files,
+	// while retaining still-active meetings and their transcript files.
 	st.maxTranscriptLines = 0
 	st.maxTranscriptBytes = 0
+	if err := st.AppendMeetingTranscript("mt_still_active", TranscriptEntry{
+		Speaker: "Alice",
+		Text:    "live meeting caption",
+		At:      time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveMeeting(MeetingRecord{
+		ID:        "mt_still_active",
+		BotID:     "bot1",
+		MeetingID: "vc_live",
+		Status:    "active",
+	}); err != nil {
+		t.Fatal(err)
+	}
 	for i := 1; i <= 105; i++ {
 		id := fmt.Sprintf("mt_roll_%03d", i)
 		if err := st.AppendMeetingTranscript(id, TranscriptEntry{
@@ -157,13 +176,20 @@ func TestMeetingTranscriptBoundsAndRollingEvictionCleanup(t *testing.T) {
 	if len(listed) != 100 {
 		t.Fatalf("expected 100 retained meetings, got %d", len(listed))
 	}
-	for i := 1; i <= 5; i++ {
+	if rec, ok := st.FindMeeting("bot1", "mt_still_active"); !ok || rec.Status != "active" {
+		t.Fatalf("expected still-active meeting to be retained during eviction, got %+v (%v)", rec, ok)
+	}
+	activePath := filepath.Join(dir, "meetings", "mt_still_active.jsonl")
+	if _, err := os.Stat(activePath); err != nil {
+		t.Fatalf("expected still-active transcript %s to remain on disk, err=%v", activePath, err)
+	}
+	for i := 1; i <= 6; i++ {
 		evictedPath := filepath.Join(dir, "meetings", fmt.Sprintf("mt_roll_%03d.jsonl", i))
 		if _, err := os.Stat(evictedPath); !os.IsNotExist(err) {
 			t.Fatalf("expected evicted transcript %s to be deleted, stat err=%v", evictedPath, err)
 		}
 	}
-	keptPath := filepath.Join(dir, "meetings", "mt_roll_006.jsonl")
+	keptPath := filepath.Join(dir, "meetings", "mt_roll_007.jsonl")
 	if _, err := os.Stat(keptPath); err != nil {
 		t.Fatalf("expected retained transcript %s to exist, err=%v", keptPath, err)
 	}
@@ -180,5 +206,125 @@ func TestMeetingTranscriptBoundsAndRollingEvictionCleanup(t *testing.T) {
 	}
 	if rec, ok := st.FindMeeting("", "100-000-070"); !ok || rec.ID != "mt_roll_070" {
 		t.Fatalf("FindMeeting by meeting_no = %+v (%v), want mt_roll_070", rec, ok)
+	}
+}
+
+func TestMeetingTranscriptSpeakerOpenIDAndLegacyCompat(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	recID := "mt_compat_open_id"
+	mtDir := filepath.Join(dir, "meetings")
+	if err := os.MkdirAll(mtDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Write a legacy JSONL line with no speaker_open_id field.
+	legacyLine := "{\"speaker\":\"LegacyAlice\",\"text\":\"Old caption without open_id\",\"at\":\"2026-12-25T10:00:00Z\",\"event_id\":\"ev_old\"}\n"
+	if err := os.WriteFile(filepath.Join(mtDir, recID+".jsonl"), []byte(legacyLine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Append new lines with and without speaker_open_id.
+	if err := st.AppendMeetingTranscript(recID, TranscriptEntry{
+		Speaker:       "张三",
+		SpeakerOpenID: "  ou_zhangsan  ",
+		Text:          "New caption with open_id",
+		At:            time.Date(2026, 12, 25, 10, 1, 0, 0, time.UTC),
+		EventID:       "ev_new",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AppendMeetingTranscript(recID, TranscriptEntry{
+		Speaker: "李四",
+		Text:    "New caption without open_id",
+		At:      time.Date(2026, 12, 25, 10, 2, 0, 0, time.UTC),
+		EventID: "ev_new_2",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopen store to verify round-trip persistence across restart.
+	st2, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := st2.LoadAllMeetingTranscript(recID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 3 {
+		t.Fatalf("expected 3 entries, got %d: %+v", len(entries), entries)
+	}
+	if entries[0].Speaker != "LegacyAlice" || entries[0].SpeakerOpenID != "" || entries[0].Text != "Old caption without open_id" {
+		t.Fatalf("unexpected legacy entry: %+v", entries[0])
+	}
+	if entries[1].Speaker != "张三" || entries[1].SpeakerOpenID != "ou_zhangsan" {
+		t.Fatalf("expected trimmed speaker_open_id on new entry, got %+v", entries[1])
+	}
+	if entries[2].Speaker != "李四" || entries[2].SpeakerOpenID != "" {
+		t.Fatalf("expected empty speaker_open_id when omitted, got %+v", entries[2])
+	}
+
+	rawBytes, err := os.ReadFile(filepath.Join(mtDir, recID+".jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(rawBytes)), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 JSONL lines, got %d", len(lines))
+	}
+	if !strings.Contains(lines[1], `"speaker_open_id":"ou_zhangsan"`) {
+		t.Fatalf("expected speaker_open_id in JSONL line 2, got %s", lines[1])
+	}
+	if strings.Contains(lines[2], `"speaker_open_id"`) {
+		t.Fatalf("expected speaker_open_id to be omitted when empty, got %s", lines[2])
+	}
+}
+
+// TestTranscriptPathConfined checks the transcript filename stays under the
+// meetings directory for a valid ID and rejects traversal, absolute paths,
+// separator/empty-segment injection, NUL bytes, and escaping symlinks.
+func TestTranscriptPathConfined(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meetings := filepath.Join(dir, "meetings")
+	if err := os.MkdirAll(meetings, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := st.transcriptPath("mt_abc123")
+	if err != nil {
+		t.Fatalf("valid record id rejected: %v", err)
+	}
+	if want := filepath.Join(meetings, "mt_abc123.jsonl"); got != want {
+		t.Fatalf("path = %q, want %q", got, want)
+	}
+
+	for _, bad := range []string{
+		"", ".", "..", "../escape", `..\escape`, "/etc/passwd",
+		"a/b", `a\b`, "a//b", "a\x00b",
+	} {
+		if _, err := st.transcriptPath(bad); err == nil {
+			t.Fatalf("transcriptPath(%q) expected rejection", bad)
+		}
+	}
+
+	// A symlink planted at the transcript filename must not be followed outside
+	// the meetings directory.
+	outside := filepath.Join(dir, "outside.jsonl")
+	if err := os.WriteFile(outside, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(meetings, "mt_link.jsonl")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.transcriptPath("mt_link"); !errors.Is(err, pluginkit.ErrPathEscape) {
+		t.Fatalf("symlink escape error = %v, want pluginkit.ErrPathEscape", err)
 	}
 }

@@ -3,7 +3,6 @@ package node
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,17 +12,16 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/extension/sandbox"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/turnresume"
@@ -222,63 +220,23 @@ func (n *Node) claudeAssistantMCPFlags(id, cwd string, legacyMCP bool, toolSet s
 	if n.isVisitorSession(id) {
 		return n.visitorMCPAndTools(id, legacyMCP), false
 	}
-	// Per-process MCP config: the assistant-only tools (ask_user, agents_*, lark_*…) and the conversation they act for.
-	env := nodekit.AssistantMCPEnv(id, n.dir)
-	if toolSet != "" {
-		env["PERSONA_TOOL_SET"] = toolSet
-	}
-	servers := map[string]any{"persona": map[string]any{
-		"command": n.bin, "args": []string{"mcp"}, "env": env,
-	}}
-	// The extensions' MCP servers whose command is on this machine (assistant_mcp.go).
-	var allow, deny []string
-	var privateConfig bool
-	builtins := assistantBuiltinTools
 	inbox = toolSet == "" && inbox
+	builtins := assistantBuiltinTools
+	var extensions []proto.AssistantMCPServer
+	var inboxRead, inboxDeny []string
 	if toolSet == "" {
 		if inbox {
 			builtins = assistantInboxBuiltinTools
+			inboxRead, inboxDeny = n.inboxReadRules(), n.inboxSecretDenyRules() // inbox_policy.go
 		} else if direct {
 			builtins = directBuiltinTools
 		}
-		extensions := n.assistantLark(context.Background()).MCPServers
-		var extra map[string]any
-		extra, allow, deny = assistantMCPServers(extensionMCPMounts(extensions, mounts.ExtensionPins))
-		for name, s := range extra {
-			servers[name] = s
-		}
-		if !inbox {
-			privateConfig = addCustomMCPMounts(servers, mounts.Servers, extensions)
-		}
+		extensions = n.assistantLark(context.Background()).MCPServers // assistant_mcp.go
 	} else {
 		builtins = roundBuiltinTools
 	}
-	builtins = claudeShellBuiltins(runtime.GOOS, builtins)
-	mcp, _ := json.Marshal(map[string]any{"mcpServers": compat.MCPRegistrationServers(servers, legacyMCP)})
-	if inbox {
-		// Local Read is investigation. Network, shell and mutation tools keep their normal permission flow. Credential
-		// denies are appended below as individual arguments, after the legacy comma-joined MCP rules.
-		allow = append(allow, "Read")
-		allow = append(allow, n.inboxReadRules()...) // inbox_policy.go
-	}
-	allow = append(allow, healthReportRules(cwd)...) // healthdeny.go
-	toolFlags := []string{"--mcp-config", string(mcp), "--allowedTools", strings.Join(append([]string{n.assistantTools(legacyMCP)}, allow...), ","), "--tools", builtins}
-	if toolSet != "" {
-		toolFlags = append(toolFlags, "--strict-mcp-config")
-	}
-	// One --disallowedTools with a word per rule (it takes several, up to the next flag): a path may hold a comma.
-	if len(deny) > 0 {
-		deny = []string{strings.Join(deny, ",")}
-	}
-	if inbox {
-		deny = append(deny, n.inboxSecretDenyRules()...)
-	}
-	deny = append(deny, n.healthDenyRules(cwd)...)    // healthdeny.go
-	deny = append(deny, spaceSystemDenyRules(cwd)...) // Space system files stay manager-owned (#29846)
-	if len(deny) > 0 {
-		toolFlags = append(toolFlags, append([]string{"--disallowedTools"}, deny...)...)
-	}
-	return toolFlags, privateConfig
+	return nodeassistant.BuildClaudeMCPFlags(n.bin, n.dir, id, cwd, legacyMCP, toolSet, inbox, mounts,
+		builtins, n.assistantTools(legacyMCP), extensions, inboxRead, inboxDeny, n.healthDenyRules(cwd)) // healthdeny.go
 }
 
 func claudeShellBuiltins(goos, tools string) string { return nodekit.ClaudeShellBuiltins(goos, tools) }
@@ -291,7 +249,7 @@ func claudeShellBuiltins(goos, tools string) string { return nodekit.ClaudeShell
 func (n *Node) assistantCLICommand(shell, launcher, cwd string, itself bool, args, env []string) *exec.Cmd {
 	if runtime.GOOS == "windows" {
 		env = osproc.PowerShellEnvironment(shell, env)
-		env = append(withoutEnv(env, []string{claudePowerShellToolEnv}), claudePowerShellToolEnv+"=1")
+		env = append(withoutEnv(env, []string{claude.PowerShellToolEnv}), claude.PowerShellToolEnv+"=1")
 	}
 	command := n.launcherCommandIn(launcher, envValue(env, "CLAUDE_CONFIG_DIR"), scriptPath)
 	if itself {
@@ -564,13 +522,13 @@ func (n *Node) spawnClaudeWithOS(goos, id, cwd, launcher string, resume, spare b
 	// start that cannot tell where its requests go gets nothing: Claude Code decides, as before #7371. A value the
 	// node inherited never reaches claude.
 	startEnv := []string{"PERSONA_ASSISTANT=1"}
-	if procOrigin == originInbox || visitor || (oneMemory(cwd) && n.assistantLark(context.Background()).AutoMemoryOff) {
+	if procOrigin == originInbox || visitor || n.localMemoryOff(context.Background(), cwd) {
 		startEnv = append(startEnv, "CLAUDE_CODE_DISABLE_AUTO_MEMORY=1")
 	}
 	if toolSearch.env != "" {
 		startEnv = append(startEnv, toolSearchEnv+"="+toolSearch.env)
 	}
-	env := identity.Environment(withoutEnv(os.Environ(), []string{toolSearchEnv, categoriesEnv}), append(startEnv, compaction.env()...)...)
+	env := identity.Environment(withoutEnv(os.Environ(), []string{toolSearchEnv, categoriesEnv, categoriesFileEnv}), append(startEnv, compaction.env()...)...)
 	env = n.claudeProcessEnv(env, configDir)
 	if cacheProxy != nil {
 		env = identity.Environment(env,
@@ -584,7 +542,11 @@ func (n *Node) spawnClaudeWithOS(goos, id, cwd, launcher string, resume, spare b
 	if !isolated {
 		gateEnv, releaseGates = n.assistantLarkEnv(cwd, id) // its addresses at the gate proxy go with the process
 	}
-	categories := categoriesFromEnv(gateEnv)
+	categories, categoriesFile := categoriesFromEnv(gateEnv), ""
+	if !isolated && !proto.IsExternalLauncher(launcher) {
+		categoriesFile = nodeassistant.NewCategoriesFile(n.dir, categories.value, categories.known)
+		gateEnv = append(gateEnv, categoriesFileEnv+"="+categoriesFile) // "" when it could not be made: a change needs a new process
+	}
 	cleanupMCP := func() {}
 	cleanupAdapter := func() {}
 	started := false
@@ -593,6 +555,7 @@ func (n *Node) spawnClaudeWithOS(goos, id, cwd, launcher string, resume, spare b
 			cleanupMCP()
 			cleanupAdapter()
 			releaseGates()
+			nodeassistant.RemoveCategoriesFile(categoriesFile)
 		}
 	}()
 	if runner != nil {
@@ -607,9 +570,9 @@ func (n *Node) spawnClaudeWithOS(goos, id, cwd, launcher string, resume, spare b
 		return nil, err
 	}
 	if privateMCP {
-		args, cleanupMCP, err = privateAssistantMCPFlags(args)
+		args, cleanupMCP, err = nodeassistant.PrivateAssistantMCPFlags(args)
 	} else {
-		args, cleanupMCP, err = assistantCLIMCPFlags(args)
+		args, cleanupMCP, err = nodeassistant.CLIMCPFlags(args)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("prepare assistant MCP config: %w", err)
@@ -658,7 +621,6 @@ func (n *Node) spawnClaudeWithOS(goos, id, cwd, launcher string, resume, spare b
 	msysCmdLine(cmd)
 	var stdin io.WriteCloser
 	var stdout, stderr io.ReadCloser
-	instructions := instructionsDigest(cwd)
 	if runner != nil {
 		ctx, cancel := context.WithTimeout(startCtx, 30*time.Second)
 		if proto.IsExternalLauncher(launcher) {
@@ -696,9 +658,9 @@ func (n *Node) spawnClaudeWithOS(goos, id, cwd, launcher string, resume, spare b
 	// Effort is deliberately unconfirmed here: --effort cannot express auto and
 	// launcher environment/policy can override a flag. syncAssistantModes must
 	// receive its ACK before the user's first input, just as for live changes.
-	p := &assistantProc{fixedEffort: fixedEffort, runner: runner, cacheProxy: cacheProxy, id: id, agent: "claude", launcher: launcher, cwd: cwd, cmd: cmd, stdin: stdin, exited: make(chan struct{}), exitDone: make(chan struct{}), ready: make(chan struct{}),
+	p := &assistantProc{fixedEffort: fixedEffort, runner: runner, cacheProxy: cacheProxy, id: id, agent: "claude", launcher: launcher, cwd: cwd, cmd: cmd, stdin: stdin, exited: make(chan struct{}), cleaned: make(chan struct{}), exitDone: make(chan struct{}), ready: make(chan struct{}),
 		stderrDone: make(chan struct{}), stdoutDone: nodekit.NewDoneOnce(), born: time.Now(), lastActive: time.Now(), mode: startMode, canBypass: startMode == proto.ModeBypass, model: processExecution, fingerprint: n.executionFingerprint(launcher, processExecution), procKey: procKey,
-		catalogDigest: catalog, instructions: instructions, noAskSkills: noAskSkills, noAsk: noAsk, personaMCPOnly: !legacyMCP, categories: categories, guest: guest, visitor: visitor, direct: compaction.direct, origin: procOrigin, compactIdleAt: compaction.idle(), declaredWindow: compaction.declared(),
+		catalogDigest: catalog, noAskSkills: noAskSkills, noAsk: noAsk, personaMCPOnly: !legacyMCP, categories: categories, categoriesFile: categoriesFile, guest: guest, visitor: visitor, direct: compaction.direct, origin: procOrigin, compactIdleAt: compaction.idle(), declaredWindow: compaction.declared(),
 		writeLaunchPolicy: writePolicy,
 		mcpRevision:       mounts.Revision,
 		round:             round.anchor != "" && !round.rewind, requireInit: round.anchor != "", toolSet: round.toolSet, toolSearch: toolSearch, endpoint: compaction.endpoint, tui: tui, inputJournal: inputJournal, tuiNote: tuiNote,
@@ -709,6 +671,9 @@ func (n *Node) spawnClaudeWithOS(goos, id, cwd, launcher string, resume, spare b
 	}
 	if tui {
 		p.mode, p.effort = tuiMode, tuiEffort // its start flags: nothing to set by control request (syncAssistantModes)
+	}
+	if !guest && !legacyMCP && !execution.TurnResumeToolsDisabled && !tui && !proto.IsExternalLauncher(launcher) {
+		p.mcpStartup.Arm(n.logf)
 	}
 	local, isLocal := n.managedLauncher(launcher)
 	isLocal = isLocal && local.Local && !tui
@@ -727,7 +692,7 @@ func (n *Node) spawnClaudeWithOS(goos, id, cwd, launcher string, resume, spare b
 	if runner != nil {
 		stderrLogger = log.New(io.Discard, "", 0)
 	}
-	go watchAssistantStderr(stderrLogger, p, stderr)
+	go nodeassistant.WatchStderr(w123StartProc{p}, stderrLogger, stderr)
 	go n.readAssistant(p, stdout)
 	go n.watchClaudeExit(p, cmd, cacheProxy, cleanupMCP, cleanupAdapter, releaseGates)
 	if proto.IsExternalLauncher(launcher) {
@@ -743,19 +708,6 @@ func (n *Node) spawnClaudeWithOS(goos, id, cwd, launcher string, resume, spare b
 		}
 	}
 	return p, nil
-}
-
-func assistantStderrPipe(cmd *exec.Cmd) (io.ReadCloser, func(), error) {
-	return nodeassistant.StderrPipe(cmd)
-}
-
-// watchAssistantStderr logs an assistant process's error lines, and, when its stderr ends (it exited) within
-// assistantEarlyExit of born, its last lines whatever they say: it did not start. WSL's "open terminal failed: not a
-// terminal" has no "error" in it, and the assistant stayed silent with nothing in any log (#1994).
-// The tail is kept on the process too (without blank lines and terminal colors): a send that started it reports it when
-// it exits before starting (awaitStart).
-func watchAssistantStderr(logger *log.Logger, p *assistantProc, stderr io.ReadCloser) {
-	nodeassistant.WatchStderr(w123StartProc{p}, logger, stderr)
 }
 
 // ansiRe: terminal color and style sequences (an interactive zsh's prompt plugins print them on stderr).
@@ -790,19 +742,19 @@ func (n *Node) watchClaudeExit(p *assistantProc, cmd *exec.Cmd, cacheProxy assis
 	cleanupMCP()
 	cleanupAdapter()
 	releaseGates()
-	liveAssistants.Delete(p)
-	close(p.exited)
+	nodeassistant.RemoveCategoriesFile(p.categoriesFile)
+	nodeassistant.ReportExit(p.exited, p.cleaned, p.runner.cleanupDone(), func() { liveAssistants.Delete(p) })
 	n.retireAuthority(true, p, false) // kept by a handover while its group was being swept
 	if wasSpare {
 		return
 	}
 	if recovery != nil {
-		owner.finishAssistantRecoveryOnExit(p, recovery)
+		owner.finishAssistantRecoveryOnExit(p, recovery, waitErr)
 		return
 	}
 	o := p.ownerOr(owner)
 	o.recordAssistantExitError(id, p, waitErr)
-	o.emitDelta(id, "")
+	o.emitLive(p, "")
 	o.notifySessions()
 	p.mu.Lock()
 	pending := p.tui || p.round // a supervision round runs without the bridge that replays what waits
@@ -868,11 +820,6 @@ func (n *Node) awaitLocalLauncher(ctx context.Context, p *assistantProc, resume 
 
 // assistantStopWait bounds the wait for a stopped process to be reaped: stop gives a shell this long before SIGKILL.
 const assistantStopWait = 7 * time.Second
-
-// stderrLines are the last lines the process printed on stderr.
-func (p *assistantProc) stderrLines() []string {
-	return nodeassistant.StderrLines(w123StartProc{p})
-}
 
 // checkFirstTurn is the turn error of a local launcher's new conversation whose first turn, which ended well, left no
 // record in the chosen directory: its script sends Claude Code elsewhere, so Persona could neither show nor resume it.
@@ -941,6 +888,24 @@ func (d w123StartProc) CmdExitCode() (int, bool) {
 		return 0, false
 	}
 	return d.p.cmd.ProcessState.ExitCode(), true
+}
+
+// RecordUnreadError stores the first stdout-read failure under the process
+// lock for the StopUnreadAssistant port.
+func (d w123StartProc) RecordUnreadError(err error) {
+	d.p.mu.Lock()
+	defer d.p.mu.Unlock()
+	if d.p.unreadErr == nil {
+		d.p.unreadErr = err
+	}
+}
+
+// Stop is the runner-aware lifecycle cleanup: assistantProc.stop marks the
+// process stopped, signals its runner (term then kill escalation), or stops a
+// direct child group. A runner-hosted local launcher needs it so the runner
+// reaps the orphaned interactive child and frees its slot.
+func (d w123StartProc) Stop() {
+	d.p.stop()
 }
 
 func (d w123StartProc) StopProcessGroup() {

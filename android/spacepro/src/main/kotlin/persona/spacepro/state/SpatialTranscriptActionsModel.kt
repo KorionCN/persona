@@ -272,6 +272,9 @@ object SpatialTranscriptActionsModel {
                         SpatialSearchableSlice(rowIndex = idx, stableId = row.stableId, searchableText = it)
                     }
                 }
+                is TranscriptRow.SupervisionRow -> redactForClipboard(row.line).takeIf(String::isNotBlank)?.let {
+                    SpatialSearchableSlice(rowIndex = idx, stableId = row.stableId, searchableText = it)
+                }
                 is TranscriptRow.ToolGroupRow -> {
                     val text = row.steps.joinToString(" ") { "${it.name} ${it.detail}" }.trim()
                     val safe = redactForClipboard(text)
@@ -462,9 +465,9 @@ object SpatialTranscriptActionsModel {
             (title == null || title in LEGACY_COMPACTION_RECOVERY_TITLES)
     }
 
-    /** Strips canonical and legacy `<persona-context>` / `<jarvis-context>` compaction-recovery blocks while preserving user quotes. */
+    /** Strips canonical and legacy compaction-recovery context blocks while preserving user quotes. */
     internal fun stripCompactionRecoveryContexts(raw: String): String {
-        if (!raw.contains("<persona-context") && !raw.contains("<jarvis-context")) return raw
+        if (!raw.contains("-context")) return raw
         return PERSONA_CONTEXT_BLOCK_REGEX.replace(raw) { match ->
             val attrs = parseTagAttrs(match.groupValues[2])
             if (isCompactionRecoveryContext(attrs)) "" else match.value

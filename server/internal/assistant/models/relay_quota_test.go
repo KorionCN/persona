@@ -3,6 +3,7 @@ package models
 import (
 	"context"
 	"errors"
+	"maps"
 	"testing"
 	"time"
 
@@ -38,6 +39,7 @@ func TestSupervisionChecksTheSelectedModelAndQuotaScope(t *testing.T) {
 	row.TurnError, row.TurnErrorKind, row.TurnErrorResetsAt = "You've hit your weekly limit", proto.TurnErrorUsageLimit, &reset
 	check("haiku", reset)
 	row.TurnError = "You've hit your Opus limit"
+	check("", reset) // A launcher-only turn uses the observed session model for quota.
 	check("haiku", time.Time{})
 	row.TurnErrorResumes = true
 	check("opus", reset.Add(10*time.Minute))
@@ -118,19 +120,27 @@ func TestSupervisionQuotaMatchesManagedModelAliases(t *testing.T) {
 	}
 }
 
-func TestSupervisionRuntimeMismatchIsCodedBeforeSend(t *testing.T) {
+func TestSupervisionBindingDoesNotOverrideOtherSessionRuntime(t *testing.T) {
 	s, f := profileFixture(t)
 	withRootHostM8(f)
 	f.setSessions("server", proto.Session{SessionID: "chat", Assistant: true, SourceKind: proto.SourceRuntime, Launcher: "agy"})
 	setModel(t, s, PurposeSupervise, assistantwire.ModelBinding{Provider: "launcher.claude", Model: "opus"})
 	params := map[string]any{"session_id": "chat"}
-	err := s.ApplyRelay(t.Context(), "server", "chat", PurposeMain, true, false, params)
-	var refusal *rpc.Error
-	if !errors.Is(err, rpc.ErrNotSent) || !errors.As(err, &refusal) || refusal.Code != "supervision_model_incompatible" || len(params) != 1 {
-		t.Fatalf("want a coded, unsent mismatch with untouched parameters, got %v (%v)", err, params)
+	if err := s.ApplyRelay(t.Context(), "server", "chat", PurposeMain, true, false, params); err != nil {
+		t.Fatalf("main conversation kept its own runtime: %v", err)
+	}
+	if _, ok := params["launcher"]; ok {
+		t.Fatalf("main relay switched runtimes: %v", params)
 	}
 	if err := s.ApplyRelay(t.Context(), "server", "chat", PurposeMain, false, false, params); err != nil {
 		t.Fatalf("supervision binding blocked an ordinary relay: %v", err)
+	}
+
+	bgParams := map[string]any{"session_id": "chat"}
+	err := s.ApplyRelay(t.Context(), "server", "chat", PurposeSupervise, true, false, bgParams)
+	var refusal *rpc.Error
+	if !errors.Is(err, rpc.ErrNotSent) || !errors.As(err, &refusal) || refusal.Code != "supervision_model_incompatible" || len(bgParams) != 1 {
+		t.Fatalf("dedicated background mismatch must be coded and unsent: err=%v params=%v", err, bgParams)
 	}
 }
 
@@ -146,7 +156,7 @@ func TestSupervisionLookupFailureIsNotAModelMismatch(t *testing.T) {
 	s.host = unavailableAdapterHost{s.host}
 	setModel(t, s, PurposeSupervise, assistantwire.ModelBinding{Provider: "launcher.claude", Model: "opus"})
 	for _, sid := range []string{"native", "unlisted"} {
-		err := s.ApplyRelay(t.Context(), "server", sid, PurposeMain, true, false, map[string]any{})
+		err := s.ApplyRelay(t.Context(), "server", sid, PurposeSupervise, true, false, map[string]any{})
 		var refusal *rpc.Error
 		if !errors.Is(err, rpc.ErrNotSent) || errors.As(err, &refusal) && refusal.Code == assistantwire.CodeSupervisionModelIncompatible {
 			t.Fatalf("%s: unavailable session or adapter must wait without blaming the binding: %v", sid, err)
@@ -239,5 +249,38 @@ func TestApplyRelayFollowsDefaultAssistantConversations(t *testing.T) {
 		if sideParams["launcher"] != nil || sideParams["model"] != nil || sideParams["effort"] != nil {
 			t.Fatalf("ordinary side chat (supervision=%v) was overwritten by assistant default: %v", sup, sideParams)
 		}
+	}
+}
+
+func TestRuntimeRelayLauncherOnlyBinding(t *testing.T) {
+	s, f := profileFixture(t)
+	withRootHostM8(f)
+	row := proto.Session{SessionID: "bg", Assistant: true, SourceKind: proto.SourceRuntime, Agent: "agy", Launcher: "agy", Model: "previous"}
+	f.setSessions("server", row)
+	binding := assistantwire.ModelBinding{Provider: "launcher.agy"}
+	setModel(t, s, PurposeSupervise, binding)
+	source := &proto.MessageSource{}
+	params := map[string]any{"session_id": row.SessionID, "message_source": source}
+	if err := s.ApplyRelay(t.Context(), "server", row.SessionID, PurposeSupervise, true, false, params); err != nil {
+		t.Fatal(err)
+	}
+	if params["launcher"] != "agy" || params["model"] != nil || params["effort"] != nil || source.TurnModel != "" {
+		t.Fatalf("expected launcher defaults without a turn override: %v source=%+v", params, source)
+	}
+
+	setModel(t, s, PurposeSupervise, assistantwire.ModelBinding{Provider: "launcher.claude"})
+	params = map[string]any{"session_id": row.SessionID}
+	before := maps.Clone(params)
+	err := s.ApplyRelay(t.Context(), "server", row.SessionID, PurposeSupervise, true, false, params)
+	var refusal *rpc.Error
+	if !errors.Is(err, rpc.ErrNotSent) || !errors.As(err, &refusal) || refusal.Code != assistantwire.CodeSupervisionModelIncompatible || !maps.Equal(params, before) {
+		t.Fatalf("cross-launcher supervision: err=%v params=%v", err, params)
+	}
+
+	setModel(t, s, "assistant", binding)
+	params = map[string]any{"session_id": row.SessionID, "model": "previous", "effort": "low"}
+	before = maps.Clone(params)
+	if err := s.ApplyRelay(t.Context(), "server", row.SessionID, "assistant", false, true, params); err != nil || !maps.Equal(params, before) {
+		t.Fatalf("ordinary relay changed runtime parameters: err=%v params=%v", err, params)
 	}
 }

@@ -19,7 +19,8 @@ import {
   pinnedConversationIds,
   readConversationPins,
   removeConversationFromSidebarConfig,
-  serializeConversationPins
+  serializeConversationPins,
+  syncSidebarConfigGroups
 } from '../core/ConversationPins';
 import {
   CONVERSATION_ORDER_UNSUPPORTED,
@@ -96,13 +97,18 @@ import { todayTokensFromMetrics, todayTokensFromUsageDays } from '../core/TokenU
 import { ARCHIVE_SEARCH_FEATURE, isShortArchivedSessionPrefix, runtimeSessionExactLookupPath } from '../core/AssistantSearch';
 import type { RuntimeSessionSearchItem } from '../core/AssistantSearch';
 import {
+  SIDEBAR_VISIBILITY_V1_FEATURE,
+  SIDEBAR_VISIBILITY_V2_FEATURE,
   arrangeHarmonyNavigationPages,
   buildNavigationPutPayload,
   emptySidebarPagesConfig,
+  isBuiltInSidebarPage,
   isValidNavigationPageKey,
   mergeNavigationRecord,
+  readSidebarEnabled,
   readSidebarOmitted,
   readSidebarPages,
+  removeHiddenSidebarPage,
   sharedSidebarPageKey
 } from '../core/SidebarNavigation';
 import { SessionArchive } from './SessionArchive';
@@ -281,6 +287,8 @@ export class ClientSessionStore {
   private navEditSequence: number = 0;
   private navPagesPendingUpload: boolean = false;
   private navStartPendingUpload: boolean = false;
+  private navSidebarEnabledPendingUpload: boolean = false;
+  private navSidebarOmittedPendingUpload: boolean = false;
   private navAuthoritativeConfig: string = '';
   private todayTokensRefreshing: boolean = false;
   private todayTokensEpoch: number = 0;
@@ -299,14 +307,17 @@ export class ClientSessionStore {
   private lastSnapshotSaveAt: number = 0;
   private lastArchiveIndexAt: number = 0;
   private lastBackgroundRefreshAt: number = 0;
+  private backgroundBurstCount: number = 0;
   private lastRosterRefreshAt: number = 0;
   private lastTodoRefreshAt: number = 0;
   private lastInboxRefreshAt: number = 0;
   private lastSettingsRefreshAt: number = 0;
+  private lastInteractionsRefreshAt: number = 0;
   private rosterRefreshDirty: boolean = true;
   private todoRefreshDirty: boolean = true;
   private inboxRefreshDirty: boolean = true;
   private settingsRefreshDirty: boolean = true;
+  private interactionsRefreshDirty: boolean = true;
   private directoryRefreshOnly: boolean = false;
   private pendingSeenTimers: Map<string, number> = new Map();
   private rosterSlots: WeakMap<ResourceRow[], number> = new WeakMap<ResourceRow[], number>();
@@ -352,26 +363,38 @@ export class ClientSessionStore {
 
   resetRefreshThrottles(): void {
     this.lastBackgroundRefreshAt = 0;
+    this.backgroundBurstCount = 0;
     this.lastRosterRefreshAt = 0;
     this.lastTodoRefreshAt = 0;
     this.lastInboxRefreshAt = 0;
     this.lastSettingsRefreshAt = 0;
+    this.lastInteractionsRefreshAt = 0;
     this.lastSnapshotSaveAt = 0;
     this.lastArchiveIndexAt = 0;
     this.rosterRefreshDirty = true;
     this.todoRefreshDirty = true;
     this.inboxRefreshDirty = true;
     this.settingsRefreshDirty = true;
+    this.interactionsRefreshDirty = true;
   }
 
   markTodoRefreshDirty(): void { this.todoRefreshDirty = true; }
   markInboxRefreshDirty(): void { this.inboxRefreshDirty = true; }
   markRosterRefreshDirty(): void { this.rosterRefreshDirty = true; }
   markSettingsRefreshDirty(): void { this.settingsRefreshDirty = true; }
+  markInteractionsRefreshDirty(): void { this.interactionsRefreshDirty = true; }
 
   invalidateTodayTokens(): void {
     this.todayTokensRefreshing = false;
     this.todayTokensEpoch++;
+  }
+
+  private clearPendingNavigationUpload(): void {
+    this.navPendingUpload = false;
+    this.navPagesPendingUpload = false;
+    this.navStartPendingUpload = false;
+    this.navSidebarEnabledPendingUpload = false;
+    this.navSidebarOmittedPendingUpload = false;
   }
 
   resetNavigation(status: NavigationSyncStatus, invalidateEdits: boolean): void {
@@ -380,9 +403,7 @@ export class ClientSessionStore {
     this.model.navigationError = '';
     this.model.startPageKey = '';
     this.navAuthoritativeConfig = '';
-    this.navPendingUpload = false;
-    this.navPagesPendingUpload = false;
-    this.navStartPendingUpload = false;
+    this.clearPendingNavigationUpload();
     if (invalidateEdits) this.navEditSequence++;
   }
 
@@ -445,7 +466,7 @@ export class ClientSessionStore {
   }
   countsRosterEntries(): CountsManagerRosterEntry[] {
     return this.model.managers.map((row: ResourceRow): CountsManagerRosterEntry =>
-      countsRosterEntryFromData(row.id, row.data(), row.isInstallingManager())
+      countsRosterEntryFromData(row.id, row.readData(), row.isInstallingManager())
     );
   }
   persistCountsViews(hub: string): void {
@@ -556,14 +577,20 @@ export class ClientSessionStore {
     payload['conversation_pins_supported'] = pins.supported;
     payload['conversation_pins_orthogonal'] = pins.orthogonal;
     payload['pinned_conversations'] = serializeConversationPins(pins.pins);
+    const syncedPayload = Array.isArray(assistant['conversation_groups'])
+      ? syncSidebarConfigGroups(payload, assistant['conversation_groups'] as Record<string, Object>[])
+      : Wire.has(assistant, 'conversation_groups')
+        ? syncSidebarConfigGroups(payload, undefined, assistant)
+        : payload;
     for (const navKey of ['pages', 'hidden', 'hidden_pages', 'start', 'overview']) {
-      if (Wire.has(assistant, navKey)) payload[navKey] = assistant[navKey];
+      if (Wire.has(assistant, navKey)) syncedPayload[navKey] = assistant[navKey];
     }
-    if (Array.isArray(assistant['sidebar_omitted'])) payload['sidebar_omitted'] = readSidebarOmitted(assistant['sidebar_omitted']);
-    const config = JSON.stringify(payload);
+    if (Array.isArray(assistant['sidebar_omitted'])) syncedPayload['sidebar_omitted'] = readSidebarOmitted(assistant['sidebar_omitted']);
+    if (Array.isArray(assistant['sidebar_enabled'])) syncedPayload['sidebar_enabled'] = readSidebarEnabled(assistant['sidebar_enabled']);
+    const config = JSON.stringify(syncedPayload);
     if (this.model.sidebarConfig !== config) this.model.sidebarConfig = config;
-    if (Wire.has(payload, 'start') && typeof payload['start'] === 'string') {
-      this.model.startPageKey = payload['start'] as string;
+    if (Wire.has(syncedPayload, 'start') && typeof syncedPayload['start'] === 'string') {
+      this.model.startPageKey = syncedPayload['start'] as string;
     }
     // A scoped settings page can use a detached model. Publish its confirmed Hub preference to the visible drawer only for the same owner.
     const parent = this.host.directoryParent();
@@ -573,7 +600,12 @@ export class ClientSessionStore {
       current['conversation_pins_supported'] = pins.supported;
       current['conversation_pins_orthogonal'] = pins.orthogonal;
       current['pinned_conversations'] = serializeConversationPins(pins.pins);
-      parent.sidebarConfig = JSON.stringify(current);
+      const syncedParent = Array.isArray(assistant['conversation_groups'])
+        ? syncSidebarConfigGroups(current, assistant['conversation_groups'] as Record<string, Object>[])
+        : Wire.has(assistant, 'conversation_groups')
+          ? syncSidebarConfigGroups(current, undefined, assistant)
+          : current;
+      parent.sidebarConfig = JSON.stringify(syncedParent);
     }
   }
   conversationPinsSupported(): boolean {
@@ -587,8 +619,9 @@ export class ClientSessionStore {
   }
   applyNavigationConfig(data: Record<string, Object>, fromServer: boolean = true): void {
     const pending = fromServer && (this.navPendingUpload || this.model.navigationSaving);
+    const preserveVisibility = pending && (this.navSidebarEnabledPendingUpload || this.navSidebarOmittedPendingUpload);
     const existing = Wire.parse(this.model.sidebarConfig);
-    const merged = mergeNavigationRecord(existing, data, pending);
+    const merged = mergeNavigationRecord(existing, data, pending, preserveVisibility);
     const next = JSON.stringify(merged);
     if (this.model.sidebarConfig !== next) this.model.sidebarConfig = next;
     const nextStart = typeof merged['start'] === 'string' ? (merged['start'] as string) : '';
@@ -608,34 +641,177 @@ export class ClientSessionStore {
   sidebarOmitted(): string[] {
     return readSidebarOmitted(Wire.parse(this.model.sidebarConfig)['sidebar_omitted']);
   }
+  sidebarEnabled(): string[] {
+    return readSidebarEnabled(Wire.parse(this.model.sidebarConfig)['sidebar_enabled']);
+  }
   supportsSidebarVisibility(): boolean {
-    return this.model.features.includes('navigation_sidebar_visibility_v1');
+    return this.model.features.includes(SIDEBAR_VISIBILITY_V1_FEATURE) || this.model.features.includes(SIDEBAR_VISIBILITY_V2_FEATURE);
+  }
+  supportsSidebarVisibilityV2(): boolean {
+    return this.model.features.includes(SIDEBAR_VISIBILITY_V2_FEATURE);
   }
   canEditSidebarVisibility(): boolean {
     return this.model.supportsSidebarVisibility() && this.model.connected && !this.model.demo && this.model.viewerRole === 'full' &&
       !this.model.navigationSaving && !this.model.sidebarVisibilitySaving && this.model.navigationSyncStatus !== 'readOnly';
   }
+  canEditSidebarVisibilityV2(): boolean {
+    return this.model.supportsSidebarVisibilityV2() && this.model.connected && !this.model.demo && this.model.viewerRole === 'full' &&
+      !this.model.navigationSaving && !this.model.sidebarVisibilitySaving && this.model.navigationSyncStatus !== 'readOnly';
+  }
   async setSidebarOmitted(key: string, omitted: boolean): Promise<boolean> {
     const page = sharedSidebarPageKey(key);
+    if (isBuiltInSidebarPage(page) && this.model.supportsSidebarVisibilityV2()) {
+      return await this.setSidebarEnabled(page, !omitted);
+    }
     const repo = this.repository;
-    if (!repo || !this.model.canEditSidebarVisibility() || !page || page === 'settings' || !isValidNavigationPageKey(page)) return false;
+    if (!repo || !this.model.canEditSidebarVisibility() || !page || !isValidNavigationPageKey(page)) return false;
     const previous = this.model.sidebarOmitted();
-    if (previous.includes(page) === omitted) return false;
+    const previousPages = this.model.sidebarPagesConfig();
+    const clearedHiddenPages = !omitted ? removeHiddenSidebarPage(previousPages, page) : undefined;
+    const needsOmitPatch = previous.includes(page) !== omitted;
+    if (!needsOmitPatch && !clearedHiddenPages) return false;
     const generation = this.model.connectionGeneration(), scope = this.model.scope();
     const current = (): boolean => this.model.owns(generation, scope) && this.repository === repo;
     this.model.sidebarVisibilitySaving = true;
     this.model.sidebarVisibilityError = '';
     this.navEditSequence++;
     try {
-      const edit: Record<string, Object> = {};
-      edit['op'] = omitted ? 'omit_page' : 'restore_page';
-      edit['page'] = page;
-      const response = await repo.call('/api/v1/navigation', 'PATCH', edit);
-      if (!current()) return false;
-      if (!Array.isArray(response['sidebar_omitted'])) throw new Error('sidebar_omitted');
       const change: Record<string, Object> = {};
+      if (needsOmitPatch) {
+        const edit: Record<string, Object> = {};
+        edit['op'] = omitted ? 'omit_page' : 'restore_page';
+        edit['page'] = page;
+        const response = await repo.call('/api/v1/navigation', 'PATCH', edit);
+        if (!current()) return false;
+        if (!Array.isArray(response['sidebar_omitted'])) throw new Error('sidebar_omitted');
+        change['sidebar_omitted'] = response['sidebar_omitted'];
+      }
+      if (clearedHiddenPages) {
+        const pagesPayload = buildNavigationPutPayload(
+          { pages: clearedHiddenPages },
+          Wire.parse(this.model.sidebarConfig),
+          this.model.supportsSidebarVisibility()
+        );
+        const pagesResponse = await repo.call('/api/v1/navigation', 'PUT', pagesPayload);
+        if (!current()) return false;
+        change['pages'] = Wire.has(pagesResponse, 'pages') ? pagesResponse['pages'] : pagesPayload['pages'];
+      }
+      const unchanged = (model: ClientModel): boolean =>
+        (!needsOmitPatch || JSON.stringify(model.sidebarOmitted()) === JSON.stringify(previous)) &&
+        (!clearedHiddenPages || JSON.stringify(model.sidebarPagesConfig()) === JSON.stringify(previousPages));
+      if (unchanged(this.model)) this.model.applyNavigationConfig(change);
+      const parent = this.host.directoryParent();
+      if (parent && parent.scope() === scope && parent.profile.hubId === this.model.profile.hubId && unchanged(parent)) {
+        parent.applyNavigationConfig(change);
+      }
+      return true;
+    } catch (error) {
+      if (!current()) return false;
+      if (error instanceof HttpFailure && error.status === 403) this.model.navigationSyncStatus = 'readOnly';
+      this.model.sidebarVisibilityError = this.model.navigationSyncStatus === 'readOnly' ? 'navigation_read_only' : 'conversation_layout_unconfirmed';
+      return false;
+    } finally {
+      if (current()) {
+        this.navEditSequence++;
+        this.model.sidebarVisibilitySaving = false;
+      }
+    }
+  }
+  async setSidebarEnabled(key: string, enabled: boolean): Promise<boolean> {
+    const page = sharedSidebarPageKey(key);
+    const repo = this.repository;
+    if (!repo || !this.model.canEditSidebarVisibilityV2() || !page || !isValidNavigationPageKey(page)) return false;
+    const previousEnabled = this.model.sidebarEnabled();
+    const previousOmitted = this.model.sidebarOmitted();
+    const previousPages = this.model.sidebarPagesConfig();
+    const clearedHiddenPages = enabled ? removeHiddenSidebarPage(previousPages, page) : undefined;
+    const needsEnable = previousEnabled.includes(page) !== enabled;
+    const needsUnomit = enabled && previousOmitted.includes(page);
+    if (!needsEnable && !needsUnomit && !clearedHiddenPages) return false;
+    const generation = this.model.connectionGeneration(), scope = this.model.scope();
+    const current = (): boolean => this.model.owns(generation, scope) && this.repository === repo;
+    this.model.sidebarVisibilitySaving = true;
+    this.model.sidebarVisibilityError = '';
+    this.navEditSequence++;
+    try {
+      const change: Record<string, Object> = {};
+      if (needsEnable) {
+        const edit: Record<string, Object> = {};
+        edit['op'] = enabled ? 'enable_page' : 'disable_page';
+        edit['page'] = page;
+        const response = await repo.call('/api/v1/navigation', 'PATCH', edit);
+        if (!current()) return false;
+        if (!Array.isArray(response['sidebar_enabled'])) throw new Error('sidebar_enabled');
+        change['sidebar_enabled'] = response['sidebar_enabled'];
+      }
+      if (needsUnomit) {
+        const restoreEdit: Record<string, Object> = {};
+        restoreEdit['op'] = 'restore_page';
+        restoreEdit['page'] = page;
+        const restoreResponse = await repo.call('/api/v1/navigation', 'PATCH', restoreEdit);
+        if (!current()) return false;
+        if (!Array.isArray(restoreResponse['sidebar_omitted'])) throw new Error('sidebar_omitted');
+        change['sidebar_omitted'] = restoreResponse['sidebar_omitted'];
+      }
+      if (clearedHiddenPages) {
+        const pagesPayload = buildNavigationPutPayload(
+          { pages: clearedHiddenPages },
+          Wire.parse(this.model.sidebarConfig),
+          this.model.supportsSidebarVisibility()
+        );
+        const pagesResponse = await repo.call('/api/v1/navigation', 'PUT', pagesPayload);
+        if (!current()) return false;
+        change['pages'] = Wire.has(pagesResponse, 'pages') ? pagesResponse['pages'] : pagesPayload['pages'];
+      }
+      const unchanged = (model: ClientModel): boolean =>
+        (!needsEnable || JSON.stringify(model.sidebarEnabled()) === JSON.stringify(previousEnabled)) &&
+        (!needsUnomit || JSON.stringify(model.sidebarOmitted()) === JSON.stringify(previousOmitted)) &&
+        (!clearedHiddenPages || JSON.stringify(model.sidebarPagesConfig()) === JSON.stringify(previousPages));
+      if (unchanged(this.model)) this.model.applyNavigationConfig(change);
+      const parent = this.host.directoryParent();
+      if (parent && parent.scope() === scope && parent.profile.hubId === this.model.profile.hubId && unchanged(parent)) {
+        parent.applyNavigationConfig(change);
+      }
+      return true;
+    } catch (error) {
+      if (!current()) return false;
+      if (error instanceof HttpFailure && error.status === 403) this.model.navigationSyncStatus = 'readOnly';
+      this.model.sidebarVisibilityError = this.model.navigationSyncStatus === 'readOnly' ? 'navigation_read_only' : 'conversation_layout_unconfirmed';
+      return false;
+    } finally {
+      if (current()) {
+        this.navEditSequence++;
+        this.model.sidebarVisibilitySaving = false;
+      }
+    }
+  }
+  async resetSidebarVisibility(): Promise<boolean> {
+    const repo = this.repository;
+    if (!repo || !this.model.canEditSidebarVisibility()) return false;
+    const previousEnabled = this.model.sidebarEnabled();
+    const previousOmitted = this.model.sidebarOmitted();
+    const supportsV2 = this.model.supportsSidebarVisibilityV2();
+    const generation = this.model.connectionGeneration(), scope = this.model.scope();
+    const current = (): boolean => this.model.owns(generation, scope) && this.repository === repo;
+    this.model.sidebarVisibilitySaving = true;
+    this.model.sidebarVisibilityError = '';
+    this.navEditSequence++;
+    try {
+      const body: Record<string, Object> = {};
+      if (supportsV2) body['sidebar_enabled'] = [];
+      body['sidebar_omitted'] = [];
+      const response = await repo.call('/api/v1/navigation', 'PUT', body);
+      if (!current()) return false;
+      const change: Record<string, Object> = {};
+      if (supportsV2) {
+        if (!Array.isArray(response['sidebar_enabled'])) throw new Error('sidebar_enabled');
+        change['sidebar_enabled'] = response['sidebar_enabled'];
+      }
+      if (!Array.isArray(response['sidebar_omitted'])) throw new Error('sidebar_omitted');
       change['sidebar_omitted'] = response['sidebar_omitted'];
-      const unchanged = (model: ClientModel): boolean => JSON.stringify(model.sidebarOmitted()) === JSON.stringify(previous);
+      const unchanged = (model: ClientModel): boolean =>
+        (!supportsV2 || JSON.stringify(model.sidebarEnabled()) === JSON.stringify(previousEnabled)) &&
+        JSON.stringify(model.sidebarOmitted()) === JSON.stringify(previousOmitted);
       if (unchanged(this.model)) this.model.applyNavigationConfig(change);
       const parent = this.host.directoryParent();
       if (parent && parent.scope() === scope && parent.profile.hubId === this.model.profile.hubId && unchanged(parent)) {
@@ -657,7 +833,8 @@ export class ClientSessionStore {
   arrangedSidebarSpaces(available: string[]): string[] {
     const config = Wire.parse(this.model.sidebarConfig);
     return arrangeHarmonyNavigationPages(available, readSidebarPages(config['pages']),
-      parseHiddenHubPages(this.model.sidebarConfig), readSidebarOmitted(config['sidebar_omitted'])).shownSpaces;
+      parseHiddenHubPages(this.model.sidebarConfig), readSidebarOmitted(config['sidebar_omitted']),
+      readSidebarEnabled(config['sidebar_enabled']), this.model.supportsSidebarVisibilityV2()).shownSpaces;
   }
   isDirectoryChildOf(parent: ClientModel): boolean {
     return this.host.directoryParent() === parent;
@@ -670,7 +847,9 @@ export class ClientSessionStore {
     try {
       payload = buildNavigationPutPayload({
         pages: nextPages,
-        start: options.start
+        start: options.start,
+        sidebar_omitted: options.sidebar_omitted,
+        sidebar_enabled: options.sidebar_enabled
       }, Wire.parse(this.model.sidebarConfig), this.model.supportsSidebarVisibility());
     } catch (error) {
       this.model.navigationError = error instanceof Error ? error.message : 'failed';
@@ -683,9 +862,7 @@ export class ClientSessionStore {
 
     if (this.model.demo) {
       this.model.navigationSyncStatus = 'localOnly';
-      this.navPendingUpload = false;
-      this.navPagesPendingUpload = false;
-      this.navStartPendingUpload = false;
+      this.clearPendingNavigationUpload();
       this.publishNavigationToParent();
       return true;
     }
@@ -693,6 +870,8 @@ export class ClientSessionStore {
       this.navPendingUpload = true;
       if (nextPages !== undefined) this.navPagesPendingUpload = true;
       if (options.start !== undefined) this.navStartPendingUpload = true;
+      if (options.sidebar_enabled !== undefined) this.navSidebarEnabledPendingUpload = true;
+      if (options.sidebar_omitted !== undefined) this.navSidebarOmittedPendingUpload = true;
       this.model.navigationSyncStatus = 'error';
       this.publishNavigationToParent();
       return false;
@@ -702,9 +881,7 @@ export class ClientSessionStore {
     try {
       const response = await repo.call('/api/v1/navigation', 'PUT', payload);
       if (!this.model.owns(generation, scope) || this.repository !== repo || seq !== this.navEditSequence) return false;
-      this.navPendingUpload = false;
-      this.navPagesPendingUpload = false;
-      this.navStartPendingUpload = false;
+      this.clearPendingNavigationUpload();
       this.model.navigationSaving = false;
       this.model.applyNavigationConfig(response, true);
       this.publishNavigationToParent();
@@ -712,18 +889,14 @@ export class ClientSessionStore {
     } catch (error) {
       if (!this.model.owns(generation, scope) || this.repository !== repo || seq !== this.navEditSequence) return false;
       if (error instanceof HttpFailure && (error.status === 404 || error.status === 405)) {
-        this.navPendingUpload = false;
-        this.navPagesPendingUpload = false;
-        this.navStartPendingUpload = false;
+        this.clearPendingNavigationUpload();
         this.model.navigationSyncStatus = 'localOnly';
         this.model.navigationError = '';
         this.publishNavigationToParent();
         return true;
       }
       if (error instanceof HttpFailure && error.status === 403) {
-        this.navPendingUpload = false;
-        this.navPagesPendingUpload = false;
-        this.navStartPendingUpload = false;
+        this.clearPendingNavigationUpload();
         this.model.navigationSyncStatus = 'readOnly';
         this.model.navigationError = 'navigation_read_only';
         if (this.navAuthoritativeConfig) {
@@ -740,6 +913,8 @@ export class ClientSessionStore {
       this.navPendingUpload = true;
       if (nextPages !== undefined) this.navPagesPendingUpload = true;
       if (options.start !== undefined) this.navStartPendingUpload = true;
+      if (options.sidebar_enabled !== undefined) this.navSidebarEnabledPendingUpload = true;
+      if (options.sidebar_omitted !== undefined) this.navSidebarOmittedPendingUpload = true;
       this.model.navigationSyncStatus = 'error';
       this.model.navigationError = error instanceof Error && error.message ? error.message : 'failed';
       return false;
@@ -869,7 +1044,7 @@ export class ClientSessionStore {
     const prior = this.directoryCopies.get(row);
     if (prior && prior.row.matches(row, group, state)) return prior;
     const copy = row.copy(group, state);
-    const entry: DirectoryCopy = { row: copy, key: copy.key(), assistant: row.kind === 'session' && Wire.bool(row.data(), 'assistant') };
+    const entry: DirectoryCopy = { row: copy, key: copy.key(), assistant: row.kind === 'session' && Wire.bool(row.readData(), 'assistant') };
     this.directoryCopies.set(row, entry);
     return entry;
   }
@@ -882,7 +1057,7 @@ export class ClientSessionStore {
     const views: ClientModel[] = [this.model]; for (const view of this.host.views().values()) views.push(view);
     for (const view of views) {
       if (this.host.retired(view) || !profiles.has(view.profile.id) || this.host.forgettingProfiles().has(view.profile.id)) continue;
-      for (const row of view.sessions) { if (Wire.bool(row.data(), 'deleted')) continue; const entry = this.directoryRow(row, view); if (!entry.assistant) sessions.set(entry.key, entry.row); }
+      for (const row of view.sessions) { if (Wire.bool(row.readData(), 'deleted')) continue; const entry = this.directoryRow(row, view); if (!entry.assistant) sessions.set(entry.key, entry.row); }
       for (const row of view.machines) { const entry = this.directoryRow(row, view); machines.set(entry.key, entry.row); }
     }
     this.model.directorySessions = ResourceRow.reconcile(this.model.directorySessions, Array.from(sessions.values()));
@@ -923,14 +1098,14 @@ export class ClientSessionStore {
     if (this.host.attentionOwner() !== JSON.stringify([this.model.connectionGeneration(), this.model.scope()])) return 0;
     const conversationKeys = new Set<string>();
     for (const conv of this.model.conversations) {
-      if (Wire.bool(conv.data(), 'archived')) continue;
+      if (Wire.bool(conv.readData(), 'archived')) continue;
       if (conv.group && conv.group !== this.model.profile.id) continue;
       if (conv.manager && conv.manager !== this.model.profile.manager) continue;
       conversationKeys.add((conv.machine || '') + '/' + (conv.session || conv.id));
     }
     for (const todo of this.model.todos) {
       if (todo.group && todo.group !== this.model.profile.id || todo.manager && todo.manager !== this.model.profile.manager) continue;
-      const data = todo.data();
+      const data = todo.readData();
       if (!Wire.bool(data, 'quiet')) continue;
       for (const agent of Wire.rows(data, 'agents')) {
         conversationKeys.add(Wire.text(agent, 'machine_id') + '/' + Wire.text(agent, 'session_id'));
@@ -1014,11 +1189,17 @@ export class ClientSessionStore {
       if (!this.model.owns(generation, scope)) return;
       this.model.managers = ResourceRow.reconcile(this.model.managers, managers);
       this.model.rosterDefaultId = rosterDefault;
+      this.rememberRunningModules();
       this.host.updatePrivatePlacementAvailability();
       this.host.applyCountsRosterReconcile(this.activeHubKey());
     } catch (_) {
       // Older hubs without /api/v1/managers keep existing roster state.
     }
+  }
+  /** Keeps the default assistant's module flags for while it is offline, when the roster lists none. */
+  private rememberRunningModules(): void {
+    const running = this.model.defaultManagerModules();
+    if (running) this.model.rememberedHubModules = running;
   }
   applyCountsFrame(payload: string): void {
     const target = this.countsAuthority();
@@ -1043,6 +1224,8 @@ export class ClientSessionStore {
     }
   }
   queueRefresh(background: boolean = false): void {
+    // Never let background streaming events push back an already-scheduled urgent (non-background) refresh.
+    if (this.feedTimer !== -1 && !this.queuedRefreshCanWait && background) return;
     const canWait = background && (this.feedTimer === -1 || this.queuedRefreshCanWait);
     this.queuedRefreshCanWait = canWait;
     if (this.feedTimer !== -1) clearTimeout(this.feedTimer);
@@ -1050,18 +1233,29 @@ export class ClientSessionStore {
     let delayMs = 100;
     if (canWait && this.lastBackgroundRefreshAt > 0) {
       const elapsed = Date.now() - this.lastBackgroundRefreshAt;
-      const minIntervalMs = 800;
+      if (elapsed > 10000) {
+        this.backgroundBurstCount = 0;
+      }
+      const minIntervalMs = this.backgroundBurstCount >= 6 ? 5000 : this.backgroundBurstCount >= 3 ? 2500 : 800;
       if (elapsed < minIntervalMs) {
         delayMs = Math.max(100, minIntervalMs - elapsed);
       }
     }
     this.feedTimer = setTimeout((): void => {
       this.feedTimer = -1;
-      if (canWait) this.lastBackgroundRefreshAt = Date.now();
       // A push may arrive after an in-flight GET already read the previous row.
       Promise.resolve(this.refreshTask).then(async (): Promise<void> => {
         if (!this.model.owns(generation, scope)) return;
         if (canWait && this.transcript?.readingHistory) { this.heldRefresh = true; return; }
+        if (canWait) {
+          const now = Date.now();
+          if (this.lastBackgroundRefreshAt > 0 && now - this.lastBackgroundRefreshAt <= 10000) {
+            this.backgroundBurstCount = Math.min(10, this.backgroundBurstCount + 1);
+          } else {
+            this.backgroundBurstCount = 1;
+          }
+          this.lastBackgroundRefreshAt = now;
+        }
         this.heldRefresh = false; await this.model.refresh(canWait);
       }).catch((error: Error): void => { if (this.model.owns(generation, scope)) this.host.failure(error); });
     }, delayMs);
@@ -1139,6 +1333,7 @@ export class ClientSessionStore {
       this.model.managers = ResourceRow.reconcile(this.model.managers, managers);
       this.model.rosterDefaultId = rosterDefault;
       if (managersReadOk) {
+        this.rememberRunningModules();
         this.host.applyCountsRosterReconcile(this.activeHubKey());
       }
       if (managersReadOk && repo.transport === transport) {
@@ -1213,22 +1408,61 @@ export class ClientSessionStore {
         this.model.selected.raw === beforeRaw && this.model.selected.state === beforeState;
       const subscribed = directoryEvent && sameChat && this.host.transcriptKey() === this.model.target() && this.transcript?.canDeferDirectoryRead();
       if (this.model.isChat() && this.host.chatVisible() && !subscribed) await this.model.loadChat(this.model.selected);
-      else if (this.model.isChat() && (this.host.decisionsVisible() || this.host.chatVisible())) await this.model.refreshDecisions();
-      else this.host.readInteractionSnapshot().catch((): void => {});
+      else if (this.model.isChat() && (this.host.decisionsVisible() || this.host.chatVisible())) {
+        const ixNow = Date.now();
+        if (!directoryEvent || this.interactionsRefreshDirty || this.lastInteractionsRefreshAt === 0 || (ixNow - this.lastInteractionsRefreshAt >= 30000)) {
+          this.interactionsRefreshDirty = false;
+          try {
+            await this.model.refreshDecisions();
+            if (ownsRead()) this.lastInteractionsRefreshAt = Date.now();
+          } catch (err) {
+            if (ownsRead()) this.interactionsRefreshDirty = true;
+            throw err as Error;
+          }
+        }
+      } else {
+        const ixNow = Date.now();
+        if (!directoryEvent || this.interactionsRefreshDirty || this.lastInteractionsRefreshAt === 0 || (ixNow - this.lastInteractionsRefreshAt >= 30000)) {
+          this.interactionsRefreshDirty = false;
+          this.host.readInteractionSnapshot().then((): void => {
+            if (ownsRead()) this.lastInteractionsRefreshAt = Date.now();
+          }).catch((): void => {
+            if (ownsRead()) this.interactionsRefreshDirty = true;
+          });
+        }
+      }
       if (!ownsRead()) return;
       const listNow = Date.now();
-      const shouldRefreshTodo = !directoryEvent || this.todoRefreshDirty || this.model.section === 5 || (listNow - this.lastTodoRefreshAt >= 60000);
+      const todoIntervalMs = this.model.section === 5 ? 30000 : 60000;
+      const shouldRefreshTodo = !directoryEvent || this.todoRefreshDirty || this.lastTodoRefreshAt === 0 || (listNow - this.lastTodoRefreshAt >= todoIntervalMs);
       if (shouldRefreshTodo) {
         this.todoRefreshDirty = false;
-        this.lastTodoRefreshAt = listNow;
-        this.host.refreshPhoneList('todo', repo, generation, scope, false).catch((): void => {});
+        this.host.refreshPhoneList('todo', repo, generation, scope, false).then((): void => {
+          if (ownsRead()) this.lastTodoRefreshAt = Date.now();
+        }).catch((): void => {
+          if (ownsRead()) this.todoRefreshDirty = true;
+        });
       }
-      const shouldRefreshInbox = !directoryEvent || this.inboxRefreshDirty || this.model.section === 2 || (listNow - this.lastInboxRefreshAt >= 60000);
+      const inboxWasDirty = this.inboxRefreshDirty;
+      const inboxIntervalMs = this.model.section === 2 ? 30000 : 60000;
+      const shouldRefreshInbox = !directoryEvent || inboxWasDirty || this.lastInboxRefreshAt === 0 || (listNow - this.lastInboxRefreshAt >= inboxIntervalMs);
       if (shouldRefreshInbox) {
         this.inboxRefreshDirty = false;
-        this.lastInboxRefreshAt = listNow;
-        if (this.model.section === 2) await this.host.refreshPhoneList('inbox', repo, generation, scope, true);
-        else if (!this.model.isDetached()) this.host.refreshPhoneList('inbox', repo, generation, scope, false).catch((): void => {});
+        if (this.model.section === 2) {
+          try {
+            await this.host.refreshPhoneList('inbox', repo, generation, scope, !directoryEvent || inboxWasDirty);
+            if (ownsRead()) this.lastInboxRefreshAt = Date.now();
+          } catch (err) {
+            if (ownsRead()) this.inboxRefreshDirty = true;
+            throw err as Error;
+          }
+        } else if (!this.model.isDetached()) {
+          this.host.refreshPhoneList('inbox', repo, generation, scope, false).then((): void => {
+            if (ownsRead()) this.lastInboxRefreshAt = Date.now();
+          }).catch((): void => {
+            if (ownsRead()) this.inboxRefreshDirty = true;
+          });
+        }
       }
       if (!ownsRead()) return;
       const shouldRefreshSettings = !directoryEvent || this.settingsRefreshDirty || (listNow - this.lastSettingsRefreshAt >= 60000);
@@ -1410,32 +1644,31 @@ export class ClientSessionStore {
     if (this.model.demo || !current()) return;
     if (this.navPendingUpload) {
       const pages = this.model.sidebarPagesConfig();
-      const sendPages = this.navPagesPendingUpload || !this.navStartPendingUpload;
+      const hasVisibilityPending = this.navSidebarEnabledPendingUpload || this.navSidebarOmittedPendingUpload;
+      const sendPages = this.navPagesPendingUpload || (!this.navStartPendingUpload && !hasVisibilityPending);
+      const sendEnabled = this.navSidebarEnabledPendingUpload && this.model.supportsSidebarVisibilityV2();
+      const sendOmitted = this.navSidebarOmittedPendingUpload && this.model.supportsSidebarVisibility();
       try {
         const patch: Record<string, Object> = buildNavigationPutPayload({
           pages: sendPages ? pages : undefined,
-          start: this.navStartPendingUpload ? this.model.startPageKey : (this.model.startPageKey || undefined)
+          start: this.navStartPendingUpload ? this.model.startPageKey : (this.model.startPageKey || undefined),
+          sidebar_enabled: sendEnabled ? this.model.sidebarEnabled() : undefined,
+          sidebar_omitted: sendOmitted ? this.model.sidebarOmitted() : undefined
         }, Wire.parse(this.model.sidebarConfig), this.model.supportsSidebarVisibility());
         const pushed = await repo.call('/api/v1/navigation', 'PUT', patch, '', current);
         if (!current()) return;
-        this.navPendingUpload = false;
-        this.navPagesPendingUpload = false;
-        this.navStartPendingUpload = false;
+        this.clearPendingNavigationUpload();
         this.model.applyNavigationConfig(pushed, true);
         return;
       } catch (error) {
         if (!current()) return;
         if (error instanceof HttpFailure && (error.status === 404 || error.status === 405)) {
-          this.navPendingUpload = false;
-          this.navPagesPendingUpload = false;
-          this.navStartPendingUpload = false;
+          this.clearPendingNavigationUpload();
           this.model.navigationSyncStatus = 'localOnly';
           return;
         }
         if (error instanceof HttpFailure && error.status === 403) {
-          this.navPendingUpload = false;
-          this.navPagesPendingUpload = false;
-          this.navStartPendingUpload = false;
+          this.clearPendingNavigationUpload();
           this.model.navigationSyncStatus = 'readOnly';
         }
       }
@@ -2007,13 +2240,13 @@ export class ClientSessionStore {
     const main = this.model.mainId, mainMachine = this.model.mainMachineId, group = this.model.profile.id, manager = this.model.profile.manager;
     const open = this.model.conversations.filter((row: ResourceRow): boolean => {
       const id = row.session || row.id;
-      const data = row.data();
+      const data = row.readData();
       return id.length > 0 && (!row.group || row.group === group) && (!row.manager || row.manager === manager) &&
         !(id === main && (!mainMachine || row.machine === mainMachine)) && !Wire.bool(data, 'archived') &&
         Wire.text(data, 'origin').trim() !== 'aside';
     });
     const timestamp = (row: ResourceRow): number => {
-      const data = row.data();
+      const data = row.readData();
       const raw = Wire.text(data, 'updated_at', Wire.text(data, 'created_at'));
       const stamp = Date.parse(raw);
       if (!Number.isFinite(stamp)) return Number.NEGATIVE_INFINITY;

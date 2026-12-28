@@ -10,7 +10,6 @@ import { ClientModel } from '../models/ClientModel';
 import { ResourceRow, Wire } from '../models/Wire';
 import { ProjectCatalog, ProjectWorktree } from '../models/ProjectCatalog';
 import { NavigationContext } from '../models/NavigationContext';
-import { AgentReconnectRetryCoordinator, AgentStartBlocker, resolveDefaultAgentFolder } from '../core/NewAgentStart';
 import { Pairing, PairingTarget } from '../platform/Pairing';
 import { classifyUnrecognizedPairQr, phonePairScanner } from '../platform/PhonePairScanner';
 import { PairingSsh } from '../models/PairingSsh';
@@ -66,6 +65,12 @@ export function classifyIndexPairFailure(error: Error): PairFailureResolution {
     typeof raw === 'number' ? String(raw) : 'pairing_failed';
   if (['cloudflare_access_required', 'cloudflare_access_rejected', 'cloudflare_access_incomplete', 'cloudflare_access_invalid'].includes(name)) {
     return { diagnosticCode, errorKey: name, expandAccess: true };
+  }
+  if (name === 'phone_pair_computer_link') {
+    return { diagnosticCode, errorKey: 'phone_pair_computer_link', expandAccess: false };
+  }
+  if (['hub_identity_mismatch', 'hub_pin_mismatch', 'tls_pin_mismatch'].includes(name)) {
+    return { diagnosticCode, errorKey: 'hub_identity_error', expandAccess: false };
   }
   return {
     diagnosticCode,
@@ -208,7 +213,6 @@ export interface IndexXiaoYiRouteHost {
   newConversation: () => void;
   routeOverview: (place: string, tab: string) => void;
   openLinkedResource: (row: ResourceRow) => void;
-  openSpeechSetup: () => void;
   openSettings: (page: string, fromPlace?: boolean) => void;
   openPhoneSettingsPage: (page: string) => void;
   openInboxHistory: (focus?: string) => void;
@@ -275,11 +279,7 @@ export function dispatchXiaoYiRoute(host: IndexXiaoYiRouteHost): void {
   if (dest === 'knowledge') { host.openSpace(model.knowledgePageVisible() ? 'knowledge' : 'persona'); return; }
   if (dest === 'health') { host.openSpace('health'); return; }
   if (dest === 'voice' || dest === 'call') {
-    if (!deviceFeatures.canStartVoice() && !model.demo && deviceFeatures.voiceCallsOffer) {
-      host.openSpeechSetup();
-    } else {
-      host.openSettings('voice', true);
-    }
+    host.openSettings('voice', true);
     return;
   }
   if (dest === 'inbox_history' || dest === 'notifications') { host.openInboxHistory(Wire.text(parsed, 'focus')); return; }
@@ -694,7 +694,11 @@ export async function runIndexConnectPairing(host: IndexPairingHost): Promise<vo
   host.model.busy = true;
   host.model.error = '';
   try {
-    const input = isPairingAddress(addr.trim()) ? Pairing.parse(addr.trim()) : Pairing.manual(addr.trim(), code.trim());
+    const trimmedAddr = addr.trim();
+    if (!isPairingAddress(trimmedAddr) && classifyUnrecognizedPairQr(trimmedAddr) === 'phone_pair_computer_link') {
+      throw new Error('phone_pair_computer_link');
+    }
+    const input = isPairingAddress(trimmedAddr) ? Pairing.parse(trimmedAddr) : Pairing.manual(trimmedAddr, code.trim());
     input.setCloudflareAccess(aid, asec);
     const pairing = host.pairSsh.prepare(input, current);
     const target: PairingTarget = await pairing.inspect();
@@ -718,91 +722,6 @@ export async function runIndexConnectPairing(host: IndexPairingHost): Promise<vo
     host.onPairFailure(error as Error);
   } finally {
     if (host.model.owns(generation, scope)) host.model.busy = false;
-  }
-}
-
-export interface IndexAgentBlockerHost {
-  agentModel: ClientModel;
-  agentMachines: () => ResourceRow[];
-  chosenAgentMachine: () => ResourceRow | undefined;
-  agentMachineOnline: (row: ResourceRow) => boolean;
-  agentFingerprint: () => string;
-  agentWaitingForReconnect: boolean;
-  setAgentWaitingForReconnect: (v: boolean) => void;
-  agentReconnectRetry: AgentReconnectRetryCoordinator | undefined;
-  pickAgentMachine: (row: ResourceRow) => Promise<void>;
-  openAgentPicker: (kind: string) => void;
-  focusPrompt: () => void;
-}
-
-export function executeIndexBlockerAction(host: IndexAgentBlockerHost, blocker: AgentStartBlocker): void {
-  if (blocker.recovery === 'waitReconnect') {
-    if (host.agentWaitingForReconnect) {
-      host.setAgentWaitingForReconnect(false);
-      host.agentReconnectRetry?.disarm();
-    } else {
-      const machine = host.chosenAgentMachine();
-      const online = host.agentModel.connected && !!machine && host.agentMachineOnline(machine);
-      host.setAgentWaitingForReconnect(true);
-      host.agentReconnectRetry?.arm(host.agentFingerprint(), online, host.agentModel.connectionGeneration());
-    }
-    return;
-  }
-  if (blocker.recovery === 'pickOnlineMachine') {
-    const online = host.agentMachines().find((m: ResourceRow) => host.agentMachineOnline(m));
-    if (online) void host.pickAgentMachine(online);
-    return;
-  }
-  if (blocker.recovery === 'pickFolder') { host.openAgentPicker('folder'); return; }
-  if (blocker.recovery === 'pickLauncher') { host.openAgentPicker('launcher'); return; }
-  if (blocker.recovery === 'focusPrompt') host.focusPrompt();
-}
-
-export interface IndexAgentConnectivityHost {
-  agentModel: ClientModel;
-  chosenAgentMachine: () => ResourceRow | undefined;
-  agentMachineOnline: (row: ResourceRow) => boolean;
-  switchingAgentMachine: boolean;
-  creatingAgent: boolean;
-  launchListReady: boolean;
-  loadingLaunchers: boolean;
-  directory: string;
-  pickedAgentTree: string;
-  agentPanelOpen: boolean;
-  recentDirs: string[];
-  agentWaitingForReconnect: boolean;
-  agentReconnectRetry: AgentReconnectRetryCoordinator | undefined;
-  agentFingerprint: () => string;
-  loadAgentLaunchers: () => void;
-  setDefaultDirectory: (dir: string) => void;
-  loadInitialAgentDirectory: () => void;
-  onAutoStartReady: () => void;
-}
-
-export function handleIndexAgentConnectivityChanged(host: IndexAgentConnectivityHost): void {
-  const machine = host.chosenAgentMachine();
-  const online = host.agentModel.connected && !!machine && host.agentMachineOnline(machine);
-  if (online && !host.switchingAgentMachine && !host.creatingAgent) {
-    if (!host.launchListReady && !host.loadingLaunchers) {
-      host.loadAgentLaunchers();
-    }
-    if (!host.directory && !host.pickedAgentTree && !host.agentPanelOpen && machine) {
-      const home = Wire.text(machine.data(), 'home');
-      const fallback = resolveDefaultAgentFolder({
-        saved: host.directory,
-        recentDirs: host.recentDirs,
-        machineId: machine.id,
-        machineManager: host.agentModel.profile.manager,
-        machineGroup: host.agentModel.profile.id,
-        machineHome: home
-      });
-      if (fallback) host.setDefaultDirectory(fallback);
-      host.loadInitialAgentDirectory();
-    }
-  }
-  if (!host.agentWaitingForReconnect) return;
-  if (host.agentReconnectRetry?.shouldAutoRetry(online, host.agentModel.connectionGeneration(), host.agentFingerprint())) {
-    host.onAutoStartReady();
   }
 }
 

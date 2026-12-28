@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { FULL_TASK_TRAY, placeEntries } from "../../test/placed-entries";
 import { act, StrictMode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -62,6 +63,7 @@ const feed: FeedItem[] = [
 ];
 
 beforeEach(async () => {
+  placeEntries(FULL_TASK_TRAY);
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(now);
   writes = [];
@@ -997,6 +999,20 @@ describe("Assistant Needs you / In progress trays", () => {
     expect(row.getAttribute("data-counts-open")).toBe("true");
     expect(dockTitles()).not.toContain("Decide the release");
     expect(dockTitles()).not.toContain("Collect the quotes");
+  });
+
+  it("keeps a legacy task with only released Agents out of the starting state and the dock", async () => {
+    const title = "Example historical task";
+    moreTodos = [{
+      id: "example-history", title, origin: conversation, plan_id: "example-old-plan", created_at: at, updated_at: at,
+      agents: [{ machine_id: "demo", session_id: "example-past-agent", linked_at: at, released_at: at }],
+    }];
+    await act(async () => { await refreshTodos(); });
+    act(() => entry("running").click());
+    const row = trayRow(title)!;
+    expect(row.querySelector("[data-task-status]")!.textContent).toBe(stateName("not_started"));
+    expect(row.querySelector("[data-shape='arc']")).toBeNull();
+    expect(dockTitles()).not.toContain(title);
   });
 
   it("says Starting while a plan that took over a to-do starts its Agent, and moves it to Needs you once that start failed (#7552)", async () => {

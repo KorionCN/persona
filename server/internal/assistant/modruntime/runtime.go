@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/kernel"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/healthhost"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
@@ -105,6 +106,16 @@ func (r *Runtime) OwnedScheduleConsumer(id, slot string) (modapi.ScheduleConsume
 		return nil, false
 	}
 	return s.Kernel().ScheduleConsumer(id, slot)
+}
+
+// EventConsumer returns the live consumer registered for an internal event
+// name in the current generation. It is absent while the module is unloaded.
+func (r *Runtime) EventConsumer(name string) (modapi.EventConsumer, bool) {
+	s := r.Current()
+	if s == nil || s.Kernel() == nil {
+		return nil, false
+	}
+	return s.Kernel().EventConsumer(name)
 }
 
 // RemovedModules returns module ids present in before but absent from after,
@@ -293,7 +304,11 @@ func (r *Runtime) PublishSettled(sw settings.ModuleSwitch, changed func(toolsCha
 func (s *Snapshot) withHotChoices(sw settings.ModuleSwitch) []string {
 	desired := sw.OffFor(settings.ModuleOptIns(s.kernel.OptIn()))
 	off := slices.Clone(s.off)
-	for _, id := range s.kernel.HotModules() {
+	hot := s.kernel.HotModules()
+	if !slices.Contains(hot, healthhost.ModuleID) { // built out, its switch still governs the claimed extension
+		hot = append(hot, healthhost.ModuleID)
+	}
+	for _, id := range hot {
 		switch {
 		case slices.Contains(desired, id) && !slices.Contains(off, id):
 			off = append(off, id)

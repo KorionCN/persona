@@ -66,7 +66,7 @@ func (r *sandboxRun) writeAPI(vm *goja.Runtime, builtins *pristineBuiltins, toJS
 	}
 	plan := vm.NewObject()
 	_ = plan.Set("add", func(call goja.FunctionCall) goja.Value {
-		if r.exec.planHook == nil {
+		if r.exec.planHook == nil || r.maxWrites <= 0 {
 			return fail("plan.add", NewCodedError("plan_not_allowed", "write plans are not enabled for this session"))
 		}
 		tool, params, reason, err := intent("plan.add", call)
@@ -80,7 +80,7 @@ func (r *sandboxRun) writeAPI(vm *goja.Runtime, builtins *pristineBuiltins, toJS
 		if !found {
 			return fail(tool, NewCodedError("unknown_tool", unknownToolMessage(tool, r.exec.catalogToolMap())))
 		}
-		if reason := r.writeUnsupportedReason(tool); reason != "" {
+		if reason := r.exec.planUnsupportedReason(tool); reason != "" {
 			return fail(tool, NewCodedError("write_not_allowed", reason))
 		}
 		if spec.Access() != AccessWrite {

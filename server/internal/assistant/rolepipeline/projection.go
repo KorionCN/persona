@@ -164,7 +164,7 @@ func HasVerdictStage(p *assistantwire.RolePipeline) bool {
 
 // StageBoundToAgent says the current stage's prompt was delivered as the first prompt of this exact session.
 func StageBoundToAgent(p *assistantwire.RolePipeline, machine assistantwire.RolePipelineMachineID, session assistantwire.RolePipelineSessionID) bool {
-	if p == nil || p.Current < 0 || p.Current >= len(p.Stages) {
+	if p == nil || p.HandoffPending || p.Current < 0 || p.Current >= len(p.Stages) {
 		return false
 	}
 	ss, ok := StageSessionFor(p, p.Current)
@@ -338,7 +338,7 @@ func StartRequest(spec *assistantwire.RolePipelinePlanSpec, roles []assistantwir
 // BlocksReview reports whether a running pipeline has not passed its final contract yet, and why. An agent that
 // stops in the middle of a stage is not a finished task, and must not wake the supervisor for task_review.
 func BlocksReview(p *assistantwire.RolePipeline) (bool, string) {
-	if p == nil || FinalPassed(p) {
+	if p == nil || FinalPassed(p) || handedOffActive(p) { // its supervisor has it, and judges the task as a whole
 		return false, ""
 	}
 	if p.State != assistantwire.RolePipelineRunning && p.State != assistantwire.RolePipelineStateRework && p.State != assistantwire.RolePipelineReady {
@@ -360,10 +360,13 @@ func BindStageSession(p *assistantwire.RolePipeline, session assistantwire.RoleP
 	if session.StageIndex == p.Current && StageBoundToAgent(p, session.MachineID, session.SessionID) {
 		return false
 	}
-	session.Model, session.At = cmpOr(session.Model, p.Stages[session.StageIndex].Model), now
+	if session.At = now; session.InsteadOf == "" { // the stage's model is its role's, not a stand-in's
+		session.Model = cmpOr(session.Model, p.Stages[session.StageIndex].Model)
+	}
 	p.StageSessions = append(p.StageSessions, session)
 	if session.StageIndex == p.Current {
 		p.ReceiptNudge = nil
+		p.HandoffPending = false
 	}
 	return true
 }
@@ -407,10 +410,11 @@ func SyncTaskReviewWithRequest(p *assistantwire.RolePipeline, verdict, note stri
 	}
 	switch verdict {
 	case "accepted":
-		p.HandedOffToSupervisor, p.HandoffPriorState, p.HandoffNote, p.Supervisor, p.HandoffNotifiedAt = false, "", "", "", time.Time{}
+		endHandoff(p)
 		p.ReceiptNudge = nil
 		if p.State == assistantwire.RolePipelinePendingReview && FinalPassed(p) {
 			p.PersonalTurn = nil
+			p.HandoffPending = false
 			p.State = assistantwire.RolePipelineCompleted
 			p.UpdatedAt = now
 			return TaskReviewSync{Changed: true}
@@ -425,20 +429,17 @@ func SyncTaskReviewWithRequest(p *assistantwire.RolePipeline, verdict, note stri
 		}
 		return TaskReviewSync{}
 	case "cancelled":
-		p.PersonalTurn = nil
-		p.ReceiptNudge = nil
-		p.HandedOffToSupervisor, p.HandoffPriorState, p.HandoffNote, p.Supervisor, p.HandoffNotifiedAt = false, "", "", "", time.Time{}
-		p.State = assistantwire.RolePipelineCancelled
-		p.ClosedReason, p.ClosedAt = assistantwire.RolePipelineClosedTaskCancelled, now
-		p.UpdatedAt = now
-		return TaskReviewSync{Changed: true}
+		if CloseForTask(p, assistantwire.RolePipelineClosedTaskCancelled, now) {
+			return TaskReviewSync{Changed: true}
+		}
+		return TaskReviewSync{}
 	case TaskReviewStartFailed:
 		if p.State == assistantwire.RolePipelineCompleted || p.State == assistantwire.RolePipelineCancelled {
 			return TaskReviewSync{}
 		}
-		changed := p.Delivery != nil || p.PersonalTurn != nil || p.ReceiptNudge != nil || p.HandedOffToSupervisor || !p.HandoffNotifiedAt.IsZero()
-		p.Delivery, p.PersonalTurn, p.ReceiptNudge = nil, nil, nil
-		p.HandedOffToSupervisor, p.HandoffPriorState, p.HandoffNote, p.Supervisor, p.HandoffNotifiedAt = false, "", "", "", time.Time{}
+		changed := p.Delivery != nil || p.HandoffPending || p.PersonalTurn != nil || p.ReceiptNudge != nil || p.HandedOffToSupervisor || !p.HandoffNotifiedAt.IsZero()
+		p.Delivery, p.HandoffPending, p.PersonalTurn, p.ReceiptNudge = nil, false, nil, nil
+		endHandoff(p)
 		if p.State == assistantwire.RolePipelineNeedsUser || p.State == assistantwire.RolePipelineReady {
 			p.State = stageActiveState(p)
 			changed = true
@@ -452,7 +453,7 @@ func SyncTaskReviewWithRequest(p *assistantwire.RolePipeline, verdict, note stri
 			return TaskReviewSync{}
 		}
 		p.ReceiptNudge = nil
-		p.HandedOffToSupervisor, p.HandoffPriorState, p.HandoffNote, p.Supervisor, p.HandoffNotifiedAt = false, "", "", "", time.Time{}
+		endHandoff(p)
 		if p.CancelKey != "" {
 			if p.CancelReceipts == nil {
 				p.CancelReceipts = make(map[string]bool)
@@ -461,7 +462,7 @@ func SyncTaskReviewWithRequest(p *assistantwire.RolePipeline, verdict, note stri
 		}
 		p.ClosedReason, p.ClosedAt, p.CancelKey = "", time.Time{}, ""
 		p.State = stageActiveState(p)
-		EnterParallelStage(p, p.Current)
+		reopenParallel(p, now)
 		p.UpdatedAt = now
 		return TaskReviewSync{Changed: true, Dispatch: true}
 	case TaskReviewCompleted:
@@ -533,6 +534,9 @@ func cmpOr(a, b string) string {
 
 // StageMessage renders the compact handoff an advancing stage receives on an existing or newly started Agent.
 func StageMessage(p *assistantwire.RolePipeline, stageIndex int, locale, title, notes string) string {
+	if p == nil || stageIndex < 0 || stageIndex >= len(p.Stages) {
+		return ""
+	}
 	language := answerlang.Of(locale)
 	stage := p.Stages[stageIndex]
 	var rework *assistantwire.RolePipelineRework
@@ -562,14 +566,52 @@ func StageMessage(p *assistantwire.RolePipeline, stageIndex int, locale, title, 
 		}
 	}
 	rendered := prompts.RenderRoleStage(prompt)
-	if n := len(p.HotSwaps); n > 0 {
-		swap := p.HotSwaps[n-1]
-		if !swap.HandoffSent && swap.StageIndex == stageIndex && swap.ToRole == stage.Role {
-			summary, findings := HandoffEvidence(p, stageIndex)
-			return prompts.RenderRoleHotSwap(prompts.RoleHotSwapPrompt{Language: language, Index: stageIndex + 1, Total: len(p.Stages), FromRole: string(swap.FromRole), ToRole: string(swap.ToRole), Summary: summary, Findings: strings.Join(findings, "; "), Reason: swap.Reason, Prompt: rendered})
-		}
+	if swap := pendingHotSwap(p, stageIndex); swap != nil && (p.Delivery == nil || ownsHotSwapDelivery(p.Delivery, *swap)) {
+		summary, findings := HandoffEvidence(p, stageIndex)
+		return prompts.RenderRoleHotSwap(prompts.RoleHotSwapPrompt{Language: language, Index: stageIndex + 1, Total: len(p.Stages), FromRole: string(swap.FromRole), ToRole: string(swap.ToRole), Summary: summary, Findings: strings.Join(findings, "; "), Reason: swap.Reason, Prompt: rendered})
 	}
 	return rendered
+}
+
+// pendingHotSwap finds the latest switch for this stage. Switches recorded for
+// later stages cannot hide a current switch whose delivery has yet to finish.
+func pendingHotSwap(p *assistantwire.RolePipeline, stageIndex int) *assistantwire.RolePipelineHotSwap {
+	if stageIndex < 0 || stageIndex >= len(p.Stages) {
+		return nil
+	}
+	for i := len(p.HotSwaps) - 1; i >= 0; i-- {
+		swap := &p.HotSwaps[i]
+		if swap.StageIndex == stageIndex {
+			if !swap.HandoffSent && swap.ToRole == p.Stages[stageIndex].Role {
+				return swap
+			}
+			return nil
+		}
+	}
+	return nil
+}
+
+func hotSwapKey(swap assistantwire.RolePipelineHotSwap) string {
+	return fmt.Sprintf("%d:%s:%s", swap.StageIndex, swap.At.UTC().Format(time.RFC3339Nano), swap.RequestKey)
+}
+
+func pendingHotSwapKey(p *assistantwire.RolePipeline, stageIndex int) string {
+	if swap := pendingHotSwap(p, stageIndex); swap != nil {
+		return hotSwapKey(*swap)
+	}
+	return ""
+}
+
+func ownsHotSwapDelivery(d *assistantwire.RoleStageDelivery, swap assistantwire.RolePipelineHotSwap) bool {
+	if d == nil || d.Target.StageIndex != swap.StageIndex {
+		return false
+	}
+	if d.HotSwapKey != "" {
+		return d.HotSwapKey == hotSwapKey(swap)
+	}
+	// An old manager omitted the switch identity. A same-stage switch that
+	// predates the persisted claim is the only switch that claim could carry.
+	return !d.Target.At.Before(swap.At)
 }
 
 const (
@@ -806,10 +848,12 @@ func HandoffDraft(p *assistantwire.RolePipeline, stage assistantwire.RolePipelin
 		return d, prev, true
 	}
 	mode := confirmed
+	hasPriorWriter := !prev.ReadOnly
 	if mode == "" {
 		if !prev.ReadOnly {
 			mode = WriterMode(prior)
 		} else if ss, ok := WriterFor(p, prev); ok {
+			hasPriorWriter = true
 			writerLaunch := launchFor(ss)
 			mode = WriterMode(writerLaunch)
 			// Only inherit full/bypassPermissions on rework when provenance proves the
@@ -835,6 +879,11 @@ func HandoffDraft(p *assistantwire.RolePipeline, stage assistantwire.RolePipelin
 		if stage.Worktree && (confirmed != "" || !prev.ReadOnly && prev.At.IsZero() && len(p.StageSessions) > 0) {
 			prev.Worktree = true
 		}
+	} else if planCap != "" {
+		d.Capability = planCap
+	} else if hasPriorWriter {
+		// A prior writer whose authority could not be proven stays workspace-bound (fail-closed).
+		d.Capability = "workspace"
 	}
 	if mode == proto.ModePlan {
 		return d, prev, !prev.ReadOnly && prior.Capability == planCap && prior.EffectiveLegacyMode() == mode
@@ -845,8 +894,6 @@ func HandoffDraft(p *assistantwire.RolePipeline, stage assistantwire.RolePipelin
 // WorkerDraft carries only explicit swap dimensions. Ordinary starts use the live role.
 func WorkerDraft(p *assistantwire.RolePipeline, stage assistantwire.RolePipelineStage, machine, cwd string) assistantwire.LaunchDraftInput {
 	d := assistantwire.LaunchDraftInput{Machine: machine, Workdir: cwd, Preset: string(stage.Role), Todo: string(p.TodoID), ReadonlyWork: stage.ReadOnly}
-	// An unconfirmed writer without a prior task grant stays workspace-bound.
-	d.Capability = "workspace"
 	if stage.ReadOnly {
 		d.Capability, d.LegacyPermissionMode = "readonly", "plan"
 	}
@@ -869,6 +916,21 @@ func ResolvedStage(stage assistantwire.RolePipelineStage, r assistantwire.Resolv
 		runtime = ""
 	}
 	return StageLaunch{Launcher: r.LegacyLauncher, Runtime: runtime, Model: r.EffectiveModel(), Channel: r.Channel, Effort: r.Effort, Speed: r.Speed, ReadOnly: r.Capability == "readonly", Worktree: stage.Worktree}
+}
+
+// PreviewPlan normalizes a planned task's role pipeline before approval, returning (nil, nil) when
+// collaboration roles are disabled or unavailable.
+func PreviewPlan(spec *assistantwire.RolePipelinePlanSpec, title string, readonly bool, maxRework int, now time.Time, roles []assistantwire.CollaborationRole) (*assistantwire.RolePipeline, error) {
+	if spec == nil || !spec.Enabled || roles == nil {
+		return nil, nil
+	}
+	in, _ := StartRequest(spec, roles, readonly)
+	return Normalize("plan", title, in, maxRework, now, roles)
+}
+
+// PureReadOnly reports whether every stage of p is read-only and requires no worktree.
+func PureReadOnly(p *assistantwire.RolePipeline) bool {
+	return p != nil && !slices.ContainsFunc(p.Stages, func(st assistantwire.RolePipelineStage) bool { return !st.ReadOnly || st.Worktree })
 }
 
 // PreviewDirect checks the entire plan before agent_start creates a terminal.

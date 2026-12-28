@@ -633,15 +633,14 @@ export class ConversationMessages {
     const result = extractSessionContextDiagnostic(source.data());
     // The composer already owns the context meter. Preserve cache diagnostics without repeating its counts.
     if (!result || this.viewingHistory) return result;
-    return result.cacheHitPercent !== null || result.cacheExpired ? result : null;
+    return result.cacheHitPercent !== null ? result : null;
   }
 
   sessionDiagnosticText(): string {
     const data = this.sessionDiagnostics;
     if (!data) return '';
     const context = this.viewingHistory ? contextMeter(data.contextTokens, data.contextWindow, tr) : '';
-    const cache = data.cacheHitPercent !== null ? tr('context_cache_hit').replace('{rate}', String(data.cacheHitPercent)) :
-      (data.cacheExpired ? tr('context_cache_expired') : '');
+    const cache = data.cacheHitPercent !== null ? tr('context_cache_hit').replace('{rate}', String(data.cacheHitPercent)) : '';
     return [context, cache].filter((part: string): boolean => !!part).join(' · ');
   }
 
@@ -860,8 +859,15 @@ export class ConversationMessages {
       this.viewingHistory || message.historical
     );
   }
-  offersInlineTranslateButton(message: ChatMessage): boolean {
+  /** Translate is offered on a finished reply, unless the owner switched it off and none is on this one. */
+  offersTranslation(message: ChatMessage): boolean {
     if (!this.isTranslationCandidate(message)) return false;
+    if (!this.translationStore.isSwitchedOff(this.model.scope())) return true;
+    const entry = this.translationEntry(message);
+    return !!entry && (entry.shown || entry.running);
+  }
+  offersInlineTranslateButton(message: ChatMessage): boolean {
+    if (!this.offersTranslation(message)) return false;
     const entry = this.translationEntry(message);
     if (entry && (entry.shown || entry.running || !!entry.error)) return true;
     return offersReplyTranslation(message.textLang, this.model.replyTranslationTarget());

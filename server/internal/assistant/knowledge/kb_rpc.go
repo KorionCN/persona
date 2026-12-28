@@ -366,6 +366,9 @@ func (s *Component) kbRecentRPC(ctx context.Context, recent assistantwire.KBRece
 	if recent.Limit == 0 {
 		recent.Limit = 50
 	}
+	if recent.ByObserved && recent.ByModified {
+		return nil, kbInvalidParams(method, "by_observed and by_modified cannot both be true")
+	}
 	e, err := s.Get(ctx)
 	if err != nil {
 		return nil, kbRPCError(err)
@@ -379,17 +382,23 @@ func (s *Component) kbRecentRPC(ctx context.Context, recent assistantwire.KBRece
 				return nil, kbRPCError(listErr)
 			}
 			for _, en := range kb.FilterVisibleSensitive(entries, hider.entryHidden) {
-				if e.EntryInRange(en, recent.ByModified, since, until) {
+				if recent.ByObserved {
+					items = append(items, en)
+				} else if e.EntryInRange(en, recent.ByModified, since, until) {
 					items = append(items, en)
 				}
 			}
 		}
-		slices.SortStableFunc(items, func(a, b kb.Entry) int {
-			if c := kb.EntryTime(b, recent.ByModified).Compare(kb.EntryTime(a, recent.ByModified)); c != 0 {
-				return c
-			}
-			return b.Updated.Compare(a.Updated)
-		})
+		if recent.ByObserved {
+			items = kb.ObservedRecentEntriesInZone(items, e.Store.Zone(), since, until)
+		} else {
+			slices.SortStableFunc(items, func(a, b kb.Entry) int {
+				if c := kb.EntryTime(b, recent.ByModified).Compare(kb.EntryTime(a, recent.ByModified)); c != 0 {
+					return c
+				}
+				return b.Updated.Compare(a.Updated)
+			})
+		}
 		total := len(items)
 		start, end, next := kb.Page(total, recent.Offset, recent.Limit)
 		return &assistantwire.KBRecentResult{Items: kb.ScrubEntryEvidence(items[start:end], hider.hidden), Total: total, NextOffset: next}, nil
@@ -409,13 +418,9 @@ func (c *Component) kbGetRPC(ctx context.Context, get assistantwire.KBGetParams)
 	if err != nil {
 		return nil, kbRPCError(err)
 	}
-	cached, err := doExtRead(c, ctx, e, method, kbGetParamsKey(get), cloneKBGetCached, costKBGetCached, func(rctx context.Context, grant DocGrant) (*kbGetCached, error) {
+	read := func(rctx context.Context, grant DocGrant) (*assistantwire.KBGetResult, error) {
 		if get.IDs != nil {
-			res, docErr := e.Store.GetDocuments(rctx, get, (&grantHider{grant: grant}).entryHidden)
-			if docErr != nil {
-				return nil, docErr
-			}
-			return &kbGetCached{result: res}, nil
+			return e.Store.GetDocuments(rctx, get, (&grantHider{grant: grant}).entryHidden)
 		}
 		if kbEntityHiddenForGrant(e, grant, get.Kind.String(), get.ID.String()) {
 			return nil, kbRPCError(kb.ErrNotFound)
@@ -425,17 +430,32 @@ func (c *Component) kbGetRPC(ctx context.Context, get assistantwire.KBGetParams)
 			return nil, kbRPCError(getErr)
 		}
 		kb.FilterDetail(detail, hideForGrant(e, grant))
-		res := &assistantwire.KBGetResult{Detail: detail}
-		var raw []byte
-		if strings.TrimSpace(assistantwire.EntriesReader(rctx)) != "" {
-			raw, _ = json.Marshal(res)
+		return &assistantwire.KBGetResult{Detail: detail}, nil
+	}
+	if strings.TrimSpace(assistantwire.EntriesReader(ctx)) == "" {
+		return read(ctx, nil)
+	}
+	// The leader already owns an isolated result. Only followers and hits decode.
+	var result *assistantwire.KBGetResult
+	cached, err := doExtRead(c, ctx, e, method, kbGetParamsKey(get), cloneKBGetCached, costKBGetCached, func(rctx context.Context, grant DocGrant) (*kbGetCached, error) {
+		res, err := read(rctx, grant)
+		if err != nil {
+			return nil, err
 		}
-		return &kbGetCached{raw: raw, result: res}, nil
+		result = res
+		raw, err := json.Marshal(res)
+		return (*kbGetCached)(&raw), err
 	})
-	if err != nil || cached == nil {
+	if err != nil {
 		return nil, err
 	}
-	return cached.result, nil
+	if result != nil || cached == nil {
+		return result, nil
+	}
+	if err := json.Unmarshal(*cached, &result); err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
 func (c *Component) kbDayRPC(ctx context.Context, day assistantwire.KBDayParams, sentOrigin bool) (*assistantwire.KBDayResult, error) {
@@ -526,8 +546,7 @@ func (c *Component) kbSearchRPC(ctx context.Context, search assistantwire.KBSear
 		skipPath := kb.DocSkipPath(e, func(sensitive bool, category string) bool {
 			return kbDocHiddenForGrant(grant, sensitive, category)
 		})
-		searchCtx, cancel := c.searchContext(rctx)
-		defer cancel()
+		searchCtx := c.searchContext(rctx)
 		if strings.TrimSpace(assistantwire.EntriesReader(rctx)) != "" {
 			searchCtx = kb.WithBackgroundSearch(searchCtx)
 		}

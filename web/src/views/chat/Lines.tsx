@@ -11,7 +11,7 @@ import type { RefusedTurn } from "./RefusalNotice";
 import type { RecoveryExhaustedView } from "../../lib/model-fallback";
 import { runAction, turnErrorFix, type TurnFix } from "../../lib/readiness";
 import { wakeSummary } from "../../lib/tasks";
-import { isInterruptNotice, type ChatLine, type OpenRecap, type UserMessage } from "../../lib/turns";
+import { isInterruptNotice, type ChatLine, type OpenRecap, type Segment, type UserMessage } from "../../lib/turns";
 import { quotaLimitLabel } from "../../lib/usage-limit";
 import { sourceLabel } from "../../lib/message-source";
 import type { Item, Session } from "../../lib/types";
@@ -31,6 +31,7 @@ import { lazyPage } from "../../lib/lazy-page";
 import { OverlayBoundary } from "../LazyOverlay";
 import { CollaborationHeader, ROLE_ACTIVITY_SURFACE, roleActivityBinding } from "./CollaborationHeader";
 import { summarizeBackgroundRound } from "./background-round-summary";
+import { rowLoading } from "../../ui/row-loading";
 
 export const APIErrorDetails = lazyPage(() => import("./APIErrorDetails").then((m) => m.APIErrorDetails));
 export const RefusalNotice = lazyPage(() => import("./RefusalNotice").then((m) => m.RefusalNotice));
@@ -79,6 +80,8 @@ export interface LineProps {
   liveLabel?: string;
   /** Only the chat's last exchange: the chat's newest plan, the pill's (SegmentView `plan`). */
   plan?: LatestPlan;
+  /** Loaded segments forwarded only with `plan` so PlanReveal can resolve earlier-exchange step anchors. */
+  planSegs?: readonly Segment[];
 }
 
 export const ChatLineView = memo(function ChatLineView(props: LineProps) {
@@ -91,7 +94,7 @@ export const ChatLineView = memo(function ChatLineView(props: LineProps) {
   return props.bare ? body : <div className="contents" data-line={props.line.id}>{body}</div>;
 });
 
-function LineBody({ line, mid, sid, streaming, expandFold, assistant, launcher, fix, turnErrorCode, limit, exhausted, trace, renderTraceInput, busy, retryEmpty, emptyExplained, dockTurnClock, liveLabel, plan }: LineProps) {
+function LineBody({ line, mid, sid, streaming, expandFold, assistant, launcher, fix, turnErrorCode, limit, exhausted, trace, renderTraceInput, busy, retryEmpty, emptyExplained, dockTurnClock, liveLabel, plan, planSegs }: LineProps) {
   switch (line.kind) {
     case "supervision":
       return <SupervisionLine line={line} mid={mid} sid={sid} launcher={launcher} streaming={streaming} expandFold={expandFold} assistant={assistant} trace={trace} dockTurnClock={dockTurnClock} liveLabel={liveLabel} />;
@@ -118,6 +121,7 @@ function LineBody({ line, mid, sid, streaming, expandFold, assistant, launcher, 
           dockTurnClock={dockTurnClock}
           liveLabel={line.live ? liveLabel : undefined}
           plan={plan}
+          planSegs={planSegs}
         />
       );
     case "notice":
@@ -198,7 +202,7 @@ function LineNotice({ item, onDivider }: { item: Item; onDivider?: boolean }) {
   if (item.model_refusal) {
     // a refusal whose switch the exchange's model divider already says, with its reason (#23233, #24276)
     if (onDivider) return null;
-    return <Suspense fallback={null}><RefusalNotice item={item} /></Suspense>;
+    return <Suspense fallback={rowLoading}><RefusalNotice item={item} /></Suspense>;
   }
   if (item.wake) {
     const w = wakeSummary(item);
