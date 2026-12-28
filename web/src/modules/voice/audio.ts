@@ -50,12 +50,15 @@ export class BrowserVoiceAudio implements VoiceAudio {
   private readonly capture: AudioContext;
   private readonly player: AudioContext;
   private stream: MediaStream | null = null;
+  private track: MediaStreamTrack | null = null;
   private node: AudioWorkletNode | null = null;
   private source: MediaStreamAudioSourceNode | null = null;
+  private sink: GainNode | null = null;
   /** Keeps the capture context's output above zero (KEEP_AWAKE_LEVEL), from the click on. */
   private readonly keepAwake: ConstantSourceNode;
   private readonly pace = new CapturePace();
   private paceTimer: ReturnType<typeof setInterval> | undefined;
+  private started = false;
   private stopped = false;
   private ownSuspend = false;
   /** Muted now: a mute tapped while the microphone's permission is being asked must reach the worklet made after it. */
@@ -97,6 +100,8 @@ export class BrowserVoiceAudio implements VoiceAudio {
   }
 
   async start(o: { inputRate: number; muted: boolean; onFrame: (frame: Int16Array, rate: number, rms?: number) => void; onEvent: (e: VoiceAudioEvent) => void }): Promise<void> {
+    if (this.stopped || this.started) return;
+    this.started = true;
     this.onEvent = o.onEvent;
     this.muted = o.muted;
     this.rate = o.inputRate;
@@ -104,60 +109,74 @@ export class BrowserVoiceAudio implements VoiceAudio {
     try {
       stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
     } catch (e) {
+      this.started = false;
+      if (this.stopped) return;
       const name = (e as { name?: string })?.name;
       throw new VoiceAudioError(name === "NotAllowedError" || name === "SecurityError" ? "permission" : name === "NotFoundError" || name === "OverconstrainedError" ? "noMicrophone" : "failed", String(e));
     }
     if (this.stopped) {
-      stream.getTracks().forEach((t) => t.stop());
+      stopTracks(stream);
       return;
     }
     this.stream = stream;
-    const track = stream.getAudioTracks()[0];
-    if (!track) throw new VoiceAudioError("noMicrophone");
-    this.cancelsEcho = typeof track.getSettings().echoCancellation === "boolean" ? track.getSettings().echoCancellation : undefined;
     try {
-      await this.capture.audioWorklet.addModule(workletURL);
-    } catch (e) {
-      throw new VoiceAudioError("failed", String(e));
-    }
-    if (this.stopped) return;
-    const node = new AudioWorkletNode(this.capture, "persona-voice-capture", {
-      numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1], processorOptions: { rate: this.rate, muted: this.muted },
-    });
-    node.port.onmessage = (e: MessageEvent<CaptureFrame>) => {
-      if (this.stopped) return;
-      this.pace.frame(performance.now(), this.capture.currentTime);
-      const silent = this.muted || this.muteVersion !== e.data.muteVersion;
-      this.inputLevel = silent ? 0 : e.data.level;
-      // the rate the worklet made it at: a frame already on its way when a new rate was asked for is still the old one
-      const frame = new Int16Array(e.data.pcm);
-      if (silent) frame.fill(0);
-      o.onFrame(frame, e.data.rate, silent ? 0 : e.data.rms);
-    };
-    const source = this.capture.createMediaStreamSource(stream);
-    // the microphone goes into the worklet and nowhere else: nothing of it is played back
-    source.connect(node);
-    // The worklet writes no output; connected through a gain of 0 so the graph pulls it on every browser. What keeps the
-    // context's output above zero is keepAwake (the comment at the top).
-    const sink = this.capture.createGain();
-    sink.gain.value = 0;
-    node.connect(sink).connect(this.capture.destination);
-    this.node = node;
-    this.source = source;
-    this.paceTimer = setInterval(() => this.checkPace(), PACE_CHECK_MS);
-    track.onended = () => {
-      if (!this.stopped) this.onEvent({ kind: "failed" });
-    };
-    // A context the browser suspends (another app took the audio, the tab was put to sleep) ends the call: the
-    // microphone would go on sending nothing.
-    const watch = (ctx: AudioContext) => {
-      ctx.onstatechange = () => {
-        if (this.stopped || this.ownSuspend) return;
-        if ((ctx.state as string) === "interrupted" || ctx.state === "suspended") this.onEvent({ kind: "interrupted" });
+      const track = stream.getAudioTracks()[0];
+      if (!track) throw new VoiceAudioError("noMicrophone");
+      this.track = track;
+      this.cancelsEcho = typeof track.getSettings().echoCancellation === "boolean" ? track.getSettings().echoCancellation : undefined;
+      try {
+        await this.capture.audioWorklet.addModule(workletURL);
+      } catch (e) {
+        throw new VoiceAudioError("failed", String(e));
+      }
+      if (this.stopped) {
+        this.teardownCapture();
+        return;
+      }
+      const node = new AudioWorkletNode(this.capture, "persona-voice-capture", {
+        numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1], processorOptions: { rate: this.rate, muted: this.muted },
+      });
+      this.node = node;
+      node.port.onmessage = (e: MessageEvent<CaptureFrame>) => {
+        if (this.stopped) return;
+        this.pace.frame(performance.now(), this.capture.currentTime);
+        const silent = this.muted || this.muteVersion !== e.data.muteVersion;
+        this.inputLevel = silent ? 0 : e.data.level;
+        // the rate the worklet made it at: a frame already on its way when a new rate was asked for is still the old one
+        const frame = new Int16Array(e.data.pcm);
+        if (silent) frame.fill(0);
+        o.onFrame(frame, e.data.rate, silent ? 0 : e.data.rms);
       };
-    };
-    watch(this.capture);
-    watch(this.player);
+      const source = this.capture.createMediaStreamSource(stream);
+      this.source = source;
+      // the microphone goes into the worklet and nowhere else: nothing of it is played back
+      source.connect(node);
+      // The worklet writes no output; connected through a gain of 0 so the graph pulls it on every browser. What keeps the
+      // context's output above zero is keepAwake (the comment at the top).
+      const sink = this.capture.createGain();
+      this.sink = sink;
+      sink.gain.value = 0;
+      node.connect(sink).connect(this.capture.destination);
+      this.paceTimer = setInterval(() => this.checkPace(), PACE_CHECK_MS);
+      track.onended = () => {
+        if (!this.stopped) this.onEvent({ kind: "failed" });
+      };
+      // A context the browser suspends (another app took the audio, the tab was put to sleep) ends the call: the
+      // microphone would go on sending nothing.
+      const watch = (ctx: AudioContext) => {
+        ctx.onstatechange = () => {
+          if (this.stopped || this.ownSuspend) return;
+          if ((ctx.state as string) === "interrupted" || ctx.state === "suspended") this.onEvent({ kind: "interrupted" });
+        };
+      };
+      watch(this.capture);
+      watch(this.player);
+    } catch (e) {
+      this.teardownCapture();
+      this.started = false;
+      if (this.stopped) return;
+      throw e instanceof VoiceAudioError ? e : new VoiceAudioError("failed", String(e));
+    }
   }
 
   setInputRate(rate: number): void {
@@ -257,6 +276,7 @@ export class BrowserVoiceAudio implements VoiceAudio {
     this.lastMark = null;
     this.next = 0;
     clearTimeout(this.drainTimer);
+    this.drainTimer = undefined;
     if (this.playing) {
       this.playing = false;
       this.onEvent({ kind: "playing", on: false });
@@ -286,19 +306,65 @@ export class BrowserVoiceAudio implements VoiceAudio {
     this.stopped = true;
     this.clear();
     clearInterval(this.paceTimer);
+    this.paceTimer = undefined;
+    this.capture.onstatechange = null;
+    this.player.onstatechange = null;
     try {
       this.keepAwake.stop();
     } catch {
       // the context is already closed
     }
-    this.keepAwake.disconnect();
-    this.node?.port.close();
-    this.node?.disconnect();
-    this.source?.disconnect();
-    this.stream?.getTracks().forEach((t) => t.stop());
+    try {
+      this.keepAwake.disconnect();
+    } catch {
+      // node may already be disconnected
+    }
+    this.teardownCapture();
     this.ownSuspend = true;
     void this.capture.close().catch(() => {});
     void this.player.close().catch(() => {});
+  }
+
+  private teardownCapture(): void {
+    const track = this.track;
+    this.track = null;
+    if (track) track.onended = null;
+    const node = this.node;
+    this.node = null;
+    if (node) {
+      node.port.onmessage = null;
+      try {
+        node.port.close();
+      } catch {
+        // port may already be closed
+      }
+      try {
+        node.disconnect();
+      } catch {
+        // node may already be disconnected
+      }
+    }
+    const source = this.source;
+    this.source = null;
+    if (source) {
+      try {
+        source.disconnect();
+      } catch {
+        // node may already be disconnected
+      }
+    }
+    const sink = this.sink;
+    this.sink = null;
+    if (sink) {
+      try {
+        sink.disconnect();
+      } catch {
+        // node may already be disconnected
+      }
+    }
+    const stream = this.stream;
+    this.stream = null;
+    if (stream) stopTracks(stream);
   }
 
   /** Logs a window in which fewer frames came than the wall clock says (the capture context's clock fell behind, or the
@@ -407,6 +473,16 @@ export class BrowserVoiceAudio implements VoiceAudio {
     if (!this.playing) {
       this.playing = true;
       this.onEvent({ kind: "playing", on: true });
+    }
+  }
+}
+
+function stopTracks(stream: MediaStream): void {
+  for (const t of stream.getTracks()) {
+    try {
+      t.stop();
+    } catch {
+      // track may already be stopped
     }
   }
 }
