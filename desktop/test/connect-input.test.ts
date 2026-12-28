@@ -298,3 +298,53 @@ test("parsePairCodeReply falls back past empty strings, accepts numeric tls, and
   assert.equal(quotedParsed.hub.url.href, "https://hub.example.com/");
   assert.equal(quotedParsed.initialURL, "https://hub.example.com/#token=jp_large_json");
 });
+
+test("parsePairCodeReply falls back past invalid string tls_port and parseConnectInput rejects bare fragments, empty userinfo, and port 0", () => {
+  // An invalid string tls_port ("0" or "invalid") must not block fallback to tls or pair_url tls.
+  const fallbackToTls = parsePairCodeReply({
+    token: "jp_fb_tls",
+    url: "http://192.0.2.10:18660",
+    fp: SAMPLE_FP,
+    tls_port: "0",
+    tls: 18662,
+  });
+  assert.equal(fallbackToTls.kind, "hub");
+  assert.equal(fallbackToTls.hub.url.href, "https://192.0.2.10:18662/");
+  assert.deepEqual(fallbackToTls.pin, { origin: "https://192.0.2.10:18662", fp: SAMPLE_FP });
+
+  const fallbackToPairUrl = parsePairCodeReply({
+    token: "jp_fb_pair",
+    url: "http://192.0.2.10:18660",
+    fp: SAMPLE_FP,
+    tls_port: "not-a-port",
+    tls: "99999",
+    pair_url: `persona://pair?url=http%3A%2F%2F192.0.2.10%3A18660&token=jp_fb_pair&fp=${SAMPLE_FP}&tls=18662`,
+  });
+  assert.equal(fallbackToPairUrl.kind, "hub");
+  assert.equal(fallbackToPairUrl.hub.url.href, "https://192.0.2.10:18662/");
+  assert.deepEqual(fallbackToPairUrl.pin, { origin: "https://192.0.2.10:18662", fp: SAMPLE_FP });
+
+  // Bare fragments, empty @ userinfo, empty port colons, and port 0 must be rejected.
+  for (const bad of [
+    "persona://pair?url=https%3A%2F%2Fhub.example.com&token=jp_tok#",
+    "persona://@pair?url=https%3A%2F%2Fhub.example.com&token=jp_tok",
+    "persona://pair:/?url=https%3A%2F%2Fhub.example.com&token=jp_tok",
+    "https://@hub.example.com/?token=jp_tok",
+    "http://192.0.2.10:0/?token=jp_tok",
+  ]) {
+    assert.throws(() => parseConnectInput(bad), bad);
+  }
+
+  // Invalid pair_url with bare fragment must not supply fallback params in parsePairCodeReply.
+  assert.throws(() => parsePairCodeReply({
+    pair_url: "persona://pair?url=https%3A%2F%2Fhub.example.com&token=jp_tok#",
+  }));
+
+  // Candidate URLs with empty @ userinfo must be dropped.
+  const withBadCandidates = parseConnectInput(
+    "persona://pair?url=https%3A%2F%2Fcenter.example.com&token=jp_c&hub=hub-c&alt=https%3A%2F%2F%40alt.example.com&via=https%3A%2F%2F%40via.example.com",
+  );
+  assert.equal(withBadCandidates.kind, "hub");
+  assert.equal(withBadCandidates.alt, undefined);
+  assert.equal(withBadCandidates.via, undefined);
+});

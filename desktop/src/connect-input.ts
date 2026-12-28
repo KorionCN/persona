@@ -128,6 +128,14 @@ function validPort(raw: string | null | undefined): string | undefined {
   return n >= 1 && n <= 65535 ? String(n) : undefined;
 }
 
+function authorityOf(raw: string): string {
+  const schemeEnd = raw.indexOf("://");
+  if (schemeEnd === -1) return "";
+  const rest = raw.slice(schemeEnd + 3);
+  const end = rest.search(/[/?#]/);
+  return end === -1 ? rest : rest.slice(0, end);
+}
+
 /** Validate a single `alt` or `via` candidate URL (explicit http(s) scheme, no credentials/query/fragment, valid port). */
 export function validateCandidateURL(
   raw: string,
@@ -136,7 +144,7 @@ export function validateCandidateURL(
   const trimmed = raw.trim();
   if (!trimmed || trimmed.length > 2048 || /[\u0000-\u0020\u007f]/.test(trimmed)) return undefined;
   if (!/^https?:\/\//i.test(trimmed)) return undefined;
-  if (trimmed.includes("?") || trimmed.includes("#")) return undefined;
+  if (trimmed.includes("?") || trimmed.includes("#") || authorityOf(trimmed).includes("@")) return undefined;
   let parsed: URL;
   try { parsed = new URL(trimmed); } catch { return undefined; }
   if (!parsed.hostname || parsed.username || parsed.password || parsed.search || parsed.hash) return undefined;
@@ -319,7 +327,7 @@ function tlsPortString(value: unknown): string {
   if (typeof value === "number") {
     return Number.isInteger(value) && value >= 1 && value <= 65535 ? String(value) : "";
   }
-  return nonEmptyString(value);
+  return typeof value === "string" ? (validPort(value) ?? "") : "";
 }
 
 function stringList(value: unknown): string[] {
@@ -331,7 +339,9 @@ function parseOptionalPairURLParams(raw: unknown): URLSearchParams | undefined {
   if (typeof raw !== "string") return undefined;
   const trimmed = raw.trim();
   if (!/^(?:persona|jarvis):\/\/pair(?:[/?#]|$)/i.test(trimmed)) return undefined;
-  if (/[\u0000-\u001f\u007f\s]/.test(trimmed)) return undefined;
+  if (/[\u0000-\u001f\u007f\s#]/.test(trimmed)) return undefined;
+  const authority = authorityOf(trimmed);
+  if (authority.includes("@") || authority.includes(":")) return undefined;
   try {
     const parsed = new URL(trimmed);
     if ((parsed.pathname && parsed.pathname !== "/") || parsed.username || parsed.password || parsed.port || parsed.hash) {
@@ -457,7 +467,11 @@ export function parseConnectInput(raw: string, options?: ParseConnectOptions): P
   }
 
   if (/^(?:persona|jarvis):\/\/pair(?:[/?#]|$)/i.test(unquoted)) {
-    if (/[\u0000-\u001f\u007f\s]/.test(unquoted)) {
+    if (/[\u0000-\u001f\u007f\s#]/.test(unquoted)) {
+      throw new Error("Enter a valid pairing link.");
+    }
+    const authority = authorityOf(unquoted);
+    if (authority.includes("@") || authority.includes(":")) {
       throw new Error("Enter a valid pairing link.");
     }
     let pair: URL;
@@ -494,12 +508,18 @@ export function parseConnectInput(raw: string, options?: ParseConnectOptions): P
     if (/[\u0000-\u001f\u007f\s]/.test(unquoted)) {
       throw new Error("Enter a valid HTTP or HTTPS Hub address.");
     }
+    if (authorityOf(unquoted).includes("@")) {
+      throw new Error("The Hub address cannot contain credentials.");
+    }
     let parsedURL: URL;
     try { parsedURL = new URL(unquoted); } catch {
       throw new Error("Enter a valid HTTP or HTTPS Hub address.");
     }
     if (parsedURL.username || parsedURL.password) {
       throw new Error("The Hub address cannot contain credentials.");
+    }
+    if (parsedURL.port === "0") {
+      throw new Error("Enter a valid HTTP or HTTPS Hub address.");
     }
     const hashParams = new URLSearchParams(parsedURL.hash.replace(/^#/, ""));
     const token = hashParams.get("token")?.trim() || parsedURL.searchParams.get("token")?.trim() || "";
