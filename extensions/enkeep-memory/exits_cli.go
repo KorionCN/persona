@@ -192,7 +192,12 @@ func exitsCmd(args []string) error {
 			listName = memsrc.StandingProfileLegacy
 		}
 		wireBytes := memsrc.StandingWireBytes(cands)
-		if isApp {
+		if listName == memsrc.StandingProfileNucleus4K {
+			n := memsrc.SummarizeNucleus4KCandidates(cands)
+			fmt.Printf("standing (%s): %d lines, %dB (main_warn=%dB over=%t; other=%d/%dB over_other=%t)\n",
+				listName, n.Count, n.Bytes, n.MainWarnBytes, n.OverMain,
+				n.OtherCount, n.OtherBytes, n.OtherWarnBytes, n.OverOther)
+		} else if isApp {
 			if yieldStats.WireNoSend > 0 {
 				fmt.Printf("standing (%s): %d lines, %d/%d bytes (yielded: primarily_elsewhere=%d no_evidence_here=%d evidence_here=%d wire_no_send=%d)\n",
 					listName, len(cands), wireBytes, listRoom,
@@ -626,67 +631,68 @@ func refreshOverviewInMemory(st *store.State, ov *overview.State, day string) *o
 
 // ReviewBundleSummary captures machine-checkable acceptance metrics for the 6 bundle artifacts.
 type ReviewBundleSummary struct {
-	StateDir                   string         `json:"state_dir"`
-	OutDir                     string         `json:"out_dir"`
-	Today                      string         `json:"today"`
-	ClaimsRead                 string         `json:"claims_read,omitempty"`
-	ClaimsReadSource           string         `json:"claims_read_source,omitempty"`
-	ResidentBytesLimit         int            `json:"resident_bytes_limit"`
-	ResidentBytesActual        int            `json:"resident_bytes_actual"`
-	ResidentLines              int            `json:"resident_lines"`
-	ResidentHotLines           int            `json:"resident_hot_lines"`
-	ResidentProfileLines       int            `json:"resident_profile_lines"`
-	ResidentPrincipleLines     int            `json:"resident_principle_lines"`
-	ResidentContractLines      int            `json:"resident_contract_lines"`
-	ResidentOpsHits            int            `json:"resident_ops_hits"`
-	ResidentS6Hits             int            `json:"resident_s6_hits"`
-	ResidentIncidentHits       int            `json:"resident_incident_hits"`
-	ResidentSensitiveHits      int            `json:"resident_sensitive_hits"`
-	ResidentDuplicates         int            `json:"resident_duplicates"`
-	ResidentTruncatedLines     int            `json:"resident_truncated_lines"`
-	ProfileCoreUsed            int            `json:"profile_core_used"`
-	PrinciplesUsed             int            `json:"principles_used"`
-	PrinciplesTotal            int            `json:"principles_total"`
-	PrinciplesWithPoles        int            `json:"principles_with_poles"`
-	ContractsUsed              int            `json:"contracts_used"`
-	OpsRunbooksUsed            int            `json:"ops_runbooks_used"`
-	ProfileSupervisorHits      int            `json:"profile_supervisor_hits"`
-	ProfileEmoWorkHits         int            `json:"profile_emotion_work_hits"`
-	ProfileHealthWorkHits      int            `json:"profile_health_work_hits"`
-	ProfileSensitivePeopleHits int            `json:"profile_sensitive_people_hits"`
-	ProfileWorldPeopleLines    int            `json:"profile_world_people_lines"`
-	ProfileWorldMaxPerPerson   int            `json:"profile_world_max_per_person"`
-	ProfileLowConfidenceHits   int            `json:"profile_low_confidence_hits"`
-	ProfileSensitiveWorkHits   int            `json:"profile_sensitive_work_hits"`
-	GraphNodesTotal            int            `json:"graph_nodes_total"`
-	GraphNodesActive           int            `json:"graph_nodes_active"`
-	GraphTasksArchived         int            `json:"graph_tasks_archived"`
-	GraphTasksActive           int            `json:"graph_tasks_active"`
-	GraphAboutArchived         int            `json:"graph_about_archived"`
-	GraphAboutActive           int            `json:"graph_about_active"`
-	GraphMerges                int            `json:"graph_merges"`
-	GraphCollabMirrors         int            `json:"graph_collab_mirrors"`
-	ContactsShown              int            `json:"contacts_shown"`
-	SensitiveByCat             map[string]int `json:"sensitive_by_cat"`
-	ColdstartLines             int            `json:"coldstart_lines"`
-	ColdstartBytes             int            `json:"coldstart_bytes"`
-	ColdstartProfileLines      int            `json:"coldstart_profile_lines"`
-	ColdstartPrincipleLines    int            `json:"coldstart_principle_lines"`
-	ColdstartContractLines     int            `json:"coldstart_contract_lines"`
-	LedgerRulesTotal           int            `json:"ledger_rules_total,omitempty"`
-	LedgerRulesHard            int            `json:"ledger_rules_hard,omitempty"`
-	LedgerRulesActive          int            `json:"ledger_rules_active,omitempty"`
-	LedgerGuardrailsActive     int            `json:"ledger_guardrails_active,omitempty"`
-	PortraitConfirmed          int            `json:"portrait_confirmed,omitempty"`
-	PortraitGuardrails         int            `json:"portrait_guardrails,omitempty"`
-	PortraitProposed           int            `json:"portrait_proposed,omitempty"`
-	PortraitSensitive          int            `json:"portrait_sensitive,omitempty"`
-	FocusPeopleCount           int            `json:"focus_people_count,omitempty"`
-	PersonPortraitsExported    int            `json:"person_portraits_exported,omitempty"`
-	ExitTraceTotal             int            `json:"exit_trace_total,omitempty"`
-	ExitTraceStanding          int            `json:"exit_trace_standing,omitempty"`
-	ExitTraceExcludedTop       int            `json:"exit_trace_excluded_top,omitempty"`
-	Files                      []string       `json:"files"`
+	StateDir                   string                           `json:"state_dir"`
+	OutDir                     string                           `json:"out_dir"`
+	Today                      string                           `json:"today"`
+	ClaimsRead                 string                           `json:"claims_read,omitempty"`
+	ClaimsReadSource           string                           `json:"claims_read_source,omitempty"`
+	ResidentBytesLimit         int                              `json:"resident_bytes_limit"`
+	ResidentBytesActual        int                              `json:"resident_bytes_actual"`
+	ResidentLines              int                              `json:"resident_lines"`
+	Nucleus4K                  *memsrc.Nucleus4KStandingSummary `json:"nucleus4k,omitempty"`
+	ResidentHotLines           int                              `json:"resident_hot_lines"`
+	ResidentProfileLines       int                              `json:"resident_profile_lines"`
+	ResidentPrincipleLines     int                              `json:"resident_principle_lines"`
+	ResidentContractLines      int                              `json:"resident_contract_lines"`
+	ResidentOpsHits            int                              `json:"resident_ops_hits"`
+	ResidentS6Hits             int                              `json:"resident_s6_hits"`
+	ResidentIncidentHits       int                              `json:"resident_incident_hits"`
+	ResidentSensitiveHits      int                              `json:"resident_sensitive_hits"`
+	ResidentDuplicates         int                              `json:"resident_duplicates"`
+	ResidentTruncatedLines     int                              `json:"resident_truncated_lines"`
+	ProfileCoreUsed            int                              `json:"profile_core_used"`
+	PrinciplesUsed             int                              `json:"principles_used"`
+	PrinciplesTotal            int                              `json:"principles_total"`
+	PrinciplesWithPoles        int                              `json:"principles_with_poles"`
+	ContractsUsed              int                              `json:"contracts_used"`
+	OpsRunbooksUsed            int                              `json:"ops_runbooks_used"`
+	ProfileSupervisorHits      int                              `json:"profile_supervisor_hits"`
+	ProfileEmoWorkHits         int                              `json:"profile_emotion_work_hits"`
+	ProfileHealthWorkHits      int                              `json:"profile_health_work_hits"`
+	ProfileSensitivePeopleHits int                              `json:"profile_sensitive_people_hits"`
+	ProfileWorldPeopleLines    int                              `json:"profile_world_people_lines"`
+	ProfileWorldMaxPerPerson   int                              `json:"profile_world_max_per_person"`
+	ProfileLowConfidenceHits   int                              `json:"profile_low_confidence_hits"`
+	ProfileSensitiveWorkHits   int                              `json:"profile_sensitive_work_hits"`
+	GraphNodesTotal            int                              `json:"graph_nodes_total"`
+	GraphNodesActive           int                              `json:"graph_nodes_active"`
+	GraphTasksArchived         int                              `json:"graph_tasks_archived"`
+	GraphTasksActive           int                              `json:"graph_tasks_active"`
+	GraphAboutArchived         int                              `json:"graph_about_archived"`
+	GraphAboutActive           int                              `json:"graph_about_active"`
+	GraphMerges                int                              `json:"graph_merges"`
+	GraphCollabMirrors         int                              `json:"graph_collab_mirrors"`
+	ContactsShown              int                              `json:"contacts_shown"`
+	SensitiveByCat             map[string]int                   `json:"sensitive_by_cat"`
+	ColdstartLines             int                              `json:"coldstart_lines"`
+	ColdstartBytes             int                              `json:"coldstart_bytes"`
+	ColdstartProfileLines      int                              `json:"coldstart_profile_lines"`
+	ColdstartPrincipleLines    int                              `json:"coldstart_principle_lines"`
+	ColdstartContractLines     int                              `json:"coldstart_contract_lines"`
+	LedgerRulesTotal           int                              `json:"ledger_rules_total,omitempty"`
+	LedgerRulesHard            int                              `json:"ledger_rules_hard,omitempty"`
+	LedgerRulesActive          int                              `json:"ledger_rules_active,omitempty"`
+	LedgerGuardrailsActive     int                              `json:"ledger_guardrails_active,omitempty"`
+	PortraitConfirmed          int                              `json:"portrait_confirmed,omitempty"`
+	PortraitGuardrails         int                              `json:"portrait_guardrails,omitempty"`
+	PortraitProposed           int                              `json:"portrait_proposed,omitempty"`
+	PortraitSensitive          int                              `json:"portrait_sensitive,omitempty"`
+	FocusPeopleCount           int                              `json:"focus_people_count,omitempty"`
+	PersonPortraitsExported    int                              `json:"person_portraits_exported,omitempty"`
+	ExitTraceTotal             int                              `json:"exit_trace_total,omitempty"`
+	ExitTraceStanding          int                              `json:"exit_trace_standing,omitempty"`
+	ExitTraceExcludedTop       int                              `json:"exit_trace_excluded_top,omitempty"`
+	Files                      []string                         `json:"files"`
 
 	// exitTraceLines is artifact data, not summary JSON; keeping it out of Files and
 	// the exported fields preserves the legacy summary bytes.
@@ -724,9 +730,16 @@ func reviewBundleCmd(args []string) error {
 		return err
 	}
 	fmt.Printf("review-bundle written to %s (%d files)\n", *outDir, len(sum.Files))
-	fmt.Printf("  resident: %d/%dB, %d lines (ops=%d s6=%d incident=%d sens=%d dup=%d)\n",
-		sum.ResidentBytesActual, sum.ResidentBytesLimit, sum.ResidentLines,
-		sum.ResidentOpsHits, sum.ResidentS6Hits, sum.ResidentIncidentHits, sum.ResidentSensitiveHits, sum.ResidentDuplicates)
+	if sum.Nucleus4K != nil {
+		n := sum.Nucleus4K
+		fmt.Printf("  resident: %d lines, %dB (main_warn=%dB over=%t; other=%d/%dB over_other=%t; ops=%d s6=%d incident=%d sens=%d dup=%d)\n",
+			n.Count, n.Bytes, n.MainWarnBytes, n.OverMain, n.OtherCount, n.OtherBytes, n.OtherWarnBytes, n.OverOther,
+			sum.ResidentOpsHits, sum.ResidentS6Hits, sum.ResidentIncidentHits, sum.ResidentSensitiveHits, sum.ResidentDuplicates)
+	} else {
+		fmt.Printf("  resident: %d/%dB, %d lines (ops=%d s6=%d incident=%d sens=%d dup=%d)\n",
+			sum.ResidentBytesActual, sum.ResidentBytesLimit, sum.ResidentLines,
+			sum.ResidentOpsHits, sum.ResidentS6Hits, sum.ResidentIncidentHits, sum.ResidentSensitiveHits, sum.ResidentDuplicates)
+	}
 	fmt.Printf("  principles: used=%d/%d (with_poles=%d), contracts_used=%d\n",
 		sum.PrinciplesUsed, sum.PrinciplesTotal, sum.PrinciplesWithPoles, sum.ContractsUsed)
 	fmt.Printf("  graph: merges=%d active_nodes=%d/%d tasks_archived=%d about_archived=%d collab_mirrors=%d\n",
@@ -878,6 +891,11 @@ func generateReviewBundleWithProfileOptions(stateDir, outDir, lang string, resid
 	residentMD, err := renderResidentV04WithProfile(st, ov, prof, v05Extras, residentBytes, standingProfile, opsRe, sum, today, claimsIn)
 	if err != nil {
 		return nil, fmt.Errorf("render resident-v04.md: %w", err)
+	}
+	if standingProfile == memsrc.StandingProfileNucleus4K {
+		ns := memsrc.NewNucleus4KStandingSummaryForCounts(sum.ResidentLines, sum.ResidentBytesActual)
+		sum.Nucleus4K = &ns
+		sum.ResidentBytesLimit = 0
 	}
 	// 2. principles-v04.md
 	principlesMD := renderPrinciplesV04(ov, sum)

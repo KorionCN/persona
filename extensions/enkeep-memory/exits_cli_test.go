@@ -348,8 +348,9 @@ func TestReviewBundleNucleus4KDoesNotFallbackToLegacy(t *testing.T) {
 	if err := json.Unmarshal(rawSum, &sum); err != nil {
 		t.Fatal(err)
 	}
-	if sum.ResidentBytesLimit != memsrc.Nucleus4KContentBudgetBytes {
-		t.Fatalf("nucleus4k ResidentBytesLimit = %d, want clamped %d", sum.ResidentBytesLimit, memsrc.Nucleus4KContentBudgetBytes)
+	if sum.ResidentBytesLimit != 0 || sum.Nucleus4K == nil || sum.Nucleus4K.Count != sum.ResidentLines {
+		t.Fatalf("nucleus4k summary = limit %d, nucleus=%+v, lines=%d; want warning summary and no old byte cap",
+			sum.ResidentBytesLimit, sum.Nucleus4K, sum.ResidentLines)
 	}
 
 	f, err := os.Open(filepath.Join(out, exitTraceIDsFile))

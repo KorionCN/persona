@@ -349,6 +349,8 @@ func (t tr) exitReasonLabel(r string) string {
 	switch r {
 	case entry.ExitReasonBudgetFull:
 		return t.s("常驻预算已满", "resident budget full")
+	case "nucleus4k_non_nucleus_recall_only":
+		return t.s("不符合常驻资格，仅按需召回", "not eligible for standing; recall on demand")
 	case entry.ExitReasonLineOverBudget:
 		return t.s("单行超长整行略去", "line over byte budget")
 	case entry.ExitReasonEmptyBody:

@@ -833,6 +833,21 @@ func addDay(day string, n int) string {
 	return t.AddDate(0, 0, n).Format("2006-01-02")
 }
 
+func (a *app) nucleus4KStandingSummary() memsrc.Nucleus4KStandingSummary {
+	res, _, err := a.memoryPage(memsrc.Params{Contribution: memorySourceID, Limit: memsrc.MaxLimit})
+	if err != nil {
+		return memsrc.Nucleus4KStandingSummary{}
+	}
+	return memsrc.SummarizeNucleus4KEntries(res.Entries)
+}
+
+func (a *app) writeNucleus4KStatus(b *strings.Builder) {
+	s := a.nucleus4KStandingSummary()
+	fmt.Fprintf(b, "\nNucleus standing: count=%d, bytes=%d/%d (over=%t); other_count=%d, other_bytes=%d/%d (over_other=%t).",
+		s.Count, s.Bytes, s.MainWarnBytes, s.OverMain,
+		s.OtherCount, s.OtherBytes, s.OtherWarnBytes, s.OverOther)
+}
+
 // overviewStatus is enkeep_overview_status's text without a violation window.
 func (a *app) overviewStatus() string {
 	return a.overviewStatusRange("", "", "")
@@ -999,8 +1014,13 @@ func (a *app) writeV05OverviewStatus(b *strings.Builder) {
 		}
 		cands, traces := a.exitTraces(st)
 		topExcl := memsrc.TopExcludedTraces(traces, 20)
-		fmt.Fprintf(b, "\nExitTrace (resident_budget=%dB, standing=%d, traced=%d, top_excluded=%d):",
-			room, len(cands), len(traces), len(topExcl))
+		if a.standingProfile() == memsrc.StandingProfileNucleus4K {
+			a.writeNucleus4KStatus(b)
+			fmt.Fprintf(b, "\nExitTrace (standing=%d, traced=%d, top_excluded=%d):", len(cands), len(traces), len(topExcl))
+		} else {
+			fmt.Fprintf(b, "\nExitTrace (resident_budget=%dB, standing=%d, traced=%d, top_excluded=%d):",
+				room, len(cands), len(traces), len(topExcl))
+		}
 		if len(topExcl) == 0 {
 			b.WriteString("\n- (none)")
 		}

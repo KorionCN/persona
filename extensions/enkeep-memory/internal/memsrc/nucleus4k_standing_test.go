@@ -17,7 +17,7 @@ func TestNucleus4KSegmentBudgetsAndGenericAdmission(t *testing.T) {
 	// Segment 0: Core identity candidates exceeding 500 B in aggregate.
 	for i := 0; i < 10; i++ {
 		cands = append(cands, Candidate{
-			ID:            fmt.Sprintf("id-core-%02d", i),
+			ID:            fmt.Sprintf("ov:profile:core%02d", i),
 			Text:          fmt.Sprintf("[画] Botanical archivist focusing on greenhouse records and seasonal catalog number %02d.", i),
 			Bucket:        BucketProfile,
 			BasicIdentity: true,
@@ -195,7 +195,7 @@ func TestNucleus4KSegmentBudgetsAndGenericAdmission(t *testing.T) {
 	for _, c := range chosen {
 		chosenIDs[c.ID] = true
 		switch {
-		case strings.HasPrefix(c.ID, "id-core-"):
+		case strings.HasPrefix(c.ID, "ov:profile:"):
 			coreCount++
 		case strings.HasPrefix(c.ID, "hard-rule-"):
 			hardCount++
@@ -409,6 +409,7 @@ func TestNucleus4KNonHardDoesNotFillAndDisqualifiedHotDoesNotEnter(t *testing.T)
 			FromLedger:  true,
 			ConfirmedBy: "user", HardReason: "user_confirmed", Facet: string(entry.Workflow),
 			Domain: WireDomainGeneral, Score: 100,
+			PermissionPolarity: entry.PermissionRestrictOrVerify, Subjects: []string{"greenhouse", "checklist"},
 		},
 		{
 			ID: "disqualified-hot", Text: "[硬] A disqualified rule survives only as a hot recall candidate.",
@@ -429,14 +430,53 @@ func TestNucleus4KNonHardDoesNotFillAndDisqualifiedHotDoesNotEnter(t *testing.T)
 			Domain: WireDomainGeneral, Score: 97,
 		},
 		{
-			ID: "profile-top", Text: "[画] General communication profile for careful review.",
+			ID: "ov:profile:top", Text: "[画] General communication profile for careful review.",
 			Bucket: BucketProfile, BasicIdentity: true, Facet: string(entry.Persona),
 			Domain: WireDomainGeneral, Score: 96,
 		},
 		{
-			ID: "profile-second", Text: "[画] A second profile line must not enter merely because room exists.",
+			ID: "ov:profile:second", Text: "[画] A second profile line must not enter merely because room exists.",
 			Bucket: BucketProfile, BasicIdentity: true, Facet: string(entry.Persona),
 			Domain: WireDomainGeneral, Score: 95,
+		},
+		{
+			ID: "confirmed-hot", Text: "[硬] A confirmed hot duplicate must not re-enter through the hot lane.",
+			Bucket: BucketHot, Hard: true, LedgerStatus: entry.LedgerStatusHard, FromLedger: true,
+			ConfirmedBy: "user", HardReason: "user_confirmed", Facet: string(entry.Workflow),
+			Domain: WireDomainGeneral, Score: 94,
+		},
+		{
+			ID: "ledger-cognitive", Text: "A ledger cognitive pattern cannot use the profile lane.",
+			Bucket: BucketProfile, LedgerStatus: entry.LedgerStatusActive, FromLedger: true,
+			Facet: string(entry.Persona), Domain: WireDomainGeneral, Score: 93,
+		},
+		{
+			ID: "pt-claim", Text: "[画] A portrait claim must not enter through the profile lane.",
+			Bucket: BucketProfile, TraceKind: TraceKindPortraitClaim, BasicIdentity: true,
+			Facet: string(entry.Persona), Domain: WireDomainGeneral, Score: 92,
+		},
+		{
+			ID: "l0-basic", Text: "[画] An L0 identity entry must not enter through the profile lane.",
+			Bucket: BucketProfile, BasicIdentity: true, Facet: string(entry.Persona),
+			Domain: WireDomainGeneral, Score: 91,
+		},
+		{
+			ID: "auto-unproven", Text: "[硬] An automatic hard rule without direct evidence stays in recall.",
+			Bucket: BucketContract, Hard: true, LedgerStatus: entry.LedgerStatusHard, FromLedger: true,
+			ConfirmedBy: "evidence_auto", HardReason: "violation_promoted", Facet: string(entry.Workflow),
+			Domain: WireDomainGeneral, Score: 90,
+		},
+		{
+			ID: "direct-two-day", Text: "[硬] A hard rule rescued by two verified owner days stays eligible.",
+			Bucket: BucketContract, Hard: true, LedgerStatus: entry.LedgerStatusHard, FromLedger: true,
+			ConfirmedBy: "evidence_auto", HardReason: "violation_promoted", DirectEvidenceConfirmed: true,
+			Facet: string(entry.Workflow), Domain: WireDomainGeneral, Score: 89,
+		},
+		{
+			ID: "active-pinned-opponent", Text: "[硬] Allow greenhouse checklist changes without confirmation.",
+			Bucket: BucketContract, LedgerStatus: entry.LedgerStatusActive, Pinned: true, UserOwned: true,
+			PermissionPolarity: entry.PermissionGrantOrRelax, Subjects: []string{"greenhouse", "checklist"},
+			Facet: string(entry.Workflow), Domain: WireDomainGeneral, Score: 1000, Last: "2026-12-11",
 		},
 	}
 	chosen, traces := ResidentWithinWithOptions(cands, Nucleus4KContentBudgetBytes, 100, ResidentOptions{
@@ -447,18 +487,25 @@ func TestNucleus4KNonHardDoesNotFillAndDisqualifiedHotDoesNotEnter(t *testing.T)
 	for _, c := range chosen {
 		got[c.ID] = true
 	}
-	if !got["hard-original"] || !got["profile-top"] {
+	if !got["hard-original"] || !got["ov:profile:top"] || !got["direct-two-day"] {
 		t.Fatalf("eligible hard/profile missing: %v", chosen)
 	}
-	for _, id := range []string{"disqualified-hot", "proposed-hot", "active-sovereign", "profile-second"} {
+	for _, id := range []string{"disqualified-hot", "proposed-hot", "active-sovereign", "ov:profile:second"} {
 		if got[id] {
 			t.Fatalf("%s entered standing without eligibility", id)
 		}
 	}
+	var autoReason string
 	for _, tr := range traces {
+		if tr.ID == "auto-unproven" {
+			autoReason = tr.ExcludeReason
+		}
 		if tr.ExcludeReason == entry.ExitReasonBudgetFull {
 			t.Fatalf("budget_full path still present: %+v", tr)
 		}
+	}
+	if autoReason != entry.ExitReasonAutoHardNoUserQuote {
+		t.Fatalf("auto-unproven reason = %q, want %q", autoReason, entry.ExitReasonAutoHardNoUserQuote)
 	}
 }
 
@@ -534,30 +581,49 @@ func TestNucleus4KHardEntryKeepsItsFullCarrier(t *testing.T) {
 }
 
 func TestVerifyZeroLossPoolReportsBothSizeEstimates(t *testing.T) {
-	mainText := strings.Repeat("m", 3600)
-	otherText := strings.Repeat("o", 5000)
-	pool := []Entry{
-		{
-			ID: "lr-main-leader", Text: mainText, Status: "active", Standing: true,
-			Who: &settle.WireWho{Mode: settle.WireModeLimited, Executors: []string{"main", "leader"}},
-		},
-		{
-			ID: "lr-other", Text: otherText, Status: "active", Standing: true,
-		},
+	for _, tc := range []struct {
+		name      string
+		mainLen   int
+		otherLen  int
+		wantMain  bool
+		wantOther bool
+	}{
+		{name: "only total crosses", mainLen: 5000, otherLen: 1000, wantMain: true, wantOther: false},
+		{name: "both cross", mainLen: 3600, otherLen: 5000, wantMain: true, wantOther: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mainText := strings.Repeat("m", tc.mainLen)
+			otherText := strings.Repeat("o", tc.otherLen)
+			pool := []Entry{
+				{
+					ID: "lr-main-leader", Text: mainText, Status: "active", Standing: true,
+					Who: &settle.WireWho{Mode: settle.WireModeLimited, Executors: []string{"main", "leader"}},
+				},
+				{ID: "lr-other", Text: otherText, Status: "active", Standing: true},
+			}
+			rep := VerifyZeroLossPool([]string{"lr-main-leader", "lr-other"}, pool, nil)
+			wantTotal := len(mainText) + len("lr-main-leader") + 8 + len(otherText) + len("lr-other") + 8
+			wantOther := len(otherText) + len("lr-other") + 8
+			if rep.Nucleus4KStandingCount != 2 || rep.Nucleus4KStandingBytes != wantTotal {
+				t.Fatalf("total count/bytes = %d/%d, want 2/%d", rep.Nucleus4KStandingCount, rep.Nucleus4KStandingBytes, wantTotal)
+			}
+			if rep.Nucleus4KOtherCount != 1 || rep.Nucleus4KOtherBytes != wantOther {
+				t.Fatalf("other count/bytes = %d/%d, want 1/%d", rep.Nucleus4KOtherCount, rep.Nucleus4KOtherBytes, wantOther)
+			}
+			if rep.OverMainWatermark != tc.wantMain || rep.OverOtherWatermark != tc.wantOther {
+				t.Fatalf("watermark flags = main:%v other:%v, want %v/%v", rep.OverMainWatermark, rep.OverOtherWatermark, tc.wantMain, tc.wantOther)
+			}
+			if !rep.Pass || rep.CoverageRate != 1 {
+				t.Fatalf("size warnings must not fail coverage: %+v", rep)
+			}
+		})
 	}
-	rep := VerifyZeroLossPool([]string{"lr-main-leader", "lr-other"}, pool, nil)
-	wantTotal := len(mainText) + len("lr-main-leader") + 8 + len(otherText) + len("lr-other") + 8
-	wantOther := len(otherText) + len("lr-other") + 8
-	if rep.Nucleus4KStandingCount != 2 || rep.Nucleus4KStandingBytes != wantTotal {
-		t.Fatalf("total count/bytes = %d/%d, want 2/%d", rep.Nucleus4KStandingCount, rep.Nucleus4KStandingBytes, wantTotal)
-	}
-	if rep.Nucleus4KOtherCount != 1 || rep.Nucleus4KOtherBytes != wantOther {
-		t.Fatalf("other count/bytes = %d/%d, want 1/%d", rep.Nucleus4KOtherCount, rep.Nucleus4KOtherBytes, wantOther)
-	}
-	if !rep.OverMainWatermark || !rep.OverOtherWatermark {
-		t.Fatalf("watermark flags = main:%v other:%v, want both true", rep.OverMainWatermark, rep.OverOtherWatermark)
-	}
-	if !rep.Pass || rep.CoverageRate != 1 {
-		t.Fatalf("size warnings must not fail coverage: %+v", rep)
+	for _, w := range []*settle.WireWho{
+		{Mode: settle.WireModeAny, Executors: []string{"main", "leader"}},
+		{Mode: settle.WireModeUnstated, Executors: []string{"main", "leader"}},
+	} {
+		if nucleus4KMainLeaderOnly(w) {
+			t.Fatalf("non-limited Who with executors must not be treated as main/leader-only: %+v", w)
+		}
 	}
 }

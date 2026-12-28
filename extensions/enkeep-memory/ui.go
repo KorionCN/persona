@@ -1352,6 +1352,13 @@ func (a *app) healthV05Section(st *store.State) (wire.Section, bool) {
 	}
 	_, traces := a.exitTraces(st)
 	topExcl := memsrc.TopExcludedTraces(traces, 20)
+	if a.standingProfile() == memsrc.StandingProfileNucleus4K {
+		s := a.nucleus4KStandingSummary()
+		items = append(items, secondary(fmt.Sprintf(
+			"Nucleus 常驻：%d 条 / %d B（主线告警 %d B，超线=%t）；其他对话 %d 条 / %d B（告警 %d B，超线=%t）",
+			s.Count, s.Bytes, s.MainWarnBytes, s.OverMain,
+			s.OtherCount, s.OtherBytes, s.OtherWarnBytes, s.OverOther)))
+	}
 	if len(topExcl) > 0 {
 		var rows [][]string
 		for _, ti := range topExcl {

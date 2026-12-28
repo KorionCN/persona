@@ -37,6 +37,81 @@ type NoLossReport struct {
 	RetiredSourceStandingIDs  []string `json:"retired_source_standing_ids,omitempty"`
 }
 
+// Nucleus4KStandingSummary is the warning-only size report. Other* excludes
+// entries whose wire Who is limited to main/leader.
+type Nucleus4KStandingSummary struct {
+	Count          int  `json:"count"`
+	Bytes          int  `json:"bytes"`
+	OtherCount     int  `json:"other_count"`
+	OtherBytes     int  `json:"other_bytes"`
+	MainWarnBytes  int  `json:"main_warn_bytes"`
+	OtherWarnBytes int  `json:"other_warn_bytes"`
+	OverMain       bool `json:"over_main"`
+	OverOther      bool `json:"over_other"`
+}
+
+func newNucleus4KStandingSummary() Nucleus4KStandingSummary {
+	return Nucleus4KStandingSummary{MainWarnBytes: Nucleus4KMainWarnBytes, OtherWarnBytes: Nucleus4KOtherWarnBytes}
+}
+
+func (s *Nucleus4KStandingSummary) add(id, text string, who *settle.WireWho) {
+	size := len(text) + residentOverhead
+	if id != "" {
+		size = len(text) + len(id) + 8
+	}
+	s.Count++
+	s.Bytes += size
+	if !nucleus4KMainLeaderOnly(who) {
+		s.OtherCount++
+		s.OtherBytes += size
+	}
+}
+
+func (s *Nucleus4KStandingSummary) finish() {
+	s.OverMain = s.Bytes > s.MainWarnBytes
+	s.OverOther = s.OtherBytes > s.OtherWarnBytes
+}
+
+// SummarizeNucleus4KEntries computes both watermark estimates from wire entries.
+func SummarizeNucleus4KEntries(entries []Entry) Nucleus4KStandingSummary {
+	s := newNucleus4KStandingSummary()
+	for _, e := range entries {
+		if e.Standing {
+			s.add(e.ID, e.Text, e.Who)
+		}
+	}
+	s.finish()
+	return s
+}
+
+// SummarizeNucleus4KCandidates summarizes compiled standing candidates. They
+// do not carry folded Who metadata, so Other is the same total upper bound.
+func SummarizeNucleus4KCandidates(cands []Candidate) Nucleus4KStandingSummary {
+	s := newNucleus4KStandingSummary()
+	for _, c := range cands {
+		s.add(c.ID, c.Text, nil)
+	}
+	s.finish()
+	return s
+}
+
+// NewNucleus4KStandingSummaryForCounts builds the CLI summary after rendering,
+// when only aggregate line count and exact wire bytes are available.
+func NewNucleus4KStandingSummaryForCounts(count, bytes int) Nucleus4KStandingSummary {
+	s := newNucleus4KStandingSummary()
+	s.Count, s.Bytes = count, bytes
+	s.OtherCount, s.OtherBytes = count, bytes
+	s.finish()
+	return s
+}
+
+func nucleus4KRecallReason(profile string) string {
+	if NormalizeStandingProfile(profile) == StandingProfileNucleus4K {
+		return "nucleus4k_non_nucleus_recall_only"
+	}
+	return entry.ExitReasonBudgetFull
+}
+
 // nucleus4KMainLeaderOnly reports whether a wire Who restriction names only
 // the main and leader roles. It is used only for the second size estimate;
 // actual conversation filtering remains the Hub's job.
@@ -160,8 +235,13 @@ func VerifyZeroLossPool(baselineActiveIDs []string, pool []Entry, activeSources 
 	if rep.BaselineStandingCount > 0 {
 		rep.CoverageRate = float64(rep.RetainedInStandingCount+rep.RetainedInRecallCount) / float64(rep.BaselineStandingCount)
 	}
-	rep.OverMainWatermark = rep.Nucleus4KStandingBytes > rep.Nucleus4KMainWarnBytes
-	rep.OverOtherWatermark = rep.Nucleus4KOtherBytes > rep.Nucleus4KOtherWarnBytes
+	summary := SummarizeNucleus4KEntries(pool)
+	rep.Nucleus4KStandingCount = summary.Count
+	rep.Nucleus4KStandingBytes = summary.Bytes
+	rep.Nucleus4KOtherCount = summary.OtherCount
+	rep.Nucleus4KOtherBytes = summary.OtherBytes
+	rep.OverMainWatermark = summary.OverMain
+	rep.OverOtherWatermark = summary.OverOther
 	rep.Pass = rep.BaselineStandingCount > 0 &&
 		len(rep.LostIDs) == 0 &&
 		len(rep.LowRankMigratedIDs) == 0 &&
@@ -215,18 +295,11 @@ func nucleus4KResident(cands []Candidate, _ int, asOfDay string, wantTrace bool,
 		eligible = append(eligible, c)
 	}
 
-	// Phase 1: arbitrate mutually exclusive standing hard rules.
-	arbitrated, superseded := arbitrateConflictingStanding(eligible)
-	for _, c := range eligible {
-		if winID, lost := superseded[c.ID]; lost {
-			recordExcl(c, entry.ExitDispExcluded, "superseded_conflict", winID)
-		}
-	}
-
+	// Qualification is decided once, before conflict arbitration. Only eligible
+	// hard rules may take part in the hard conflict set; profile candidates are
+	// limited to general overview profiles, not portrait claims or L0 identity.
 	var profilePool, hardPool []Candidate
-	for _, c := range arbitrated {
-		// BucketHot can be a recall-only duplicate for a disqualified rule; the
-		// original ledger candidate carries the permanent standing status.
+	for _, c := range eligible {
 		if c.LedgerStatus == entry.LedgerStatusHard && c.Bucket != BucketHot {
 			if c.IsConfirmedHard() || c.DirectEvidenceConfirmed {
 				hardPool = append(hardPool, c)
@@ -235,12 +308,20 @@ func nucleus4KResident(cands []Candidate, _ int, asOfDay string, wantTrace bool,
 			}
 			continue
 		}
-		if !c.FromLedger && nucleus4KIsCoreIdentity(c) {
+		if nucleus4KIsGeneralOverviewProfile(c) {
 			profilePool = append(profilePool, c)
 			continue
 		}
 		recordExcl(c, entry.ExitDispRecallOnly, "nucleus4k_non_nucleus_recall_only", "")
 	}
+
+	arbitratedHard, superseded := arbitrateConflictingStanding(hardPool)
+	for _, c := range hardPool {
+		if winID, lost := superseded[c.ID]; lost {
+			recordExcl(c, entry.ExitDispExcluded, "superseded_conflict", winID)
+		}
+	}
+	hardPool = arbitratedHard
 
 	sortPool := func(pool []Candidate, hotOrder bool) {
 		sort.SliceStable(pool, func(i, j int) bool {
@@ -249,13 +330,6 @@ func nucleus4KResident(cands []Candidate, _ int, asOfDay string, wantTrace bool,
 			bh := b.IsConfirmedHard() || b.Pinned
 			if ah != bh {
 				return ah
-			}
-			if hotOrder {
-				ab := a.Bucket == BucketHot
-				bb := b.Bucket == BucketHot
-				if ab != bb {
-					return ab
-				}
 			}
 			if a.RecentViol14d != b.RecentViol14d {
 				return a.RecentViol14d > b.RecentViol14d
@@ -421,14 +495,13 @@ func deriveCandidateDomain(c Candidate) string {
 	})
 }
 
-func nucleus4KIsCoreIdentity(c Candidate) bool {
-	if c.BasicIdentity {
-		return true
-	}
-	if c.Bucket == BucketProfile && !c.PersonalDetail && !c.Hard && !c.Pinned {
-		return true
-	}
-	return false
+// nucleus4KIsGeneralOverviewProfile admits only the overview-generated
+// general profile family. Portrait claims, L0 identity entries, and
+// ledger cognitive patterns are deliberately not profile candidates.
+func nucleus4KIsGeneralOverviewProfile(c Candidate) bool {
+	return !c.FromLedger &&
+		c.Bucket == BucketProfile &&
+		strings.HasPrefix(c.ID, "ov:profile:")
 }
 
 // nucleus4KWhereUniversal checks the pure generic location admission rule on the

@@ -6,7 +6,156 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/exitline"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
+
+func TestSovereignPriorityOverNonSovereignPrincipleFloor(t *testing.T) {
+	// Tight 12 KB applicability budget where non-sovereign principle floor candidates
+	// compete against class >= 3 user-sovereign entries. Non-sovereign prinFloor must
+	// NEVER preempt user-sovereign entries.
+	var cands []Candidate
+
+	// Fill ~10,500 B with confirmed hard rules so remaining budget is tight (~1,500 B).
+	for i := 0; i < 40; i++ {
+		cands = append(cands, Candidate{
+			ID:          fmt.Sprintf("hard-base-%02d", i),
+			Text:        fmt.Sprintf("[硬] Greenhouse safety rule %02d: %s", i, strings.Repeat("check valve gauge ", 11)),
+			Bucket:      BucketContract,
+			Hard:        true,
+			HardReason:  "user_confirmed",
+			ConfirmedBy: "user",
+			UserOwned:   true,
+			Score:       100,
+			Days:        10,
+			Last:        "2026-12-10",
+		})
+	}
+
+	// Add 2 user-sovereign seed rules (~300 B total).
+	cands = append(cands,
+		Candidate{
+			ID:            "sov-seed-alpha",
+			Text:          "Always log greenhouse soil temperature before planting seedlings.",
+			Bucket:        BucketContract,
+			UserOwned:     true,
+			SeedConfirmed: true,
+			Score:         85,
+			Days:          5,
+			Last:          "2026-12-10",
+		},
+		Candidate{
+			ID:            "sov-seed-beta",
+			Text:          "Verify library catalog numbers before lending archival maps.",
+			Bucket:        BucketContract,
+			UserOwned:     true,
+			SeedConfirmed: true,
+			Score:         84,
+			Days:          5,
+			Last:          "2026-12-10",
+		},
+	)
+
+	// Add abundant non-sovereign principle floor candidates (~2,000 B total).
+	for i := 0; i < 12; i++ {
+		cands = append(cands, Candidate{
+			ID:     fmt.Sprintf("prin-nonsov-%02d", i),
+			Text:   fmt.Sprintf("[原] Extracted non-sovereign principle %02d: %s", i, strings.Repeat("document carefully ", 6)),
+			Bucket: BucketPrinciple,
+			Score:  95 - i,
+			Days:   20,
+			Last:   "2026-12-10",
+		})
+	}
+
+	chosen, _ := ResidentWithinWithOptions(cands, BudgetTier12K, 200, ResidentOptions{
+		StandingProfile: StandingProfileApplicability,
+		AsOfDay:         "2026-12-10",
+	})
+	chosenIDs := make(map[string]bool, len(chosen))
+	for _, c := range chosen {
+		chosenIDs[c.ID] = true
+	}
+	if !chosenIDs["sov-seed-alpha"] || !chosenIDs["sov-seed-beta"] {
+		t.Fatalf("user-sovereign seeds preempted by non-sovereign prinFloor: alpha=%v beta=%v", chosenIDs["sov-seed-alpha"], chosenIDs["sov-seed-beta"])
+	}
+}
+
+func TestHotSlotOverflowFlowsToMainPoolInsteadOfDroppingSovereignSeeds(t *testing.T) {
+	// Create 12 user-sovereign BucketHot candidates (exceeding hotCapCount=8 at 12 KB).
+	// Overflows flow into Step 2 main pool and survive into standing while budget permits.
+	var cands []Candidate
+	for i := 0; i < 12; i++ {
+		cands = append(cands, Candidate{
+			ID:            fmt.Sprintf("hot-sov-%02d", i),
+			Text:          fmt.Sprintf("User-confirmed seasonal greenhouse rule number %02d for misting control.", i),
+			Bucket:        BucketHot,
+			UserOwned:     true,
+			SeedConfirmed: true,
+			Score:         90 - i,
+			Days:          4,
+			Last:          "2026-12-10",
+		})
+	}
+
+	// Test under applicability.
+	chosenApp, _ := ResidentWithinWithOptions(cands, BudgetTier12K, 100, ResidentOptions{
+		StandingProfile: StandingProfileApplicability,
+		AsOfDay:         "2026-12-10",
+	})
+	if len(chosenApp) != 12 {
+		t.Fatalf("applicability dropped hot-slot sovereign overflows: got %d, want 12", len(chosenApp))
+	}
+}
+
+func TestCanonicalConsolidationAttachesFallbackShortAndUsesItUnderTightBudget(t *testing.T) {
+	st := &store.State{Entries: map[string]*entry.Entry{}}
+	longLedger := Candidate{
+		ID:            "lr-greenhouse-long",
+		Text:          "[硬] " + strings.Repeat("Detailed greenhouse ventilation and archival moisture calibration procedure ", 12),
+		Bucket:        BucketContract,
+		FromLedger:    true,
+		LedgerStatus:  entry.LedgerStatusHard,
+		Hard:          true,
+		HardReason:    "user_confirmed",
+		ConfirmedBy:   "user",
+		UserOwned:     true,
+		SeedConfirmed: true,
+		CoveredIDs:    []string{"e-seed-short"},
+		EvidenceIDs:   []string{"e-seed-short"},
+		Domain:        WireDomainGeneral,
+		Score:         95,
+		Last:          "2026-12-10",
+	}
+	shortSeed := Candidate{
+		ID:            "e-seed-short",
+		Text:          "Check greenhouse vents before noon.",
+		Bucket:        BucketContract,
+		UserOwned:     true,
+		SeedConfirmed: true,
+		LedgerRef:     "lr-greenhouse-long",
+		Domain:        WireDomainGeneral,
+		Score:         80,
+		Last:          "2026-12-10",
+	}
+
+	consolidated, _ := consolidateCanonicalLineageCarriers(
+		st,
+		[]Candidate{longLedger, shortSeed},
+		map[string]exitline.Item{},
+		CompileOptions{StandingProfile: StandingProfileNucleus4K},
+		"2026-12-10",
+	)
+	if len(consolidated) != 1 {
+		t.Fatalf("expected 1 canonical carrier after consolidation, got %d", len(consolidated))
+	}
+	if consolidated[0].FallbackShort == nil {
+		t.Fatalf("expected FallbackShort to be attached during consolidation")
+	}
+	if consolidated[0].FallbackShort.ID != "e-seed-short" {
+		t.Fatalf("FallbackShort.ID = %q, want e-seed-short", consolidated[0].FallbackShort.ID)
+	}
+}
 
 func TestApplicabilityAutoHardHotOverflowDoesNotCrowdSeedsOrPrinciples(t *testing.T) {
 	// Tight 12 KB applicability budget:

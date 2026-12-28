@@ -4632,7 +4632,7 @@ func buildStandingItems(
 				standingLedger = append(standingLedger, r)
 			}
 		}
-		for _, it := range ledgerPoolItems(st, standingLedger, stand, taken) {
+		for _, it := range ledgerPoolItems(st, standingLedger, stand, taken, profile == StandingProfileNucleus4K) {
 			if it.standing {
 				id := it.id()
 				if hub && !it.basePoolActiveInState(st) {
@@ -5716,11 +5716,12 @@ func AttachDerivedAliases(st *store.State, items []entry.PersonPortraitExport) [
 
 // ledgerPoolItems converts v0.5 ResidentLedgerItems into memory.entries items, honoring standing winners,
 // guardrail exemption, ops-runbook recall rank, and sensitive scene gating.
-func ledgerPoolItems(st *store.State, items []entry.ResidentLedgerItem, stand map[string]standing, seenIDs map[string]bool) []item {
-	return ledgerPoolItemsWithUnified(st, items, stand, seenIDs, false, exitline.Options{}, "", nil, nil, false, false)
+func ledgerPoolItems(st *store.State, items []entry.ResidentLedgerItem, stand map[string]standing, seenIDs map[string]bool, trustPrequalified ...bool) []item {
+	trust := len(trustPrequalified) > 0 && trustPrequalified[0]
+	return ledgerPoolItemsWithUnified(st, items, stand, seenIDs, false, exitline.Options{}, "", nil, nil, false, false, trust)
 }
 
-func ledgerPoolItemsWithUnified(st *store.State, items []entry.ResidentLedgerItem, stand map[string]standing, seenIDs map[string]bool, unifiedLine bool, uOpts exitline.Options, asOfDay string, session *settle.SessionFacts, claimsSrc *exitline.ClaimsSource, wireBacking bool, enrichAppSubjects bool) []item {
+func ledgerPoolItemsWithUnified(st *store.State, items []entry.ResidentLedgerItem, stand map[string]standing, seenIDs map[string]bool, unifiedLine bool, uOpts exitline.Options, asOfDay string, session *settle.SessionFacts, claimsSrc *exitline.ClaimsSource, wireBacking bool, enrichAppSubjects bool, trustPrequalified ...bool) []item {
 	if len(items) == 0 {
 		return nil
 	}
@@ -5891,7 +5892,7 @@ func ledgerPoolItemsWithUnified(st *store.State, items []entry.ResidentLedgerIte
 		// HotSlotEligible (which already applies the shadow switch), exactly as a candidate L0 Fast-Path entry.
 		liveOrHot := wireStatus == "active" || (status == entry.LedgerStatusProposed && r.HotSlotEligible)
 		allowStandingWinner := true
-		if recallTier1On && (tier1 || r.StandingDisqualified) && !r.HotSlotEligible {
+		if !(len(trustPrequalified) > 0 && trustPrequalified[0]) && recallTier1On && (tier1 || r.StandingDisqualified) && !r.HotSlotEligible {
 			// Recall-active and otherwise disqualified rules never capture a
 			// permanent standing slot. Only the existing Band 0 hot path may
 			// promote a proposed rule temporarily.
