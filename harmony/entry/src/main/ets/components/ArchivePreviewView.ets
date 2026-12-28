@@ -117,9 +117,15 @@ export struct ArchivePreviewView {
   private loadedSourceKey: string = '';
   private listTicket: number = 0;
   private entryTicket: number = 0;
+  private actionTicket: number = 0;
 
   private currentSourceKey(): string {
     return this.machineId + '\n' + this.cwd + '\n' + this.filePath;
+  }
+
+  private fullSourceKey(): string {
+    return (this.model.profile?.id || '') + '\n' + (this.model.profile?.manager || '') + '\n' +
+      this.model.scope() + '\n' + String(this.model.demo) + '\n' + this.currentSourceKey();
   }
 
   @Computed get archivePlacement(): NativePlacementActions {
@@ -181,14 +187,42 @@ export struct ArchivePreviewView {
     this.setFilterFocus(false);
     this.listTicket++;
     this.entryTicket++;
+    this.actionTicket++;
+    this.loading = false;
+    this.entryLoading = false;
+    this.actionBusy = false;
   }
 
   @Monitor('filePath', 'machineId', 'cwd', 'active')
   sourceChanged(): void {
-    if (!this.visible || !this.active) return;
-    if (this.currentSourceKey() !== this.loadedSourceKey || (!this.listing && !this.listError && !this.loading)) {
+    if (!this.visible) return;
+    if (!this.active) {
+      this.actionTicket++;
+      this.actionBusy = false;
+      return;
+    }
+    if (this.fullSourceKey() !== this.loadedSourceKey || (!this.listing && !this.listError && !this.loading)) {
       void this.loadArchive();
     }
+  }
+
+  @Monitor('model', 'model.profile', 'model.demo', 'model.features')
+  modelContextChanged(): void {
+    this.actionTicket++;
+    this.actionBusy = false;
+    if (!this.visible) return;
+    if (!this.active) {
+      this.loadedSourceKey = '';
+      this.listTicket++;
+      this.resetEntryState();
+      this.listing = undefined;
+      this.treeRoots = [];
+      this.flatRows = [];
+      this.listError = undefined;
+      this.loading = false;
+      return;
+    }
+    void this.loadArchive();
   }
 
   @Monitor('model.connected')
@@ -210,22 +244,27 @@ export struct ArchivePreviewView {
     return parts[parts.length - 1] || this.filePath || 'archive';
   }
 
-  private isListValid(ticket: number, generation: number, scope: string, targetPath: string, targetMachine: string): boolean {
+  private isListValid(ticket: number, owner: ClientModel, generation: number, scope: string, targetPath: string, targetMachine: string, targetCwd: string): boolean {
     return this.visible &&
       this.active &&
       ticket === this.listTicket &&
+      this.model === owner &&
       this.filePath === targetPath &&
       this.machineId === targetMachine &&
-      this.model.owns(generation, scope);
+      this.cwd === targetCwd &&
+      owner.owns(generation, scope);
   }
 
-  private isEntryValid(ticket: number, generation: number, scope: string, targetPath: string, entryPath: string): boolean {
+  private isEntryValid(ticket: number, owner: ClientModel, generation: number, scope: string, targetPath: string, targetMachine: string, targetCwd: string, entryPath: string): boolean {
     return this.visible &&
       this.active &&
       ticket === this.entryTicket &&
+      this.model === owner &&
       this.filePath === targetPath &&
+      this.machineId === targetMachine &&
+      this.cwd === targetCwd &&
       this.selectedEntry?.path === entryPath &&
-      this.model.owns(generation, scope);
+      owner.owns(generation, scope);
   }
 
   private rebuildRows(): void {
@@ -234,6 +273,7 @@ export struct ArchivePreviewView {
 
   private resetEntryState(): void {
     this.entryTicket++;
+    this.actionTicket++;
     this.selectedEntry = undefined;
     this.entryLoading = false;
     this.entryText = '';
@@ -242,18 +282,21 @@ export struct ArchivePreviewView {
     this.entryMime = '';
     this.entryTooLargeForText = false;
     this.entryError = undefined;
+    this.actionBusy = false;
     this.actionError = '';
   }
 
   private async loadArchive(): Promise<void> {
     const targetPath = this.filePath;
     const targetMachine = this.machineId;
+    const targetCwd = this.cwd;
     if (!targetPath) return;
 
-    this.loadedSourceKey = this.currentSourceKey();
+    const owner = this.model;
+    this.loadedSourceKey = this.fullSourceKey();
     const ticket = ++this.listTicket;
-    const generation = this.model.connectionGeneration();
-    const scope = this.model.scope();
+    const generation = owner.connectionGeneration();
+    const scope = owner.scope();
 
     this.resetEntryState();
     this.listing = undefined;
@@ -265,27 +308,29 @@ export struct ArchivePreviewView {
     this.listError = undefined;
     this.actionError = '';
 
-    if (!supportsFileArchiveFeature(this.model.features, this.model.demo)) {
+    if (!supportsFileArchiveFeature(owner.features, owner.demo)) {
       this.loading = false;
       this.listError = mapArchiveError(409, 'node_outdated', 'list');
       return;
     }
 
     this.loading = true;
+    const listAdmit = (): boolean => this.isListValid(ticket, owner, generation, scope, targetPath, targetMachine, targetCwd);
     try {
       let nextListing: ArchiveListing;
-      if (this.model.demo) {
+      if (owner.demo) {
         nextListing = demoArchiveListing(targetPath, this.fileName);
       } else {
         if (!targetMachine) {
           this.listError = mapArchiveError(0, '', 'list');
           return;
         }
-        const url = buildArchiveListPath(targetMachine, targetPath, this.cwd);
-        const raw = await this.model.repo().call(url);
-        if (!this.isListValid(ticket, generation, scope, targetPath, targetMachine)) return;
+        const url = buildArchiveListPath(targetMachine, targetPath, targetCwd);
+        const raw = await owner.repo().call(url, 'GET', {}, '', listAdmit);
+        if (!listAdmit()) return;
         nextListing = parseArchiveListResponse(raw);
       }
+      if (!listAdmit()) return;
       const roots = buildArchiveTree(nextListing.entries);
       this.listing = nextListing;
       this.treeRoots = roots;
@@ -293,7 +338,7 @@ export struct ArchivePreviewView {
       this.expandedPaths = defaultExpandedPaths(roots);
       this.rebuildRows();
     } catch (error) {
-      if (!this.isListValid(ticket, generation, scope, targetPath, targetMachine)) return;
+      if (!listAdmit()) return;
       const details = extractArchiveErrorDetails(error as Object);
       this.listError = mapArchiveError(details.status, details.code, 'list');
     } finally {
@@ -321,10 +366,14 @@ export struct ArchivePreviewView {
     const maxBytes = this.listing ? this.listing.maxEntryBytes : ARCHIVE_MAX_ENTRY_BYTES;
     if (!isArchiveEntryPreviewable(entry, maxBytes)) return;
 
+    const owner = this.model;
     const targetPath = this.filePath;
+    const targetMachine = this.machineId;
+    const targetCwd = this.cwd;
     const ticket = ++this.entryTicket;
-    const generation = this.model.connectionGeneration();
-    const scope = this.model.scope();
+    const generation = owner.connectionGeneration();
+    const scope = owner.scope();
+    const entryValid = (): boolean => this.isEntryValid(ticket, owner, generation, scope, targetPath, targetMachine, targetCwd, entry.path);
 
     this.setFilterFocus(false);
     this.selectedEntry = entry;
@@ -339,7 +388,7 @@ export struct ArchivePreviewView {
 
     try {
       const result = await this.fetchEntryBytes(entry, true);
-      if (!this.isEntryValid(ticket, generation, scope, targetPath, entry.path)) return;
+      if (!entryValid()) return;
 
       const effectiveMime = inferArchiveEntryMime(entry.name || entry.path, result.contentType);
       this.entryMime = effectiveMime;
@@ -362,7 +411,7 @@ export struct ArchivePreviewView {
         this.entryIsText = false;
       }
     } catch (error) {
-      if (!this.isEntryValid(ticket, generation, scope, targetPath, entry.path)) return;
+      if (!entryValid()) return;
       const details = extractArchiveErrorDetails(error as Object);
       this.entryError = mapArchiveError(details.status, details.code, 'entry');
       if (this.entryError.fallbackToDownload) {
@@ -388,6 +437,7 @@ export struct ArchivePreviewView {
     const listingRevision = this.listing ? this.listing.revision : '';
     const startListTicket = this.listTicket;
     const startEntryTicket = this.entryTicket;
+    const startActionTicket = (this.actionTicket = (this.actionTicket || 0) + 1);
     const valid = (): boolean =>
       this.visible &&
       this.active &&
@@ -396,6 +446,7 @@ export struct ArchivePreviewView {
       (this.listing ? this.listing.revision : '') === listingRevision &&
       this.listTicket === startListTicket &&
       this.entryTicket === startEntryTicket &&
+      this.actionTicket === startActionTicket &&
       owner.owns(generation, scope);
     this.actionBusy = true;
     this.actionError = '';
@@ -416,6 +467,7 @@ export struct ArchivePreviewView {
       let wrote = false;
       try {
         if (!valid()) return;
+        await fileIo.truncate(output.fd, 0);
         const written = await fileIo.write(output.fd, data);
         if (written !== data.byteLength) throw new Error('file_write_failed');
         wrote = true;
@@ -439,7 +491,9 @@ export struct ArchivePreviewView {
         this.actionError = tr(mapped.detailKey);
       }
     } finally {
-      this.actionBusy = false;
+      if (this.actionTicket === startActionTicket) {
+        this.actionBusy = false;
+      }
     }
   }
 
@@ -452,27 +506,36 @@ export struct ArchivePreviewView {
       this.actionError = tr('preview_unavailable');
       return;
     }
+    const owner = this.model;
     const ticket = this.entryTicket;
-    const generation = this.model.connectionGeneration();
-    const scope = this.model.scope();
+    const startActionTicket = (this.actionTicket = (this.actionTicket || 0) + 1);
+    const generation = owner.connectionGeneration();
+    const scope = owner.scope();
     const targetPath = this.filePath;
+    const targetMachine = this.machineId;
+    const targetCwd = this.cwd;
+    const previewValid = (): boolean =>
+      this.actionTicket === startActionTicket &&
+      this.isEntryValid(ticket, owner, generation, scope, targetPath, targetMachine, targetCwd, entry.path);
     this.actionBusy = true;
     this.actionError = '';
     try {
       await previewDocument(
         context,
-        this.model.profile.hubId || this.model.profile.id,
+        owner.profile.hubId || owner.profile.id,
         bytes,
         entry.name,
         this.entryMime || inferArchiveEntryMime(entry.name),
-        (): boolean => this.isEntryValid(ticket, generation, scope, targetPath, entry.path)
+        previewValid
       );
     } catch (_) {
-      if (this.visible && ticket === this.entryTicket) {
+      if (previewValid()) {
         this.actionError = tr('preview_unavailable');
       }
     } finally {
-      this.actionBusy = false;
+      if (this.actionTicket === startActionTicket) {
+        this.actionBusy = false;
+      }
     }
   }
 
