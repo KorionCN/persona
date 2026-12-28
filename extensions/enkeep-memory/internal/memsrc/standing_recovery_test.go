@@ -114,7 +114,7 @@ func TestRecallPathUnchangedByStandingHotfix(t *testing.T) {
 func TestLifeHealthAndPrivateEmotionExcludedFromNucleus4KStanding(t *testing.T) {
 	cands := []Candidate{
 		{
-			ID: "id-general", Text: "[画] Prefers direct analytical reviews.",
+			ID: "ov:profile:general", Text: "[画] Prefers direct analytical reviews.",
 			Bucket: BucketProfile, BasicIdentity: true, Facet: string(entry.Persona),
 			Domain: WireDomainGeneral, Score: 90, Days: 5, Last: "2026-12-10",
 		},
@@ -148,7 +148,7 @@ func TestLifeHealthAndPrivateEmotionExcludedFromNucleus4KStanding(t *testing.T) 
 	for _, c := range chosen {
 		got[c.ID] = true
 	}
-	if !got["id-general"] {
+	if !got["ov:profile:general"] {
 		t.Fatalf("expected general identity to be admitted, got %v", got)
 	}
 	for _, forbidden := range []string{"id-life", "id-health", "id-work", "id-life-subject"} {

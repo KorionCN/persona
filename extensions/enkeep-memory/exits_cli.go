@@ -194,7 +194,7 @@ func exitsCmd(args []string) error {
 		wireBytes := memsrc.StandingWireBytes(cands)
 		if listName == memsrc.StandingProfileNucleus4K {
 			n := memsrc.SummarizeNucleus4KCandidates(cands)
-			fmt.Printf("standing (%s): %d lines, %dB (main_warn=%dB over=%t; other=%d/%dB over_other=%t)\n",
+			fmt.Printf("standing (%s): %d lines, %dB (main_warn=%dB over=%t; other_count=%d other=%d/%dB over_other=%t)\n",
 				listName, n.Count, n.Bytes, n.MainWarnBytes, n.OverMain,
 				n.OtherCount, n.OtherBytes, n.OtherWarnBytes, n.OverOther)
 		} else if isApp {
@@ -732,7 +732,7 @@ func reviewBundleCmd(args []string) error {
 	fmt.Printf("review-bundle written to %s (%d files)\n", *outDir, len(sum.Files))
 	if sum.Nucleus4K != nil {
 		n := sum.Nucleus4K
-		fmt.Printf("  resident: %d lines, %dB (main_warn=%dB over=%t; other=%d/%dB over_other=%t; ops=%d s6=%d incident=%d sens=%d dup=%d)\n",
+		fmt.Printf("  resident: %d lines, %dB (main_warn=%dB over=%t; other_count=%d other=%d/%dB over_other=%t; ops=%d s6=%d incident=%d sens=%d dup=%d)\n",
 			n.Count, n.Bytes, n.MainWarnBytes, n.OverMain, n.OtherCount, n.OtherBytes, n.OtherWarnBytes, n.OverOther,
 			sum.ResidentOpsHits, sum.ResidentS6Hits, sum.ResidentIncidentHits, sum.ResidentSensitiveHits, sum.ResidentDuplicates)
 	} else {
