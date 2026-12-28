@@ -52,6 +52,7 @@ type IdentityLoader func() (Identity, bool)
 // The zero value is not ready; use NewIdentityCache.
 type IdentityCache struct {
 	mu      sync.Mutex
+	gen     uint64
 	at      time.Time
 	checked bool
 	value   Identity
@@ -61,9 +62,11 @@ type IdentityCache struct {
 func NewIdentityCache() *IdentityCache { return &IdentityCache{} }
 
 // Get returns the cached identity when it is fresh, otherwise it calls load,
-// stamps the probe at now and remembers the outcome. The returned bool is the
-// loader's ok on a refresh and the cached identity's usability on a hit,
-// matching the node's historical cachedAgyUserStatus contract.
+// stamps the probe at now and remembers the outcome unless the cache was
+// invalidated or superseded by another commit while load was in flight. The
+// returned bool is the loader's ok on a refresh and the cached identity's
+// usability on a hit, matching the node's historical cachedAgyUserStatus
+// contract.
 func (c *IdentityCache) Get(now time.Time, ttl time.Duration, load IdentityLoader) (Identity, bool) {
 	c.mu.Lock()
 	if c.checked && usagequota.Fresh(c.at, now, ttl) {
@@ -71,17 +74,21 @@ func (c *IdentityCache) Get(now time.Time, ttl time.Duration, load IdentityLoade
 		c.mu.Unlock()
 		return value, value.usable()
 	}
+	gen := c.gen
 	c.mu.Unlock()
 
 	value, ok := load()
 
 	c.mu.Lock()
-	c.at = now
-	c.checked = true
-	if ok {
-		c.value = value
-	} else {
-		c.value = Identity{}
+	if c.gen == gen {
+		c.gen++
+		c.at = now
+		c.checked = true
+		if ok {
+			c.value = value
+		} else {
+			c.value = Identity{}
+		}
 	}
 	c.mu.Unlock()
 	return value, ok
@@ -90,6 +97,7 @@ func (c *IdentityCache) Get(now time.Time, ttl time.Duration, load IdentityLoade
 // Invalidate drops the cached entry so the next Get re-probes.
 func (c *IdentityCache) Invalidate() {
 	c.mu.Lock()
+	c.gen++
 	c.checked = false
 	c.at = time.Time{}
 	c.value = Identity{}
