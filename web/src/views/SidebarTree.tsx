@@ -477,7 +477,13 @@ export function RepoMachineSection({ m, flat, machines, reg, hover, activeKey, g
   const arrange = { arrangeConversationDown, preloadConversationArrange };
   const [folded, toggle] = useFolded(m.foldKey, !online, { holds: Boolean(m.ats?.some((s) => rowKey(s) === activeKey)) || m.repos.some((r) => holdsConversation(repoConversations(r.key), activeKey) || r.worktrees.some((w) => holdsRow(w.navigationTree ?? w.tree, activeKey) || holdsWorkspace(w, selected))) });
   const atsBlock = m.ats && m.ats.length > 0 ? <AtsSidebarSessions rows={m.ats} reg={reg} hover={hover} activeKey={activeKey} go={go} onRowMenu={onRowMenu} /> : null;
-  const repos = m.repos.map((tree) => <RepoSection key={tree.key} tree={tree} reg={reg} hover={hover} activeKey={activeKey} go={go} onRowMenu={onRowMenu} selected={selected} conversations={repoConversations(tree.key)} renderConversation={renderConversation} {...arrange} {...actions} onSelectWorkspace={onSelectWorkspace} />);
+  const renderRepo = (tree: RepoTree) => <RepoSection key={tree.key} tree={tree} reg={reg} hover={hover} activeKey={activeKey} go={go} onRowMenu={onRowMenu} selected={selected} conversations={repoConversations(tree.key)} renderConversation={renderConversation} {...arrange} {...actions} onSelectWorkspace={onSelectWorkspace} />;
+  const repos = m.projectSections ? m.projectSections.map(({ key, name, items }) => name ? (
+    <div key={key} role="group" aria-label={name} className="mt-3 min-w-0">
+      <h3 title={name} className="truncate px-2 text-label font-semibold text-ink-2">{name}</h3>
+      <div className="ml-2 border-l sidebar-guide pl-1">{items.map(renderRepo)}</div>
+    </div>
+  ) : renderRepo(items[0])) : m.repos.map(renderRepo);
   if (flat) return <>{atsBlock}{repos}</>;
   return (
     <SidebarGroup className="mt-3" heading={
@@ -512,16 +518,17 @@ export function RepoMachineSection({ m, flat, machines, reg, hover, activeKey, g
 function RepoSection({ tree, reg, hover, activeKey, go, onRowMenu, selected, conversations, renderConversation, arrangeConversationDown, preloadConversationArrange, ...actions }: { tree: RepoTree; reg: RegFn; hover: (k: string | null) => void; activeKey: string; go: GoFn; onRowMenu: RowMenuFn; selected?: string; conversations?: readonly Session[]; renderConversation?: (s: Session) => React.ReactElement } & WorkspaceTreeActions & ConversationArrangeProps) {
   const [folded, toggle] = useFolded(tree.key, false, { holds: holdsConversation(conversations, activeKey) || tree.worktrees.some((w) => holdsRow(w.navigationTree ?? w.tree, activeKey) || holdsWorkspace(w, selected)) });
   const row = (s: Session) => {
-    const key = sessionRowKey(s.machine_id, s.session_id);
+    const key = rowKey(s);
     return <SessionRow key={key} s={s} k={key} reg={reg} hover={hover} active={activeKey === key} to={{ name: "session", mid: s.machine_id, sid: s.session_id }} go={go} onMenu={onRowMenu} />;
   };
   // A lone main checkout, or a lone tree named like its repository, needs no extra level. A host's workspace drawn so
   // gives the heading its marks and its menu, as a space's heading has them By project.
   const flat = !showsWorktreeLevel(tree);
+  const name = tree.name || t("sidebar.other");
   const lone = flat ? tree.worktrees[0]! : undefined;
   const target = lone?.target && actions.onWorkspaceMenu ? lone.target : undefined;
   const unread = <HiddenConversationUnread conversations={conversations} show={folded} />;
-  const right = <>{target ? <span className={cx(MENU_HIDES, MENU_TOUCH_ROOM)}>{unread}</span> : unread}{target && <HeadingMenuButton label={t("workspace-tree.actions", { name: tree.name })} onOpen={(el) => actions.onWorkspaceMenu!(target, el)} />}</>;
+  const right = <>{target ? <span className={cx(MENU_HIDES, MENU_TOUCH_ROOM)}>{unread}</span> : unread}{target && <HeadingMenuButton label={t("workspace-tree.actions", { name })} onOpen={(el) => actions.onWorkspaceMenu!(target, el)} />}</>;
   const conversationRows = conversations?.length && renderConversation ? (
     <div data-code-project-chats={tree.key} {...conversationArrangeProps({ arrangeConversationDown, preloadConversationArrange })} className={cx("flex flex-col gap-px", !flat && "ml-2 mt-1 border-l sidebar-guide pl-2")}>
       <WindowedRows items={conversations} holds={(c) => activeKey === `j:${c.session_id}`} render={renderConversation} />
@@ -532,7 +539,7 @@ function RepoSection({ tree, reg, hover, activeKey, go, onRowMenu, selected, con
       title={
         <span className="flex min-w-0 items-center gap-1.5">
           <Icon name="folder" size={12} stroke={2} className="shrink-0 text-ink-3" />
-          <span className="truncate">{tree.name}</span>
+          <span className="truncate">{name}</span>
           {lone?.workspace && <SpaceMarks pinned={workspacePin(lone.workspace) !== undefined} muted={false} />}
           {lone?.workspace?.available === false && <span title={t("workspace-tree.unavailable")} className="shrink-0 text-ink-3"><Icon name="warning" size={11} /><span className="sr-only">{t("workspace-tree.unavailable")}</span></span>}
         </span>
@@ -583,9 +590,9 @@ function RepoWorktreeRows({ w, repo, row, activeKey, go, selected, ...actions }:
   const mutes = useStore((st) => st.mutes);
   const heldOrder = useHeldSeenOrder();
   const running = w.sessions.filter((s) => !isQuiet(s, mutes, heldOrder)).length;
-  const title = [w.workspace?.project_name, w.name, w.branch, w.path, w.workspace?.source].filter(Boolean).join(" · ");
+  const title = [w.workspace?.project_group_name, w.workspace?.project_name, w.name, w.branch, w.path, w.workspace?.source].filter(Boolean).join(" · ");
   const label = <><span className="min-w-0 truncate">{w.name}</span>{w.workspace?.project_name && w.workspace.project_name !== repo && <span className="min-w-0 max-w-24 truncate text-ink-3">{w.workspace.project_name}</span>}</>;
-  const showWorktreeKind = !w.main && (!w.workspace || (w.workspace.is_main === false && w.workspace.workspace_kind !== "folder"));
+  const showWorktreeKind = !w.main && (!w.workspace || (w.workspace.is_main === false && w.workspace.workspace_kind !== "folder" && w.workspace.workspace_kind !== "folder-workspace"));
   return (
     <div ref={selectedRow} className="mt-px" data-workspace-key={w.workspace ? w.key : undefined}>
       <div className={cx("group/sec relative z-10 flex w-full min-w-0 items-center gap-1.5 whitespace-nowrap rounded-control py-1 pl-3 pr-2 text-left text-[11.5px] text-ink-2 hover:bg-hover", selected === w.key && "bg-hover")} {...(w.target && actions.onWorkspaceMenu ? contextMenuProps((at, anchor) => actions.onWorkspaceMenu!(w.target!, anchor, at)) : {})}>

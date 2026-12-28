@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/outboundcompose"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/visiblewrite"
 	"github.com/nwverse/persona/server/internal/voicelint"
 )
@@ -22,12 +23,6 @@ const (
 	docStaleLocalThreshold = 7 * 24 * time.Hour
 	docMaxPreSendWarnings  = 8
 )
-
-// docBriefModeHost is an optional narrow capability satisfied by assistant's outboundComposeHost
-// without expanding outboundcomposeadapt.Host's locked 4-method surface.
-type docBriefModeHost interface {
-	DocBriefMode(ctx context.Context) outboundcompose.Mode
-}
 
 // DocBriefRequest is an immutable input for Component.PrepareControlledDoc / RunProposalDecisionBrief
 // with zero exported struct fields.
@@ -305,13 +300,10 @@ func (c *Component) DocWriteLedger() *DocWriteLedger {
 }
 
 func (c *Component) docBriefMode(ctx context.Context) outboundcompose.Mode {
-	if c == nil || c.host == nil {
+	if c == nil || c.docPolicy == nil {
 		return outboundcompose.ModeOff
 	}
-	if h, ok := c.host.(docBriefModeHost); ok {
-		return outboundcompose.NormalizeMode(h.DocBriefMode(ctx))
-	}
-	return outboundcompose.ModeOff
+	return outboundcompose.NormalizeMode(c.docPolicy.DocBriefMode(ctx))
 }
 
 // RecordNodeDocWrite extracts `/open-apis/docx/...` and `/open-apis/doc/...` write operations from
@@ -682,7 +674,7 @@ func (c *Component) composeDocCore(
 	if c.actionLedger != nil && actionID != "" {
 		c.actionLedger.UpdateEligibility(actionID, "doc", origin, outboundreceipt.AudienceExternalHuman, !isShadow, outboundreceipt.EligibilityEligible)
 	}
-	coreRes := outboundcompose.CoreCompose(ctx, completer, intent, env, pack, budget, nowFn)
+	coreRes := outboundcompose.CoreCompose(ctx, completer, intent, env, pack, budget, nowFn, outboundcompose.WithSystemPrompt(prompts.RenderCoreComposeDoc()))
 	panicked = false
 
 	if isShadow {

@@ -1391,12 +1391,16 @@ class ScanLensRoutingTests(unittest.TestCase):
             "web/src/views/X.tsx": ("ux",),
             "apple/Persona/App/View.swift": ("ux",),
             "android/app/src/main/java/persona/android/Main.kt": ("ux",),
+            "native/pico-spatial-cockpit/app/src/main/kotlin/persona/spatialcockpit/app/Main.kt": ("ux",),
+            "pico/legacy/Main.kt": ("correctness",),
             "scripts/test/test_x.py": ("architecture",),
             "docs/architecture/evolution-guide.md": ("architecture",),
             "REVIEW.md": ("architecture",),
             "extensions/demo/README.md": ("architecture",),
+            ".claude/skills/persona-spacepro/SKILL.md": ("architecture",),
             ".claude/skills/pr-review-merge-loop/SKILL.md": ("architecture",),
             ".claude/skills/pr-review-merge-loop/scripts/herdr_review.py": ("architecture",),
+            "skills/legacy/SKILL.md": ("correctness",),
             "scripts/operations/test_pr_watch_review.py": ("architecture",),
             "scripts/operations/test_pr_watch_integration.py": ("architecture",),
             "scripts/operations/autorelease.py": ("correctness",),
@@ -1508,6 +1512,18 @@ class ScanLensRoutingTests(unittest.TestCase):
             self.assertIn("BASE WEB GUIDE", guide_section)
             self.assertNotIn("HEAD ROOT GUIDE", guide_section)
             self.assertNotIn("HEAD WEB GUIDE", guide_section)
+
+    def test_stage1_prompt_explains_root_cause_merges_at_publication_anchor(self):
+        prompt = r.build_scan_prompt(
+            "example/repository", _pr(), "a" * 40, BASE_OID, "a.py",
+            "diff --git a/a.py b/a.py\n", "", "", 1, 1, "chunk", "correctness")
+        self.assertIn(
+            "so distinct root causes at the same path and line are verified independently in "
+            "Stage 1, Stage 2 and dedupe", prompt)
+        self.assertIn(
+            "findings that still share one publication anchor (path, line, severity) are merged in the "
+            "final ranking step with every distinct analysis kept", prompt)
+        self.assertNotIn("so distinct root causes at the same path and line are not merged", prompt)
 
 
 class AdversarialVerifierTests(unittest.TestCase):

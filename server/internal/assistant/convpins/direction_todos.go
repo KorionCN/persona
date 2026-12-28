@@ -23,6 +23,7 @@ type DirectionTodoOps struct {
 	clearable      func(string) []string
 	stillClear     func(string, string) bool
 	editDirChecked func(context.Context, string, db.TodoEdit, func() error) error
+	afterClaim     func(context.Context, string, []string)
 	logf           func(string, ...any)
 }
 
@@ -45,6 +46,12 @@ func NewDirectionTodoOps(
 		editDirChecked: editDirChecked,
 		logf:           logf,
 	}
+}
+
+// WithAfterClaim attaches an optional post-claim hook invoked with the direction id and claimed to-do IDs.
+func (o DirectionTodoOps) WithAfterClaim(fn func(context.Context, string, []string)) DirectionTodoOps {
+	o.afterClaim = fn
+	return o
 }
 
 // HandBackDirectionTasks transfers an ended direction's open supervised tasks to main and clears labels on its
@@ -130,7 +137,7 @@ func ClaimPromotedDirectionTodos(ctx context.Context, id, shortID string, previo
 	if len(ids) == 0 {
 		return 0
 	}
-	claimed := 0
+	var claimedIDs []string
 	dir := id
 	for _, tid := range ids {
 		err := ops.editDirChecked(ctx, tid, db.TodoEdit{DirectionID: &dir}, func() error {
@@ -145,12 +152,15 @@ func ClaimPromotedDirectionTodos(ctx context.Context, id, shortID string, previo
 			}
 			continue
 		}
-		claimed++
+		claimedIDs = append(claimedIDs, tid)
 	}
-	if claimed > 0 {
-		ops.logf("direction %s promoted: claimed %d open to-do(s)", shortID, claimed)
+	if len(claimedIDs) > 0 {
+		ops.logf("direction %s promoted: claimed %d open to-do(s)", shortID, len(claimedIDs))
+		if ops.afterClaim != nil {
+			ops.afterClaim(ctx, id, claimedIDs)
+		}
 	}
-	return claimed
+	return len(claimedIDs)
 }
 
 // BackfillPromotedDirectionTodos reconciles pre-existing stranded open to-dos for already-active directions on to-do load,
@@ -174,6 +184,76 @@ func BackfillPromotedDirectionTodos(
 		}
 		ClaimPromotedDirectionTodos(ctx, id, shortID(id), prevEnded, at, true, ops)
 	}
+}
+
+// TaskKeepsConversation reports whether task t should stay grouped under live side conversation origin:
+// if origin still actively supervises t (e.g. after a non-destructive unpin) it stays; otherwise an ended
+// direction record hands older tasks back to main while allowing newer tasks from that chat to stay.
+func TaskKeepsConversation(
+	origin, taskOrigin, effectiveDir, main, owner string,
+	leads []string,
+	createdAt time.Time,
+	directionEnded func(id string) (hasRecord bool, endedAt *time.Time),
+) bool {
+	if owner == origin && origin != "" && origin != main {
+		return true
+	}
+	for _, id := range [...]string{origin, taskOrigin, effectiveDir} {
+		if id == "" || id == main || slicesContains(leads, id) {
+			continue
+		}
+		if has, endedAt := directionEnded(id); has && (endedAt == nil || !createdAt.After(*endedAt)) {
+			return false
+		}
+	}
+	return true
+}
+
+// OfferList builds the sorted active offer view slice for OfferRoutes.
+func OfferList[T any, V any](offers map[string]T, current func(T) bool, makeView func(string, T) V, compare func(V, V) int) []V {
+	list := make([]V, 0, len(offers))
+	for id, o := range offers {
+		if current(o) {
+			list = append(list, makeView(id, o))
+		}
+	}
+	slicesSortFunc(list, compare)
+	return list
+}
+
+func slicesSortFunc[S ~[]E, E any](x S, cmp func(a, b E) int) {
+	for i := 1; i < len(x); i++ {
+		for j := i; j > 0 && cmp(x[j], x[j-1]) < 0; j-- {
+			x[j], x[j-1] = x[j-1], x[j]
+		}
+	}
+}
+
+// FinishPinPromotion claims promoted to-dos and triggers tree and direction refreshes after pinning promotes a leader.
+func FinishPinPromotion(ctx context.Context, id, shortID string, prev time.Time, ops DirectionTodoOps, treeSoon, dirsSoon func()) {
+	ClaimPromotedDirectionTodos(ctx, id, shortID, prev, time.Time{}, false, ops)
+	treeSoon()
+	dirsSoon()
+}
+
+// PromoteDirectionRecord updates or initializes a direction record when promoted to a resident leader,
+// returning the prior EndedAt fence if it was previously ended.
+func PromoteDirectionRecord(
+	outside bool,
+	machine *string,
+	endedAt, lastEndedAt **time.Time,
+	at *time.Time,
+	by *string,
+	conversationOnly *bool,
+	newMachine, userBy string,
+	now time.Time,
+) time.Time {
+	if !outside && *machine == "" && newMachine != "" {
+		*machine = newMachine
+	}
+	prev := ReopenDirectionFence(endedAt, lastEndedAt, at, now, true)
+	*by, *conversationOnly = userBy, false
+	return prev
 }
 
 // ReopenDirectionFence updates a direction's prior-end fence and clears EndedAt when an ended direction becomes active
@@ -234,6 +314,34 @@ func PriorEndedAt(before, next []string, endedAt func(string) (time.Time, bool))
 		}
 	}
 	return out
+}
+
+// SuperviseClaimedDirectionTasks attaches direction supervision to claimed open unsupervised Agent tasks and
+// triggers turn-end recovery for each newly supervised task. Plain checklist to-dos without active linked Agents
+// and active reporting-conversation tasks are left untouched. When supervise reports attached=false (for example
+// because a concurrent explicit transfer already attached a ledger), watch is skipped.
+func SuperviseClaimedDirectionTasks(
+	ctx context.Context,
+	dirID string,
+	claimed []string,
+	runtimeUnsupported bool,
+	inspect func(id string) (hasSupervision, closed, cancelled, hasActiveAgent, reporting, ok bool),
+	supervise func(context.Context, string, string) (bool, error),
+	watch func(context.Context, string),
+) {
+	if dirID == "" || runtimeUnsupported || len(claimed) == 0 {
+		return
+	}
+	for _, tid := range claimed {
+		hasSup, closed, cancelled, hasActive, reporting, ok := inspect(tid)
+		if !ok || hasSup || closed || cancelled || !hasActive || reporting {
+			continue
+		}
+		if attached, err := supervise(ctx, tid, dirID); err != nil || !attached {
+			continue
+		}
+		watch(ctx, tid)
+	}
 }
 
 // ClaimAddedLeaders runs ClaimPromotedDirectionTodos for every leader newly added in next relative to before.

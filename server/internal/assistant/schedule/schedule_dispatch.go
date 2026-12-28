@@ -3,10 +3,12 @@ package schedule
 import (
 	"cmp"
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -41,19 +43,20 @@ type ScheduledRunDispatch struct {
 	Report          bool      `json:"report,omitempty"`
 	PageID          string    `json:"page_id,omitempty"`
 
-	RunManual       bool      `json:"run_manual,omitempty"`
-	RunBriefing     bool      `json:"run_briefing,omitempty"`
-	RunID           string    `json:"run_id,omitempty"`
-	RunAt           time.Time `json:"run_at,omitzero"`
-	RunOf           time.Time `json:"run_of,omitzero"`
-	RunMachineID    string    `json:"run_machine_id,omitempty"`
-	RunMachineName  string    `json:"run_machine_name,omitempty"`
-	RunSessionID    string    `json:"run_session_id,omitempty"`
-	RunConversation string    `json:"run_conversation,omitempty"`
-	PromptRunID     string    `json:"prompt_run_id,omitempty"`
-	QuietOK         bool      `json:"quiet_ok,omitempty"`
-	StateRunKey     string    `json:"state_run_key,omitempty"`
-	StateRevision   uint64    `json:"state_revision,omitempty"`
+	RunManual       bool       `json:"run_manual,omitempty"`
+	RunBriefing     bool       `json:"run_briefing,omitempty"`
+	RunID           string     `json:"run_id,omitempty"`
+	RunAt           time.Time  `json:"run_at,omitzero"`
+	RunOf           time.Time  `json:"run_of,omitzero"`
+	RunMachineID    string     `json:"run_machine_id,omitempty"`
+	RunMachineName  string     `json:"run_machine_name,omitempty"`
+	RunSessionID    string     `json:"run_session_id,omitempty"`
+	RunConversation string     `json:"run_conversation,omitempty"`
+	PromptRunID     string     `json:"prompt_run_id,omitempty"`
+	QuietOK         bool       `json:"quiet_ok,omitempty"`
+	StateRunKey     string     `json:"state_run_key,omitempty"`
+	QuestionChecks  checkBatch `json:"question_checks,omitzero"`
+	StateRevision   uint64     `json:"state_revision,omitempty"`
 	// BaselineTurnErrorHash fingerprints the session error captured before the scheduled prompt was sent. A pointer
 	// preserves captured-empty versus an older dispatch without evidence; the error text itself is never persisted.
 	BaselineTurnErrorHash *string `json:"baseline_turn_error_hash,omitempty"`
@@ -67,6 +70,7 @@ type ScheduledRunDispatch struct {
 
 func (d *ScheduledRunDispatch) SetWatching(run ScheduleRun, machineName, promptRunID string, quietOK bool, stateRunKey string, stateRevision uint64) {
 	d.RunID = run.ID
+	d.QuestionChecks = run.QuestionChecks
 	d.RunManual = run.Manual
 	if run.Push != "" {
 		d.DispatchPush = run.Push
@@ -131,6 +135,17 @@ type scheduledDispatchTracker struct {
 	busyErr      error
 	busyMachine  string
 	busySession  string
+	// manualRequestID is the module's durable admission identity for an
+	// on-demand owned run; it rides the occurrence to the slot consumer.
+	manualRequestID string
+	// eventKey is the module's durable admission identity for an event-triggered
+	// owned run; it rides the occurrence to the slot consumer. eventName is the
+	// granted source the scheduler verified under the task lock.
+	eventKey  string
+	eventName string
+	// runID overrides the random run id so a retried manual request keeps one
+	// stable occurrence identity and one artifact id.
+	runID string
 }
 
 // scheduledDispatchPlan is the outcome of validating an unclaimed pending dispatch against live schedule state.
@@ -373,6 +388,10 @@ func (s *Component) claimScheduledDispatch(ctx context.Context, w DelayedWait, r
 		s.rearmScheduledWait(ctx, claimed, true, err)
 		return proto.Session{}, err
 	}
+	if plan.run && restored && !w.Dispatch.RunManual && s.refusalStops(ctx, plan.task) {
+		s.rearmScheduledWait(ctx, claimed, true, safetyrefusal.ErrWaits)
+		return proto.Session{}, safetyrefusal.ErrWaits
+	}
 	if plan.run {
 		return s.dispatchClaimedScheduledRun(ctx, plan.task, claimed, token, restored)
 	}
@@ -408,6 +427,10 @@ func (s *Component) dispatchClaimedScheduledRun(ctx context.Context, cur Task, w
 	}
 	session, err := s.runTaskTracked(cur, d.Due, runNow, d.RunManual, false, tracker)
 	if s.retainBlockedWait(ctx, w, tracker.blocked) {
+		return session, err
+	}
+	if tracker.busyDeferred && errors.Is(tracker.busyErr, safetyrefusal.ErrWaits) {
+		s.rearmScheduledWait(ctx, w, true, tracker.busyErr) // another message took the one turn: no busy budget runs out
 		return session, err
 	}
 	if tracker.busyDeferred {
@@ -466,7 +489,7 @@ func (s *Component) recordRecoveredDispatchRun(ctx context.Context, r ScheduleRu
 		sc.Runs = trimRuns(sc.Runs, sc.Tasks)
 		i = len(sc.Runs) - 1
 	} else {
-		wasOK = sc.Runs[i].Status == RunOK
+		wasOK = sc.Runs[i].Status == RunOK && Counted(sc.Runs[i])
 		sc.Runs[i].Status, sc.Runs[i].Error = r.Status, r.Error
 		sc.Runs[i].Phase = r.Phase
 		sc.Runs[i].OriginMachineID, sc.Runs[i].OriginSessionID = r.OriginMachineID, r.OriginSessionID
@@ -724,6 +747,9 @@ func (s *Component) recoverScheduledDispatchWatch(ctx context.Context, w Delayed
 	if w.scheduledRetry() != nil {
 		run.Retried = true
 	}
+	if run.QuestionChecks == (checkBatch{}) {
+		run.QuestionChecks = d.QuestionChecks
+	}
 	run.Manual = run.Manual || d.RunManual
 	if run.Push == "" {
 		if d.DispatchPush != "" {
@@ -744,6 +770,12 @@ func (s *Component) recoverScheduledDispatchWatch(ctx context.Context, w Delayed
 	}
 	now := s.scheduleNow()
 	run.At = cmp.Or(run.At, d.RunAt, d.StartedAt, w.At)
+	// The dispatch record names the state this run may replace. A record rebuilt here, or written before the claim
+	// existed, takes it from there, so the run can still save its state once this watch is gone (#42882).
+	if d.StateRunKey != "" && task.Repeat != RepeatOnce && !run.StateClaim.Bound {
+		run.StateClaim = runStateClaim{Bound: true, Base: d.StateRevision}
+		s.bindRunStateClaim(run.ID, run.StateClaim)
+	}
 	capAt := s.runWatchCapAt(run.At, now)
 	if !now.Before(capAt) || run.MachineID == "" || run.SessionID == "" {
 		if err := s.recordScheduledWatchUnknown(ctx, task, run, &dev); err != nil {
@@ -765,10 +797,11 @@ func (s *Component) recoverScheduledDispatchWatch(ctx context.Context, w Delayed
 	// notify_user recognize the surviving turn across a restart while task_plan still asks for approval.
 	s.noteRunRound(run.MachineID, run.SessionID, task.ID, "", run.ID, openedAt)
 	// Keep the run key as prompt/terminal identity even when an externally advanced revision makes its old draft
-	// ineligible. ToolScheduleStateSet still refuses the absent draft; FinishTaskState recognizes the advanced revision.
+	// ineligible. ToolScheduleStateSet finds no draft and refuses the run by its claim's revision; FinishTaskState
+	// recognizes the advanced revision.
 	task.StateRunKey = d.StateRunKey
 	if d.StateRunKey != "" && task.Repeat != RepeatOnce && task.StateNote.Rev() == d.StateRevision {
-		s.restoreTaskStateDraft(d.StateRunKey, capAt)
+		s.restoreTaskStateDraft(d.StateRunKey, task.ID, run.ID, capAt)
 	}
 	go s.WatchScheduledRun(run, task, dev, ScheduledRunWatch{
 		waitID:   w.ID,

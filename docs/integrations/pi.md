@@ -172,6 +172,7 @@ usage, cache warming's `usage` entries and the compaction and branch summaries' 
 ### Architecture
 
 - The parent process owns the Persona socket connection, the worker pool, the durable session store and the bridge IPC server (`<data-dir>/bridge/bridge.sock`).
+- The node uses `session.items` to check which runtime owns a session. The companion returns `not_found` for IDs absent from its store. A recorded Pi session can return an empty page before its first turn writes a history file.
 - Every session runs in its own Pi RPC child process. The Persona pi extension inside that child connects back to the private bridge socket using a one-shot, per-epoch bootstrap token; tokens are bound to exactly one session and a token presented under another session id is rejected.
 - Session state is written atomically (`0700` directory, `0600` files, temp-file plus rename) and reset safely after a crash. Session history is rebuilt from the JSONL session file; unknown or foreign session files are quarantined rather than trusted.
 - Projection is incremental: item sequence numbers, history pages and watch deltas are derived from the store, with mtime/size caching for the on-disk session file.
@@ -311,15 +312,22 @@ visitor's session and does not isolate it counts as one it runs in. The owner's 
 through Pi's connection, which names them, and keep their tools. So do the
 owner's other sessions, terminals, timers and Agents.
 
+On Linux, Persona starts a visitor's terminal `pi` through `personad visitor-run`
+(`server/internal/node/nodekit/visitor_left.go`). It stays the parent of Pi and
+of the commands that leave it. So both are a visitor's for as long as they run,
+before Pi has told its session and after it has ended, whichever session a
+runtime lists there, and get none of the owner's tools. For a session of the
+owner's, open Pi in a terminal of your own. Pi's exit code, signals and terminal
+are as without it, and it ends once none of those commands is left. A program that a
+visitor's command starts first, such as a tmux server, counts as the visitor's
+until that program ends; started again by the owner, it is the owner's. An Agent
+in a terminal of Persona's engine is told by its terminal.
+
 This decides whose request an ordinary command is. It is not a sandbox. Its
 limits:
 
-- A process that no longer has a parent in the visitor's session is not told as
-  theirs.
 - A command left running after pi-web stops listing the visitor's session is
   treated as the owner's, like any other command there.
-- On Windows the node cannot yet tell which process is calling (#40033), so
-  commands in a visitor's session there are treated as the owner's.
 
 Persona restricts its own tools and omits owner memory, but Pi retains its local
 file and shell permissions: a visitor on a launcher without isolation can act as

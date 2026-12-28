@@ -28,7 +28,8 @@ import type { ForwardPick } from "../../../lib/forward";
 import type { Action } from "./MessageActions";
 import { footerIDs, indexFooterActions } from "./message-action-model";
 import { showsTurnUsage } from "./message-display-mode";
-import { messageMoreVisibility, type MessageFooterEntryID, type ResolvedMessageFooterPlacements } from "../../chat/message-footer-placements";
+import { MESSAGE_FOOTER_ENTRY_IDS, messageMoreVisibility, type MessageFooterEntryID, type ResolvedMessageFooterPlacements } from "../../chat/message-footer-placements";
+import { arrangeMessageMenu } from "../../chat/message-menu-sections";
 import { TurnUsage } from "../../chat/TurnUsage";
 import type { ReplyTranslation } from "../../../lib/reply-translation";
 import { ReplyTranslationButton } from "../../chat/ReplyTranslationButton";
@@ -60,6 +61,13 @@ const MESSAGE_MENU_KEY_TO_ID: Record<string, string> = {
 function messageMenuId(key: string): string | undefined {
   return MESSAGE_MENU_KEY_TO_ID[key];
 }
+
+/** The entries a row stands for: "Rewind to here" for the choices it opens. */
+const menuPlaces = (item: MenuItem) => item.key === "rewind"
+  ? Array.isArray(item.children) ? item.children.map((child) => messageMenuId(child.key)) : ["core/message.rewind-conversation"]
+  : [messageMenuId(item.key)];
+const inSections = (items: readonly MenuItem[], placements?: ResolvedMessageFooterPlacements) =>
+  arrangeMessageMenu(items, placements?.order ?? MESSAGE_FOOTER_ENTRY_IDS, menuPlaces);
 
 function wrapMessageMenuItem(item: MenuItem, surface: UIPlacementUsageSurface, copyFn?: (counted?: boolean) => Promise<void>): MenuItem {
   const id = item.key === "rewind" ? "core/message.rewind-conversation" : messageMenuId(item.key);
@@ -100,6 +108,25 @@ function useCheckpointsOnRequest(key: string | undefined, ask: boolean): void {
   useEffect(() => {
     if (key && ask) requestCheckpoints(key);
   }, [key, ask]);
+}
+
+/** Hands a stale legacy code-rewind confirmation popover over to the checkpoint diff preview dialog once checkpoints arrive. */
+function useHandoffStaleRewindPopover(
+  active: boolean,
+  checkpoint: { turn: number; changed: number } | null,
+  messageId: string | undefined,
+  text: string,
+  preview: ((messageId: string, text: string, checkpoint: { turn: number; changed: number }) => void) | undefined,
+  dismiss: () => void,
+): void {
+  const turn = checkpoint?.turn;
+  const changed = checkpoint?.changed;
+  useEffect(() => {
+    if (!active || turn === undefined || changed === undefined || !messageId || !preview) return;
+    dismiss();
+    countUse("core/message.rewind-code");
+    preview(messageId, text, { turn, changed });
+  }, [active, turn, changed, messageId, text, preview, dismiss]);
 }
 
 export function placeSideBar(row: HTMLElement, bar: HTMLElement, setBelow: (below: boolean) => void): void {
@@ -251,8 +278,11 @@ export function rewindActions(
     /** Git could not read this chat's checkpoints, so the code choice says so instead of offering one (#36558). */
     checkpointsUnreadable?: boolean;
     checkpointKey?: string;
+    checkpointPreview?: (messageId: string, text: string, checkpoint: { turn: number; changed: number }) => void;
     checkpointFork?: (turn: number) => void;
     run: Rewind["run"];
+    /** The conversation goes back to any point: the row opens the confirmation itself, which has the one choice there is. */
+    open?: Rewind["open"];
   } | undefined,
 ): Action[] {
   if (!messageId || !rewind || (!text.trim() && !rewind.allowImageOnly)) return [];
@@ -263,6 +293,7 @@ export function rewindActions(
   const blockText = rewind.block ? rewindBlockReasonText(rewind.block) : "";
   const canCode = rewind.code !== false && !rewind.assistant;
   const checkpoint = canCode ? rewind.checkpoint : undefined;
+  const previewDialog = Boolean(checkpoint && rewind.checkpointPreview);
   const codeChoice =
     // restores files and conversation from the rewind submenu
     {
@@ -276,10 +307,18 @@ export function rewindActions(
           ? { detail: t("rewind.checkpoints_unreadable") }
           : {}),
     danger: true,
-    confirm: checkpoint ? t("rewind.confirm_checkpoint_code") : t("rewind.confirm_code"),
-    inline: true,
+    ...(previewDialog
+      ? {}
+      : {
+          confirm: checkpoint ? t("rewind.confirm_checkpoint_code") : t("rewind.confirm_code"),
+          inline: true,
+        }),
     onSelect: () => {
       if (!checkpoint) return go("code_and_conversation")();
+      if (rewind.checkpointPreview) {
+        rewind.checkpointPreview(messageId, text, checkpoint);
+        return;
+      }
       if (rewind.checkpointKey) chooseCheckpointTurn(rewind.checkpointKey, checkpoint.turn);
       return rewind.run(messageId, text, "code_and_conversation");
     },
@@ -308,8 +347,8 @@ export function rewindActions(
       icon: "undo",
       hint: blockText || undefined,
       disabled: Boolean(blockText),
-      onSelect: () => {},
-      children: [
+      onSelect: rewind.open ? go("conversation") : () => {},
+      children: rewind.open ? undefined : [
         // restores the conversation from the rewind submenu
         {
           key: "rewind-conversation",
@@ -323,6 +362,12 @@ export function rewindActions(
       ],
     },
   ];
+}
+
+/** The item "Rewind to here" names: the owner's message, or where the conversation goes back to any point any stored item. */
+export function rewindTarget(rewind: Pick<Rewind, "open"> | undefined, messageId: string | undefined, itemId: string | undefined): string | undefined {
+  if (messageId || !rewind?.open) return messageId;
+  return itemId?.includes("#") && !itemId.startsWith("line") ? itemId : undefined;
 }
 
 const NO_STORE = () => () => {};
@@ -507,7 +552,7 @@ function messageOverflowActions(
   const reviewActions = !isUser && moduleOn("external-review") && messageMoreVisibility(placements, "core/message.publish-review", surface) !== "hidden"
     ? publishReviewActions(text, chat, load, itemId) : [];
   const pickActions: MenuItem[] = send && pick && !chat?.pick && select !== "hidden"
-    ? [{ key: "pick", label: t("chat-messageactions.pick"), icon: "check", divider: true, onSelect: () => send(pick, true) }]
+    ? [{ key: "pick", label: t("chat-messageactions.pick"), icon: "check", onSelect: () => send(pick, true) }]
     : [];
   return {
     sideActions,
@@ -519,9 +564,10 @@ function messageOverflowActions(
 }
 
 /** Menu-only actions and their live disabled reasons load with the existing reply controls, not the transcript. */
-export function MessageMenu({ anchor, onClose, primary: actions, itemId, text, rewindText, messageId, isUser, onDelete, more, onSelectText, onScrollToTop, pick, star, pin, loadStar, ts, beforeCompact, retiredSegment, imageOnly, inPlaceEdit, placements }: {
+export function MessageMenu({ reactionPicker, anchor, onClose, primary: actions, itemId, text, rewindText, messageId, isUser, onDelete, more, onSelectText, onScrollToTop, pick, star, pin, loadStar, ts, beforeCompact, retiredSegment, imageOnly, inPlaceEdit, placements }: {
   anchor: HTMLElement | { x: number; y: number };
   onClose: () => void;
+  reactionPicker?: React.ReactNode;
   primary: Action[];
   itemId?: string;
   text: string;
@@ -549,10 +595,11 @@ export function MessageMenu({ anchor, onClose, primary: actions, itemId, text, r
     placements, chat, text, isUser, itemId, load: loadStar, pick,
     side: sideReadAction(pin, text, ts, loadStar, chat), surface: more ? "side" : "context",
   });
-  const rewind = isUser && !chat?.viewingHistory ? chat?.rewind : undefined;
+  const rewind = (isUser || chat?.rewind?.open) && !chat?.viewingHistory ? chat?.rewind : undefined;
+  const rewindId = rewindTarget(rewind, messageId, itemId);
   useCheckpointsOnRequest(chat?.draftKey, Boolean(rewind && messageId));
   const liveBlock = useWhileOpen(rewind?.block, true, "");
-  const rewindBlock = retiredSegment ? "retired_segment" : beforeCompact ? "before_compact" : liveBlock;
+  const rewindBlock = retiredSegment ? "retired_segment" : beforeCompact ? "before_compact" : rewind?.open ? "" : liveBlock;
   const liveBlockText = liveBlock ? rewindBlockReasonText(liveBlock) : "";
   const starActions = useStarAction(star, text, ts, Boolean(isUser), loadStar);
   const forkActions = moreActions(itemId, chat?.fork, chat?.assistant);
@@ -593,16 +640,16 @@ export function MessageMenu({ anchor, onClose, primary: actions, itemId, text, r
     const orderIds = more ? placements.more : placements.order.filter((id) => placements.visibility[id] !== "hidden");
     const orderIndex = new Map<MessageFooterEntryID, number>(orderIds.map((id, idx) => [id, idx]));
     const rewindBase = rewindActions(
-      messageId,
+      rewindId,
       rewindText,
       rewind && {
         block: rewindBlock,
         code: rewind.code,
         assistant: rewind.assistant ?? chat?.assistant,
-        allowImageOnly: Boolean(imageOnly && rewind.editInPlace),
+        allowImageOnly: Boolean(rewind.open || (imageOnly && rewind.editInPlace)),
         checkpoint: messageId && chat?.draftKey ? checkpointInSession(chat.draftKey, messageId) : null,
         checkpointsUnreadable: Boolean(chat?.draftKey && checkpointsUnreadable(chat.draftKey)),
-        checkpointKey: chat?.draftKey, checkpointFork: rewind.checkpointFork, run: rewind.run,
+        checkpointKey: chat?.draftKey, checkpointPreview: rewind.checkpointPreview, checkpointFork: rewind.checkpointFork, run: rewind.run, open: rewind.open,
       },
     )[0];
     const rewindChildPlacement = (key: string): MessageFooterEntryID | undefined =>
@@ -618,8 +665,7 @@ export function MessageMenu({ anchor, onClose, primary: actions, itemId, text, r
       .sort((a, b) => (orderIndex.get(rewindChildPlacement(a.key)!) ?? 0) - (orderIndex.get(rewindChildPlacement(b.key)!) ?? 0));
     const rewindSubmenu: Action | undefined = rewindBase && rewindChildren.length > 0
       ? { ...rewindBase, children: rewindChildren }
-      : undefined;
-    const selectAdopted = placements.adopted.has("core/message.select-text");
+      : rewind?.open && orderIndex.has("core/message.rewind-conversation") ? rewindBase : undefined;
     const managedOrdered: Action[] = [];
     let rewindEmitted = false;
     for (const id of orderIds) {
@@ -630,15 +676,10 @@ export function MessageMenu({ anchor, onClose, primary: actions, itemId, text, r
         }
         continue;
       }
-      if (id === "core/message.select-text" && !selectAdopted) continue;
       const found = managedById.get(id);
       if (found) managedOrdered.push(found);
     }
     primary = managedOrdered;
-    if (selectAction && !selectAdopted) {
-      const insertAt = primary[0]?.key === "copy" ? 1 : 0;
-      primary.splice(insertAt, 0, selectAction);
-    }
     extras = [
       ...sideActions,
       ...replyActions,
@@ -655,15 +696,15 @@ export function MessageMenu({ anchor, onClose, primary: actions, itemId, text, r
       ...starActions,
       ...forkActions,
       ...replyActions,
-      ...rewindActions(messageId, rewindText, rewind && { block: rewindBlock, code: rewind.code, assistant: rewind.assistant ?? chat?.assistant, allowImageOnly: Boolean(imageOnly && rewind.editInPlace),
+      ...rewindActions(rewindId, rewindText, rewind && { block: rewindBlock, code: rewind.code, assistant: rewind.assistant ?? chat?.assistant, allowImageOnly: Boolean(rewind.open || (imageOnly && rewind.editInPlace)),
         checkpoint: messageId && chat?.draftKey ? checkpointInSession(chat.draftKey, messageId) : null,
         checkpointsUnreadable: Boolean(chat?.draftKey && checkpointsUnreadable(chat.draftKey)),
-        checkpointKey: chat?.draftKey, checkpointFork: rewind.checkpointFork, run: rewind.run }),
+        checkpointKey: chat?.draftKey, checkpointPreview: rewind.checkpointPreview, checkpointFork: rewind.checkpointFork, run: rewind.run, open: rewind.open }),
       ...saveActions,
       ...delActions,
     ];
   }
-  const items: MenuItem[] = [...primary, ...extras].map((a, i) => ({ ...a, divider: i === primary.length && i > 0 }));
+  const items: MenuItem[] = [...primary, ...extras];
   items.push(...pickActions);
   if (!items.length) return null;
   wrapMessageMenuItemsInPlace(items, more ? "overflow" : "direct");
@@ -673,9 +714,10 @@ export function MessageMenu({ anchor, onClose, primary: actions, itemId, text, r
       anchor={anchor instanceof HTMLElement ? anchor : null}
       point={anchor instanceof HTMLElement ? undefined : anchor}
       onClose={onClose}
-      items={items}
+      items={inSections(items, placements)}
       side={more ? "top" : undefined}
-      width={items.some((i) => i.hint) ? 200 : 168}
+      topSlot={reactionPicker}
+      width={reactionPicker ? 328 : items.some((i) => i.hint) ? 200 : 168}
     />
   );
 }
@@ -735,12 +777,17 @@ export function SideBarExtraButton({
   const rawRewind = isRewind && isUser && !chat?.viewingHistory ? chat?.rewind : undefined;
   const rewind = rawRewind ? { ...rawRewind, run: withUse(id, rawRewind.run) } : undefined;
   const liveBlock = useWhileOpen(rewind?.block, isRewind, "");
-  const rewindBlock = retiredSegment ? "retired_segment" : beforeCompact ? "before_compact" : liveBlock;
+  const rewindBlock = retiredSegment ? "retired_segment" : beforeCompact ? "before_compact" : rewind?.open ? "" : liveBlock;
   const rewindBlockText = rewindBlock ? rewindBlockReasonText(rewindBlock) : "";
   const canRewindText = Boolean(messageId && rewind && (rewindText.trim() || (imageOnly && rewind.editInPlace)));
   const canRewindCode = Boolean(canRewindText && rewind && rewind.code !== false && !(rewind.assistant ?? chat?.assistant));
-  useCheckpointsOnRequest(chat?.draftKey, id === "core/message.rewind-fork" && Boolean(canRewindText && rewind?.checkpointFork));
+  useCheckpointsOnRequest(chat?.draftKey, (id === "core/message.rewind-fork" && Boolean(canRewindText && rewind?.checkpointFork)) || (id === "core/message.rewind-code" && Boolean(canRewindCode && rewind?.checkpointPreview)));
   const [confirmAnchor, setConfirmAnchor] = useState<HTMLElement | null>(null);
+  const dismissConfirm = useRef(() => setConfirmAnchor(null)).current;
+  const rewindCodeCheckpoint = id === "core/message.rewind-code" && canRewindCode && messageId && chat?.draftKey
+    ? checkpointInSession(chat.draftKey, messageId)
+    : null;
+  useHandoffStaleRewindPopover(Boolean(confirmAnchor), rewindCodeCheckpoint, messageId, rewindText, rawRewind?.checkpointPreview, dismissConfirm);
 
   if (id === "core/message.pin") {
     if (!pinControl) return null;
@@ -823,19 +870,28 @@ export function SideBarExtraButton({
   }
   if (id === "core/message.rewind-code") {
     if (!canRewindCode || !rewind || !messageId) return null;
-    const label = t("rewind.code_and_conversation");
+    const checkpoint = rewindCodeCheckpoint;
+    const usesDialog = Boolean(checkpoint && rewind.checkpointPreview);
+    const label = checkpoint ? t("rewind.code_checkpoint_and_conversation") : t("rewind.code_and_conversation");
     return (
       <>
-        {/* projected code-rewind shortcut with confirmation popover */}
+        {/* projected code-rewind shortcut with confirmation dialog or popover */}
         <button
           type="button"
           data-ui-placement={id}
           aria-label={label}
           title={rewindBlockText || label}
-          aria-haspopup="menu"
-          aria-expanded={Boolean(confirmAnchor)}
+          aria-haspopup={usesDialog ? "dialog" : "menu"}
+          aria-expanded={usesDialog ? undefined : Boolean(confirmAnchor)}
           disabled={Boolean(rewindBlockText)}
-          onClick={(e) => setConfirmAnchor(confirmAnchor ? null : e.currentTarget)}
+          onClick={(e) => {
+            if (checkpoint && rewind.checkpointPreview) {
+              countUse("core/message.rewind-code");
+              rewind.checkpointPreview(messageId, rewindText, checkpoint);
+              return;
+            }
+            setConfirmAnchor(confirmAnchor ? null : e.currentTarget);
+          }}
           className="flex size-6 items-center justify-center rounded-chip text-ink-3 transition-colors hover:bg-hover-2 hover:text-red disabled:opacity-50"
         >
           <Icon name="undo" size={14} />
@@ -942,7 +998,7 @@ export function TouchReplyBar({ text = "", copy: rawCopy, menuOpen, onMore, ts, 
 
   if (!placements?.live) {
     return (
-      <div data-reply-touch-bar className="mt-1 flex h-6 items-center gap-5">
+      <div data-reply-touch-bar className="mt-1 flex h-6 items-center gap-5 select-none">
         {/* bundled rendering for the registered copy action */}
         <button type="button" aria-label={t("chat-messageactions.copy_reply")} title={t("chat-messageactions.copy")} onClick={copy} className={button}>
           <Icon name="copy" size={14} />
@@ -1067,7 +1123,7 @@ export function TouchReplyBar({ text = "", copy: rawCopy, menuOpen, onMore, ts, 
     }
   };
   return (
-    <div data-reply-touch-bar className="mt-1 flex h-6 items-center gap-5">
+    <div data-reply-touch-bar className="mt-1 flex h-6 items-center gap-5 select-none">
       {placements.pinned.map(renderPinnedTouch)}
       {/* opens overflow for the touch footer */}
       <button type="button" aria-label={t("chat-messageactions.more")} title={t("chat-messageactions.more")}
@@ -1151,7 +1207,7 @@ export function ReplyBar({ text, copy, plain, ts, itemId, isUser, pick, more: ac
         ...saveActions,
         ...starActions,
       ];
-  const more = wrapMessageMenuItems(rawMore, "overflow", runCopy);
+  const more = wrapMessageMenuItems(inSections(rawMore, placements), "overflow", runCopy);
 
   // the pointer over the reply: the element this bar is in
   useEffect(() => {
@@ -1293,7 +1349,7 @@ export function ReplyBar({ text, copy, plain, ts, itemId, isUser, pick, more: ac
       // hidden on touch screens, which have the copy + ⋯ row (MessageActions); the keyboard shows it (:focus-visible,
       // so a click does not keep it after the pointer leaves)
       className={cx(
-        "mt-1.5 hidden h-6 items-center gap-0.5 text-ink-3 [@media(hover:hover)]:flex",
+        "mt-1.5 hidden h-6 items-center gap-0.5 text-ink-3 select-none [@media(hover:hover)]:flex",
         pinned ? "transition-colors group-hover/msg:text-ink-2 has-[:focus-visible]:text-ink-2" : cx("transition-opacity", fade),
       )}
       style={pinned ? undefined : { transitionDuration: `${REPLY_BAR_FADE_MS}ms` }}

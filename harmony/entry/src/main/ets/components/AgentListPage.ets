@@ -56,7 +56,7 @@ import { AgentRepositoryReclaimRows, AgentRepositoryRows } from './AgentReposito
 import { AgentTaskGrouping, agentTaskSectionsFor } from '../models/AgentTaskGrouping';
 import { AgentTaskSection } from '../models/AgentTaskSections';
 import { AgentTaskGroupRows } from './AgentTaskGroupRows';
-import { agentFamilySummary, agentRowPreview, agentSortLabelKey, formatDirectoryHubErrorRow, runningSubagents } from '../core/AgentRowPreview';
+import { agentFamilySummary, agentRowPreview, agentSortLabelKey, formatDirectoryHubErrorRow, plainPreview, runningSubagents } from '../core/AgentRowPreview';
 import type { DirectoryHubErrorEntry } from '../core/AgentRowPreview';
 import { ResourceRow, Wire } from '../models/Wire';
 import { viewPhase, viewReason, viewStatusKey } from '../models/AgentViews';
@@ -781,7 +781,7 @@ export struct AgentListPage {
       presentation.prepareActivity(row, phase, state, viewReason(view));
     }
     const muted = this.workspace.isMuted(row);
-    const content = agentRowPreview(presentation.data, viewReason(view) === 'asks' ? 'idle' : phase, muted, Date.now(), tr) || row.detail;
+    const content = agentRowPreview(presentation.data, viewReason(view) === 'asks' ? 'idle' : phase, muted, Date.now(), tr) || plainPreview(row.detail);
     const machineId = row.machine || presentation.machineId;
     const sessionId = row.session || presentation.sessionId || row.id;
     const path = row.path || presentation.worktree || presentation.repositoryRoot || presentation.cwd;
@@ -2085,10 +2085,10 @@ export struct AgentListPage {
     if (card.request.kind==='permission') {
       const tool=interactionToolName(card.request);
       if (tool && card.preview.startsWith(tool+': ')) {
-        return tr('phone_agent_permission_preview').replace('{tool}',() => tool).replace('{target}',() => card.preview.slice(tool.length+2));
+        return tr('phone_agent_permission_preview').replace('{tool}',() => tool).replace('{target}',() => plainPreview(card.preview.slice(tool.length+2)));
       }
     }
-    return card.preview;
+    return plainPreview(card.preview);
   }
 
   @Computed get decisionButtonHeight():number { return PhoneStyle.formSize(28,35.33,this.environment.fontScale); }
@@ -2569,15 +2569,18 @@ export struct AgentListPage {
             this.pinReorderControls(binding.bound.value)
           } else if (!this.rail && this.dropTargetAgentKey === binding.bound.value.key()) {
             PersonaStatusPill({ tone: 'needs', label: tr('dnd_drop_hint_agent') })
-          } else if (!this.rail && binding.presentation.familySummary) {
-            Column() {
-              FamilyDisclosureButton({ label:tr(binding.presentation.familyKind), count:binding.presentation.familyCount, summary:binding.presentation.familySummary, expanded:this.workspace.familyExpanded(binding.bound.value),
-                identity:binding.bound.value.key(), owner:this.rowTitle(binding), toggle:() => this.toggleFamilyRow(binding.bound.value) })
-            }.constraintSize({maxWidth:'36%'})
           } else if (!this.rail) SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.tertiary])
         }.width('100%').alignItems(VerticalAlign.Center).justifyContent(this.rail ? FlexAlign.Center : FlexAlign.Start)
           .padding({ left: this.rail ? 5 : binding.presentation.indented ? 13 + Tokens.section : 13, right: this.rail ? 5 : 11,
-            top: this.look.density === 'compact' ? 7 : 10, bottom: this.look.density === 'compact' ? 7 : 10 })
+            top: this.look.density === 'compact' ? 7 : 10, bottom: !this.rail && binding.presentation.familySummary ? 2 : (this.look.density === 'compact' ? 7 : 10) })
+
+        if (!this.rail && binding.presentation.familySummary) {
+          Row() {
+            FamilyDisclosureButton({ label:tr(binding.presentation.familyKind), count:binding.presentation.familyCount, summary:binding.presentation.familySummary, expanded:this.workspace.familyExpanded(binding.bound.value),
+              identity:binding.bound.value.key(), owner:this.rowTitle(binding), toggle:() => this.toggleFamilyRow(binding.bound.value) })
+          }.width('100%').padding({ left: (binding.presentation.indented ? 57 + Tokens.section : 57) + (this.batchSelection.active ? 36 : 0), right: 11, bottom: 4 }).alignItems(VerticalAlign.Center)
+            .visibility(groupId === 'pinned' && this.pinnedReordering ? Visibility.None : Visibility.Visible)
+        }
 
         this.pinnedAgentRowActions(binding.bound.value)
         if (!this.endsSurface(binding,groupId) && !this.rail) Divider().strokeWidth(0.5).color(Colors.divider).margin({ left: 57 })
@@ -3283,7 +3286,8 @@ export struct AgentListPage {
       }
       Row({ space: this.compactRoot ? 0 : 6 }) {
         if (this.directoryPlacement.visibility.get('core/agents.directory-filters') === 'pinned' ||
-          this.directoryPlacement.visibility.get('core/agents.directory-filters') === 'more' && this.agentFiltersRevealed) List({ scroller: this.quickScroller, space: this.isCompact ? 2 : Tokens.spaceXs }) {
+          this.directoryPlacement.visibility.get('core/agents.directory-filters') === 'more' && this.agentFiltersRevealed) Stack({ alignContent: Alignment.End }) {
+          List({ scroller: this.quickScroller, space: this.isCompact ? 2 : Tokens.spaceXs }) {
           ForEach(this.shownQuickFilters, (key: string) => {
             ListItem() {
               Button({ type: ButtonType.Capsule, stateEffect: false }) {
@@ -3323,14 +3327,28 @@ export struct AgentListPage {
           }, (key: string) => key)
         }
         .listDirection(Axis.Horizontal).alignListItem(ListItemAlign.Center).scrollBar(BarState.Off)
-        .contentStartOffset(Tokens.spaceXs).contentEndOffset(Tokens.spaceM)
+        .contentStartOffset(Tokens.spaceXs).contentEndOffset(28)
         .fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(Tokens.spaceL) }).edgeEffect(EdgeEffect.None)
-        .layoutWeight(1).height(this.quickHeight())
+        .width('100%').height(this.quickHeight())
         .onSizeChange((_:SizeOptions,size:SizeOptions) => { this.quickViewportWidth = Number(size.width); })
         .id('agents.quick')
+          Row()
+            .width(28)
+            .height(this.quickHeight())
+            .linearGradient({
+              direction: GradientDirection.Right,
+              colors: [
+                [this.compactRoot ? Colors.surfaceTransparent : Colors.groupedTransparent, 0],
+                [this.compactRoot ? Colors.surface : Colors.grouped, 0.8],
+                [this.compactRoot ? Colors.surface : Colors.grouped, 1]
+              ]
+            })
+            .hitTestBehavior(HitTestMode.None)
+            .accessibilityLevel('no')
+        }.layoutWeight(1).height(this.quickHeight())
         if (this.compactRoot && (this.directoryPlacement.visibility.get('core/agents.directory-filters') === 'pinned' ||
           this.directoryPlacement.visibility.get('core/agents.directory-filters') === 'more' && this.agentFiltersRevealed)) {
-          Divider().vertical(true).strokeWidth(0.5).height(22*this.quickHeight()/44).color(Colors.divider)
+          Divider().vertical(true).strokeWidth(0.75).height(24*this.quickHeight()/44).color(Colors.divider)
         }
         if (!this.rail) {
           Button({ type: ButtonType.Capsule }) {
@@ -3344,7 +3362,7 @@ export struct AgentListPage {
           }
           .constraintSize({ minHeight: Tokens.controlBar })
           .padding({ left: Tokens.spaceS, right: Tokens.spaceS })
-          .margin({ left: Tokens.spaceXs })
+          .margin({ left: 2 })
           .backgroundColor(this.batchSelection.active ? Colors.action : Color.Transparent)
           .accessibilityText(tr('batch_select_toggle'))
           .onClick(() => this.toggleAgentBatchMode())
@@ -3674,7 +3692,7 @@ export struct AgentListPage {
             }
           })
         }.id('agents.empty')
-      }.cachedCount(this.model.listCachedCount('agents', this.environment.activePaneCount)).width('100%').height('100%').onSizeChange((_:SizeOptions,size:SizeOptions)=>{this.listWidth=Number(size.width);}).padding({ left: this.floatingStatusCards ? 0 : 12, right: this.floatingStatusCards ? 0 : 12, bottom: this.batchSelection.active ? 132 : Tokens.listTail }).backgroundColor(Colors.grouped)
+      }.cachedCount(this.model.listCachedCount('agents', this.environment.activePaneCount)).scrollBar(BarState.Off).width('100%').height('100%').onSizeChange((_:SizeOptions,size:SizeOptions)=>{this.listWidth=Number(size.width);}).padding({ left: this.floatingStatusCards ? 0 : 12, right: this.floatingStatusCards ? 0 : 12, bottom: this.batchSelection.active ? 132 : Tokens.listTail }).backgroundColor(Colors.grouped)
         .onScrollStart(() => { this.listMoving = true; })
         .onScrollStop(() => this.finishListScroll())
         .onTouch((event: TouchEvent) => this.trackPull(event)).id('agents.list.'+this.workspace.groupingMode)

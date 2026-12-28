@@ -11,8 +11,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/archive"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/screen"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // A worker's question goes to its leader, not the user: no push, the card shown as delegating, the main
@@ -367,15 +370,14 @@ func TestUnhandledAskGoesUp(t *testing.T) {
 // last rung, back to the leader, never to the user.
 func TestAskHoldWaitsForABusySupervisor(t *testing.T) {
 	e := newRouteEnv(t, nil, true)
-	oldHold, oldBusy := askHoldFor, askBusyMax
-	askHoldFor, askBusyMax = time.Minute, 10*time.Minute
-	t.Cleanup(func() { askHoldFor, askBusyMax = oldHold, oldBusy })
-	e.raise(askQuestion("ix1", "worker-1"))
+	ix := askQuestion("ix1", "worker-1")
+	ix.ExpiresAt = ix.CreatedAt.Add(2 * askBusyMax)
+	e.raise(ix)
 	e.noticeWith("lead1", "interaction_id=ix1")
 	start := time.Now()
 	e.supervisorState(proto.StatusIdle, proto.StatusWorking) // the leader is on a long turn
-	e.s.askTick(start.Add(2 * time.Minute))
-	e.s.askTick(start.Add(5 * time.Minute))
+	e.s.askTick(start.Add(2 * askHoldFor))
+	e.s.askTick(start.Add(3 * askHoldFor))
 	e.settle()
 	if got := e.f.noticesTo("conv1"); len(got) != 0 {
 		t.Fatalf("the card climbed while its leader worked: %q", got)
@@ -384,10 +386,10 @@ func TestAskHoldWaitsForABusySupervisor(t *testing.T) {
 		t.Fatal("the card left its leader")
 	}
 	e.supervisorState(proto.StatusIdle, proto.StatusIdle) // the turn ended: the hold starts now
-	e.s.askTick(start.Add(6*time.Minute + 30*time.Second))
+	e.s.askTick(start.Add(4 * askHoldFor))
 	e.noticeWith("conv1", "interaction_id=ix1")              // its time was up: the main conversation has it
 	e.supervisorState(proto.StatusWorking, proto.StatusIdle) // and it is on a long turn too
-	e.s.askTick(start.Add(8 * time.Minute))
+	e.s.askTick(start.Add(5 * askHoldFor))
 	e.settle()
 	if got := e.pushesOf("ix1"); got != 0 {
 		t.Fatalf("the card reached the user while the main conversation worked (%d)", got)
@@ -395,7 +397,7 @@ func TestAskHoldWaitsForABusySupervisor(t *testing.T) {
 	if _, ok := e.s.routedTo("ix1", "conv1", true); !ok {
 		t.Fatal("the card left the main conversation")
 	}
-	e.s.askTick(start.Add(17 * time.Minute)) // busy for longer than askBusyMax: stuck, not working: back to the leader
+	e.s.askTick(start.Add(5*askHoldFor + askBusyMax)) // busy for longer than askBusyMax: stuck, not working: back to the leader
 	e.noticeWith("lead1", "再交给你处理")
 	e.settle()
 	if got := e.pushesOf("ix1"); got != 0 {
@@ -412,9 +414,6 @@ func TestSupervisorDecidesAnApprovalWithoutADeadline(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			database := todoTestDB(t)
 			e := newRouteEnv(t, database, true)
-			oldHold, oldBusy := askHoldFor, askBusyMax
-			askHoldFor, askBusyMax = 5*time.Minute, time.Hour
-			t.Cleanup(func() { askHoldFor, askBusyMax = oldHold, oldBusy })
 			ix := askPermission("ix1", "worker-1")
 			ix.CanAttachReceipt = true
 			if kind == proto.IxPlan {
@@ -467,14 +466,24 @@ func TestSupervisorDecidesAnApprovalWithoutADeadline(t *testing.T) {
 			if kind == proto.IxPlan && (got.Approve == nil || !*got.Approve || !strings.Contains(res, "separate permission")) {
 				t.Fatalf("the plan was not approved: %+v", got)
 			}
-			var list []db.TodoDecisionRow
-			waitFor(t, "the decision", func() bool {
-				list, _ = database.ListTodoDecisions(context.Background(), e.todo.ID, false)
-				return len(list) == 1
-			})
-			if d := list[0]; d.Source != db.DecisionAgent || d.SourceSession != "lead1" || d.SourceMessage != "ix1" ||
-				d.Reason != "推任务分支在任务范围内" || d.Choice == "" {
-				t.Fatalf("decision = %+v", d)
+			e.settle()
+			list, err := database.ListTodoDecisions(context.Background(), e.todo.ID, false)
+			if err != nil {
+				t.Fatalf("ListTodoDecisions: %v", err)
+			}
+			if kind == proto.IxPermission {
+				if len(list) != 0 {
+					t.Fatalf("IxPermission approval polluted todo_decisions: %+v", list)
+				}
+			} else {
+				waitFor(t, "the decision", func() bool {
+					list, _ = database.ListTodoDecisions(context.Background(), e.todo.ID, false)
+					return len(list) == 1
+				})
+				if d := list[0]; d.Source != db.DecisionAgent || d.SourceSession != "lead1" || d.SourceMessage != "ix1" ||
+					d.Reason != "推任务分支在任务范围内" || d.Choice == "" {
+					t.Fatalf("decision = %+v", d)
+				}
 			}
 			e.settle()
 			if n := e.pushesOf(ix.ID); n != 0 {
@@ -1443,13 +1452,7 @@ func TestAskSideConversationFallbacksAndEdgeCases(t *testing.T) {
 	deletedSide := proto.Session{SessionID: "side1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle}
 	deletedSide.SetDeleted(true)
 	markArchived := func(e *routeEnv, id string) {
-		e.s.archived.mu.Lock()
-		e.s.archived.loaded = true
-		if e.s.archived.m == nil {
-			e.s.archived.m = map[string]*convArchived{}
-		}
-		e.s.archived.m[id] = &convArchived{MachineID: "server", At: now}
-		e.s.archived.mu.Unlock()
+		mustDo(t, e.s.archive().SaveBeside(context.Background(), archive.NewEntry("server", id, now, titleByUser), nil, func(map[string]any) error { return nil }))
 	}
 
 	fallbackCases := []struct {
@@ -1655,5 +1658,94 @@ func TestAskEscalateUnknownTaskEchoesTheRawID(t *testing.T) {
 	if _, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "recommend": "proceed", "todo_id": "a", "interaction_id": "b", "reason": "x"}); err == nil ||
 		err.Error() != "provide exactly one of todo_id and interaction_id" {
 		t.Fatalf("got %v", err)
+	}
+}
+
+func TestPermissionApprovalDoesNotPolluteTodoDecisionsWhileAskUserQuestionDoes(t *testing.T) {
+	database := newHeldRestartStore()
+	e := newRouteEnv(t, database, true)
+	ctx := context.Background()
+
+	perm := askPermission("ix-perm-1", "worker-1")
+	perm.CanAttachReceipt = true
+	ansPerm := e.raise(perm)
+	e.watchAttribution(perm.ID, nil, 0)
+	sent, err := e.s.answeredApproval(ctx, e.todo.ID, "lead1", perm, true, "safe read command")
+	if err != nil {
+		t.Fatalf("answeredApproval: %v", err)
+	}
+	if !sent {
+		t.Fatal("expected attribution receipt for IxPermission")
+	}
+	_ = answerOf(t, ansPerm)
+
+	screenPerm := proto.Interaction{
+		ID:        "ix-screen-perm",
+		MachineID: "mac",
+		SessionID: "worker-1",
+		Kind:      proto.IxScreen,
+		CreatedAt: time.Now().UTC(),
+		ExpiresAt: time.Now().UTC().Add(time.Hour),
+		Dialog: &screen.Dialog{
+			Question: "Allow Bash command?",
+			Command:  "git status",
+			Options: []screen.Option{
+				{Key: "1", Label: "Yes"},
+				{Key: "2", Label: "No"},
+			},
+		},
+	}
+	ansScreenPerm := e.raise(screenPerm)
+	if err := e.s.answeredScreen(ctx, e.todo.ID, "lead1", screenPerm, screenPerm.Dialog.Options[0], "routine read"); err != nil {
+		t.Fatalf("answeredScreen permission: %v", err)
+	}
+	_ = answerOf(t, ansScreenPerm)
+
+	list, err := database.ListTodoDecisions(ctx, e.todo.ID, false)
+	if err != nil {
+		t.Fatalf("ListTodoDecisions after approvals: %v", err)
+	}
+	if len(list) != 0 {
+		t.Fatalf("permission approvals should not pollute todo_decisions, got %+v", list)
+	}
+
+	screenQ := proto.Interaction{
+		ID:        "ix-screen-q",
+		MachineID: "mac",
+		SessionID: "worker-1",
+		Kind:      proto.IxScreen,
+		CreatedAt: time.Now().UTC(),
+		ExpiresAt: time.Now().UTC().Add(time.Hour),
+		Dialog: &screen.Dialog{
+			Question: "Which schema layout should we keep?",
+			Options: []screen.Option{
+				{Key: "1", Label: "Normalized"},
+				{Key: "2", Label: "Denormalized"},
+			},
+		},
+	}
+	ansScreenQ := e.raise(screenQ)
+	if err := e.s.answeredScreen(ctx, e.todo.ID, "lead1", screenQ, screenQ.Dialog.Options[0], "fits existing queries"); err != nil {
+		t.Fatalf("answeredScreen question: %v", err)
+	}
+	_ = answerOf(t, ansScreenQ)
+
+	qIx := askQuestion("ix-askuser-1", "worker-1")
+	qIx.ToolName = "AskUserQuestion"
+	qIx.TodoID = wireids.TodoID(e.todo.ID)
+	e.s.cardDecisions(ctx, qIx, proto.Resolution{Answers: map[string]string{"用哪个分支？": "main"}}, "resolved")
+
+	list, err = database.ListTodoDecisions(ctx, e.todo.ID, false)
+	if err != nil {
+		t.Fatalf("ListTodoDecisions after questions: %v", err)
+	}
+	if len(list) != 2 {
+		t.Fatalf("expected 2 question decisions (IxScreen option + AskUserQuestion), got %d: %+v", len(list), list)
+	}
+	if list[0].SourceMessage != "ix-screen-q" && list[1].SourceMessage != "ix-screen-q" {
+		t.Fatalf("missing IxScreen option decision in %+v", list)
+	}
+	if list[0].SourceMessage != "ix-askuser-1" && list[1].SourceMessage != "ix-askuser-1" {
+		t.Fatalf("missing AskUserQuestion decision in %+v", list)
 	}
 }

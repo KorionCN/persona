@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/mcpwaitreport"
 	"slices"
 	"strings"
 	"time"
@@ -20,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/larkxdm"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/mcpdedup"
+	"github.com/nwverse/persona/server/internal/assistant/mcpwaitreport"
 	"github.com/nwverse/persona/server/internal/assistant/meetingtools"
 	"github.com/nwverse/persona/server/internal/assistant/notifygate"
 	"github.com/nwverse/persona/server/internal/assistant/outboundcomposeadapt"
@@ -29,6 +29,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/secondopinionadapt"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/spacereview"
+	"github.com/nwverse/persona/server/internal/assistant/task/gates"
 	"github.com/nwverse/persona/server/internal/assistant/toolscope"
 	"github.com/nwverse/persona/server/internal/assistant/tooltelemetry"
 	"github.com/nwverse/persona/server/internal/assistant/webpublishadapt"
@@ -38,6 +39,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/meetings"
+	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/toolfold"
@@ -106,12 +108,12 @@ func readAccess(s *Service) toolscope.Access {
 		policy := s.trackPolicy(ctx, space)
 		_, guest, err := s.guestOf(ctx, machine, session)
 		return func(source string) bool {
-			return err == nil && !guest && toolscope.InSpace(source, space, policy.HideFromExtensions, policy.DenyMainRead)
+			return err == nil && !guest && toolscope.InSpace(source, space, policy.HidesFromExtensions(), policy.DeniesMainRead())
 		}
 	}, func(ctx context.Context, machine, session, id string) bool {
 		task, ok := s.taskOf(ctx, machine, session)
 		policy := s.todoPolicy(ctx, task)
-		return ok && task.ID == id && !policy.DenyMainRead && !policy.HideFromExtensions
+		return ok && task.ID == id && !policy.DeniesMainRead() && !policy.HidesFromExtensions()
 	})
 }
 
@@ -197,7 +199,7 @@ func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session s
 	if _, handoff, err := s.handoffOf(ctx, machine, session); guest && err == nil && handoff {
 		return exttools.GuestTools(s.larkModule().HandoffTools(), allowed), nil
 	}
-	if key, dm, err := larkxDMGuestOf(s, ctx, machine, session); guest && err == nil && dm {
+	if key, dm, err := larkxdm.GuestKey(ctx, s.meetingSession(), machine, session); guest && err == nil && dm {
 		return exttools.GuestTools(larkxComponent(s).WorkspaceTools(ctx, key, session), allowed), nil
 	}
 	// A group guest lists the reply tool, owner-listed connector tools, and (when scoped) read-only KB tools.
@@ -264,7 +266,15 @@ func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session s
 		}
 		if !assistant {
 			if s.agentKnowledgeAllowed(ctx, machine, session) {
-				tools = append(tools, toolsNamed(agentKnowledgeToolNames)...)
+				notes := toolsNamed(agentKnowledgeToolNames)
+				if s.workerMemoryEnabled(ctx) {
+					for i := range notes {
+						if notes[i].Name == assistantwire.KBAgentSearch {
+							notes[i] = prompts.AgentSearchTool(s.toolLanguage(ctx))
+						}
+					}
+				}
+				tools = append(tools, notes...)
 			}
 			if lt := s.leaderTools(ctx, machine, session); len(lt) > 0 {
 				tools = append(tools, lt...)
@@ -289,9 +299,10 @@ func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session s
 			tools = roundTools(tools)
 		}
 		callerSpace, spaceKnown, binding := s.extensionSpaceCall(ctx, machine, session)
-		tools = exttools.FilterSpaceTools(tools, s.ext, assistant, callerSpace, spaceKnown, binding)
+		visitorID := s.visitor(ctx, machine, session)
+		tools = exttools.FilterSpaceTools(ctx, tools, s.ext, exttools.NewSpaceCall(assistant, callerSpace, spaceKnown, session, false, visitorID != ""), binding)
 		tools = foldadapt.FilterBaselineForToolSet(toolSetOf(ctx), s.ToolFoldingOn(ctx), tools, s.toolFoldingScene(ctx, machine, session, assistant, false, tools), s.ToolFoldingSensitiveMode(ctx), s.ext, visibility.Allowlist)
-		return larkxdm.VisitorTools(s.origins.publishing.WithNative(ctx, tools, visibility), assistant, s.visitor(ctx, machine, session) != ""), resultErr // a visitor's has only its own (outward_reader.go)
+		return larkxdm.VisitorTools(s.origins.publishing.WithNative(ctx, tools, visibility), assistant, visitorID != ""), resultErr // a visitor's has only its own (guest.go)
 	}
 	// A plain guest's persisted allowlist names connector tools as they were when the guest was created. Intersect
 	// the listed tools with the connectors that currently offer each name, so a connector removed or a name rebound
@@ -358,6 +369,12 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 		return proto.TextResult(i18n.T(s.lang(ctx), "assistant-privacy.assistant_denied"), true)
 	}
 
+	if name == modapi.MessageReactTool {
+		var ok bool
+		if ctx, ok = s.reactionGate().BindTool(ctx, machine, session, origin, assistant, ctx.Value(asideCallerKey{}) != nil); !ok {
+			return proto.TextResult("unknown tool "+name, true)
+		}
+	}
 	if assistant || origin == OriginAside {
 		if parent, aside, err := s.asideAuthority(ctx, machine, session, origin); err != nil {
 			return proto.TextResult(i18n.Localize(err, s.lang(ctx)), true)
@@ -382,6 +399,11 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 	}
 	if res, refused := s.inboxVisibility().ToolRefusal(ctx, machine, session, origin, name, args); refused {
 		return res
+	}
+	if !assistant {
+		if res, refused := s.boundaryConstraintRefusal(ctx, machine, session, name, args); refused {
+			return res
+		}
 	}
 	if name == "agent_communication" {
 		if assistant {
@@ -421,10 +443,7 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 		tooltelemetry.RecognizeTool(ctx, name)
 		return s.outboundComposers().CallDocPrepareTool(ctx, machine, session, args)
 	}
-	if name == expandEventTool {
-		return s.logicalHistory().Tool(ctx, ToolCall{Name: name, Arguments: args, MachineID: machine, SessionID: session})
-	}
-	if knowledge.IsFolderTool(name) && !assistant {
+	if name == expandEventTool || knowledge.IsFolderTool(name) && !assistant {
 		return s.logicalHistory().Tool(ctx, ToolCall{Name: name, Arguments: args, MachineID: machine, SessionID: session})
 	}
 	if slices.Contains(agentKnowledgeToolNames, name) {
@@ -433,8 +452,12 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 		}
 		cfg := s.settings(ctx)
 		background := cfg.AgentBackgroundSearch != nil && *cfg.AgentBackgroundSearch
-		typed := (background || s.settings(ctx).NotesEnabled()) && s.agentKnowledgeDestination(ctx, machine)
-		return s.knowledge.AgentKnowledgeCall(ctx, name, args, typed, background)
+		typed := (background || cfg.NotesEnabled()) && s.agentKnowledgeDestination(ctx, machine)
+		var search knowledge.MemorySearch
+		if s.workerMemoryEnabled(ctx) {
+			search = s.agentMemorySearch(machine, session)
+		}
+		return s.knowledge.AgentKnowledgeCall(ctx, name, args, typed, background, search)
 	}
 	callerSpace, spaceKnown, binding := s.extensionSpaceCall(ctx, machine, session)
 	// Attach the conversation's caller-space/guest policy to the dispatch context. The manager enforces it against
@@ -443,8 +466,8 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 	if callerGuest || visitor != "" {
 		spaceKnown = false // guests and visitors never take the owner's main-space or binding path
 	}
-	ctx = connector.WithSpaceToolCallScope(ctx, callerSpace, spaceKnown, callerGuest, connector.SpaceBinding(binding))
-	extTool, extResult, extRefused := exttools.BeforeSpaceCall(s.ext, assistant, name, callerSpace, spaceKnown, binding)
+	ctx = connector.WithSpaceToolCallScope(ctx, assistant, callerSpace, spaceKnown, callerGuest, session, connector.SpaceBinding(binding))
+	extTool, extResult, extRefused := exttools.BeforeSpaceCall(ctx, s.ext, exttools.NewSpaceCall(assistant, callerSpace, spaceKnown, session, callerGuest, visitor != ""), name, binding)
 	if extRefused {
 		tooltelemetry.RecognizeTool(ctx, name)
 		return extResult // NotOfferedResult is already an error result with the exact sentence
@@ -567,27 +590,15 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 				return proto.TextResult(justMeNotice(s.lang(ctx)), false)
 			}
 			// Local phone notifications follow the same privacy, push_cap, and decision-rights rules as notify_user.
-			var a map[string]any
-			if err := json.Unmarshal(args, &a); err != nil {
-				return proto.TextResult(err.Error(), true)
-			}
-			title, _ := a["title"].(string)
-			body, _ := a["body"].(string)
-			pushLevel, _ := a["push_level"].(string)
-			ownerQuote, _ := a["owner_quote"].(string)
-			switch pushLevel {
-			case "", assistantwire.LevelP0, assistantwire.LevelP1:
-			default:
-				return proto.TextResult("push_level must be P0 or P1", true)
+			title, body, pushLevel, ownerQuote, a, errMsg := phonetools.ParsePhoneNotifyArgs(args)
+			if errMsg != "" {
+				return proto.TextResult(errMsg, true)
 			}
 			space, _ := s.selfSpace(ctx, session)
 			redacted := false
-			if s.exitPolicy(ctx, title+"\n"+body, session, space).Redact {
-				if a != nil {
-					title, body = s.redactedNotice(ctx, s.lang(ctx), space)
-					a["title"], a["body"] = title, body
-					redacted = true
-				}
+			if s.exitPolicy(ctx, title+"\n"+body, session, space).Redacts() && a != nil {
+				title, body = s.redactedNotice(ctx, s.lang(ctx), space)
+				a["title"], a["body"], redacted = title, body, true
 			}
 			phoneNotifyTitle, phoneNotifyBody, phoneNotifySpace = title, body, space
 			allow, heldReason, decision := s.evaluatePhoneNotifyGate(ctx, machine, session, space, pushLevel, ownerQuote, time.Now())
@@ -608,32 +619,16 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 				return proto.TextResult(notifygate.HeldText(s.lang(ctx), heldReason), false)
 			}
 			phoneNotifyDecision = decision
-			stripped := false
-			if a != nil {
-				for _, key := range []string{"push_level", "owner_quote", "related_key", "hush"} {
-					if _, has := a[key]; has {
-						delete(a, key)
-						stripped = true
-					}
-				}
-				if phoneNotifyDecision.Hush {
-					// Hush is server-owned: the model can neither force nor cancel it.
-					a["hush"] = true
-					stripped = true
-				}
-				if redacted || stripped {
-					args, _ = json.Marshal(a)
-				}
-			}
+			args = phonetools.StripPhoneNotifyGateFields(a, phoneNotifyDecision.Hush, redacted, args)
 		}
-		var res proto.ToolResult
 		params := map[string]any{"name": name, "args": args}
 		autoPhone, autoPhoneOK := s.tryAutonomousPhoneWrite(ctx, machine, session, name, args)
 		if autoPhoneOK {
 			params["autonomous"] = true
 		}
 		mcpwaitreport.Params(ctx, params)
-		if err := s.appCall(ctx, assistantwire.AppPhone, assistantwire.PhoneCall, params, &res); err != nil {
+		res, _, err := phonetools.CallPhone(ctx, s.appCall, name, params)
+		if err != nil {
 			return proto.TextResult(err.Error(), true)
 		}
 		if autoPhoneOK {
@@ -702,7 +697,8 @@ func (s *Service) assistantLark(ctx context.Context, machine string) (proto.Assi
 		}
 	}
 	st := s.settings(ctx)
-	cfg = cfg.WithApprovalSettings(s.commandGate.Policy(), outboundvoice.WireGateMode(outboundVoiceGateMode(s, ctx)), st.ApprovalInlinePreview, st.ApprovalInlinePreviewMaxChars).WithOutboundDocBriefMode(outboundcomposeadapt.WireComposeMode(outboundDocBriefMode(s, ctx))).WithAutoMemoryOff(s.hello(ctx).Assistant.AutoMemoryOff)
+	hello := s.hello(ctx)
+	cfg = cfg.WithApprovalSettings(s.commandGate.Policy(), outboundvoice.WireGateMode(outboundVoiceGateMode(s, ctx)), st.ApprovalInlinePreview, st.ApprovalInlinePreviewMaxChars).WithOutboundDocBriefMode(outboundcomposeadapt.WireComposeMode(outboundDocBriefMode(s, ctx))).WithAutoMemoryOff(hello.Assistant.AutoMemoryOff).WithPrimaryMemoryWriter(s.knowledge.MemoryRetainConfigured())
 	var extraDirs func(context.Context) []string
 	if s.knowledge != nil {
 		extraDirs = s.knowledge.ExtraDirs
@@ -850,4 +846,75 @@ func (s *Service) externalSourceToolsNamed(ctx context.Context, names ...string)
 func (s *Service) externalSourceTrackTitle(ctx context.Context, slug string) (string, bool) {
 	entry, ok := s.trackEntryOf(ctx, slug)
 	return entry.Title, ok
+}
+
+func (s *Service) todoBoundaryConstraints(todoID string, confirmed *PlanTask) *proto.BoundaryConstraints {
+	var cBC, bBC *proto.BoundaryConstraints
+	if confirmed != nil {
+		cBC = confirmed.BoundaryConstraints
+	}
+	if brief, ok := s.briefOfTodo(todoID); todoID != "" && ok {
+		bBC = brief.BoundaryConstraints
+	}
+	return gates.ResolveSessionBoundary(cBC, bBC)
+}
+
+func (s *Service) requireNodeBoundary(m Device, bc *proto.BoundaryConstraints) error {
+	if !bc.Active() {
+		return nil
+	}
+	return gates.CheckNodeBoundarySupport(m.ID, m.Name, s.supportsBoundaryConstraints(m))
+}
+
+func (s *Service) enforceStartBoundarySupport(ctx context.Context, mid string, r *assistantwire.ResolvedLaunchWire, params map[string]any) error {
+	bc := proto.MergeBoundaryConstraints(r.BoundaryConstraints, gates.BoundaryConstraintsFromParams(params))
+	if !bc.Active() {
+		return nil
+	}
+	m, ok := s.machineByName(ctx, mid)
+	if !ok {
+		m = Device{ID: mid}
+	}
+	if err := s.requireNodeBoundary(m, bc); err != nil {
+		return err
+	}
+	r.BoundaryConstraints, params[proto.ParamBoundaryConstraints] = bc, bc
+	return nil
+}
+
+func (s *Service) sessionBoundaryConstraints(ctx context.Context, machine, session string) *proto.BoundaryConstraints {
+	bc, _ := s.sessionBoundaryContext(ctx, machine, session)
+	return bc
+}
+
+func (s *Service) sessionBoundaryContext(ctx context.Context, machine, session string) (*proto.BoundaryConstraints, string) {
+	var launchBC *proto.BoundaryConstraints
+	todoID, cwd := "", ""
+	if r, ok := s.resolvedLaunchFor(ctx, machine, session); ok {
+		launchBC, todoID, cwd = r.BoundaryConstraints, r.Todo, r.Workdir
+	}
+	if sess, ok := s.nodeSession(machine, session); cwd == "" && ok {
+		cwd = sess.Cwd
+	}
+	if t, ok := s.taskOfAny(ctx, machine, session); todoID == "" && ok {
+		todoID = t.ID
+	}
+	if cwd == "" {
+		cwd = s.callerCwd(ctx, machine, session)
+	}
+	return proto.MergeBoundaryConstraints(launchBC, s.todoBoundaryConstraints(todoID, nil)), cwd
+}
+
+func (s *Service) boundaryConstraintRefusal(ctx context.Context, machine, session, name string, args json.RawMessage) (proto.ToolResult, bool) {
+	var isConn, known, readOnly bool
+	if s.ext != nil {
+		isConn = s.ext.ConnectorTool(name)
+		known, readOnly = s.ext.ToolAccess(name)
+	}
+	m, _ := s.fleetMachine(machine)
+	bc, cwd := s.sessionBoundaryContext(ctx, machine, session)
+	if reason, refused := gates.RefuseHubTool(bc, m.Home, cwd, name, args, isConn, known, readOnly); refused {
+		return proto.TextResult(reason, true), true
+	}
+	return proto.ToolResult{}, false
 }

@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/agentdesc"
 	"github.com/nwverse/persona/server/internal/assistant/devicelist"
+	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -453,6 +454,11 @@ func (c *Component) resolveBindingFacts(
 			break
 		}
 	}
+	// New Agents on a runtime's launcher the provider list leaves out (agentNewProvider, #44338): its agent and the
+	// computers offering it, for the model rows and the label.
+	if effProvider == nil && id == "agent.new" {
+		effProvider = c.agentNewProvider(ctx, effective.Provider, machineID)
+	}
 	providerName := effective.Provider
 	if effProvider != nil {
 		providerName = cmp.Or(effProvider.Name, effProvider.ID)
@@ -740,11 +746,20 @@ func (s *Component) resolvePurposePermission(ctx context.Context, l i18n.Lang, p
 	var agent string
 	var listed proto.PermissionModeSet
 	if isLauncher && name != "" {
+		found := false
 		for i := range providers {
 			if providers[i].ID == p.Effective.Provider {
 				agent = providers[i].Agent
 				listed = providers[i].PermissionModes
+				found = true
 				break
+			}
+		}
+		// New Agents on a runtime's launcher the provider list leaves out: the same provider ValidateModel checks
+		// against, from the offering computers' pickers (agentNewProvider, #44338).
+		if !found && p.ID == "agent.new" {
+			if v := s.agentNewProvider(ctx, p.Effective.Provider, p.MachineID); v != nil {
+				agent, listed = v.Agent, v.PermissionModes
 			}
 		}
 		for _, st := range stored {
@@ -789,9 +804,19 @@ func (s *Component) resolvePurposePermission(ctx context.Context, l i18n.Lang, p
 				SourceLabel: Mc(l, "perm_source_safety_boundary"),
 			}
 		}
-		// Human New Agent starts (agents_start.go) do not read Settings.DefaultPermissionMode; when agent.new has no
-		// explicit mode override, the chosen launcher/CLI default governs.
+		// When the unified global permission_tier is configured, agent.new inherits it deterministically
+		// via dispatchcap.MapTierForAgent; pre-unification profiles without permission_tier keep the
+		// legacy launcher_default behavior for rolling-upgrade compatibility.
 		if p.ID == "agent.new" {
+			if tier, ok := dispatchcap.ParsePermissionTier(s.host.Settings(ctx).permissionTier); ok {
+				if mapped := dispatchcap.MapTierForAgent(p.ID, agent, listed, tier); mapped.Mode() != "" {
+					return resolvedPermission{
+						Mode:        mapped.Mode(),
+						SourceKind:  "global_default",
+						SourceLabel: Mc(l, "perm_source_global_default"),
+					}
+				}
+			}
 			return resolvedPermission{
 				SourceKind:  "launcher_default",
 				SourceLabel: Mc(l, "perm_source_launcher_default"),
@@ -809,6 +834,25 @@ func (s *Component) resolvePurposePermission(ctx context.Context, l i18n.Lang, p
 			}
 		}
 		if len(permissionModesForAgent(agent, listed)) == 0 {
+			return resolvedPermission{
+				SourceKind:       "launcher_default",
+				SourceLabel:      Mc(l, "perm_source_launcher_default"),
+				ParentBroken:     parentBroken,
+				BrokenParentID:   brokenParentID,
+				BrokenParentName: brokenParentName,
+			}
+		}
+		if tier, ok := dispatchcap.ParsePermissionTier(s.host.Settings(ctx).permissionTier); ok {
+			if mapped := dispatchcap.MapTierForAgent(p.ID, agent, listed, tier); mapped.Mode() != "" {
+				return resolvedPermission{
+					Mode:             mapped.Mode(),
+					SourceKind:       "global_default",
+					SourceLabel:      Mc(l, "perm_source_global_default"),
+					ParentBroken:     parentBroken,
+					BrokenParentID:   brokenParentID,
+					BrokenParentName: brokenParentName,
+				}
+			}
 			return resolvedPermission{
 				SourceKind:       "launcher_default",
 				SourceLabel:      Mc(l, "perm_source_launcher_default"),

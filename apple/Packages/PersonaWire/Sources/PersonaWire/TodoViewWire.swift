@@ -462,8 +462,9 @@ public nonisolated struct TodoRunRef: Codable, Hashable, Sendable {
 }
 
 /// What an ask wants from the owner. The to-do's own asks: decision, verify (Check the result), retry (a start that
-/// failed), signin, steps_proposed, duplicate. A run's asks: question, plan, tool (an approval), secret, form. Open:
-/// a newer hub may send other values.
+/// failed), signin, steps_proposed, duplicate. A run's asks: question, plan, tool (an approval), secret, form,
+/// terminal (it waits, no card can be answered here and it did not say what it asks: its terminal does). Open: a
+/// newer hub may send other values.
 public nonisolated enum OwnerAskKind {
     public static let decision = "decision"
     public static let verify = "verify"
@@ -476,7 +477,8 @@ public nonisolated enum OwnerAskKind {
     public static let tool = "tool"
     public static let secret = "secret"
     public static let form = "form"
-    public static let all = ["decision", "verify", "retry", "signin", "steps_proposed", "duplicate", "question", "plan", "tool", "secret", "form"]
+    public static let terminal = "terminal"
+    public static let all = ["decision", "verify", "retry", "signin", "steps_proposed", "duplicate", "question", "plan", "tool", "secret", "form", "terminal"]
 }
 
 /// Where the ask's full card lives (proposal 3.7): todo, on the to-do's page under its state line; run, at the foot
@@ -511,6 +513,56 @@ public nonisolated enum OwnerAskLockscreen {
     public static let all = ["answer", "open_only"]
 }
 
+/// Why a decision card's offer whose reason is unverified could not be verified, so the card can say what to do:
+/// agent_unknown, computer_offline and target_unresolved as on a plan's row (PlanUnverifiedCause); agent_settings,
+/// the agent's own settings decide its permission, so there is no mode Persona could grant; card_outdated, the task's
+/// conversation or folder is no longer the one the card was raised for. Closed: a client decodes a value a newer hub
+/// sends as unknown and shows its generic sentence.
+/// A value this app does not know decodes to .unknown with the raw value, and encodes back as it came.
+public nonisolated enum OfferUnverifiedCause: Codable, Hashable, Sendable {
+    case agentUnknown
+    case agentSettings
+    case computerOffline
+    case targetUnresolved
+    case cardOutdated
+    /// A value this app does not know, kept as it came.
+    case unknown(String)
+
+    public static let all: [OfferUnverifiedCause] = [.agentUnknown, .agentSettings, .computerOffline, .targetUnresolved, .cardOutdated]
+
+    public init(rawValue: String) {
+        switch rawValue {
+        case "agent_unknown": self = .agentUnknown
+        case "agent_settings": self = .agentSettings
+        case "computer_offline": self = .computerOffline
+        case "target_unresolved": self = .targetUnresolved
+        case "card_outdated": self = .cardOutdated
+        default: self = .unknown(rawValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .agentUnknown: "agent_unknown"
+        case .agentSettings: "agent_settings"
+        case .computerOffline: "computer_offline"
+        case .targetUnresolved: "target_unresolved"
+        case .cardOutdated: "card_outdated"
+        case .unknown(let raw): raw
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self.init(rawValue: raw)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
 /// The manager's permission offer for a writable continuation of this specific read-only assignment. An empty
 /// allowed_modes blocks execution. Only the owner's explicit selection can authorize a new mode.
 public nonisolated struct TodoExecutionPermission: Codable, Hashable, Sendable {
@@ -524,17 +576,12 @@ public nonisolated struct TodoExecutionPermission: Codable, Hashable, Sendable {
     public var source: String
     public var allowedModes: [String]
     public var reason: String?
-    /// Why an offer whose reason is unverified could not be verified, so the card can say what to do: agent_unknown
-    /// (its computer, launcher and workspace resolved but nothing proves which agent the launcher runs),
-    /// agent_settings (the agent's own settings decide its permission, so there is no mode Persona could grant),
-    /// computer_offline (its computer is not connected), target_unresolved (its computer, folder or launcher could
-    /// not be settled), card_outdated (the task's conversation or folder is no longer the one the card was raised
-    /// for). Omitted for any other reason; a client shows its generic sentence for a value it does not know.
-    public var unverifiedCause: String?
+    /// Why an offer whose reason is unverified could not be verified; omitted for any other reason.
+    public var unverifiedCause: OfferUnverifiedCause?
     public var workspace: String?
     public var roleLabel: String?
 
-    public init(revision: String? = nil, roleHandle: String? = nil, machine: String? = nil, agent: String? = nil, launcher: String? = nil, host: String? = nil, mode: String = "", source: String = "", allowedModes: [String] = [], reason: String? = nil, unverifiedCause: String? = nil, workspace: String? = nil, roleLabel: String? = nil) {
+    public init(revision: String? = nil, roleHandle: String? = nil, machine: String? = nil, agent: String? = nil, launcher: String? = nil, host: String? = nil, mode: String = "", source: String = "", allowedModes: [String] = [], reason: String? = nil, unverifiedCause: OfferUnverifiedCause? = nil, workspace: String? = nil, roleLabel: String? = nil) {
         self.revision = revision
         self.roleHandle = roleHandle
         self.machine = machine
@@ -578,7 +625,7 @@ public nonisolated struct TodoExecutionPermission: Codable, Hashable, Sendable {
         self.source = (try? c.decodeIfPresent(String.self, forKey: .source)) ?? ""
         self.allowedModes = (try? c.decodeIfPresent([String].self, forKey: .allowedModes)) ?? []
         self.reason = try? c.decodeIfPresent(String.self, forKey: .reason)
-        self.unverifiedCause = try? c.decodeIfPresent(String.self, forKey: .unverifiedCause)
+        self.unverifiedCause = try? c.decodeIfPresent(OfferUnverifiedCause.self, forKey: .unverifiedCause)
         self.workspace = try? c.decodeIfPresent(String.self, forKey: .workspace)
         self.roleLabel = try? c.decodeIfPresent(String.self, forKey: .roleLabel)
     }

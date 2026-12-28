@@ -90,10 +90,10 @@ func DeleteProtectionKey(isMainOrBg, isDirectionLead, isPinned bool) string {
 	switch {
 	case isMainOrBg:
 		return "assistant-conversation_delete.protected"
-	case isDirectionLead:
-		return "assistant-conversation_delete.lead_protected"
 	case isPinned:
 		return "assistant-conversation_delete.pinned_protected"
+	case isDirectionLead:
+		return "assistant-conversation_delete.lead_protected"
 	default:
 		return ""
 	}
@@ -152,6 +152,58 @@ func DeleteEndTasksPlan(id, main string, endingDirection bool, mainReady bool, v
 		return true
 	})
 	return blocked, needsHandBack
+}
+
+// PrepareDeleteDirection decides whether conversation deletion with endDirection may hand back supervised tasks
+// (either because id is an active conversation-backed direction or because id is an already-ended non-outside
+// direction retrying a failed hand-back) and validates the active direction snapshot before any state changes.
+func PrepareDeleteDirection(endDirection, isLead, loaded, outside, ended bool, lang i18n.Lang, errUnavailable error) (endingDirection, canHandBack bool, err error) {
+	if !endDirection {
+		return false, false, nil
+	}
+	if isLead {
+		if err := CheckDeleteDirectionSnapshot(loaded, outside, lang, errUnavailable); err != nil {
+			return false, false, err
+		}
+		return true, true, nil
+	}
+	return false, loaded && !outside && ended, nil
+}
+
+// RunDeleteDirectionEnd executes active-direction termination and/or ended-direction hand-back recovery, then
+// rechecks that no open tasks remain owned or supervised by id before committing deletion.
+func RunDeleteDirectionEnd(
+	id string,
+	endingDirection, needsHandBack bool,
+	lang i18n.Lang,
+	endLead func() (bool, error),
+	stillDirection func() bool,
+	handBack func(),
+	visitOpenTodos func(yield func(origin, supervisor string) bool),
+) (bool, error) {
+	directionEnded := false
+	if endingDirection {
+		ended, err := endLead()
+		if err != nil {
+			if errors.Is(err, ErrRole) {
+				return false, &rpc.Error{Code: "conversation_protected", Message: i18n.T(lang, "assistant-conversation_delete.lead_protected")}
+			}
+			return false, err
+		}
+		directionEnded = ended
+		if !directionEnded && stillDirection() {
+			return false, &rpc.Error{Code: "conversation_protected", Message: i18n.T(lang, "assistant-conversation_delete.lead_protected")}
+		}
+	}
+	if needsHandBack && !directionEnded {
+		handBack()
+	}
+	if directionEnded || needsHandBack {
+		if blocked, _ := DeleteEndTasksPlan(id, "", false, false, visitOpenTodos); blocked {
+			return directionEnded, &rpc.Error{Code: "conversation_busy", Message: i18n.T(lang, "assistant-conversation_delete.tasks_active")}
+		}
+	}
+	return directionEnded, nil
 }
 
 // DeleteReply builds the HTTP JSON body for DELETE /api/v1/assistant/conversations/{id}.

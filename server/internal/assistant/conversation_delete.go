@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -71,7 +72,7 @@ func (s *Service) loadDeletedConversations(ctx context.Context) error {
 	}
 	rows := map[string]deletedConversation{}
 	if st != nil {
-		if _, err := st.Setting(ctx, deletedConversationsKey, &rows); err != nil {
+		if _, err := st.Setting(bgDeletionReadCtx(ctx), deletedConversationsKey, &rows); err != nil {
 			return err
 		}
 	}
@@ -91,7 +92,7 @@ func (s *Service) loadDeletedConversationsCached(ctx context.Context) error {
 			return nil
 		}
 		if !b.loadedAt.IsZero() {
-			if age := b.clock().Sub(b.loadedAt); age >= 0 && age < deletedConversationsTTL {
+			if age := b.clock().Sub(b.loadedAt); age >= 0 && age < bgDeletionCacheTTL(ctx, deletedConversationsTTL) {
 				return nil
 			}
 		}
@@ -296,15 +297,16 @@ func (s *Service) deleteConversation(ctx context.Context, machine, id string) er
 
 func (s *Service) deleteConversationWithOptions(ctx context.Context, machine, id string, endDirection bool) (bool, error) {
 	if s.isLeader(ctx, id) {
-		if err := s.repairDirectionLeaders(ctx); err != nil {
+		if err := s.repairDirectionLeaders(ctx); errors.Is(err, settings.ErrProfileConflict) {
+			return false, &rpc.Error{Code: "cleanup_conflict", Message: i18n.T(s.lang(ctx), "extension-status.settings_moved")}
+		} else if err != nil {
 			return false, err
 		}
 	}
 	// Writes still out on a node for it come back first, with no lock held (conversation_inflight.go).
 	s.conversationGuard.drain(ctx, id, conversationDeleteDrain)
 	// Main replacement and sending cannot race the eligibility check and commit.
-	s.main.mu.Lock()
-	defer s.main.mu.Unlock()
+	defer s.mainConversation().Hold().Release()
 	defer s.conversationGuard.HoldExclusive()()
 	if !validSessionID(id) || machine == "" {
 		return false, &rpc.Error{Code: "bad_request", Message: i18n.T(s.lang(ctx), "assistant-conversation_delete.invalid")}
@@ -333,12 +335,14 @@ func (s *Service) deleteConversationWithOptions(ctx context.Context, machine, id
 	if key := convpins.DeleteProtectionKeyFor(cfg.Main == id || s.isBackground(ctx, id), isLead, convpins.HasPin(cfg.PinnedConversations, id), endDirection); key != "" {
 		return false, &rpc.Error{Code: "conversation_protected", Message: i18n.T(s.lang(ctx), key)}
 	}
-	endingDirection := endDirection && isLead
-	if endingDirection {
-		d, _, loaded := s.directionSnapshot(ctx, id)
-		if err := convpins.CheckDeleteDirectionSnapshot(loaded, d.Outside != nil, s.lang(ctx), errDirectionUnavailable); err != nil {
-			return false, err
-		}
+	var d direction
+	var loaded bool
+	if endDirection {
+		d, _, loaded = s.directionSnapshot(ctx, id)
+	}
+	endingDirection, canHandBack, err := convpins.PrepareDeleteDirection(endDirection, isLead, loaded, d.Outside != nil, d.EndedAt != nil, s.lang(ctx), errDirectionUnavailable)
+	if err != nil {
+		return false, err
 	}
 	c, found := s.session(ctx, machine, id)
 	if !found || !c.Assistant {
@@ -369,31 +373,18 @@ func (s *Service) deleteConversationWithOptions(ctx context.Context, machine, id
 			}
 		}
 	}
-	mainReady := endingDirection && cfg.Main != "" && cfg.Main != id && s.transferTarget(ctx, cfg, cfg.Main) == nil
-	if blocked, _ := convpins.DeleteEndTasksPlan(id, cfg.Main, endingDirection, mainReady, visitOpenTodos); blocked {
+	mainReady := canHandBack && cfg.Main != "" && cfg.Main != id && s.transferTarget(ctx, cfg, cfg.Main) == nil
+	blocked, needsHandBack := convpins.DeleteEndTasksPlan(id, cfg.Main, canHandBack, mainReady, visitOpenTodos)
+	if blocked {
 		return false, &rpc.Error{Code: "conversation_busy", Message: i18n.T(s.lang(ctx), "assistant-conversation_delete.tasks_active")}
 	}
-	directionEnded := false
-	if endingDirection {
-		var changed bool
-		if _, err := s.updateSettingsSaveChecked(ctx, func(v *Settings) error {
-			d, _, loaded := s.directionSnapshot(ctx, id)
-			if err := convpins.CheckDeleteDirectionSnapshot(loaded, d.Outside != nil, s.lang(ctx), errDirectionUnavailable); err != nil {
-				return err
-			}
-			directionEnded, changed, err = convpins.DeleteEndDirection(&v.Leaders, &v.PinnedConversations, id, false, nil)
-			return err
-		}, profileEditOptions{changed: &changed}); err != nil {
-			return false, err
-		}
-		if directionEnded {
-			s.afterDirectionEnd(context.WithoutCancel(ctx), id)
-			if blocked, _ := convpins.DeleteEndTasksPlan(id, "", false, false, visitOpenTodos); blocked {
-				return true, &rpc.Error{Code: "conversation_busy", Message: i18n.T(s.lang(ctx), "assistant-conversation_delete.tasks_active")}
-			}
-		} else if seat, _ := s.activeSupervisor(ctx, id); seat.IsDirection() {
-			return false, &rpc.Error{Code: "conversation_protected", Message: i18n.T(s.lang(ctx), "assistant-conversation_delete.lead_protected")}
-		}
+	directionEnded, err := convpins.RunDeleteDirectionEnd(id, endingDirection, needsHandBack, s.lang(ctx),
+		func() (bool, error) { r, e := s.editPin(ctx, convpins.EndDirectionForDelete(id)); return r.Ended, e },
+		func() bool { seat, _ := s.activeSupervisor(ctx, id); return seat.IsDirection() },
+		func() { s.handBackDirectionTasks(context.WithoutCancel(ctx), id) },
+		visitOpenTodos)
+	if err != nil {
+		return directionEnded, err
 	}
 	row := deletedConversation{Machine: machine, ID: id, Space: spaceOf(c), At: time.Now().UTC()}
 	if err := s.commitConversationDeletion(ctx, row); err != nil {
@@ -468,7 +459,7 @@ func (s *Service) finishDeletedConversation(ctx context.Context, machine, id str
 	}
 	s.invalidateSpaceCatalog()
 	s.clearConversationOriginDevice(id)
-	s.logicalHistory().LogicalChanged()
+	s.logicalHistory().ConversationDeleted(machine, id)
 	s.historyWake()
 	if err := errors.Join(s.searchIndex().Drop(ctx, machine, id), s.ownerWords().DropConversation(ctx, machine, id), s.startingAssistants.Profiles().ForgetSession(ctx, s.store(), id, s.canonical(machine))); err != nil {
 		return err
@@ -629,7 +620,7 @@ func conversationWrite(method string) bool {
 		return true
 	}
 	switch method {
-	case "assistant.send", "session.send", DeviceSessionSendOnce, "session.start", "session.resume", "session.fork", "session.rewind", assistantwire.DeviceAssistantAnswerAgain, assistantwire.DeviceAssistantResumeTurn, DeviceAssistantCompact:
+	case "assistant.send", "session.send", DeviceSessionSendOnce, "session.start", devicewire.MethodResumeSessionOnce, proto.MethodSessionSendUnseen, "session.resume", "session.fork", "session.rewind", assistantwire.DeviceAssistantAnswerAgain, assistantwire.DeviceAssistantResumeTurn, DeviceAssistantCompact:
 		return true
 	}
 	return false

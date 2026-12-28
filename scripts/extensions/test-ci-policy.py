@@ -148,7 +148,7 @@ class PublishPolicyTests(unittest.TestCase):
         self.assertIn("github.event_name == 'push'", mirror)
         self.assertIn("inputs.mirror_to_distribution_repo == true", mirror)
         self.assertIn("secrets.EXTENSION_INDEX_DEPLOY_KEY", mirror)
-        self.assertIn("trap cleanup EXIT", mirror)
+        self.assertIn("""trap 'rm -f "$key_file"' EXIT""", mirror)
         self.assertIn('git push origin "HEAD:main"', mirror)
         self.assertIn("protected branch|repository rule|ruleset", mirror)
         self.assertIn('branch="catalog/sync-${GITHUB_SHA:0:10}-${GITHUB_RUN_ID}"', mirror)
@@ -178,6 +178,29 @@ class PublishPolicyTests(unittest.TestCase):
         self.assertIn("refusing to overwrite a concurrent update", guard)
 
 
+    def test_packages_job_fetches_prior_commit_and_reports_skipped_extensions(self):
+        packages = job(self.text, "packages")
+        self.assertIn(
+            "Fetch last published source commit and deferred baselines for change detection",
+            packages)
+        self.assertIn('generation.get("deferred_extensions", {})', packages)
+        self.assertIn('git fetch --no-tags --filter=blob:none origin "$sha"', packages)
+        self.assertIn("publish-oci.py report", packages)
+        # The packages summary is warn-only: a partial failure must still allow the catalog phase.
+        self.assertNotIn("--fail", packages.split("publish-oci.py report", 1)[1].split("\n", 2)[0])
+
+    def test_anonymous_job_recomputes_plan_and_fails_only_after_catalog_sync(self):
+        anonymous = job(self.text, "anonymous")
+        self.assertIn(
+            "Fetch last published source commit and deferred baselines for plan recomputation",
+            anonymous)
+        self.assertIn('generation.get("deferred_extensions", {})', anonymous)
+        mirror = anonymous.split("Mirror signed catalog", 1)[1]
+        final_report = mirror.split("Fail after catalog sync if any extension was skipped", 1)[1]
+        self.assertIn("publish-oci.py report --plan \"$PLAN_PATH\" --fail", final_report)
+        self.assertIn("if: always()", final_report)
+
+
 class ExtensionsCiWiringTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -186,6 +209,16 @@ class ExtensionsCiWiringTests(unittest.TestCase):
     def test_publish_workflow_changes_trigger_extensions_ci(self):
         self.assertIn("- '.github/workflows/extensions-publish.yml'", self.text)
         self.assertIn('".github/workflows/extensions-publish.yml"', self.text)
+
+    def test_version_downgrade_guard_runs_against_pr_base(self):
+        guards = job(self.text, "guards")
+        self.assertIn("Reject extension version downgrades against the PR base", guards)
+        self.assertIn("github.event.pull_request.base.sha", guards)
+        self.assertIn('git fetch --no-tags --filter=blob:none origin "$BASE_SHA"', guards)
+        self.assertIn("manifest.py check-bump \"$BASE_SHA\"", guards)
+
+    def test_every_changed_extension_must_report_its_packaged_version(self):
+        self.assertIn('python3 -I scripts/extensions/check-program-version.py "$EXT_ID"', job(self.text, "test-extension"))
 
     def test_publisher_catalog_and_policy_tests_run_in_guards(self):
         guards = job(self.text, "guards")

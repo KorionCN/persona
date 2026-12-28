@@ -137,6 +137,8 @@ func (c *Component) scriptScopeFor(t Task) (scriptScope, bool) {
 		Owner:       spec.Owner,
 		Consumer:    spec.Consumer,
 		AllowManual: spec.AllowManual,
+		EventSource: spec.EventSource,
+		Manifest:    spec.Manifest,
 		Program:     spec.Program,
 	}
 	return scope, scope.valid()
@@ -473,11 +475,11 @@ func (c *Component) settleScriptOutcome(t Task, run ScheduleRun, err error, unkn
 			run.Phase = assistantwire.ScheduleFailed
 		}
 	}
-	c.recordScriptRun(run)
+	c.recordDispatchRun(run)
 	return taskAttemptResult{task: t, run: run, err: err, unknown: unknown, handled: true}
 }
 
-func (c *Component) recordScriptRun(r ScheduleRun) {
+func (c *Component) recordDispatchRun(r ScheduleRun) {
 	if r.ID == "" {
 		r.ID = "run_" + randomHex(12)
 	}

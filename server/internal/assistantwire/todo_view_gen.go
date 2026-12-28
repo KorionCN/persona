@@ -277,7 +277,8 @@ type TodoRunRef struct {
 
 // OwnerAskKind: what an ask wants from the owner. The to-do's own asks: decision, verify (Check the result), retry (a
 // start that failed), signin, steps_proposed, duplicate. A run's asks: question, plan, tool (an approval), secret,
-// form. Open: a newer hub may send other values.
+// form, terminal (it waits, no card can be answered here and it did not say what it asks: its terminal does). Open: a
+// newer hub may send other values.
 const (
 	OwnerAskKindDecision      = "decision"
 	OwnerAskKindVerify        = "verify"
@@ -290,10 +291,11 @@ const (
 	OwnerAskKindTool          = "tool"
 	OwnerAskKindSecret        = "secret"
 	OwnerAskKindForm          = "form"
+	OwnerAskKindTerminal      = "terminal"
 )
 
 // OwnerAskKinds are the values of OwnerAskKind, in order.
-var OwnerAskKinds = []string{"decision", "verify", "retry", "signin", "steps_proposed", "duplicate", "question", "plan", "tool", "secret", "form"}
+var OwnerAskKinds = []string{"decision", "verify", "retry", "signin", "steps_proposed", "duplicate", "question", "plan", "tool", "secret", "form", "terminal"}
 
 // OwnerAskHome: where the ask's full card lives (proposal 3.7): todo, on the to-do's page under its state line; run,
 // at the foot of the run's session. Every other place that shows the ask is a door to that home.
@@ -333,6 +335,34 @@ const (
 // OwnerAskLockscreens are the values of OwnerAskLockscreen, in order.
 var OwnerAskLockscreens = []string{"answer", "open_only"}
 
+// OfferUnverifiedCause: why a decision card's offer whose reason is unverified could not be verified, so the card can
+// say what to do: agent_unknown, computer_offline and target_unresolved as on a plan's row (PlanUnverifiedCause);
+// agent_settings, the agent's own settings decide its permission, so there is no mode Persona could grant;
+// card_outdated, the task's conversation or folder is no longer the one the card was raised for. Closed: a client
+// decodes a value a newer hub sends as unknown and shows its generic sentence.
+// A value this side does not know keeps its raw string and is not Valid.
+type OfferUnverifiedCause string
+
+const (
+	OfferUnverifiedCauseAgentUnknown     OfferUnverifiedCause = "agent_unknown"
+	OfferUnverifiedCauseAgentSettings    OfferUnverifiedCause = "agent_settings"
+	OfferUnverifiedCauseComputerOffline  OfferUnverifiedCause = "computer_offline"
+	OfferUnverifiedCauseTargetUnresolved OfferUnverifiedCause = "target_unresolved"
+	OfferUnverifiedCauseCardOutdated     OfferUnverifiedCause = "card_outdated"
+)
+
+// OfferUnverifiedCauses are the values of OfferUnverifiedCause, in order.
+var OfferUnverifiedCauses = []OfferUnverifiedCause{OfferUnverifiedCauseAgentUnknown, OfferUnverifiedCauseAgentSettings, OfferUnverifiedCauseComputerOffline, OfferUnverifiedCauseTargetUnresolved, OfferUnverifiedCauseCardOutdated}
+
+// Valid reports whether v is one of OfferUnverifiedCauses.
+func (v OfferUnverifiedCause) Valid() bool {
+	switch v {
+	case OfferUnverifiedCauseAgentUnknown, OfferUnverifiedCauseAgentSettings, OfferUnverifiedCauseComputerOffline, OfferUnverifiedCauseTargetUnresolved, OfferUnverifiedCauseCardOutdated:
+		return true
+	}
+	return false
+}
+
 // TodoExecutionPermission: the manager's permission offer for a writable continuation of this specific read-only
 // assignment. An empty allowed_modes blocks execution. Only the owner's explicit selection can authorize a new mode.
 type TodoExecutionPermission struct {
@@ -346,15 +376,10 @@ type TodoExecutionPermission struct {
 	Source       string   `json:"source"`
 	AllowedModes []string `json:"allowed_modes"`
 	Reason       string   `json:"reason,omitempty"`
-	// Why an offer whose reason is unverified could not be verified, so the card can say what to do: agent_unknown (its
-	// computer, launcher and workspace resolved but nothing proves which agent the launcher runs), agent_settings (the
-	// agent's own settings decide its permission, so there is no mode Persona could grant), computer_offline (its
-	// computer is not connected), target_unresolved (its computer, folder or launcher could not be settled),
-	// card_outdated (the task's conversation or folder is no longer the one the card was raised for). Omitted for any
-	// other reason; a client shows its generic sentence for a value it does not know.
-	UnverifiedCause string `json:"unverified_cause,omitempty"`
-	Workspace       string `json:"workspace,omitempty"`
-	RoleLabel       string `json:"role_label,omitempty"`
+	// Why an offer whose reason is unverified could not be verified; omitted for any other reason.
+	UnverifiedCause OfferUnverifiedCause `json:"unverified_cause,omitempty"`
+	Workspace       string               `json:"workspace,omitempty"`
+	RoleLabel       string               `json:"role_label,omitempty"`
 }
 
 // OwnerAskOption: one option of a decision, as its card lists it.

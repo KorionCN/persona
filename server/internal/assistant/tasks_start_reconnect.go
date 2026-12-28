@@ -52,6 +52,9 @@ func (s *Service) supportsStartIdempotency(m Device) bool {
 func (s *Service) supportsTodoCreationID(m Device) bool {
 	return s.nodeCapability(m, nodeproto.TodoCreationID, m.TodoCreationID)
 }
+func (s *Service) supportsBoundaryConstraints(m Device) bool {
+	return s.nodeCapability(m, nodeproto.BoundaryConstraints, m.BoundaryConstraints)
+}
 
 func (t PlanTask) canWaitForReconnect() bool {
 	return t.planID != "" && t.TodoID != "" && t.Machine != "" &&
@@ -140,7 +143,7 @@ func (s *Service) parkReconnectStart(ctx context.Context, t PlanTask, retry bool
 }
 
 func todoWaitsForStart(todo Todo, since time.Time) bool {
-	return startfailure.TodoWaitsForStart(todo.Origin, todo.StartError, todo.DoneAt != nil, todo.Cancelled(), todoHasActiveAgent(todo), todo.ReopenedAt, since)
+	return startfailure.TodoWaitsForStart(todo.Origin, todo.StartError, todo.DoneAt != nil, todo.Cancelled(), db.TodoPutOff(todo.SomedayUntil), todoHasActiveAgent(todo), todo.ReopenedAt, since)
 }
 
 func (s *Service) checkReconnectTodo(ctx context.Context, t PlanTask) error {
@@ -290,12 +293,12 @@ func (s *Service) expiredStartSession(ctx context.Context, t PlanTask, m Device)
 		t.startAttempt.Machine == m.ID && s.supportsStartIdempotency(m) && s.currentConnectionListed(m.ID),
 		unknown,
 		func() (proto.StartStatus, error) { return s.keyedStartStatus(ctx, m.ID, t.startAttempt.Key) },
-		func(sid string) (proto.Session, bool, bool, bool, error) {
-			a := TodoAgent{MachineID: m.ID, SessionID: sid}
-			row, stopped, listed, err := s.todoAgentStopPresenceRow(ctx, a)
-			if err != nil || !s.currentConnectionListed(m.ID) {
-				return proto.Session{}, false, false, false, unknown
-			}
-			return row, stopped, listed, !listed && s.todoAgentConfirmedMissing(ctx, a), nil
-		})
+		func(sid string) (proto.Session, bool) { return s.startedSession(ctx, m.ID, sid) })
+}
+
+// startedSession is taskapp.StartedRow for session sid on machine.
+func (s *Service) startedSession(ctx context.Context, machine, sid string) (row proto.Session, stopped bool) {
+	list, err := s.sessions(ctx, machine)
+	return taskapp.StartedRow(list, err == nil && s.currentConnectionListed(machine), sid, stoppedAgent,
+		func() bool { return s.todoAgentConfirmedMissing(ctx, TodoAgent{MachineID: machine, SessionID: sid}) })
 }
