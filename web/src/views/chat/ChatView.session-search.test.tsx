@@ -175,6 +175,7 @@ describe("a hit in a turn that is not loaded", () => {
       return undefined;
     });
     await pick(early);
+    await advance(2000); // the seek gives a row this long to show
     expect(transcript.loadEarlier).toHaveBeenCalledTimes(1);
     expect(landed()).toBe("");
     expect(toast).toHaveBeenCalledExactlyOnceWith(t("chat-chatview.search_not_found"));

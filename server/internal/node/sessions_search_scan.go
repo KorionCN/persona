@@ -12,7 +12,6 @@ import (
 	"github.com/nwverse/persona/server/internal/node/sessionsearch"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
-	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // searchClaudeCandidates lists every Claude transcript this node would ever consider its own Agent work
