@@ -219,26 +219,16 @@ func (h *hubTodos) File(ctx context.Context, row todoRow, directionID string) er
 	return h.edit(ctx, row, map[string]any{"direction_id": directionID, "item_type": "personal"})
 }
 
-// edit changes a to-do through the Core Task route, which shares the legacy handler, unless it
-// changed since it was read. A hub that proves it lacks the twin route is used through the legacy
-// route for the rest of the process; a business, permission or transport error never switches.
+// edit changes a to-do through the route of the generation its row was read from, unless it
+// changed since it was read. It never switches generations: every hub that lists Core Tasks also
+// edits them, and one without them already put the listing or the read on the legacy ledger.
 func (h *hubTodos) edit(ctx context.Context, row todoRow, change map[string]any) error {
 	change["expected_version"] = row.StateRevision
 	body, err := json.Marshal(change)
 	if err != nil || !todoIDPattern.MatchString(row.ID) {
 		return errTodoRefused
 	}
-	path := h.writePath(row.ID)
-	err = h.patch(ctx, path, body)
-	if err == nil {
-		return nil
-	}
-	var he *ext.HubHTTPError
-	if errors.As(err, &he) && h.currentMode() != modeLegacy && ext.IsExtensionRouteAbsent(err) {
-		h.setMode(modeLegacy)
-		return h.patch(ctx, "/api/v1/todos/"+row.ID, body)
-	}
-	return err
+	return h.patch(ctx, h.writePath(row.ID), body)
 }
 
 func (h *hubTodos) writePath(id string) string {
