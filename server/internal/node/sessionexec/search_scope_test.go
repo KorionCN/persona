@@ -122,11 +122,16 @@ func TestScopedSearchLeavesOutAnAbandonedBranch(t *testing.T) {
 	}
 	padding := strings.Repeat("padding ", 8<<10)
 	lines := []string{scopedLine(1, "start")}
-	for n := 2; n < 300; n++ {
+	lines = append(lines, line(2, 1, padding), line(3, 2, "answered, then gone back over"),
+		`{"type":"assistant","uuid":"u4","parentUuid":"u3","timestamp":"2026-12-25T00:00:00Z","message":{"role":"assistant","content":[{"type":"text","text":"a reply"}]}}`)
+	for n := 5; n < 300; n++ {
 		lines = append(lines, line(n, n-1, padding))
 	}
 	lines = append(lines, line(300, 299, "HarborNote on the abandoned branch"), line(301, 2, "HarborNote on the branch kept"))
 	c := SearchCandidate{ID: "s", Harness: "claude", Path: writeLines(t, lines)}
+	if cold, _, _, _ := scopedReader(false).Search(context.Background(), c, []string{"harbornote"}, true); len(cold.Hits) != 2 {
+		t.Fatalf("a cold open gave %d hits, want both: the fork is no longer in an older page", len(cold.Hits))
+	}
 	sess, _, partial, ok := scopedReader(true).Search(context.Background(), c, []string{"harbornote"}, true)
 	if !ok || partial || len(sess.Hits) != 1 || !strings.Contains(sess.Hits[0].Snippet, "kept") {
 		t.Fatalf("ok=%v partial=%v hits=%+v, want only the kept branch", ok, partial, sess.Hits)
