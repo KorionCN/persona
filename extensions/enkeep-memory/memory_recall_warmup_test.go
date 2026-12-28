@@ -762,7 +762,6 @@ func TestMemoryRecallAsyncWarmup_ColdEntriesCatalogNotifiesOnceAndCacheUpdates(t
 	if err != nil {
 		t.Fatalf("ledger.Open: %v", err)
 	}
-	t.Cleanup(func() { _ = lh.Close() })
 	a.led = lh
 
 	var notifyMu sync.Mutex

@@ -143,7 +143,6 @@ func TestAppMemoryRPCForwardCompatUnknownFieldsAndRetiredSourceWiring(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = lh.Close() })
 	if err := lh.Update(func(ls *ledger.State) (bool, error) {
 		for id, text := range map[string]string{
 			"lr-retired-standing": "Follow docs/legacy-greenhouse.md for valve sealing.",
