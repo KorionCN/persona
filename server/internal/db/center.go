@@ -31,33 +31,38 @@ type ExportedToken struct {
 }
 
 // AppTokens is every live credential of an app (roles full and answer: not a persona-link's or another hub's), with
-// its hash, for the center to take over.
+// its hash, scopes, and expiry, for the center to take over.
 func (d *DB) AppTokens(ctx context.Context) ([]ExportedToken, error) {
-	rows, err := d.pool.Query(ctx, `SELECT id, name, kind, role, created_at, last_seen, token_hash FROM device_tokens
-		WHERE revoked_at IS NULL AND role IN ('full', 'answer') ORDER BY created_at`)
+	rows, err := d.pool.Query(ctx, `SELECT id, name, kind, role, created_at, last_seen, scopes, expires_at, token_hash FROM device_tokens
+		WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now()) AND role IN ('full', 'answer') ORDER BY created_at`)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (ExportedToken, error) {
 		var t ExportedToken
-		err := r.Scan(&t.ID, &t.Name, &t.Kind, &t.Role, &t.CreatedAt, &t.LastSeen, &t.Hash)
+		err := r.Scan(&t.ID, &t.Name, &t.Kind, &t.Role, &t.CreatedAt, &t.LastSeen, &t.Scopes, &t.ExpiresAt, &t.Hash)
 		return t, err
 	})
 }
 
-// ImportDeviceTokens keeps the credentials another hub of the group issued (their ids, names, roles and hashes), so
-// the devices paired there work here; ones already known (by id or hash) are left as they are. It returns how many
-// were new.
+// ImportDeviceTokens keeps the credentials another hub of the group issued (their ids, names, roles, scopes, expiry
+// and hashes), so the devices paired there work here; ones already known (by id or hash), expired, or outside app roles
+// are left out. It returns how many were new.
 func (d *DB) ImportDeviceTokens(ctx context.Context, list []ExportedToken) (int, error) {
 	n := 0
 	err := pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
 		for _, t := range list {
+			if t.Role != "full" && t.Role != "answer" {
+				continue
+			}
 			created := t.CreatedAt
 			if created.IsZero() {
 				created = time.Now()
 			}
-			tag, err := tx.Exec(ctx, `INSERT INTO device_tokens (id, name, kind, role, token_hash, created_at, last_seen)
-				VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT DO NOTHING`, t.ID, t.Name, t.Kind, t.Role, t.Hash, created, t.LastSeen)
+			tag, err := tx.Exec(ctx, `INSERT INTO device_tokens (id, name, kind, role, token_hash, created_at, last_seen, scopes, expires_at)
+				SELECT $1::text, $2::text, $3::text, $4::text, $5::text, $6::timestamptz, $7::timestamptz, $8::text[], $9::timestamptz
+				WHERE $9::timestamptz IS NULL OR $9::timestamptz > now()
+				ON CONFLICT DO NOTHING`, t.ID, t.Name, t.Kind, t.Role, t.Hash, created, t.LastSeen, t.Scopes, t.ExpiresAt)
 			if err != nil {
 				return err
 			}
