@@ -18,8 +18,9 @@ export class PublicReadError extends Error {
 }
 
 export function retryAfter(value: string | null, now = Date.now()): number {
-  if (!value) return 0;
-  const seconds = /^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value) - now;
+  const trimmed = value?.trim() ?? "";
+  if (!trimmed) return 0;
+  const seconds = /^\d+$/.test(trimmed) ? Number(trimmed) * 1000 : Date.parse(trimmed) - now;
   return Number.isFinite(seconds) ? Math.max(0, seconds) : 0;
 }
 
@@ -190,7 +191,7 @@ export async function readPublic(
   signal: AbortSignal,
 ): Promise<PublicSharePage> {
   const params = buildPublicQuery(query);
-  const res = await fetch(`/api/public/agent-shares/${token}?${params}`, {
+  const res = await fetch(`/api/public/agent-shares/${encodeURIComponent(token)}?${params}`, {
     credentials: "omit",
     cache: "no-store",
     redirect: "error",
@@ -207,7 +208,11 @@ export async function readPublic(
       retryAfter(res.headers.get("Retry-After")),
     );
   }
-  if (!res.headers.get("Content-Type")?.includes("application/json")) throw new PublicReadError(0, "invalid_response");
+  const mediaType = (res.headers.get("Content-Type") ?? "").split(";")[0].trim().toLowerCase();
+  if (mediaType !== "application/json") {
+    await res.body?.cancel().catch(() => {});
+    throw new PublicReadError(0, "invalid_response");
+  }
   const reader = res.body?.getReader();
   if (!reader) throw new PublicReadError(0, "invalid_response");
   const parts: Uint8Array[] = [];
