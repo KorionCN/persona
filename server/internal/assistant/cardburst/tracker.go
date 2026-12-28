@@ -250,7 +250,9 @@ func (t *Tracker) Observe(scope string, ix proto.Interaction) Verdict {
 	t.ensureMapsLocked()
 	if ix.ID != "" {
 		if existing, ok := t.byID[ix.ID]; ok {
-			return existing.verdict
+			v := existing.verdict
+			v.justTripped = false
+			return v
 		}
 	}
 	now := t.now()
@@ -297,7 +299,9 @@ func (t *Tracker) Observe(scope string, ix proto.Interaction) Verdict {
 			window:            t.window,
 			cooldownRemaining: b.openUntil.Sub(now),
 		}
-		t.recordIDLocked(ix.ID, key, v, now)
+		stored := v
+		stored.justTripped = false
+		t.recordIDLocked(ix.ID, key, stored, now)
 		return v
 	}
 
@@ -333,7 +337,9 @@ func (t *Tracker) Observe(scope string, ix proto.Interaction) Verdict {
 			window:            t.window,
 			cooldownRemaining: t.cooldown,
 		}
-		t.recordIDLocked(ix.ID, key, v, now)
+		stored := v
+		stored.justTripped = false
+		t.recordIDLocked(ix.ID, key, stored, now)
 		return v
 	}
 

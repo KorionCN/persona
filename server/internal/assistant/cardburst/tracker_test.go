@@ -670,3 +670,70 @@ func TestRapidCardburstClockStepInvariants(t *testing.T) {
 		}
 	})
 }
+
+func TestTrackerReobservingBreakerOpeningCardNeverRepeatsJustTripped(t *testing.T) {
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	tr := NewWith(5*time.Minute, 3*time.Minute, 2, 3, func() time.Time { return now })
+	const scope = "task:reconnect_trip"
+
+	var opener proto.Interaction
+	for i := 1; i <= 3; i++ {
+		now = now.Add(time.Second)
+		opener = bashPermission(fmt.Sprintf("ix-trip-%d", i), "s1", fmt.Sprintf("curl -s https://example.com/p/%d", i))
+		v := tr.Observe(scope, opener)
+		if i < 3 && v.JustTripped() {
+			t.Fatalf("card %d tripped early", i)
+		}
+		if i == 3 && (!v.Tripped() || !v.JustTripped()) {
+			t.Fatalf("card 3 should open breaker with JustTripped=true: tripped=%v justTripped=%v", v.Tripped(), v.JustTripped())
+		}
+	}
+
+	// Re-observing the exact breaker-opening interaction ID (e.g. resumable reconnect or
+	// multi-stage announce hook) must remain tripped/idempotent without firing JustTripped again.
+	replay := tr.Observe(scope, opener)
+	if !replay.Tripped() || !replay.SuppressNotification() || replay.Count() != 3 {
+		t.Fatalf("replay verdict = tripped:%v suppress:%v count:%d, want true/true/3",
+			replay.Tripped(), replay.SuppressNotification(), replay.Count())
+	}
+	if replay.JustTripped() {
+		t.Fatal("re-observing breaker-opening interaction ID reported JustTripped=true a second time")
+	}
+	if sv, ok := tr.ShouldSuppressNotification(opener.ID); !ok || !sv.Tripped() || sv.JustTripped() {
+		t.Fatalf("ShouldSuppressNotification = ok:%v tripped:%v justTripped:%v, want true/true/false",
+			ok, sv.Tripped(), sv.JustTripped())
+	}
+}
+
+func TestTrackerJustTrippedAtMostOncePerOpenWindowWithReplaysProperty(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+		tr := NewWith(5*time.Minute, 3*time.Minute, 2, 3, func() time.Time { return now })
+		const scope = "task:prop_trip"
+
+		steps := rapid.IntRange(3, 20).Draw(rt, "steps")
+		var seenIDs []string
+		justTrippedCount := 0
+		nextID := 0
+		for step := range steps {
+			now = now.Add(time.Second) // stays strictly inside one 3-minute cooldown window
+			var ix proto.Interaction
+			if len(seenIDs) > 0 && rapid.Bool().Draw(rt, fmt.Sprintf("replay_%d", step)) {
+				id := rapid.SampledFrom(seenIDs).Draw(rt, fmt.Sprintf("id_%d", step))
+				ix = bashPermission(id, "s1", "curl -s https://example.com/item/1")
+			} else {
+				nextID++
+				id := fmt.Sprintf("ix-%d", nextID)
+				seenIDs = append(seenIDs, id)
+				ix = bashPermission(id, "s1", fmt.Sprintf("curl -s https://example.com/item/%d", nextID))
+			}
+			v := tr.Observe(scope, ix)
+			if v.JustTripped() {
+				justTrippedCount++
+			}
+		}
+		if justTrippedCount > 1 {
+			rt.Fatalf("JustTripped fired %d times within a single open window (want <= 1)", justTrippedCount)
+		}
+	})
+}
