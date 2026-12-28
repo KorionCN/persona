@@ -1612,18 +1612,7 @@ func (a *app) exitTraces(st *store.State) ([]memsrc.Candidate, []entry.ExitTrace
 		a.memCacheMu.Unlock()
 		return exitTraceResult{cands: cands, traces: traces}
 	})
-	outCands := res.cands
-	// Keep the offline exit-trace standing ID set at parity with the served
-	// memory.entries page: both carry the value-free Seg 4 catalog when it fits.
-	// Only use an index already built by Publish / a preceding serve read so
-	// pure offline audit compilations without a hot projection stay unchanged.
-	if profile == memsrc.StandingProfileNucleus4K {
-		if idx := a.recallIndex.Load(); idx != nil {
-			cat := idx.Catalog()
-			outCands = memsrc.AppendRecallCatalogCandidate(res.cands, &cat)
-		}
-	}
-	return outCands, res.traces
+	return res.cands, res.traces
 }
 
 // recallCatalogDataForState returns the bounded hot-index catalog summary if

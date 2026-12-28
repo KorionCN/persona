@@ -201,19 +201,14 @@ const (
 	// ENKEEP_OVERVIEW_STANDING / ENKEEP_STANDING_AUTO_PROMOTE env-override convention.
 	StandingProfileEnv = "ENKEEP_STANDING_PROFILE"
 
-	// Nucleus4KTotalBudgetBytes is the hard <=4 KB standing-channel ceiling declared
-	// to the Hub under StandingProfileNucleus4K. Nucleus4KContentBudgetBytes (3800 B)
-	// reserves 296 B for Hub framing and citation tails across four strict segments:
-	//   Seg 0 (<= 500 B)  core identity
-	//   Seg 1 (<= 1800 B) cross-scene hard redlines + Band 0 hot slot
-	//   Seg 2 (<= 900 B)  user-sovereign core (class >= 3) + short-carrier fallback
-	//   Seg 3 (<= 600 B)  general meta-principle floor
+	// Nucleus4KTotalBudgetBytes is the standing-channel tier declared to the
+	// Hub. Nucleus4KContentBudgetBytes remains the default resident_bytes input
+	// for older callers; nucleus4k membership and rendering no longer drop at
+	// either value. The two watermarks are warning lines only.
 	Nucleus4KTotalBudgetBytes   = 4096
 	Nucleus4KContentBudgetBytes = 3800
-	Nucleus4KSeg0IdentityBytes  = 500
-	Nucleus4KSeg1HardHotBytes   = 1800
-	Nucleus4KSeg2SovereignBytes = 900
-	Nucleus4KSeg3PrincipleBytes = 600
+	Nucleus4KMainWarnBytes      = 5632
+	Nucleus4KOtherWarnBytes     = 4608
 	Nucleus4KDemotedRankMin     = 760
 	Nucleus4KDemotedRankMax     = 880
 	Nucleus4KRankBase           = 990

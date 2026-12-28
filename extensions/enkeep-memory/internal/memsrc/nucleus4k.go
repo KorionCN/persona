@@ -19,7 +19,12 @@ type NoLossReport struct {
 	BaselineStandingCount     int      `json:"baseline_standing_count"`
 	Nucleus4KStandingCount    int      `json:"nucleus4k_standing_count"`
 	Nucleus4KStandingBytes    int      `json:"nucleus4k_standing_bytes"`
-	Nucleus4KBudgetBytes      int      `json:"nucleus4k_budget_bytes"`
+	Nucleus4KOtherCount       int      `json:"nucleus4k_other_count"`
+	Nucleus4KOtherBytes       int      `json:"nucleus4k_other_bytes"`
+	Nucleus4KMainWarnBytes    int      `json:"nucleus4k_main_warn_bytes"`
+	Nucleus4KOtherWarnBytes   int      `json:"nucleus4k_other_warn_bytes"`
+	OverMainWatermark         bool     `json:"over_main_watermark"`
+	OverOtherWatermark        bool     `json:"over_other_watermark"`
 	RetainedInStandingCount   int      `json:"retained_in_standing_count"`
 	RetainedInRecallCount     int      `json:"retained_in_recall_count"`
 	CoverageRate              float64  `json:"coverage_rate"`
@@ -32,9 +37,23 @@ type NoLossReport struct {
 	RetiredSourceStandingIDs  []string `json:"retired_source_standing_ids,omitempty"`
 }
 
+// nucleus4KMainLeaderOnly reports whether a wire Who restriction names only
+// the main and leader roles. It is used only for the second size estimate;
+// actual conversation filtering remains the Hub's job.
+func nucleus4KMainLeaderOnly(w *settle.WireWho) bool {
+	if w == nil || w.Mode != settle.WireModeLimited || len(w.Executors) == 0 {
+		return false
+	}
+	for _, role := range w.Executors {
+		if role != "main" && role != "leader" {
+			return false
+		}
+	}
+	return true
+}
+
 // VerifyZeroLossPool evaluates the four zero-loss invariants comparing
 // baselineActiveIDs against the complete nucleus4k memory.entries pool:
-//   - Standing content bytes <= Nucleus4KContentBudgetBytes (3800 B);
 //   - Standing hygiene: zero life/health domain, zero where.mode=="limited",
 //     and zero tools-facet entries in the standing nucleus;
 //   - Zero loss & recall rank floor: baselineStandingCount > 0, every baseline
@@ -44,7 +63,8 @@ type NoLossReport struct {
 //     references in standing.
 func VerifyZeroLossPool(baselineActiveIDs []string, pool []Entry, activeSources map[string]bool) NoLossReport {
 	rep := NoLossReport{
-		Nucleus4KBudgetBytes: Nucleus4KContentBudgetBytes,
+		Nucleus4KMainWarnBytes:  Nucleus4KMainWarnBytes,
+		Nucleus4KOtherWarnBytes: Nucleus4KOtherWarnBytes,
 	}
 	retiredIdx := entry.NewRetiredSourceIndex(activeSources)
 	standingByID := make(map[string]Entry)
@@ -54,7 +74,15 @@ func VerifyZeroLossPool(baselineActiveIDs []string, pool []Entry, activeSources 
 		if e.Standing {
 			standingByID[e.ID] = e
 			rep.Nucleus4KStandingCount++
-			rep.Nucleus4KStandingBytes += len(e.Text) + residentOverhead
+			wireBytes := len(e.Text) + residentOverhead
+			if e.ID != "" {
+				wireBytes = len(e.Text) + len(e.ID) + 8
+			}
+			rep.Nucleus4KStandingBytes += wireBytes
+			if !nucleus4KMainLeaderOnly(e.Who) {
+				rep.Nucleus4KOtherCount++
+				rep.Nucleus4KOtherBytes += wireBytes
+			}
 			dom := strings.ToLower(strings.TrimSpace(e.Domain))
 			if dom == "" {
 				dom = deriveWireDomain(nil, e)
@@ -132,8 +160,9 @@ func VerifyZeroLossPool(baselineActiveIDs []string, pool []Entry, activeSources 
 	if rep.BaselineStandingCount > 0 {
 		rep.CoverageRate = float64(rep.RetainedInStandingCount+rep.RetainedInRecallCount) / float64(rep.BaselineStandingCount)
 	}
+	rep.OverMainWatermark = rep.Nucleus4KStandingBytes > rep.Nucleus4KMainWarnBytes
+	rep.OverOtherWatermark = rep.Nucleus4KOtherBytes > rep.Nucleus4KOtherWarnBytes
 	rep.Pass = rep.BaselineStandingCount > 0 &&
-		rep.Nucleus4KStandingBytes <= Nucleus4KContentBudgetBytes &&
 		len(rep.LostIDs) == 0 &&
 		len(rep.LowRankMigratedIDs) == 0 &&
 		rep.StandingLifeOrHealthCount == 0 &&
@@ -144,39 +173,11 @@ func VerifyZeroLossPool(baselineActiveIDs []string, pool []Entry, activeSources 
 	return rep
 }
 
-// nucleus4KResident compiles the <=4 KB zero-loss standing nucleus across four
-// strict segments:
-//   - Segment 0 (<= 500 B): Core identity
-//   - Segment 1 (<= 1800 B): Cross-scene hard redlines + Band 0 hot slot
-//   - Segment 2 (<= 900 B): User-sovereign core (isUserSovereignStanding: UserOwned / SeedConfirmed / UserEdited / Pinned / IsConfirmedHard / confirmed_by user|seed) + short-carrier fallback
-//   - Segment 3 (<= 600 B): General meta-principle floor
-//
-// Total content budget is capped at Nucleus4KContentBudgetBytes (3800 B), leaving
-// 296 B for Hub framing and citation tails (total <= 4096 B).
-// Any Segment 2 user-sovereign overflow backfills unused contentBudget before
-// Segment 3 non-sovereign principles are packed.
-// All non-admitted active items remain in the memory.entries dynamic recall pool
-// (standing=false, status=active, guaranteed rank 760..880 for migrated candidates).
-func nucleus4KResident(cands []Candidate, total int, asOfDay string, wantTrace bool, opts ResidentOptions) ([]Candidate, []entry.ExitTraceItem) {
-	contentBudget := Nucleus4KContentBudgetBytes
-	if total > 0 && total < contentBudget {
-		contentBudget = total
-	}
-	if contentBudget < MinResidentBytes {
-		contentBudget = MinResidentBytes
-	}
-
-	seg0Cap := Nucleus4KSeg0IdentityBytes
-	seg1Cap := Nucleus4KSeg1HardHotBytes
-	seg2Cap := Nucleus4KSeg2SovereignBytes
-	seg3Cap := Nucleus4KSeg3PrincipleBytes
-	if contentBudget < Nucleus4KContentBudgetBytes {
-		seg0Cap = max(1, contentBudget*Nucleus4KSeg0IdentityBytes/Nucleus4KContentBudgetBytes)
-		seg1Cap = max(1, contentBudget*Nucleus4KSeg1HardHotBytes/Nucleus4KContentBudgetBytes)
-		seg2Cap = max(1, contentBudget*Nucleus4KSeg2SovereignBytes/Nucleus4KContentBudgetBytes)
-		seg3Cap = max(0, contentBudget-seg0Cap-seg1Cap-seg2Cap)
-	}
-
+// nucleus4KResident keeps eligibility independent of rendered size. Every
+// ledger-hard candidate that survives the shared gates enters standing, plus
+// at most one general profile line. All other candidates stay in dynamic
+// recall; there is no aggregate-budget or segment-budget rejection.
+func nucleus4KResident(cands []Candidate, _ int, asOfDay string, wantTrace bool, opts ResidentOptions) ([]Candidate, []entry.ExitTraceItem) {
 	retiredIdx := entry.NewRetiredSourceIndex(opts.ActiveSources)
 
 	var allInput []Candidate
@@ -197,7 +198,7 @@ func nucleus4KResident(cands []Candidate, total int, asOfDay string, wantTrace b
 		}
 	}
 
-	// Phase 0: Generic admission filter (zero personal hardcoding).
+	// Phase 0: generic safety, scope, privacy and retirement admission.
 	eligible := make([]Candidate, 0, len(cands))
 	for _, c := range cands {
 		if strings.TrimSpace(c.Text) == "" {
@@ -214,7 +215,7 @@ func nucleus4KResident(cands []Candidate, total int, asOfDay string, wantTrace b
 		eligible = append(eligible, c)
 	}
 
-	// Phase 1: Arbitrate mutually exclusive standing hard rules (keeps newer/higher-authority).
+	// Phase 1: arbitrate mutually exclusive standing hard rules.
 	arbitrated, superseded := arbitrateConflictingStanding(eligible)
 	for _, c := range eligible {
 		if winID, lost := superseded[c.ID]; lost {
@@ -222,57 +223,43 @@ func nucleus4KResident(cands []Candidate, total int, asOfDay string, wantTrace b
 		}
 	}
 
-	// Partition into the 4 nucleus segments.
-	var seg0Pool, seg1Pool, seg2Pool, seg3Pool []Candidate
+	var profilePool, hardPool []Candidate
 	for _, c := range arbitrated {
-		switch {
-		case nucleus4KIsCoreIdentity(c):
-			seg0Pool = append(seg0Pool, c)
-		case nucleus4KIsSeg1HardOrHot(c):
-			seg1Pool = append(seg1Pool, c)
-		case isUserSovereignStanding(c):
-			seg2Pool = append(seg2Pool, c)
-		case nucleus4KIsSeg3MetaPrinciple(c):
-			seg3Pool = append(seg3Pool, c)
-		default:
-			recordExcl(c, entry.ExitDispRecallOnly, "nucleus4k_non_nucleus_recall_only", "")
+		// BucketHot can be a recall-only duplicate for a disqualified rule; the
+		// original ledger candidate carries the permanent standing status.
+		if c.LedgerStatus == entry.LedgerStatusHard && c.Bucket != BucketHot {
+			hardPool = append(hardPool, c)
+			continue
 		}
+		if !c.FromLedger && nucleus4KIsCoreIdentity(c) {
+			profilePool = append(profilePool, c)
+			continue
+		}
+		recordExcl(c, entry.ExitDispRecallOnly, "nucleus4k_eligibility_recall_only", "")
 	}
 
-	sortSeg := func(pool []Candidate, hotFirst bool) {
+	sortPool := func(pool []Candidate, hotOrder bool) {
 		sort.SliceStable(pool, func(i, j int) bool {
 			a, b := pool[i], pool[j]
-			if hotFirst {
-				ah := a.IsConfirmedHard() || a.Pinned
-				bh := b.IsConfirmedHard() || b.Pinned
-				if ah != bh {
-					return ah
-				}
+			ah := a.IsConfirmedHard() || a.Pinned
+			bh := b.IsConfirmedHard() || b.Pinned
+			if ah != bh {
+				return ah
+			}
+			if hotOrder {
 				ab := a.Bucket == BucketHot
 				bb := b.Bucket == BucketHot
 				if ab != bb {
 					return ab
 				}
-				if a.RecentViol14d != b.RecentViol14d {
-					return a.RecentViol14d > b.RecentViol14d
-				}
-				if a.ViolationCount != b.ViolationCount {
-					return a.ViolationCount > b.ViolationCount
-				}
-			} else {
-				ah := a.IsConfirmedHard() || a.Pinned
-				bh := b.IsConfirmedHard() || b.Pinned
-				if ah != bh {
-					return ah
-				}
-				if ah {
-					if a.RecentViol14d != b.RecentViol14d {
-						return a.RecentViol14d > b.RecentViol14d
-					}
-					if a.ViolationCount != b.ViolationCount {
-						return a.ViolationCount > b.ViolationCount
-					}
-				}
+			}
+			if a.RecentViol14d != b.RecentViol14d {
+				return a.RecentViol14d > b.RecentViol14d
+			}
+			if a.ViolationCount != b.ViolationCount {
+				return a.ViolationCount > b.ViolationCount
+			}
+			if !hotOrder {
 				ca, cb := standingImportanceClass(a), standingImportanceClass(b)
 				if ca != cb {
 					return ca > cb
@@ -294,165 +281,36 @@ func nucleus4KResident(cands []Candidate, total int, asOfDay string, wantTrace b
 			return a.ID < b.ID
 		})
 	}
-
-	sortSeg(seg0Pool, false)
-	sortSeg(seg1Pool, true)
-	sortSeg(seg2Pool, false)
-	sortSeg(seg3Pool, false)
-
-	dedup := newApplicabilityGlobalDedup(32)
-	chosen := make([]Candidate, 0, len(arbitrated))
-	chosenIDs := make(map[string]bool, len(arbitrated))
-	totalUsed := 0
-
-	wireSize := func(c Candidate) int {
-		if c.ID != "" {
-			return len(c.Text) + len(c.ID) + 8
-		}
-		return len(c.Text) + residentOverhead
+	sortPool(profilePool, false)
+	sortPool(hardPool, true)
+	for _, c := range profilePool[1:] {
+		recordExcl(c, entry.ExitDispRecallOnly, "nucleus4k_other_profile_recall_only", "")
 	}
 
-	tryAdmit := func(c Candidate, segRem *int, allowFallback bool) (admitted bool, dupOf string) {
+	dedup := newApplicabilityGlobalDedup(32)
+	chosen := make([]Candidate, 0, len(hardPool)+1)
+	chosenIDs := make(map[string]bool, len(hardPool)+1)
+	admit := func(c Candidate) {
 		if c.ID != "" && chosenIDs[c.ID] {
-			return false, c.ID
+			recordExcl(c, entry.ExitDispCoveredByStanding, "", c.ID)
+			return
 		}
 		ck := newCandidateCoverageKey(c)
 		if priorID, dup := dedup.checkDuplicate(c, &ck, true); dup {
-			return false, priorID
+			recordExcl(c, entry.ExitDispCoveredByStanding, "", priorID)
+			return
 		}
-		sz := wireSize(c)
-		if sz <= *segRem && totalUsed+sz <= contentBudget {
-			chosen = append(chosen, c)
-			if c.ID != "" {
-				chosenIDs[c.ID] = true
-			}
-			dedup.add(c, &ck)
-			*segRem -= sz
-			totalUsed += sz
-			return true, ""
+		chosen = append(chosen, c)
+		if c.ID != "" {
+			chosenIDs[c.ID] = true
 		}
-		if allowFallback && c.FallbackShort != nil && strings.TrimSpace(c.FallbackShort.Text) != "" {
-			fb := *c.FallbackShort
-			fb.FallbackShort = nil
-			if fb.Bucket == "" {
-				fb.Bucket = c.Bucket
-			}
-			fb.Bucket = fb.bucket()
-			// Re-run the shared Phase 0 generic admission gates on the short fallback
-			// carrier so a general primary carrier cannot smuggle non-general, scoped,
-			// personal-detail, tools/env, tombstoned, or retired-source short carriers
-			// into nucleus4k standing.
-			if _, _, _, phase0OK := nucleus4KCheckPhase0Admission(fb, asOfDay, opts, retiredIdx); !phase0OK {
-				return false, ""
-			}
-			// Preserve full lineage coverage so the short carrier holds the standing
-			// seat while the full long carrier remains intact in dynamic recall.
-			if c.ID != "" {
-				fb.CoveredIDs = mergeUniqueStrings(fb.CoveredIDs, append([]string{c.ID}, c.CoveredIDs...))
-			}
-			fb.EvidenceIDs = mergeUniqueStrings(fb.EvidenceIDs, c.EvidenceIDs)
-			if fb.ID != "" && chosenIDs[fb.ID] {
-				return false, fb.ID
-			}
-			fbKey := newCandidateCoverageKey(fb)
-			if _, dup := dedup.checkDuplicate(fb, &fbKey, true); !dup {
-				fbSize := wireSize(fb)
-				if fbSize <= *segRem && totalUsed+fbSize <= contentBudget {
-					chosen = append(chosen, fb)
-					if fb.ID != "" {
-						chosenIDs[fb.ID] = true
-					}
-					dedup.add(fb, &fbKey)
-					*segRem -= fbSize
-					totalUsed += fbSize
-					// The original long carrier stays in dynamic recall (zero loss).
-					recordExcl(c, entry.ExitDispRecallOnly, "nucleus4k_short_fallback_used", fb.ID)
-					return true, ""
-				}
-			}
-		}
-		return false, ""
+		dedup.add(c, &ck)
 	}
-
-	// Segment 0: Core identity (<= 500 B).
-	seg0Rem := seg0Cap
-	for _, c := range seg0Pool {
-		ok, dupOf := tryAdmit(c, &seg0Rem, true)
-		if !ok {
-			if dupOf != "" {
-				recordExcl(c, entry.ExitDispCoveredByStanding, "", dupOf)
-			} else {
-				recordExcl(c, entry.ExitDispRecallOnly, entry.ExitReasonBudgetFull, "")
-			}
-		}
+	if len(profilePool) > 0 {
+		admit(profilePool[0])
 	}
-
-	// Segment 1: Cross-scene hard redlines + Band 0 hot slot (<= 1800 B).
-	// Hot-slot user-sovereign overflows flow into Segment 2 rather than yielding
-	// immediately, while regular hard rules stay strictly bounded by seg1Cap
-	// so they cannot crowd out Segment 2 user-sovereign seeds.
-	seg1Rem := seg1Cap
-	var seg1HotSovereignOverflow []Candidate
-	for _, c := range seg1Pool {
-		ok, dupOf := tryAdmit(c, &seg1Rem, false)
-		if !ok {
-			if dupOf != "" {
-				recordExcl(c, entry.ExitDispCoveredByStanding, "", dupOf)
-				continue
-			}
-			if (c.Bucket == BucketHot || c.IsConfirmedHard()) && isUserSovereignStanding(c) {
-				seg1HotSovereignOverflow = append(seg1HotSovereignOverflow, c)
-			} else {
-				recordExcl(c, entry.ExitDispRecallOnly, entry.ExitReasonBudgetFull, "")
-			}
-		}
-	}
-
-	// Segment 2: User-sovereign core (isUserSovereignStanding: UserOwned / SeedConfirmed / UserEdited / Pinned / IsConfirmedHard / confirmed_by user|seed) + short-carrier fallback (<= 900 B).
-	// Strictly packed BEFORE Segment 3 principles so non-sovereign principles never
-	// preempt user-sovereign entries. Any Segment 2 overflow backfills unused
-	// contentBudget before Segment 3 begins.
-	if len(seg1HotSovereignOverflow) > 0 {
-		seg2Pool = append(seg1HotSovereignOverflow, seg2Pool...)
-		sortSeg(seg2Pool, false)
-	}
-	seg2Rem := seg2Cap
-	var seg2Overflow []Candidate
-	for _, c := range seg2Pool {
-		ok, dupOf := tryAdmit(c, &seg2Rem, true)
-		if !ok {
-			if dupOf != "" {
-				recordExcl(c, entry.ExitDispCoveredByStanding, "", dupOf)
-			} else {
-				seg2Overflow = append(seg2Overflow, c)
-			}
-		}
-	}
-	if len(seg2Overflow) > 0 {
-		backfillRem := max(0, contentBudget-totalUsed)
-		for _, c := range seg2Overflow {
-			ok, dupOf := tryAdmit(c, &backfillRem, true)
-			if !ok {
-				if dupOf != "" {
-					recordExcl(c, entry.ExitDispCoveredByStanding, "", dupOf)
-				} else {
-					recordExcl(c, entry.ExitDispRecallOnly, entry.ExitReasonBudgetFull, "")
-				}
-			}
-		}
-	}
-
-	// Segment 3: General meta-principle floor (<= 600 B, bounded by remaining contentBudget).
-	seg3Rem := min(seg3Cap, max(0, contentBudget-totalUsed))
-	for _, c := range seg3Pool {
-		ok, dupOf := tryAdmit(c, &seg3Rem, false)
-		if !ok {
-			if dupOf != "" {
-				recordExcl(c, entry.ExitDispCoveredByStanding, "", dupOf)
-			} else {
-				recordExcl(c, entry.ExitDispRecallOnly, entry.ExitReasonBudgetFull, "")
-			}
-		}
+	for _, c := range hardPool {
+		admit(c)
 	}
 
 	if !wantTrace {
@@ -485,7 +343,7 @@ func nucleus4KResident(cands []Candidate, total int, asOfDay string, wantTrace b
 			tr.CoveredBy = excludedCoveredBy[c.ID]
 		} else {
 			tr.Disposition = entry.ExitDispRecallOnly
-			tr.ExcludeReason = entry.ExitReasonBudgetFull
+			tr.ExcludeReason = "nucleus4k_eligibility_recall_only"
 		}
 		traces = append(traces, tr)
 	}
@@ -565,33 +423,6 @@ func nucleus4KIsCoreIdentity(c Candidate) bool {
 		return true
 	}
 	return false
-}
-
-func nucleus4KIsSeg1HardOrHot(c Candidate) bool {
-	if c.IsConfirmedHard() || c.Pinned || c.Bucket == BucketHot {
-		return true
-	}
-	if c.Hard && (c.Bucket == BucketContract || c.Bucket == BucketGuardrail) {
-		return true
-	}
-	if c.Bucket == BucketGuardrail && (c.UserOwned || c.SeedConfirmed || c.UserEdited || c.GuardrailExempt) {
-		return true
-	}
-	return false
-}
-
-// nucleus4KIsSeg3MetaPrinciple returns true only for general meta-principle
-// candidates (BucketPrinciple, MemoryClassV06 == principle, or Contract 2 layer
-// domain_principle). Non-principle soft rules and facts stay in dynamic recall
-// rather than filling Segment 3 as a catch-all.
-func nucleus4KIsSeg3MetaPrinciple(c Candidate) bool {
-	if c.Bucket == BucketPrinciple {
-		return true
-	}
-	if strings.EqualFold(strings.TrimSpace(c.MemoryClassV06), string(entry.ClassPrinciple)) {
-		return true
-	}
-	return deriveWireLayer(nil, nil, Entry{ID: c.ID, Text: c.Text, Facet: c.Facet}) == WireLayerDomainPrinciple
 }
 
 // nucleus4KWhereUniversal checks the pure generic location admission rule on the

@@ -2969,9 +2969,6 @@ func StandingEntriesWithContext(ctx context.Context, st *store.State, sum *profi
 	if err != nil {
 		return nil, err
 	}
-	if profileName == StandingProfileNucleus4K {
-		standingItems = appendRecallCatalogSegment(standingItems, p.RecallCatalog)
-	}
 	if len(standingItems) == 0 {
 		if wireOpts != nil && p.WireAudit != nil {
 			if preAudit != nil {
@@ -4690,10 +4687,6 @@ func buildPoolRoomView(st *store.State, base *poolBase, sum *profile.Summary, ex
 	standingItems, promotedIDs, promotedWithheld, _, _ := buildStandingItems(context.Background(), st, extras, base.profileIDs, room, hub, asOfDay, profile, unifiedLine, nonMainVerified, session, effSrc, wireBacking, wireAppKey, fusedWireOpts, activeSources, q)
 	stats[0], stats[1], stats[2] = time.Since(standingStart).Milliseconds(), st.EvidenceDiskReads()-standingEv0, st.MemberSummaryDiskReads()-standingMS0
 	postStart, postEv0, postMS0 := time.Now(), st.EvidenceDiskReads(), st.MemberSummaryDiskReads()
-	if profile == StandingProfileNucleus4K && recallCatalog != nil {
-		standingItems = appendRecallCatalogSegment(standingItems, recallCatalog)
-	}
-
 	var n Counts
 	if hub {
 		n.Withheld = base.withheldCurated + base.withheldExtra - promotedWithheld + st.ColdPageable()
