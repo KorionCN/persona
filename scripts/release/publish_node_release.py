@@ -3,6 +3,8 @@
 import argparse
 import hashlib
 import json
+import math
+import os
 from pathlib import Path
 import uuid
 
@@ -10,6 +12,13 @@ from hub_release_paths import prepare_remote_staging, release_directory, validat
 from pinned_node_release import validated_artifact, validate_target, validate_candidate
 from publish_hub_release import connect_publisher, remote_python
 from publisher_io import collect_output
+
+
+def _validated_timeout(cfg):
+    timeout = cfg.get('timeout', 900)
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError('Node publisher timeout must be a positive finite number')
+    return timeout
 
 
 def main():
@@ -26,6 +35,7 @@ def main():
     if hashlib.sha256(raw).hexdigest() != args.config_sha256:
         raise ValueError('Publisher configuration changed')
     cfg = json.loads(raw)
+    timeout = _validated_timeout(cfg)
     target = validate_target(cfg['node_target'])
     if args.apply and cfg.get('activation_enabled') is not True:
         raise ValueError('Node target activation is not enabled')
@@ -45,21 +55,22 @@ def main():
                 sftp.put(str(args.artifact_dir / name), destination)
         payload = dict(root=root, staged=staged, release_namespace=namespace, target=target,
                        source=args.source, run_id=args.run_id, target_identity=args.config_sha256, candidate=cfg['candidate'],
-                       apply=args.apply, timeout=cfg.get('timeout', 900))
+                       apply=args.apply, timeout=timeout)
         script = 'import sys, types, json\n'
         for name in ['hub_release_paths', 'node_artifacts', 'manager_artifacts', 'pinned_node_release', 'node_relay_retry', 'promote_node_release']:
             source = Path(__file__).with_name(name + '.py').read_text()
             script += f'module = types.ModuleType({name!r}); sys.modules[{name!r}] = module\n'
             script += f'exec({source!r}, module.__dict__)\n'
         script += f'print(json.dumps(module.promote({payload!r})))\n'
-        stdin, stdout, stderr = client.exec_command(interpreter, timeout=cfg.get('timeout', 900) + 120)
+        remote_timeout = timeout + 120
+        stdin, stdout, stderr = client.exec_command(interpreter, timeout=remote_timeout)
         stdin.write(script)
         stdin.flush()
         stdin.channel.shutdown_write()
-        output, error, code = collect_output(stdout, stderr, cfg.get('timeout', 900) + 120)
+        output, error, code = collect_output(stdout, stderr, remote_timeout)
         if code:
             raise RuntimeError(f'Node publisher exited {code}: {error}')
-        lines = output.splitlines()
+        lines = [line for line in output.splitlines() if line.strip()]
         if not lines:
             raise ValueError('Publisher returned no receipt')
         result = json.loads(lines[-1])
@@ -69,9 +80,16 @@ def main():
                 ('machine_id', target['machine_id']), ('machine_uid', target['machine_uid']),
                 ('phase', 'confirmed' if args.apply else 'checked'))):
             raise ValueError('Publisher receipt does not match this node transaction')
-        temporary = args.receipt.with_suffix('.tmp')
-        temporary.write_text(json.dumps(result, indent=2) + '\n')
-        temporary.replace(args.receipt)
+        args.receipt.parent.mkdir(parents=True, exist_ok=True)
+        temporary = args.receipt.with_name(args.receipt.name + '.tmp')
+        try:
+            with temporary.open('w', encoding='utf-8') as handle:
+                handle.write(json.dumps(result, indent=2) + '\n')
+                handle.flush()
+                os.fsync(handle.fileno())
+            temporary.replace(args.receipt)
+        finally:
+            temporary.unlink(missing_ok=True)
         print(json.dumps(result))
     finally:
         client.close()
