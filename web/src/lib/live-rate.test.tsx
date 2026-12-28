@@ -2,7 +2,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { api, ApiError } from "./api";
+import { api, ApiError, setPairedToken } from "./api";
 import { chooseManager, MANAGER_HEADER, resetManagerChoice, setRosterDefault } from "./manager-choice";
 import {
   formatRateAxis,
@@ -281,5 +281,133 @@ describe("useLiveRate", () => {
     expect(apiMock).toHaveBeenCalledTimes(3);
     expect(apiMock.mock.calls[2][1]?.headers).toEqual({ [MANAGER_HEADER]: "assistant" });
     expect(out.latest?.report?.latest_tps).toBe(19);
+  });
+
+  it("clears telemetry, aborts in-flight polls, and revives after 404 across credential switches", async () => {
+    storeFake.features = [LIVE_RATE_FEATURE];
+    setPairedToken("owner-a");
+    let resolveA!: (r: LiveRateReport) => void;
+    apiMock.mockImplementationOnce(() => new Promise<LiveRateReport>((r) => { resolveA = r; }));
+    const out: { latest?: LiveRateResult } = {};
+
+    await mount({ window: "3m" }, out);
+    await flush();
+    expect(apiMock).toHaveBeenCalledTimes(1);
+    const signalA = apiMock.mock.calls[0][1]?.signal;
+    expect(signalA?.aborted).toBe(false);
+
+    // Owner A receives telemetry.
+    await act(async () => resolveA(sampleReport({ latest_tps: 88 })));
+    await flush();
+    expect(out.latest?.report?.latest_tps).toBe(88);
+
+    // Next poll under Owner A hits 404 and stops polling; then switching to Owner B must clear & resume polling.
+    apiMock.mockRejectedValueOnce(new ApiError(404, "not found", {}));
+    await act(async () => { vi.advanceTimersByTime(5_000); });
+    await flush();
+    expect(out.latest?.report).toBeNull();
+
+    let resolveB!: (r: LiveRateReport) => void;
+    apiMock.mockImplementationOnce(() => new Promise<LiveRateReport>((r) => { resolveB = r; }));
+    await act(async () => { setPairedToken("owner-b"); });
+    await flush();
+    expect(apiMock).toHaveBeenCalledTimes(3);
+    const signalB = apiMock.mock.calls[2][1]?.signal;
+    expect(signalB?.aborted).toBe(false);
+
+    // Switch to Owner C while Owner B's request is still in flight -> Owner B aborted, late resolve dropped.
+    apiMock.mockResolvedValueOnce(sampleReport({ latest_tps: 12 }));
+    await act(async () => { setPairedToken("owner-c"); });
+    await flush();
+    expect(signalB?.aborted).toBe(true);
+    await act(async () => resolveB(sampleReport({ latest_tps: 999 })));
+    await flush();
+    expect(out.latest?.report?.latest_tps).toBe(12);
+  });
+
+  it("resets loading when disabled mid-flight so stale loading state never lingers", async () => {
+    storeFake.features = [LIVE_RATE_FEATURE];
+    setPairedToken("owner-a");
+    apiMock.mockImplementation(() => new Promise<LiveRateReport>(() => {}));
+    const out: { latest?: LiveRateResult } = {};
+
+    await mount({ window: "3m", enabled: true }, out);
+    await flush();
+    expect(out.latest?.loading).toBe(true);
+
+    await mount({ window: "3m", enabled: false }, out);
+    await flush();
+    expect(out.latest?.loading).toBe(false);
+
+    // Even before a new poll starts (e.g. page hidden when re-enabled), loading must not start stuck true.
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+    await mount({ window: "3m", enabled: true }, out);
+    await flush();
+    expect(out.latest?.loading).toBe(false);
+  });
+
+  it("maintains owner isolation across 24 seeded interleavings of credential switches and responses", async () => {
+    storeFake.features = [LIVE_RATE_FEATURE];
+    const owners = ["owner-a", "owner-b", "owner-c"];
+    const windows = ["3m", "10m", "30m"] as const;
+    const lcg = (seed: number) => {
+      let s = seed >>> 0;
+      return () => {
+        s = (Math.imul(1664525, s) + 1013904223) >>> 0;
+        return s;
+      };
+    };
+
+    for (let seed = 1; seed <= 24; seed++) {
+      const nextInt = lcg(seed);
+      let currentOwner = owners[0];
+      let currentWindow: (typeof windows)[number] = "3m";
+      setPairedToken(currentOwner);
+
+      type Flight = { owner: string; resolve: (r: LiveRateReport) => void; reject: (e: unknown) => void };
+      const flights: Flight[] = [];
+      apiMock.mockImplementation(() => new Promise<LiveRateReport>((resolve, reject) => {
+        flights.push({ owner: currentOwner, resolve, reject });
+      }));
+
+      const out: { latest?: LiveRateResult } = {};
+      await mount({ window: currentWindow }, out);
+      await flush();
+
+      for (let step = 0; step < 20; step++) {
+        const op = nextInt() % 4;
+        if (op === 0) {
+          currentOwner = owners[(owners.indexOf(currentOwner) + 1 + (nextInt() % 2)) % owners.length];
+          await act(async () => { setPairedToken(currentOwner); });
+          await flush();
+        } else if (op === 1) {
+          currentWindow = windows[nextInt() % windows.length];
+          await mount({ window: currentWindow }, out);
+          await flush();
+        } else if (flights.length > 0) {
+          const flight = flights.splice(nextInt() % flights.length, 1)[0];
+          const ownerTag = (owners.indexOf(flight.owner) + 1) * 100;
+          await act(async () => flight.resolve(sampleReport({ latest_tps: ownerTag })));
+          await flush();
+        }
+
+        // Invariant: any rendered report must match currentOwner's TPS marker.
+        if (out.latest?.report) {
+          expect(out.latest.report.latest_tps).toBe((owners.indexOf(currentOwner) + 1) * 100);
+        }
+      }
+
+      while (flights.length > 0) {
+        const flight = flights.shift()!;
+        const ownerTag = (owners.indexOf(flight.owner) + 1) * 100;
+        await act(async () => flight.resolve(sampleReport({ latest_tps: ownerTag })));
+        await flush();
+      }
+      if (out.latest?.report) {
+        expect(out.latest.report.latest_tps).toBe((owners.indexOf(currentOwner) + 1) * 100);
+      }
+
+      await act(async () => root.render(<></>));
+    }
   });
 });

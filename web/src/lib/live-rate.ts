@@ -3,8 +3,8 @@
 // in memory by the hub. Polls only while the page is visible and only when the hub
 // advertises the `machines_live_rate` feature flag; older hubs and unsupported nodes
 // degrade cleanly without console errors.
-import { useEffect, useState } from "react";
-import { api, ApiError, isAbort, isAppTooOld, onClientCompatRefusal } from "./api";
+import { useEffect, useState, useSyncExternalStore } from "react";
+import { api, ApiError, credentialOwner, isAbort, isAppTooOld, onClientCompatRefusal, onCredentialChange, subscribeCredentialOwner } from "./api";
 import {
   currentHeaders,
   defaultManager,
@@ -159,9 +159,19 @@ export function formatRateAxis(v: number): string {
   return formatTokens(Math.round(v));
 }
 
+const subscribeOwner = (l: () => void) => (
+  typeof window !== "undefined" && typeof subscribeCredentialOwner === "function"
+    ? subscribeCredentialOwner(l)
+    : typeof onCredentialChange === "function"
+      ? onCredentialChange(l)
+      : () => {}
+);
+const readOwner = () => (typeof credentialOwner === "function" ? credentialOwner() : "");
+
 /** Polls GET /api/v1/machines/live-rate while visible, gated on the hub's `machines_live_rate` feature flag. */
 export function useLiveRate(options: LiveRateOptions = {}): LiveRateResult {
   const { window = "3m", machine = null, manager, model = null, launcher = null, enabled = true, pollMs = 5_000 } = options;
+  const owner = useSyncExternalStore(subscribeOwner, readOwner, readOwner);
   const featureEnabled = useStore((st) => st.features.includes(LIVE_RATE_FEATURE));
   const storeMachineManager = useStore((st) => (machine ? st.machines?.find((m) => m.id === machine)?.manager : undefined));
   const shown = useShownManager();
@@ -175,36 +185,41 @@ export function useLiveRate(options: LiveRateOptions = {}): LiveRateResult {
   const headers = explicitOwner ? ownerHeaders(resolvedOwner) : currentHeaders();
   const managerHeader = headers?.[MANAGER_HEADER] ?? "";
   const active = featureEnabled && enabled;
-  // Reset accepted data when target manager or machine/model/launcher scope changes, while keeping the previous
-  // window's frame visible during a 3m/10m/30m switch so the chart updates smoothly without flashing blank.
-  const scope = JSON.stringify([targetManager, machine, model, launcher]);
+  // Reset accepted data when credential owner, target manager or machine/model/launcher scope changes, while keeping the
+  // previous window's frame visible during a 3m/10m/30m switch so the chart updates smoothly without flashing blank.
+  const scope = JSON.stringify([owner, targetManager, machine, model, launcher]);
   const [accepted, setAccepted] = useState<{ scope: string; report: LiveRateReport } | null>(null);
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
-    if (!active) return;
+    if (!active) {
+      setLoading(false);
+      return;
+    }
     let dead = false;
     let gone = false;
     let ctrl: AbortController | null = null;
     let stopPoll: (() => void) | undefined;
+    setLoading(false);
     const stopNow = () => {
       gone = true;
       ctrl?.abort();
       stopPoll?.();
       stopPoll = undefined;
+      if (!dead) setLoading(false);
     };
     const path = liveRatePath({ window, machine, model, launcher });
     const reqHeaders = managerHeader ? { [MANAGER_HEADER]: managerHeader } : undefined;
 
     const load = async () => {
-      if (dead || gone || isAppTooOld()) {
+      if (dead || gone || isAppTooOld() || readOwner() !== owner) {
         if (isAppTooOld()) stopNow();
         return;
       }
       ctrl?.abort();
       const request = new AbortController();
       ctrl = request;
-      const isCurrent = () => !dead && ctrl === request && !request.signal.aborted;
+      const isCurrent = () => !dead && ctrl === request && !request.signal.aborted && readOwner() === owner;
       setLoading(true);
       try {
         const res = await api<LiveRateReport>(
@@ -236,7 +251,7 @@ export function useLiveRate(options: LiveRateOptions = {}): LiveRateResult {
       offCompat();
       stopPoll?.();
     };
-  }, [active, window, machine, model, launcher, scope, pollMs, managerHeader]);
+  }, [active, owner, window, machine, model, launcher, scope, pollMs, managerHeader]);
 
   const report = active && accepted?.scope === scope ? accepted.report : null;
   return {
