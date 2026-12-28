@@ -460,8 +460,8 @@ func TestNucleus4KAllHardRulesSurvive6KAnd24K(t *testing.T) {
 		n    int
 		want int
 	}{
-		{name: "over 6 KiB", n: 30, want: 6 << 10},
-		{name: "over 24 KiB", n: 90, want: 24 << 10},
+		{name: "over 6 KiB", n: 40, want: 6 << 10},
+		{name: "over 24 KiB", n: 160, want: 24 << 10},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cands := make([]Candidate, 0, tc.n)
