@@ -1,6 +1,6 @@
 // Why this start can't be sent as it is, said once and right under the send button (#42211): the reason, the way out that
 // keeps the model (another computer that runs it), and the rest behind a button.
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { t } from "../../i18n";
 import { Button } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
@@ -18,9 +18,13 @@ export interface StartProblemProps {
 }
 
 export function StartProblem({ code, reason, moveTo, onMove, ways, onWay }: StartProblemProps) {
-  const trigger = useRef<HTMLButtonElement>(null);
-  const [open, setOpen] = useState(false);
-  useEffect(() => { if (!ways.length) setOpen(false); }, [ways.length]);
+  const [anchor, setAnchor] = useState<HTMLButtonElement | null>(null);
+  const waysKey = `${code}\0${ways.join("\0")}`;
+  const [openFor, setOpenFor] = useState<string | null>(null);
+  const open = ways.length > 0 && openFor === waysKey;
+  useEffect(() => {
+    setOpenFor((cur) => (cur === waysKey ? cur : null));
+  }, [waysKey]);
   return (
     <div data-testid="new-agent-problem" className="flex flex-wrap items-center gap-x-2 gap-y-1.5 rounded-control bg-orange-tint px-3 py-1.5 text-label text-orange">
       <Icon name="warning" size={13} className="shrink-0" />
@@ -31,12 +35,12 @@ export function StartProblem({ code, reason, moveTo, onMove, ways, onWay }: Star
         <span className="ml-auto flex shrink-0 items-center gap-1.5">
           {ways.length > 0 && (
             <button
-              ref={trigger}
+              ref={setAnchor}
               type="button"
               data-testid="new-agent-other-ways"
               aria-haspopup="dialog"
               aria-expanded={open}
-              onClick={() => setOpen((o) => !o)}
+              onClick={() => setOpenFor((cur) => (cur === waysKey ? null : waysKey))}
               className="touch-hit inline-flex h-7 items-center gap-1 rounded-lg px-1.5 font-medium whitespace-nowrap hover:underline"
             >
               {t("newagent.other_ways")}
@@ -50,14 +54,14 @@ export function StartProblem({ code, reason, moveTo, onMove, ways, onWay }: Star
           )}
         </span>
       )}
-      <AnchoredPopover open={open} anchor={trigger.current} onClose={() => setOpen(false)} label={t("newagent.other_ways")} width={260} side="bottom" align="right" testId="new-agent-ways" className="p-1.5">
+      <AnchoredPopover open={open} anchor={anchor} onClose={() => setOpenFor(null)} label={t("newagent.other_ways")} width={260} side="bottom" align="right" testId="new-agent-ways" className="p-1.5">
         <div className="px-2 pt-0.5 pb-1 text-submeta font-medium text-ink-3">{t("execution.alternatives")}</div>
         {ways.map((way, i) => (
           <button
             key={`${i} ${way}`}
             type="button"
             data-testid={`new-agent-way-${i}`}
-            onClick={() => { setOpen(false); onWay(i); }}
+            onClick={() => { setOpenFor(null); onWay(i); }}
             className="touch-hit flex w-full items-center rounded-control px-2 py-1.5 text-left text-meta text-ink [overflow-wrap:anywhere] hover:bg-hover"
           >
             {way}
