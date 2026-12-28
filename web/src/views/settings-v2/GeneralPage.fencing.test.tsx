@@ -110,13 +110,19 @@ function makePurposeBody(owner: string, disabled: boolean): ModelPurposeBody {
   return {
     purpose: {
       id: "translate",
-      title: "Translation",
-      provider: `prov-${owner}`,
-      model: `model-${owner}`,
+      name: "Translation",
+      group: "general",
+      kind: "api",
+      override: {},
+      effective: {
+        provider: `prov-${owner}`,
+        model: `model-${owner}`,
+      },
+      revision: 1,
       can_disable: true,
       disabled,
     },
-    providers: [{ id: `prov-${owner}`, name: `Provider ${owner}`, kind: "openai", models: [`model-${owner}`] }],
+    providers: [{ id: `prov-${owner}`, name: `Provider ${owner}`, kind: "api", models: [{ id: `model-${owner}`, name: `model-${owner}` }] }],
   };
 }
 
@@ -170,6 +176,7 @@ describe("GeneralPage TranslationCard fencing", () => {
     await act(async () => mocks.purposeReads[0]!.resolve(makePurposeBody(ownerA, false)));
     await flush();
     await expandTranslationGroup();
+    expect(host.textContent).toContain(`Provider ${ownerA}`);
 
     const allowSwitch = host.querySelector<HTMLButtonElement>(
       `button[role="switch"][aria-label="${t("settings-translationsettings.allow")}"]`,

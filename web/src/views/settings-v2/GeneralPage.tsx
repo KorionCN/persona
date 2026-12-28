@@ -6,9 +6,9 @@
 // 3. Start & Main Chat (start page, reply animation, starred messages, Needs you auto-open, return position)
 // 4. Templates (named configuration sets applied in one step with preview, shareable by link)
 // 5. About Persona (desktop app local options when available, source code, Developing Persona diagnostics)
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { t } from "../../i18n";
-import { getToken, isAbort } from "../../lib/api";
+import { credentialOwner, getToken, isAbort, subscribeCredentialOwner } from "../../lib/api";
 import { plainErrorText } from "./plain-error-text";
 import { hasSlots } from "../../lib/extension-slots";
 import { setMainChatReturnPosition, useMainChatReturnPosition } from "../../lib/main-chat-return-choice";
@@ -73,47 +73,107 @@ export function GeneralPage({ onModel }: { onModel: () => void }) {
 }
 
 function TranslationCard({ onModel }: { onModel: () => void }) {
+  const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
   const prefs = useTranslatePrefs();
-  const [model, setModel] = useState<ModelPurposeBody | null>(null);
-  const [picking, setPicking] = useState(false);
+  const [modelState, setModelState] = useState<{ owner: string; body: ModelPurposeBody | null }>(() => ({
+    owner,
+    body: null,
+  }));
+  const [pickingState, setPickingState] = useState<{ owner: string; open: boolean }>(() => ({
+    owner,
+    open: false,
+  }));
   const [replyMode, setReplyMode] = useState(defaultReplyMode);
   const lark = useLarkOn();
   const roster = useRoster();
   const other = otherManager(useChosenManager() ?? undefined);
   const defaultName = other ? managerOf(roster, roster?.default ?? "")?.name ?? "" : "";
-  const [switching, setSwitching] = useState(false);
+  const [switchingState, setSwitchingState] = useState<{ owner: string; busy: boolean }>(() => ({
+    owner,
+    busy: false,
+  }));
+  const mountedRef = useRef(true);
+  const scopeEpochRef = useRef(0);
+  const switchingRef = useRef(false);
+  const mutationSeqRef = useRef(0);
+
+  const model = modelState.owner === owner ? modelState.body : null;
+  const picking = pickingState.owner === owner && pickingState.open;
+  const switching = switchingState.owner === owner && switchingState.busy;
+  const setPicking = (open: boolean) => setPickingState({ owner, open });
   const purpose = model?.purpose;
   const off = purpose?.disabled === true;
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      switchingRef.current = false;
+      scopeEpochRef.current += 1;
+    };
+  }, []);
+
   const allowTranslation = async (on: boolean) => {
-    if (!purpose || switching) return;
-    setSwitching(true);
-    setModel((m) => m && { ...m, purpose: { ...m.purpose, disabled: !on } });
+    if (!purpose || !model || switchingRef.current || !mountedRef.current || credentialOwner() !== owner) return;
+    const epoch = scopeEpochRef.current;
+    const prevModel = model;
+    const prevPurpose = purpose;
+    switchingRef.current = true;
+    mutationSeqRef.current += 1;
+    setSwitchingState({ owner, busy: true });
+    setModelState((cur) =>
+      cur.owner === owner && cur.body
+        ? { owner, body: { ...cur.body, purpose: { ...cur.body.purpose, disabled: !on } } }
+        : cur,
+    );
+    const isCurrent = () =>
+      mountedRef.current && epoch === scopeEpochRef.current && credentialOwner() === owner;
     try {
-      const saved = await switchModelPurpose(purpose, !on);
-      setModel(saved);
+      const saved = await switchModelPurpose(prevPurpose, !on);
+      if (!isCurrent()) return;
+      mutationSeqRef.current += 1;
+      setModelState({ owner, body: saved });
       noteTranslationOff(roster?.default ?? shownManager(), saved.purpose.disabled === true);
     } catch (e) {
+      if (!isCurrent()) return;
       // Changed on another device meanwhile (409), or not saved: show what the server has.
-      setModel(await modelPurpose("translate").catch(() => ({ ...model!, purpose })));
+      const recovered = await modelPurpose("translate").catch(() => ({ ...prevModel, purpose: prevPurpose }));
+      if (!isCurrent()) return;
+      mutationSeqRef.current += 1;
+      setModelState({ owner, body: recovered });
       toast(t("settings-assistantsettings.save_failed", { error: plainErrorText(e) }), "error");
     } finally {
-      setSwitching(false);
+      if (epoch === scopeEpochRef.current) switchingRef.current = false;
+      if (isCurrent()) setSwitchingState({ owner, busy: false });
     }
   };
 
   useEffect(() => {
-    let live = true;
+    scopeEpochRef.current += 1;
+    const epoch = scopeEpochRef.current;
+    const readSeq = mutationSeqRef.current;
+    switchingRef.current = false;
+    setModelState((cur) => (cur.owner === owner && cur.body === null ? cur : { owner, body: null }));
+    setPickingState((cur) => (cur.owner === owner && !cur.open ? cur : { owner, open: false }));
+    setSwitchingState((cur) => (cur.owner === owner && !cur.busy ? cur : { owner, busy: false }));
     modelPurpose("translate").then(
       (body) => {
-        if (live) setModel(body);
+        if (
+          mountedRef.current &&
+          epoch === scopeEpochRef.current &&
+          readSeq === mutationSeqRef.current &&
+          credentialOwner() === owner
+        ) {
+          setModelState({ owner, body });
+        }
       },
       () => {},
     );
     return () => {
-      live = false;
+      scopeEpochRef.current += 1;
+      switchingRef.current = false;
     };
-  }, []);
+  }, [owner]);
 
   const modelHint = other
     ? t("settings-translationsettings.model_default_note", { name: defaultName })
@@ -265,6 +325,8 @@ function TranslationCard({ onModel }: { onModel: () => void }) {
 
       {lark && picking && (
         <TranslationChatPicker
+          key={owner}
+          owner={owner}
           selected={prefs.chats}
           onClose={() => setPicking(false)}
           onSave={(chats) => setTranslatePrefs({ chats })}
@@ -275,10 +337,12 @@ function TranslationCard({ onModel }: { onModel: () => void }) {
 }
 
 function TranslationChatPicker({
+  owner,
   selected,
   onClose,
   onSave,
 }: {
+  owner: string;
   selected: TranslateChat[];
   onClose: () => void;
   onSave: (chats: TranslateChat[]) => void;
@@ -290,34 +354,55 @@ function TranslationChatPicker({
   const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState("");
   const abortRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
+  const loadSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      loadSeqRef.current += 1;
+      abortRef.current?.abort();
+    };
+  }, []);
 
   const loadChoices = useCallback(() => {
+    if (!mountedRef.current || credentialOwner() !== owner) return;
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
+    const seq = ++loadSeqRef.current;
     // Retries keep the loading feedback visible while the new list is in flight.
     setLoading(true);
     setFailed(false);
     setError("");
+    const isCurrent = () =>
+      mountedRef.current &&
+      seq === loadSeqRef.current &&
+      !controller.signal.aborted &&
+      credentialOwner() === owner;
     larkChatChoices(getToken(), controller.signal)
       .then((list) => {
-        if (!controller.signal.aborted) {
+        if (isCurrent()) {
           setChoices(list);
           setLoading(false);
         }
       })
       .catch((e) => {
-        if (isAbort(e) || controller.signal.aborted) return;
+        if (isAbort(e) || !isCurrent()) return;
         setError(plainErrorText(e));
         setFailed(true);
         setChoices([]);
         setLoading(false);
       });
-  }, []);
+  }, [owner]);
 
   useEffect(() => {
     loadChoices();
-    return () => abortRef.current?.abort();
+    return () => {
+      loadSeqRef.current += 1;
+      abortRef.current?.abort();
+    };
   }, [loadChoices]);
 
   const rows = useMemo(() => {
