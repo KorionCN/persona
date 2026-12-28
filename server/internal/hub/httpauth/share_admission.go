@@ -213,10 +213,21 @@ func AdmitShareManagement(
 	}
 	admit()
 	if errors.Is(err, db.ErrOwnerAdmission) && !isMember {
-		enrollFirstShareDevice(ctx, r, deps, isMember, hubID, tokenHash)
-		admit()
+		if enrollFirstShareDevice(ctx, r, deps, isMember, hubID, tokenHash) {
+			admit()
+		}
 	}
-	if err != nil || binding.Subject == nil || *binding.Subject == "" {
+	if err != nil {
+		if dbRelease != nil {
+			dbRelease()
+		}
+		releaseSlot()
+		if !errors.Is(err, db.ErrOwnerAdmission) {
+			return devicewire.Caller{}, nil, http.StatusServiceUnavailable, "authority_unavailable", ""
+		}
+		return devicewire.Caller{}, nil, http.StatusForbidden, "owner_enrollment_required", ""
+	}
+	if binding.Subject == nil || *binding.Subject == "" {
 		if dbRelease != nil {
 			dbRelease()
 		}
@@ -262,7 +273,7 @@ func AdmitSoleOwnerSiteEditor(
 		return "", false, "needs_admin"
 	}
 	auth := r.Header.Get("Authorization")
-	if !strings.HasPrefix(auth, "Bearer ") || len(r.Header.Values("Authorization")) != 1 {
+	if !strings.HasPrefix(auth, "Bearer ") || len(r.Header.Values("Authorization")) != 1 || r.URL.Query().Has("token") {
 		return "", false, "needs_admin"
 	}
 	hash := sha256Hex(strings.TrimPrefix(auth, "Bearer "))
@@ -290,11 +301,14 @@ func AdmitSoleOwnerSiteEditor(
 	}
 	isMember := deps.IsMember != nil && deps.IsMember()
 	binding, release, err := owners.AdmitOwner(ctx, hubID, hash)
-	if err != nil && enroll && enrollFirstShareDevice(ctx, r, deps, isMember, hubID, hash) {
+	if errors.Is(err, db.ErrOwnerAdmission) && enroll && enrollFirstShareDevice(ctx, r, deps, isMember, hubID, hash) {
 		binding, release, err = owners.AdmitOwner(ctx, hubID, hash)
 	}
 	if err != nil {
-		if errors.Is(err, db.ErrOwnerAdmission) && !enroll && pid != "" && db.OrdinaryOwnerCredential(role, kind) {
+		if !errors.Is(err, db.ErrOwnerAdmission) {
+			return "", false, "unavailable"
+		}
+		if !enroll && !isMember && pid != "" && db.OrdinaryOwnerCredential(role, kind) {
 			return pid, true, ""
 		}
 		return "", false, "needs_admin"
@@ -306,7 +320,10 @@ func AdmitSoleOwnerSiteEditor(
 		return "", false, "needs_admin"
 	}
 	sole, err := fence.IsSoleOwnerSubject(ctx, hubID, *binding.Subject)
-	if err != nil || !sole {
+	if err != nil {
+		return "", false, "unavailable"
+	}
+	if !sole {
 		return "", false, "needs_admin"
 	}
 	return pid, true, ""

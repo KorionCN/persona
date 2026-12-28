@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"pgregory.net/rapid"
+
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -505,4 +507,202 @@ func TestCaptureHumanSubmissionAndOwnerAnswerRejectInvalidCredentials(t *testing
 	if devicewire.CallerOf(outLink.Context()).Kind != "" || deps.HasSubmission(outLink.Context()) {
 		t.Fatal("link-kind credential must not be admitted as human submission")
 	}
+}
+
+func TestShareAdmissionTransientErrorsAndMemberSiteEditor(t *testing.T) {
+	sub := "owner-1"
+	tok := "tok-transient"
+	hash := sha256Hex(tok)
+	dbErr := errors.New("postgres pool timeout")
+
+	t.Run("AdmitShareManagement_maps_transient_db_error_to_503_and_releases_slot", func(t *testing.T) {
+		auth := &fakeShareOwnerAuth{
+			admitErr: map[string]error{hash: dbErr},
+		}
+		slots := make(chan struct{}, 1)
+		deps := ShareGatewayDeps{
+			HubID:            func() string { return "hub-1" },
+			OwnerAuth:        func() ShareOwnerAuthStore { return auth },
+			SingleOwnerFence: func() ShareSingleOwnerFenceStore { return auth },
+			FirstShareEnroll: func() ShareFirstEnrollStore { return auth },
+			ManagementSlots:  slots,
+		}
+		for _, singleClaim := range []bool{false, true} {
+			r := httptest.NewRequest(http.MethodGet, "/api/v1/agent-shares", nil)
+			r.Header.Set("Authorization", "Bearer "+tok)
+			_, rel, status, code, _ := AdmitShareManagement(context.Background(), r, deps, ShareFence{SingleOwnerClaim: singleClaim})
+			if rel != nil || status != http.StatusServiceUnavailable || code != "authority_unavailable" {
+				t.Fatalf("singleClaim=%v: got (rel=%v status=%d code=%q), want (nil, 503, authority_unavailable)",
+					singleClaim, rel != nil, status, code)
+			}
+			if len(slots) != 0 {
+				t.Fatalf("singleClaim=%v: management slot leaked: len=%d", singleClaim, len(slots))
+			}
+			if auth.enrollCalls.Load() != 0 {
+				t.Fatalf("singleClaim=%v: auto-enroll must not run on transient DB error (calls=%d)", singleClaim, auth.enrollCalls.Load())
+			}
+		}
+	})
+
+	t.Run("AdmitSoleOwnerSiteEditor_transient_db_errors_return_unavailable_without_enrolling", func(t *testing.T) {
+		auth := &fakeShareOwnerAuth{
+			subjects: []db.OwnerSubject{{Subject: sub, Label: "Owner"}},
+			admitErr: map[string]error{hash: dbErr},
+		}
+		deps := ShareGatewayDeps{
+			HubID:            func() string { return "hub-1" },
+			Principal:        func(context.Context) (string, string, string, bool) { return "cred-1", "full", "web", true },
+			OwnerAuth:        func() ShareOwnerAuthStore { return auth },
+			SingleOwnerFence: func() ShareSingleOwnerFenceStore { return auth },
+			FirstShareEnroll: func() ShareFirstEnrollStore { return auth },
+		}
+		r := httptest.NewRequest(http.MethodPut, "/api/v1/sharing/site", nil)
+		r.Header.Set("Authorization", "Bearer "+tok)
+
+		if _, ok, reason := AdmitSoleOwnerSiteEditor(context.Background(), r, deps, true); ok || reason != "unavailable" {
+			t.Fatalf("AdmitOwner DB error: got (ok=%v, reason=%q), want (false, unavailable)", ok, reason)
+		}
+		if auth.enrollCalls.Load() != 0 {
+			t.Fatalf("enrollFirstShareDevice called %d times on DB outage, want 0", auth.enrollCalls.Load())
+		}
+
+		// IsSoleOwnerSubject DB error must also return "unavailable", not "needs_admin".
+		auth.mu.Lock()
+		delete(auth.admitErr, hash)
+		auth.bindings = map[string]db.OwnerBinding{hash: {CredentialID: "cred-1", Subject: &sub, Revision: 1}}
+		auth.soleOwnerErr = dbErr
+		auth.mu.Unlock()
+		if _, ok, reason := AdmitSoleOwnerSiteEditor(context.Background(), r, deps, false); ok || reason != "unavailable" {
+			t.Fatalf("IsSoleOwnerSubject DB error: got (ok=%v, reason=%q), want (false, unavailable)", ok, reason)
+		}
+		if auth.activeHeld.Load() != 0 {
+			t.Fatalf("owner admission release leaked: activeHeld=%d", auth.activeHeld.Load())
+		}
+	})
+
+	t.Run("AdmitSoleOwnerSiteEditor_member_hub_rejects_unenrolled_on_preview_and_query_token", func(t *testing.T) {
+		auth := &fakeShareOwnerAuth{
+			subjects:  []db.OwnerSubject{{Subject: sub, Label: "Owner"}},
+			bindings:  map[string]db.OwnerBinding{}, // unenrolled device
+			soleOwner: true,
+		}
+		memberDeps := ShareGatewayDeps{
+			HubID:            func() string { return "hub-1" },
+			IsMember:         func() bool { return true },
+			Principal:        func(context.Context) (string, string, string, bool) { return "cred-new", "full", "web", true },
+			OwnerAuth:        func() ShareOwnerAuthStore { return auth },
+			SingleOwnerFence: func() ShareSingleOwnerFenceStore { return auth },
+			FirstShareEnroll: func() ShareFirstEnrollStore { return auth },
+		}
+		r := httptest.NewRequest(http.MethodGet, "/api/v1/sharing/site", nil)
+		r.Header.Set("Authorization", "Bearer "+tok)
+		if _, ok, reason := AdmitSoleOwnerSiteEditor(context.Background(), r, memberDeps, false); ok || reason != "needs_admin" {
+			t.Fatalf("member hub unenrolled preview: got (ok=%v, reason=%q), want (false, needs_admin)", ok, reason)
+		}
+
+		// Query-param ?token= must be refused even for an enrolled sole owner.
+		primaryDeps := memberDeps
+		primaryDeps.IsMember = func() bool { return false }
+		auth.mu.Lock()
+		auth.bindings[hash] = db.OwnerBinding{CredentialID: "cred-new", Subject: &sub, Revision: 1}
+		auth.mu.Unlock()
+		rQuery := httptest.NewRequest(http.MethodPut, "/api/v1/sharing/site?token=leaked", nil)
+		rQuery.Header.Set("Authorization", "Bearer "+tok)
+		if _, ok, reason := AdmitSoleOwnerSiteEditor(context.Background(), rQuery, primaryDeps, false); ok || reason != "needs_admin" {
+			t.Fatalf("query token must be rejected: got (ok=%v, reason=%q), want (false, needs_admin)", ok, reason)
+		}
+	})
+}
+
+func TestShareAdmissionClassificationRapid(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		sub := "owner-1"
+		tok := "tok-rapid"
+		hash := sha256Hex(tok)
+		transientErr := errors.New("db connection reset")
+
+		isMember := rapid.Bool().Draw(rt, "isMember")
+		singleClaim := rapid.Bool().Draw(rt, "singleClaim")
+		enroll := rapid.Bool().Draw(rt, "enroll")
+		subjectCount := rapid.IntRange(0, 2).Draw(rt, "subjectCount")
+		admitMode := rapid.IntRange(0, 2).Draw(rt, "admitMode") // 0: admitted, 1: ErrOwnerAdmission, 2: transient DB err
+		soleErr := rapid.Bool().Draw(rt, "soleErr")
+		soleOK := rapid.Bool().Draw(rt, "soleOK")
+
+		subjects := make([]db.OwnerSubject, subjectCount)
+		for i := range subjectCount {
+			subjects[i] = db.OwnerSubject{Subject: sub}
+		}
+		auth := &fakeShareOwnerAuth{
+			subjects:     subjects,
+			bindings:     map[string]db.OwnerBinding{},
+			admitErr:     map[string]error{},
+			soleOwner:    soleOK,
+			soleOwnerErr: nil,
+		}
+		if soleErr {
+			auth.soleOwnerErr = transientErr
+		}
+		switch admitMode {
+		case 0:
+			auth.bindings[hash] = db.OwnerBinding{CredentialID: "cred-1", Subject: &sub, Revision: 1}
+		case 1:
+			auth.admitErr[hash] = db.ErrOwnerAdmission
+		case 2:
+			auth.admitErr[hash] = transientErr
+		}
+
+		slots := make(chan struct{}, 1)
+		deps := ShareGatewayDeps{
+			HubID:            func() string { return "hub-1" },
+			IsMember:         func() bool { return isMember },
+			Principal:        func(context.Context) (string, string, string, bool) { return "cred-1", "full", "web", true },
+			OwnerAuth:        func() ShareOwnerAuthStore { return auth },
+			SingleOwnerFence: func() ShareSingleOwnerFenceStore { return auth },
+			FirstShareEnroll: func() ShareFirstEnrollStore { return auth },
+			ManagementSlots:  slots,
+		}
+
+		reqMgmt := httptest.NewRequest(http.MethodGet, "/api/v1/agent-shares", nil)
+		reqMgmt.Header.Set("Authorization", "Bearer "+tok)
+		_, rel, status, code, _ := AdmitShareManagement(context.Background(), reqMgmt, deps, ShareFence{SingleOwnerClaim: singleClaim})
+		if rel != nil {
+			rel()
+		}
+		if len(slots) != 0 || auth.activeHeld.Load() != 0 {
+			rt.Fatalf("AdmitShareManagement leaked slot/admission: slots=%d held=%d", len(slots), auth.activeHeld.Load())
+		}
+		switch admitMode {
+		case 0:
+			if status != 0 || code != "" {
+				rt.Fatalf("admitted credential rejected: status=%d code=%q", status, code)
+			}
+		case 1:
+			if status != http.StatusForbidden || code != "owner_enrollment_required" {
+				rt.Fatalf("ErrOwnerAdmission got (%d, %q), want (403, owner_enrollment_required)", status, code)
+			}
+		case 2:
+			if status != http.StatusServiceUnavailable || code != "authority_unavailable" {
+				rt.Fatalf("transient DB error got (%d, %q), want (503, authority_unavailable)", status, code)
+			}
+		}
+
+		reqSite := httptest.NewRequest(http.MethodPut, "/api/v1/sharing/site", nil)
+		reqSite.Header.Set("Authorization", "Bearer "+tok)
+		_, ok, reason := AdmitSoleOwnerSiteEditor(context.Background(), reqSite, deps, enroll)
+		if auth.activeHeld.Load() != 0 {
+			rt.Fatalf("AdmitSoleOwnerSiteEditor leaked admission: held=%d", auth.activeHeld.Load())
+		}
+		if subjectCount <= 1 {
+			if admitMode == 2 && (ok || reason != "unavailable") {
+				rt.Fatalf("site editor transient AdmitOwner err got (ok=%v, reason=%q), want (false, unavailable)", ok, reason)
+			}
+			if admitMode == 0 && soleErr && (ok || reason != "unavailable") {
+				rt.Fatalf("site editor transient IsSoleOwnerSubject err got (ok=%v, reason=%q), want (false, unavailable)", ok, reason)
+			}
+			if admitMode == 1 && isMember && (ok || reason != "needs_admin") {
+				rt.Fatalf("member hub unenrolled site editor got (ok=%v, reason=%q), want (false, needs_admin)", ok, reason)
+			}
+		}
+	})
 }
