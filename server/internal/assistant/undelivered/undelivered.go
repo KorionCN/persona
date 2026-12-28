@@ -189,8 +189,23 @@ func (k KeptMessage) images() int {
 	return len(n)
 }
 
+func (k *KeptMessage) clearWaitState() {
+	k.WaitRestart = false
+	k.WaitIdle = false
+	k.WaitBackground = false
+	k.WaitCompaction = false
+	k.CompactionEndedAt = time.Time{}
+	k.WaitAvailable = false
+	k.WaitBehind = false
+	k.Blocker = ""
+	k.BackgroundTasks = nil
+	k.BackgroundTasksCount = 0
+}
+
 func (k *KeptMessage) failSignedOut() {
 	k.State, k.SignedOut = proto.UndeliveredFailed, true
+	k.NextAt = time.Time{}
+	k.clearWaitState()
 	k.Error = i18n.T(i18n.Lang(k.Lang), "undelivered.signed_out")
 }
 
@@ -880,10 +895,7 @@ func (c *Component) WakeFor(machine, sid string) {
 	for i := range q {
 		if q[i].State == proto.UndeliveredWaiting && !q[i].inDoubt() && (machine == "" || q[i].Machine == machine) {
 			q[i].NextAt = now
-			q[i].WaitIdle = false
-			q[i].WaitBackground = false
-			q[i].WaitCompaction = false
-			q[i].WaitAvailable = false // another computer, maybe another account
+			q[i].clearWaitState() // another computer, maybe another account; drop prior blocker/wait state
 			woke = true
 		}
 	}
@@ -980,7 +992,11 @@ func (c *Component) undeliveredSend(ctx context.Context, id string) string {
 			continue // it went in, or the owner decides now: the next one may go
 		}
 		if time.Since(k.At) > GiveUp {
-			err := c.updateKeptLocked(id, k.ID, func(m *KeptMessage) { m.State = proto.UndeliveredFailed })
+			err := c.updateKeptLocked(id, k.ID, func(m *KeptMessage) {
+				m.State = proto.UndeliveredFailed
+				m.NextAt = time.Time{}
+				m.clearWaitState()
+			})
 			b.mu.Unlock()
 			if err != nil {
 				c.host.Logf("undelivered: a kept message to %s is not marked given up: %v", textfmt.Short(id), err)
@@ -1041,15 +1057,15 @@ func (c *Component) undeliveredSend(ctx context.Context, id string) string {
 			c.host.Logf("undelivered: a kept message to %s may have gone in (try %d): %v; looking for it", textfmt.Short(id), k.Attempts+1, err)
 		case undeliveredbg.Gone(err, codeSessionNotFound, assistantwire.CodeBadRequest):
 			saveErr = c.updateKeptLocked(id, k.ID, func(m *KeptMessage) {
-				m.State, m.TriedAt, m.Error = proto.UndeliveredFailed, time.Time{}, undeliveredbg.GoneMessage(i18n.Lang(m.Lang), err)
+				m.State, m.TriedAt, m.NextAt, m.Error = proto.UndeliveredFailed, time.Time{}, time.Time{}, undeliveredbg.GoneMessage(i18n.Lang(m.Lang), err)
+				m.clearWaitState()
 			})
 		case undeliveredbg.IsAuthRequiredErr(err):
 			launcher := undeliveredbg.ErrLauncher(err, resolvedLauncher, paramString(k.Params, "launcher"))
 			saveErr = c.updateKeptLocked(id, k.ID, func(m *KeptMessage) {
 				m.State, m.TriedAt, m.NextAt = proto.UndeliveredFailed, time.Time{}, time.Time{}
 				m.LookUntil, m.Looks, m.OwnerRetry = time.Time{}, 0, false
-				m.WaitIdle, m.WaitBackground, m.WaitCompaction, m.WaitAvailable, m.WaitBehind = false, false, false, false, false
-				m.Blocker, m.BackgroundTasks, m.BackgroundTasksCount = "", nil, 0
+				m.clearWaitState()
 				m.Error = undeliveredbg.AuthRequiredErrReason(i18n.Lang(m.Lang), err, launcher)
 			})
 			c.host.Logf("undelivered: %s requires launcher sign-in; kept as failed for owner retry", textfmt.Short(id))
@@ -1410,8 +1426,8 @@ func (c *Component) RoutesOn(routes platform.Routes) {
 						m.Params = maps.Clone(m.Params)
 						delete(m.Params, "hub_input_at")
 						m.State, m.At, m.NextAt, m.Attempts, m.OwnerRetry = proto.UndeliveredWaiting, now, now, 0, true
-						m.LookUntil, m.Looks, m.WaitIdle, m.WaitBackground, m.WaitCompaction, m.WaitBehind = time.Time{}, 0, false, false, false, false
-						m.WaitAvailable = false
+						m.LookUntil, m.Looks = time.Time{}, 0
+						m.clearWaitState()
 					})
 				}
 			}
