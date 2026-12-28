@@ -5035,8 +5035,6 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       return loadShown(() => !current(), { waitForRetry: true });
     }, closeWindow)).catch(() => { if (current()) toast(t("chat-chatview.search_not_found")); });
   }, [beginNavigation, messageView, follow, loadShown, closeWindow]);
-  // Whole-session search asks the session's own computer; an Assistant conversation is not one it searches.
-  const searchRemoteSession = useMemo(() => (assistant ? undefined : { mid, sid, history: tr.history, manager: session?.manager }), [assistant, mid, sid, tr.history, session?.manager]);
   // Cmd/Ctrl+F opens Search in chat while this chat is the page's own (chat/search-shortcut.ts)
   useEffect(() => {
     if (embedded || search.open) return;
@@ -6942,7 +6940,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         onQuery={(query) => setSearch((x) => ({ ...x, query }))}
         items={earlier.liveItems}
         foldSession={searchFoldSession}
-        remoteSession={searchRemoteSession}
+        whole={!assistant} // its computer searches the rest; it has no Assistant conversations
+        manager={session?.manager}
         rounds={rounds}
         hasMore={earlier.liveHasMore}
         onLoadEarlier={loadForSearch}

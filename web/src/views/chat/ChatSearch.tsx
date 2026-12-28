@@ -42,8 +42,9 @@ export interface ChatSearchProps {
   items?: Item[];
   /** When set, fetches folded work ranges on demand while the search dialog is open. */
   foldSession?: { mid: string; sid: string; history?: string };
-  /** When set, the hub also searches the turns of this session that are not loaded (chat-search-remote.ts). */
-  remoteSession?: { mid: string; sid: string; history?: string; manager?: string };
+  /** The hub also searches the turns of foldSession that are not loaded (chat-search-remote.ts), through `manager`. */
+  whole?: boolean;
+  manager?: string;
   /** The folded work is being fetched for the search (useFoldSearch). */
   foldsLoading?: boolean;
   /** Some folded work is not searched (its fetch failed, or past the budget). */
@@ -76,7 +77,8 @@ export function ChatSearch({
   onQuery,
   items = NO_ITEMS,
   foldSession,
-  remoteSession,
+  whole,
+  manager,
   foldsLoading = false,
   foldsPartial = false,
   rounds,
@@ -129,21 +131,20 @@ export function ChatSearch({
   // The turns that are not loaded: asked of the hub once the query settles, while there is history above. The loaded
   // turns' hits show at once; the hub's join them, and a hub or computer that cannot answer leaves today's search.
   // A rewritten transcript (another history) asks again: its old hits may be gone.
-  const remoteMid = remoteSession?.mid;
-  const remoteSid = remoteSession?.sid;
-  const remoteManager = remoteSession?.manager;
+  const remoteMid = whole ? foldSession?.mid : undefined;
+  const remoteSid = foldSession?.sid;
   const remoteQuery = open && hasMore && remoteMid && remoteSid && !hasControlledResults ? effectiveApplied.trim() : "";
   const [remote, setRemote] = useState<{ key: string; found?: RemoteChatSearch }>();
-  const remoteKey = remoteQuery ? JSON.stringify([remoteMid, remoteSid, remoteSession?.history, remoteManager, remoteQuery]) : "";
+  const remoteKey = remoteQuery ? JSON.stringify([remoteMid, remoteSid, foldSession?.history, manager, remoteQuery]) : "";
   useEffect(() => {
     if (!remoteKey || !remoteMid || !remoteSid) return;
     const ctl = new AbortController();
-    searchWholeSession(remoteMid, remoteSid, remoteQuery, remoteManager, ctl.signal).then(
+    searchWholeSession(remoteMid, remoteSid, remoteQuery, manager, ctl.signal).then(
       (found) => ctl.signal.aborted || setRemote({ key: remoteKey, found }),
       () => ctl.signal.aborted || setRemote({ key: remoteKey }),
     );
     return () => ctl.abort();
-  }, [remoteKey, remoteMid, remoteSid, remoteManager, remoteQuery]);
+  }, [remoteKey, remoteMid, remoteSid, manager, remoteQuery]);
   const remoteSettled = remote?.key === remoteKey;
   const remoteFound = remoteKey && remoteSettled ? remote?.found : undefined;
   const remoteSearching = Boolean(remoteKey) && !remoteSettled;
