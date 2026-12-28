@@ -277,15 +277,6 @@ func trimHits(sess *devicewire.SearchSession, hitBytes, room int) int {
 	return hitBytes
 }
 
-// MaxHitsFor is the per-session hit cap of one search: searchMaxHitsScoped when
-// it is scoped to a single session, SearchMaxHitsPerSession across sessions.
-func MaxHitsFor(p devicewire.SessionsSearchParams) int {
-	if p.SessionID != "" {
-		return searchMaxHitsScoped
-	}
-	return SearchMaxHitsPerSession
-}
-
 // SupersededError is the wire error a replaced search returns.
 func SupersededError() error {
 	return &rpc.Error{Code: CodeSearchSuperseded, Message: "sessions.search: superseded by a newer search on this node"}

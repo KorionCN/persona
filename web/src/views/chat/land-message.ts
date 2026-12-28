@@ -105,12 +105,17 @@ export async function landSearchHit(item: string, fold: Item | undefined, view: 
 }
 
 /** Goes to a hit of Search in chat. One the hub found in a turn that is not loaded (lib/chat-search-remote.ts) is paged
- *  back to first, through `load`, which holds the view still as each page lands. */
-export async function landChatHit(hit: ChatSearchHit, fold: Item | undefined, view: MessageView, current: () => boolean, load: () => Promise<void>) {
+ *  back to first, through `load`, which holds the view still as each page lands. A separate reading window (a jump to an
+ *  old question) has an end of its own: `closeWindow` goes back to the live history, which reaches every hit. */
+export async function landChatHit(hit: ChatSearchHit, fold: Item | undefined, view: MessageView, current: () => boolean, load: () => Promise<void>, closeWindow: () => boolean) {
   const { itemId: id, seq } = hit;
   const items = () => view.transcript().items;
   const loaded = () => items().some((i) => i.id === id);
   if (seq !== undefined && !fold && !loaded()) {
+    if (closeWindow()) {
+      await nextFrame();
+      await nextFrame();
+    }
     const deadline = Date.now() + PAGE_BACK_MS;
     await loadEarlierForSearch({
       get: view.transcript, load, frame: nextFrame,

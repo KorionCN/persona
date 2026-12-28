@@ -4,6 +4,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
+import { commitShortcutPrefs, EMPTY_PREFS } from "../../lib/shortcuts";
 import { applyCompleteSessions, reset } from "../../lib/store";
 import type { Item, Session } from "../../lib/types";
 import { forgetExpanded } from "./expanded";
@@ -56,17 +57,21 @@ const pages = (...older: Item[][]) => transcript.loadEarlier.mockImplementation(
   await render();
   return transcript.earlierPage;
 });
-async function pick(hit: Item) {
-  found = [{ item_id: hit.id, seq: hit.seq, role: "user", snippet: hit.text! }];
+const asked = () => vi.mocked(fetch).mock.calls.filter(([url]) => String(url).includes("/sessions/content-search?"));
+async function search(word: string) {
   await show();
   expect(await press({ ctrlKey: true })).toBe(true);
   const input = panel()!.querySelector("input")!;
   act(() => {
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, hit.text!.split(" ")[0]);
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, word);
     input.dispatchEvent(new Event("input", { bubbles: true }));
   });
   await advance(400);
   expect(panel()!.querySelector("[data-search-scope]")!.getAttribute("data-search-scope")).toBe("whole");
+}
+async function pick(hit: Item) {
+  found = [{ item_id: hit.id, seq: hit.seq, role: "user", snippet: hit.text! }];
+  await search(hit.text!.split(" ")[0]!);
   const row = panel()!.querySelector<HTMLButtonElement>("[data-search-result]")!;
   expect(row.textContent).toContain(hit.text!.split(" ")[0]);
   await act(async () => row.click());
@@ -83,7 +88,7 @@ beforeEach(() => {
   toast.mockReset();
   transcript.expandFold.mockReset();
   transcript.loadEarlier.mockReset().mockResolvedValue(undefined);
-  Object.assign(transcript, { items: [recent], hasMore: true, error: "", earlierPage: undefined });
+  Object.assign(transcript, { items: [recent], hasMore: true, error: "", history: "h1", earlierPage: undefined });
   vi.stubGlobal("CSS", { escape: (s: string) => s });
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => Response.json(String(input).includes("/sessions/content-search?")
     ? { scoped: true, computers: [{ machine_id: "m", status: "searched" }], results: [{ session_id: "one", machine_id: "m", hits: found }] }
@@ -92,7 +97,7 @@ beforeEach(() => {
   vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(5000);
   vi.spyOn(HTMLElement.prototype, "offsetParent", "get").mockReturnValue(document.body); // jsdom lays nothing out
   Object.defineProperty(HTMLElement.prototype, "scrollIntoView", { configurable: true, value: vi.fn() });
-  applyCompleteSessions([{ machine_id: "m", session_id: "one", title: "one", state: "idle", status: "idle" } as Session]);
+  applyCompleteSessions([{ machine_id: "m", session_id: "one", title: "one", state: "idle", status: "idle", manager: "second" } as Session]);
   host = document.body.appendChild(document.createElement("div"));
   root = createRoot(host);
 });
@@ -130,6 +135,40 @@ describe("a hit in a turn that is not loaded", () => {
     expect(toast).not.toHaveBeenCalled();
   });
 
+  it("waits for a page whose rows come up after its read ends", async () => {
+    const older = [[middle], [early]];
+    transcript.loadEarlier.mockImplementation(async () => {
+      const page = older.shift()!;
+      const earlierPage = Symbol();
+      setTimeout(() => {
+        Object.assign(transcript, { items: [...page, ...transcript.items], hasMore: older.length > 0, earlierPage });
+        void render();
+      }, 150); // a large page's React transition
+      return earlierPage;
+    });
+    await pick(early);
+    expect(transcript.loadEarlier).toHaveBeenCalledTimes(2);
+    expect(landed()).toContain("HarborNote");
+  });
+
+  it("asks again when the transcript is rewritten under the open panel", async () => {
+    found = [{ item_id: early.id, seq: early.seq, role: "user", snippet: early.text! }];
+    await search("HarborNote");
+    expect(panel()!.querySelectorAll("[data-search-result]")).toHaveLength(1);
+    found = [];
+    transcript.history = "h2";
+    await render();
+    await advance(400);
+    expect(asked()).toHaveLength(2);
+    expect(panel()!.querySelectorAll("[data-search-result]")).toHaveLength(0);
+  });
+
+  it("asks the manager that carries the session's computer", async () => {
+    pages([early]);
+    await pick(early);
+    expect(new Headers(asked()[0]![1]!.headers).get("X-Persona-Manager")).toBe("second");
+  });
+
   it("says so when the earlier turns cannot be read", async () => {
     transcript.loadEarlier.mockImplementation(async () => {
       transcript.error = "offline";
@@ -163,7 +202,7 @@ describe("Cmd/Ctrl+F", () => {
     expect(panel()).not.toBeNull();
   });
 
-  it("is left to the browser in an embedded chat, in a terminal and under another dialog", async () => {
+  it("is left to the browser in an embedded chat, a terminal, a side panel, under a dialog and with shortcuts off", async () => {
     await show();
     const terminal = document.body.appendChild(document.createElement("div"));
     terminal.className = "xterm";
@@ -174,6 +213,14 @@ describe("Cmd/Ctrl+F", () => {
     dialog.setAttribute("aria-modal", "true");
     expect(await press({ ctrlKey: true })).toBe(false);
     dialog.remove();
+    const files = document.body.appendChild(document.createElement("aside"));
+    const row = files.appendChild(document.createElement("button"));
+    row.focus();
+    expect(await press({ ctrlKey: true }, row)).toBe(false);
+    files.remove();
+    commitShortcutPrefs({ ...EMPTY_PREFS, off: true }, false);
+    expect(await press({ ctrlKey: true })).toBe(false);
+    commitShortcutPrefs(EMPTY_PREFS, false);
     await show({ embedded: true });
     expect(await press({ ctrlKey: true })).toBe(false);
     expect(panel()).toBeNull();

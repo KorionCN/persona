@@ -2404,20 +2404,21 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       if (!saved.readers && !saved.pages.size && earlierRead.current === saved) earlierRead.current = null;
     }
   }, []);
+  const loadShown = useCallback(async (stopped: () => boolean, options: Parameters<typeof tr.loadEarlier>[0]) => {
+    await loadWithScrollAnchor(() => trNow.current.loadEarlier(options));
+    // A large page can finish its request before the React transition has put its rows on screen.
+    const read = earlierRead.current;
+    const until = performance.now() + GIVE_UP_MS;
+    while (read?.pages.size && read === earlierRead.current && !stopped() && performance.now() < until) await nextFrame();
+  }, [loadWithScrollAnchor]);
   const pageToReadingLine = useCallback((line: string, stopped: () => boolean) => loadEarlierForSearch({
     get: () => trNow.current,
-    load: async () => {
-      await loadWithScrollAnchor(() => trNow.current.loadEarlier({ afterNewest: true }));
-      // A large page can finish its request before the React transition has put its rows on screen.
-      const read = earlierRead.current;
-      const until = performance.now() + GIVE_UP_MS;
-      while (read?.pages.size && read === earlierRead.current && !stopped() && performance.now() < until) await nextFrame();
-    },
+    load: () => loadShown(stopped, { afterNewest: true }),
     frame: nextFrame,
     stopped: () => stopped() || Boolean(chatLineRow(scroller.current, line)),
     onPage: () => {},
     joinEarlier: true,
-  }), [loadWithScrollAnchor]);
+  }), [loadShown]);
   const first = useRef(true);
   useEffect(() => {
     if (assistant && !embedded) dropChatPlace();
@@ -5031,11 +5032,11 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     const current = beginNavigation();
     void import("../../chat/land-message").then(({ landChatHit }) => landChatHit(hit, fold, messageView, current, () => {
       follow(false);
-      return loadWithScrollAnchor(() => trNow.current.loadEarlier({ waitForRetry: true }));
-    })).catch(() => { if (current()) toast(t("chat-chatview.search_not_found")); });
-  }, [beginNavigation, messageView, follow, loadWithScrollAnchor]);
+      return loadShown(() => !current(), { waitForRetry: true });
+    }, closeWindow)).catch(() => { if (current()) toast(t("chat-chatview.search_not_found")); });
+  }, [beginNavigation, messageView, follow, loadShown, closeWindow]);
   // Whole-session search asks the session's own computer; an Assistant conversation is not one it searches.
-  const searchRemoteSession = useMemo(() => (assistant ? undefined : { mid, sid }), [assistant, mid, sid]);
+  const searchRemoteSession = useMemo(() => (assistant ? undefined : { mid, sid, history: tr.history, manager: session?.manager }), [assistant, mid, sid, tr.history, session?.manager]);
   // Cmd/Ctrl+F opens Search in chat while this chat is the page's own (chat/search-shortcut.ts)
   useEffect(() => {
     if (embedded || search.open) return;

@@ -2,15 +2,19 @@ package sessionexec
 
 import (
 	"context"
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/transcript"
 )
 
-// A search scoped to one session reads only that session, however many newer ones also match, and asks for the
-// larger hit cap search in chat lists.
+// A search scoped to one session reads only that session, however many newer ones also match.
 func TestScanScopedToOneSession(t *testing.T) {
 	now := time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC)
 	src := &rapidSearchSource{
@@ -28,12 +32,6 @@ func TestScanScopedToOneSession(t *testing.T) {
 	}
 	if !reply.Scoped || len(reply.Uncovered) != 0 {
 		t.Fatalf("scoped scan: scoped=%v uncovered=%v", reply.Scoped, reply.Uncovered)
-	}
-	if got := MaxHitsFor(p); got != searchMaxHitsScoped {
-		t.Fatalf("scoped hit cap = %d, want %d", got, searchMaxHitsScoped)
-	}
-	if got := MaxHitsFor(devicewire.SessionsSearchParams{Query: "w"}); got != SearchMaxHitsPerSession {
-		t.Fatalf("cross-session hit cap = %d, want %d", got, SearchMaxHitsPerSession)
 	}
 	if none := Scan(context.Background(), src, []string{"w"}, devicewire.SessionsSearchParams{Query: "w", SessionID: "absent"}, 5); len(none.Sessions) != 0 || none.Uncovered["session"] != 1 {
 		t.Fatalf("a session this node does not have answered %+v", none.Sessions)
@@ -62,5 +60,76 @@ func TestScanScopedKeepsTheHitsThatFit(t *testing.T) {
 	}
 	if across := Scan(context.Background(), src, []string{"x"}, devicewire.SessionsSearchParams{Query: "x"}, 1); len(across.Sessions) != 0 || !across.More {
 		t.Fatalf("cross-session answer over the cap: %d sessions, more=%v", len(across.Sessions), across.More)
+	}
+}
+
+func scopedLine(n int, text string) string {
+	return fmt.Sprintf(`{"type":"user","uuid":"u%d","parentUuid":null,"timestamp":"2026-12-25T00:00:00Z","message":{"role":"user","content":%q}}`, n, text)
+}
+
+func scopedReader(scoped bool) HitReader {
+	return HitReader{
+		MayMatch: func(ctx context.Context, _ string) bool { return ctx.Err() == nil },
+		Open: func(_, path string) (*transcript.File, []proto.Item, error) {
+			f := transcript.NewFile(path)
+			items, err := f.Refresh()
+			return f, items, err
+		},
+		Scoped: scoped,
+	}
+}
+
+func writeLines(t *testing.T, lines []string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "s.jsonl")
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// Opening a large transcript parses only its end: a scoped search pages back to its first line, or says it did not.
+func TestScopedSearchReadsALargeFileToItsStart(t *testing.T) {
+	lines := []string{scopedLine(1, "HarborNote at the start")}
+	padding := strings.Repeat("padding ", 8<<10)
+	for n := 2; n < 300; n++ { // about 19 MiB: past the size a cold open reads whole
+		lines = append(lines, scopedLine(n, padding))
+	}
+	c := SearchCandidate{ID: "s", Harness: "claude", Path: writeLines(t, lines)}
+	words := []string{"harbornote"}
+	if _, _, _, ok := scopedReader(false).Search(context.Background(), c, words, true); ok {
+		t.Fatal("a cold open read the whole file: this test no longer covers paging back")
+	}
+	sess, _, partial, ok := scopedReader(true).Search(context.Background(), c, words, true)
+	if !ok || partial || len(sess.Hits) != 1 || sess.Hits[0].Seq != 1 {
+		t.Fatalf("scoped search of a large file: ok=%v partial=%v hits=%+v", ok, partial, sess.Hits)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	stopped := scopedReader(true)
+	open := stopped.Open
+	stopped.Open = func(id, path string) (*transcript.File, []proto.Item, error) {
+		defer cancel()
+		return open(id, path)
+	}
+	if _, _, partial, ok := stopped.Search(ctx, c, words, true); ok || !partial {
+		t.Fatalf("a search stopped before the start: ok=%v partial=%v, want no hit and partial", ok, partial)
+	}
+}
+
+// The hit cap ends the list, not the search: hits past it, in older segments too, are counted.
+func TestScopedSearchCountsPastTheCap(t *testing.T) {
+	var lines []string
+	for n := 1; n <= searchMaxHitsScoped; n++ {
+		lines = append(lines, scopedLine(n, "HarborNote"))
+	}
+	c := SearchCandidate{ID: "s", Harness: "claude", Path: writeLines(t, lines), OlderCodexSegments: []string{writeLines(t, lines[:3])}}
+	sess, _, partial, ok := scopedReader(true).Search(context.Background(), c, []string{"harbornote"}, true)
+	if !ok || partial || len(sess.Hits) != searchMaxHitsScoped || sess.MoreHits != 3 {
+		t.Fatalf("ok=%v partial=%v hits=%d more=%d", ok, partial, len(sess.Hits), sess.MoreHits)
+	}
+	c.OlderCodexSegments = []string{filepath.Join(t.TempDir(), "gone.jsonl")}
+	if _, _, partial, _ := scopedReader(true).Search(context.Background(), c, []string{"harbornote"}, true); !partial {
+		t.Fatal("a segment that cannot be read left the answer whole")
 	}
 }

@@ -3,6 +3,7 @@
 // session content search"), so a hit in a turn this page has not loaded is found without paging back to it. Loaded
 // only by the search panel (ChatSearch.tsx), off the first screen.
 import { api } from "./api";
+import { MANAGER_HEADER } from "./manager-choice";
 import type { ChatSearchHit, ChatSearchResults } from "./chat-search";
 
 /** What the session's computer found. `whole`: every turn was searched; otherwise only the loaded turns are certain. */
@@ -39,10 +40,11 @@ export function remoteHits(reply: WireReply, mid: string, sid: string): RemoteCh
 }
 
 /** Asks the hub to search the whole session. Rejects when the hub or the computer cannot (the panel then says only
- *  what is loaded was searched). */
-export async function searchWholeSession(mid: string, sid: string, query: string, signal?: AbortSignal): Promise<RemoteChatSearch> {
-  const params = new URLSearchParams({ query: query.trim(), session_id: sid, machine_id: mid, include_tools: "1", limit: "1" });
-  const reply = await api<WireReply>(`/sessions/content-search?${params}`, { signal });
+ *  what is loaded was searched). `manager`: the one that carries the computer; the route goes by the request, not by
+ *  machine_id. */
+export async function searchWholeSession(mid: string, sid: string, query: string, manager?: string, signal?: AbortSignal): Promise<RemoteChatSearch> {
+  const params = new URLSearchParams({ query: query.trim(), session_id: sid, machine_id: mid, include_tools: "1", limit: "1", budget_ms: "5000" });
+  const reply = await api<WireReply>(`/sessions/content-search?${params}`, { signal, ...(manager && { headers: { [MANAGER_HEADER]: manager } }) });
   // `scoped`: the manager knew session_id. One from before it answers across sessions, which says nothing of this one.
   if (!reply || reply.scoped !== true || !Array.isArray(reply.computers) || !reply.computers.some((c) => c.machine_id === mid)) throw new Error("session search unavailable");
   return remoteHits(reply, mid, sid);

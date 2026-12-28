@@ -2678,7 +2678,7 @@ than one manager at once and merging across them is a later PR's.
   as `computers` says. `more` is set when any computer said so itself, or when more sessions were found than `limit` kept.
 - **One session** (#41062, search in chat over the whole session): `machine_id` asks only that computer and `session_id`
   scopes its `sessions.search` to that session, whose reply then lists up to 100 hits instead of 3. The computer's row
-  is `searched` only when every turn of the session was read: a node from before `session_id` (its reply has no
+  is `searched` only when every turn of the session was read (a large transcript is paged back to its first line within `budget_ms`; past it the row is `partial`): a node from before `session_id` (its reply has no
   `scoped`) and a session the scan does not cover (`not_covered.session`, such as an assistant conversation) are
   `partial`, and sessions other than the one asked for are never returned. The answer carries `"scoped": true`; a
   manager from before `session_id` leaves it out, and a client then treats the answer as unavailable.
