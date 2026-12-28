@@ -71,10 +71,11 @@ def write_private(path, data, mode=0o600):
 
 
 def prepare_android(directory, env):
-    certificate = required("PERSONA_ANDROID_CERTIFICATE_SHA256", env).lower()
+    certificate = required("PERSONA_ANDROID_CERTIFICATE_SHA256", env).strip().lower()
     if not SHA256.fullmatch(certificate):
         raise ConfigurationError("Android certificate digest is invalid")
-    raw = base64.b64decode(required("PERSONA_ANDROID_KEYSTORE_BASE64", env), validate=True)
+    keystore_b64 = "".join(required("PERSONA_ANDROID_KEYSTORE_BASE64", env).split())
+    raw = base64.b64decode(keystore_b64, validate=True)
     if not raw:
         raise ConfigurationError("Android keystore must not be empty")
     repository = validate_repository(required("GITHUB_REPOSITORY", env))
@@ -91,12 +92,12 @@ def prepare_android(directory, env):
         "git_url": "https://github.com/" + repository + ".git",
         "checkout": workspace,
         "branch": "main",
-        "application_id": required("PERSONA_ANDROID_APPLICATION_ID", env),
+        "application_id": required("PERSONA_ANDROID_APPLICATION_ID", env).strip(),
         "certificate_sha256": certificate,
         "state_directory": str(directory / "state"),
         "build_environment": {"ANDROID_HOME": android_home},
         "local_signing": {
-            "keystore": str(keystore), "alias": required("PERSONA_ANDROID_KEY_ALIAS", env),
+            "keystore": str(keystore), "alias": required("PERSONA_ANDROID_KEY_ALIAS", env).strip(),
             "password_command": ["/bin/sh", "-c", 'printf %s "$PERSONA_ANDROID_KEYSTORE_PASSWORD"'],
             "key_password_command": ["/bin/sh", "-c", 'printf %s "$PERSONA_ANDROID_KEY_PASSWORD"'],
         },
@@ -138,8 +139,9 @@ def prepare_apple(directory, env):
     }
     for field, target in (("PERSONA_APP_GROUP", "app_group"), ("PERSONA_WATCH_WIDGET_BUNDLE_ID", "watch_widget_bundle_id"),
                           ("PERSONA_WATCH_APP_GROUP", "watch_app_group")):
-        if env.get(field):
-            config["app"][target] = env[field]
+        value = (env.get(field) or "").strip()
+        if value:
+            config["app"][target] = value
     path = directory / "config.json"
     write_private(path, (json.dumps(config, indent=2) + "\n").encode())
     return path

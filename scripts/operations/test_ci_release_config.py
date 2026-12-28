@@ -42,6 +42,54 @@ class CIReleaseConfigTests(unittest.TestCase):
                 with self.subTest(env=env), self.assertRaises((config.ConfigurationError, ValueError)):
                     config.prepare_android(Path(directory), env)
 
+    def test_android_accepts_wrapped_base64_and_trimmed_certificate_and_apple_trims_optional_fields(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            raw_keystore = b"fixture keystore payload " * 6
+            wrapped_b64 = "\n".join(
+                base64.b64encode(raw_keystore).decode()[i:i + 64]
+                for i in range(0, len(base64.b64encode(raw_keystore)), 64)
+            ) + "\r\n"
+            android_env = {
+                "GITHUB_REPOSITORY": "nwverse/persona",
+                "ANDROID_HOME": "/sdk",
+                "GITHUB_WORKSPACE": str(root),
+                "PERSONA_ANDROID_CERTIFICATE_SHA256": "  " + ("A" * 64) + "\n",
+                "PERSONA_ANDROID_KEYSTORE_BASE64": wrapped_b64,
+                "PERSONA_ANDROID_KEY_ALIAS": "release\n",
+                "PERSONA_ANDROID_APPLICATION_ID": "example.app\n",
+            }
+            android_path = config.prepare_android(root, android_env)
+            android_data = json.loads(android_path.read_text())
+            self.assertEqual(android_data["certificate_sha256"], "a" * 64)
+            self.assertEqual(android_data["application_id"], "example.app")
+            self.assertEqual(android_data["local_signing"]["alias"], "release")
+            self.assertEqual((root / "android-release.jks").read_bytes(), raw_keystore)
+
+            apple_env = {
+                "GITHUB_REPOSITORY": "nwverse/persona",
+                "PERSONA_APPLE_API_KEY": "private-key-text",
+                "PERSONA_APPLE_API_KEY_ID": "key",
+                "PERSONA_APPLE_API_ISSUER": "issuer",
+                "PERSONA_APPLE_APP_ID": "123",
+                "PERSONA_APPLE_TEAM_ID": "team",
+                "PERSONA_APP_BUNDLE_ID": "example.app",
+                "PERSONA_TESTFLIGHT_FEEDBACK_EMAIL": "me@example.com",
+                "PERSONA_TESTFLIGHT_EXTERNAL_JSON": '{"group":"Friends"}',
+                "PERSONA_PUSH_RELAY": "https://relay.example.com/relay",
+                "PERSONA_APP_GROUP": "   \n",
+                "PERSONA_WATCH_APP_GROUP": " group.example.watch \n",
+            }
+            apple_path = config.prepare_apple(root, apple_env)
+            apple_data = json.loads(apple_path.read_text())
+            self.assertNotIn("app_group", apple_data["app"])
+            self.assertEqual(apple_data["app"]["watch_app_group"], "group.example.watch")
+
+            # Non-base64 characters remain rejected even when whitespace is stripped.
+            bad_b64_env = dict(android_env, PERSONA_ANDROID_KEYSTORE_BASE64="YWJj\nnot!base64")
+            with self.assertRaises(ValueError):
+                config.prepare_android(root, bad_b64_env)
+
     def test_apple_configuration_keeps_api_key_out_of_json_and_preserves_public_update_source(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
