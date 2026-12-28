@@ -24,6 +24,7 @@
   "views/assistant/AssistantLoadFailed.tsx",
   "views/assistant/HandoffCard.tsx",
   "views/assistant/HandoffGroup.tsx",
+  "views/assistant/HandoffTaskCard.tsx",
   "views/assistant/InboxForwardGroup.tsx",
   "views/assistant/MainChatAgentNotice.tsx",
   "views/assistant/MainRotationNotice.tsx",
