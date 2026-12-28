@@ -1,7 +1,7 @@
 // A short configuration step before the existing TaskEditor. Reviewing hands over a Task; only that editor's Add/Run
 // action can create or execute anything.
-import { useEffect, useState } from "react";
-import { api } from "../../lib/api";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { api, credentialOwner, isAbort, subscribeCredentialOwner } from "../../lib/api";
 import {
   defaultScenarioDraft,
   instantiateScenario,
@@ -22,37 +22,103 @@ import { Field, inputClass, SectionTitle } from "./parts";
 
 const HINT = "mt-1.5 px-1 text-submeta leading-relaxed text-ink-3";
 
+function readScopeKey(owner: string, readOptions?: Parameters<typeof api>[1]): string {
+  const headers: [string, string][] = [];
+  if (readOptions?.headers) {
+    new Headers(readOptions.headers).forEach((value, key) => headers.push([key.toLowerCase(), value]));
+    headers.sort(([a], [b]) => a.localeCompare(b));
+  }
+  return JSON.stringify([
+    owner,
+    readOptions?.tokenOwner ?? "",
+    readOptions?.skipManagerSelection ? 1 : 0,
+    headers,
+  ]);
+}
+
 export function ScenarioTemplateDialog({ template, readOptions, onClose, onReview }: {
   template: ScenarioDefinition;
   readOptions?: Parameters<typeof api>[1];
   onClose: () => void;
   onReview: (task: Task) => void;
 }) {
-  const [draft, setDraft] = useState<ScenarioDraft>(() => defaultScenarioDraft(template.key));
-  const [catalogs, setCatalogs] = useState<readonly ScenarioCatalog[] | null>(null);
-  const [catalogFailed, setCatalogFailed] = useState(false);
-  const [edited, setEdited] = useState(false);
+  const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
+  const catalogScope = readScopeKey(owner, readOptions);
+  const [catalogState, setCatalogState] = useState<{
+    scope: string;
+    catalogs: readonly ScenarioCatalog[] | null;
+    failed: boolean;
+  }>(() => ({ scope: catalogScope, catalogs: null, failed: false }));
+  const [draftState, setDraftState] = useState<{
+    templateKey: ScenarioDefinition["key"];
+    draft: ScenarioDraft;
+    edited: boolean;
+  }>(() => ({ templateKey: template.key, draft: defaultScenarioDraft(template.key), edited: false }));
+
+  const mountedRef = useRef(true);
+  const seqRef = useRef(0);
+  const scopeRef = useRef(catalogScope);
+  scopeRef.current = catalogScope;
+  const readOptionsRef = useRef(readOptions);
+  readOptionsRef.current = readOptions;
 
   useEffect(() => {
-    let live = true;
-    api<{ catalogs?: ScenarioCatalog[] }>("/subscriptions/catalog", readOptions).then((reply) => {
-      if (live) setCatalogs(reply.catalogs ?? []);
-    }, () => {
-      if (live) {
-        setCatalogs([]);
-        setCatalogFailed(true);
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      seqRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const opts = readOptionsRef.current;
+    const callerSignal = opts?.signal;
+    const onCallerAbort = () => controller.abort();
+    if (callerSignal) {
+      if (callerSignal.aborted) controller.abort();
+      else callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+    }
+
+    const reqSeq = ++seqRef.current;
+    const reqScope = catalogScope;
+    const reqOwner = owner;
+    const callerAuthCheck = opts?.isAuthContextCurrent;
+    const isCurrent = () =>
+      mountedRef.current &&
+      !controller.signal.aborted &&
+      seqRef.current === reqSeq &&
+      scopeRef.current === reqScope &&
+      credentialOwner() === reqOwner &&
+      (callerAuthCheck ? callerAuthCheck() : true);
+
+    setCatalogState({ scope: reqScope, catalogs: null, failed: false });
+    api<{ catalogs?: ScenarioCatalog[] }>("/subscriptions/catalog", {
+      ...opts,
+      signal: controller.signal,
+      isAuthContextCurrent: isCurrent,
+    }).then((reply) => {
+      if (isCurrent()) {
+        setCatalogState({ scope: reqScope, catalogs: reply.catalogs ?? [], failed: false });
+      }
+    }, (err) => {
+      if (isCurrent() && !isAbort(err)) {
+        setCatalogState({ scope: reqScope, catalogs: [], failed: true });
       }
     });
-    return () => { live = false; };
-  }, [readOptions]);
 
-  useEffect(() => {
-    if (catalogs === null || edited) return;
-    // An untouched PR draft moves to GitHub only when its read-only tools are confirmed. A user choice made while the
-    // catalog was loading always wins; without the capability the safe conversation fallback stays selected.
-    const preferred = defaultScenarioDraft(template.key, catalogs);
-    setDraft((current) => current.source === "conversation" && preferred.source === "github" ? preferred : current);
-  }, [catalogs, edited, template.key]);
+    return () => {
+      seqRef.current += 1;
+      controller.abort();
+      callerSignal?.removeEventListener("abort", onCallerAbort);
+    };
+  }, [catalogScope, owner]);
+
+  const catalogMatched = catalogState.scope === catalogScope;
+  const catalogs = catalogMatched ? catalogState.catalogs : null;
+  const catalogFailed = catalogMatched && catalogState.failed;
+  const edited = draftState.templateKey === template.key && draftState.edited;
+  const draft = edited ? draftState.draft : defaultScenarioDraft(template.key, catalogs);
 
   const options = scenarioSources(template.key, catalogs);
   const selected = options.find((source) => source.key === draft.source);
@@ -61,16 +127,13 @@ export function ScenarioTemplateDialog({ template, readOptions, onClose, onRevie
     : undefined;
   const problem = scenarioProblem(draft, catalogs);
   const edit = (next: Partial<ScenarioDraft>) => {
-    setEdited(true);
-    setDraft((current) => ({ ...current, ...next }));
+    setDraftState({ templateKey: template.key, draft: { ...draft, ...next }, edited: true });
   };
   const chooseSource = (source: ScenarioSourceKey) => {
-    setEdited(true);
-    setDraft((current) => withScenarioSource(current, source));
+    setDraftState({ templateKey: template.key, draft: withScenarioSource(draft, source), edited: true });
   };
   const chooseRepeat = (repeat: ScenarioDraft["repeat"]) => {
-    setEdited(true);
-    setDraft((current) => withScenarioRepeat(current, repeat));
+    setDraftState({ templateKey: template.key, draft: withScenarioRepeat(draft, repeat), edited: true });
   };
   const review = () => {
     const task = instantiateScenario(draft, catalogs);
