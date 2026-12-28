@@ -68,3 +68,35 @@ test("extractLinkPairURI rejects control characters, fragments, and extra paths 
     assert.equal(linkArguments({ action: "pair-active", value: bad }), undefined, bad);
   }
 });
+
+test("extractLinkPairURI accepts mixed-case link hosts and rejects bare fragments and empty authority markers", () => {
+  assert.equal(
+    extractLinkPairURI("persona://LINK?url=https%3A%2F%2Fhub.example&token=example"),
+    "persona://LINK?url=https%3A%2F%2Fhub.example&token=example",
+  );
+  assert.equal(
+    extractLinkPairURI("persona-link pair 'JARVIS://LINK/?url=https%3A%2F%2Fhub.example&token=example'"),
+    "jarvis://LINK/?url=https%3A%2F%2Fhub.example&token=example",
+  );
+  for (const bad of [
+    "persona://link?token=example#",
+    "persona-link pair 'persona://link?token=example#'",
+    "persona://@link?token=example",
+    "persona://link:?token=example",
+  ]) {
+    assert.equal(extractLinkPairURI(bad), undefined, bad);
+    assert.equal(linkArguments({ action: "pair-active", value: bad }), undefined, bad);
+  }
+});
+
+test("linkArguments rejects non-string command values and unsafe rename flags or control characters", () => {
+  for (const badValue of [123, {}, [], true] as unknown[]) {
+    assert.equal(linkArguments({ action: "rename", value: badValue as string }), undefined);
+    assert.equal(linkArguments({ action: "pair-active", value: badValue as string }), undefined);
+    assert.equal(linkArguments({ action: "pair-passive", value: badValue as string }), undefined);
+  }
+  for (const badRename of ["--reset", "--help", "-x", "my\nmac", "my\rmac", "my\u0000mac", "my\u007fmac"]) {
+    assert.equal(linkArguments({ action: "rename", value: badRename }), undefined, badRename);
+  }
+  assert.deepEqual(linkArguments({ action: "rename", value: "Studio Mac" }), { args: ["name", "Studio Mac"] });
+});

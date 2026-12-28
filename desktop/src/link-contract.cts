@@ -16,16 +16,21 @@ export function extractLinkPairURI(raw: string): string | undefined {
   if (!trimmed) return undefined;
   let candidate: string | undefined;
   if (/^(?:persona|jarvis):\/\/link(?:[/?#]|$)/i.test(trimmed)) {
-    if (/[\s\u0000-\u001f\u007f]/.test(trimmed)) return undefined;
+    if (/[\s\u0000-\u001f\u007f#]/.test(trimmed)) return undefined;
     candidate = trimmed;
   } else {
     candidate = trimmed.match(/(?:persona|jarvis):\/\/link\/?\?[^\s'"<>]+/i)?.[0];
-    if (!candidate || /[\u0000-\u001f\u007f]/.test(candidate)) return undefined;
+    if (!candidate || /[\u0000-\u001f\u007f#]/.test(candidate)) return undefined;
   }
+  const schemeEnd = candidate.indexOf("://");
+  const rest = schemeEnd === -1 ? "" : candidate.slice(schemeEnd + 3);
+  const authEnd = rest.search(/[/?#]/);
+  const authority = authEnd === -1 ? rest : rest.slice(0, authEnd);
+  if (authority.includes("@") || authority.includes(":")) return undefined;
   try {
     const parsed = new URL(candidate);
     return (parsed.protocol === "persona:" || parsed.protocol === "jarvis:")
-      && parsed.host === "link"
+      && parsed.host.toLowerCase() === "link"
       && (!parsed.pathname || parsed.pathname === "/")
       && !parsed.username && !parsed.password && !parsed.port && !parsed.hash
       && parsed.search
@@ -37,6 +42,8 @@ export function extractLinkPairURI(raw: string): string | undefined {
 }
 
 export function linkArguments(command: LinkCommand): { args: string[]; stdin?: string } | undefined {
+  if (!command || typeof command !== "object") return undefined;
+  if (command.value !== undefined && typeof command.value !== "string") return undefined;
   const value = command.value?.trim() ?? "";
   switch (command.action) {
     case "status": return { args: ["status", "--json"] };
@@ -45,7 +52,7 @@ export function linkArguments(command: LinkCommand): { args: string[]; stdin?: s
     case "node-install": return { args: ["node", "install"] };
     case "plugin-install": return { args: ["plugin", "install"] };
     case "plugin-uninstall": return { args: ["plugin", "uninstall"] };
-    case "rename": return value.length > 0 && value.length <= 40 ? { args: ["name", value] } : undefined;
+    case "rename": return value.length > 0 && value.length <= 40 && !value.startsWith("-") && !/[\u0000-\u001f\u007f]/.test(value) ? { args: ["name", value] } : undefined;
     case "pair-active": {
       const linkURI = extractLinkPairURI(value);
       return linkURI ? { args: ["pair", "-"], stdin: linkURI } : undefined;
