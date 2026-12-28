@@ -200,13 +200,23 @@ import XCTest
     }
 
     func testAgentListHistorySearchAndReturn() throws {
-        try launch(["-openAssistant", main])
+        try launch(["-openAssistant", main, "-probes", "YES"])
         func enterAgents() {
+            XCTAssertTrue(app.waitAgentsDrawn(false), app.shellTrace)
             if item("phone-tab-agents").exists { tap("phone-tab-agents") }
             else { tap("phone-tab-more"); tap("more-card-agents") }
+            XCTAssertTrue(app.waitAgentsDrawn(true), app.shellTrace)
+            XCTAssertFalse(app.shellShown?.isMore ?? true)
         }
         let exact = app.staticTexts.matching(identifier: "chat.scrollState")
             .matching(NSPredicate(format: "label CONTAINS %@", "key=" + agent)).firstMatch
+        func verifyFront() {
+            XCTAssertTrue(app.waitAgentsDrawn(true), app.shellTrace)
+            XCTAssertTrue(exact.waitForExistence(timeout: 15))
+            XCTAssertTrue(item("phone-agent-history").isHittable)
+            XCTAssertTrue(item("chat.more").isHittable)
+            XCTAssertEqual(app.shellShown?.drawerOpen, false)
+        }
         XCTAssertTrue(item("assistant-sidebar-button").waitForExistence(timeout: 15))
         enterAgents()
         if item("phone-agent-history").waitForExistence(timeout: 2) { tap("phone-agent-history") }
@@ -218,7 +228,7 @@ import XCTest
         let row = app.descendants(matching: .any).matching(NSPredicate(format: "identifier == %@ AND label CONTAINS %@", "agents.row", "小组件")).firstMatch
         XCTAssertTrue(row.waitForExistence(timeout: 10))
         row.tap()
-        XCTAssertTrue(exact.waitForExistence(timeout: 15))
+        verifyFront()
         tap("phone-agent-history")
         XCTAssertTrue(item("phone-agent-close").waitForExistence(timeout: 10))
         XCTAssertFalse(item("chat.more").isHittable)
@@ -232,12 +242,74 @@ import XCTest
         tap("phone-tab-assistant")
         XCTAssertTrue(item("assistant-sidebar-button").waitForExistence(timeout: 10))
         enterAgents()
-        XCTAssertTrue(exact.waitForExistence(timeout: 10))
+        verifyFront()
         app.terminate()
-        try launch()
+        try launch(["-probes", "YES"])
         XCTAssertTrue(item("assistant-sidebar-button").waitForExistence(timeout: 15))
         enterAgents()
-        XCTAssertTrue(exact.waitForExistence(timeout: 15))
+        verifyFront()
+    }
+
+    /// Default mock: two different Agent sessions wait, one with several cards. A waiting
+    /// session has one home even if it would otherwise be pinned, running or recently updated.
+    func testAgentGroupsAndAnotherAgentsRequest() throws {
+        try launch(["-openSession", agent, "-probes", "YES", "-dev.compact", "YES"])
+        let history = item("phone-agent-history")
+        XCTAssertTrue(history.waitForExistence(timeout: 20))
+        XCTAssertTrue(app.waitAgentsDrawn(true), app.shellTrace)
+        eventually("the shell reports other Agents waiting", within: 12) {
+            guard history.isHittable, let value = history.value as? String, !value.isEmpty else { return ["No waiting badge"] }
+            return []
+        }
+        tap("phone-agent-history")
+        let target = "macbook/a1f3c2d4-0000-4000-8000-000000000002"
+        let photos = "studio/a1f3c2d4-0000-4000-8000-000000000005"
+        eventually("the three visible sections have disjoint session keys", within: 15) {
+            guard self.item("phone-agent-close").isHittable, self.item("agents-new").isHittable,
+                  let groups = self.app.probe("phone-agent-groups", as: [String: [String]].self, page: "agents"),
+                  let needs = groups["needs"], needs.contains(target), needs.contains(photos),
+                  let running = groups["running"], running.contains(self.agent),
+                  let recent = groups["recent"], !recent.isEmpty else { return ["Waiting for grouped list"] }
+            let keys = needs + running + recent
+            return Set(keys).count == keys.count ? [] : ["One Agent appears more than once"]
+        }
+        let pending = app.descendants(matching: .any).matching(NSPredicate(format: "identifier == %@ AND label CONTAINS %@", "agents.interaction", "单元测试")).firstMatch
+        XCTAssertTrue(pending.waitForExistence(timeout: 8) && pending.isHittable)
+        pending.tap()
+        let exact = app.staticTexts.matching(identifier: "chat.scrollState")
+            .matching(NSPredicate(format: "label CONTAINS %@", "key=" + target)).firstMatch
+        XCTAssertTrue(exact.waitForExistence(timeout: 12))
+        XCTAssertTrue(app.waitAgentsDrawn(true), app.shellTrace)
+        XCTAssertTrue(history.isHittable && item("chat.more").isHittable)
+        XCTAssertEqual(app.shellShown?.drawerOpen, false)
+    }
+
+    func testAgentTitleIsStaticAndInfoLivesInMore() throws {
+        for disconnected in [false, true] {
+            let extra = disconnected ? ["-showConnection", "waiting"] : []
+            try launch(["-openSession", agent, "-probes", "YES"] + extra)
+            let title = item("chat.title")
+            XCTAssertTrue(title.waitForExistence(timeout: 20))
+            XCTAssertTrue(app.waitAgentsDrawn(true), app.shellTrace)
+            XCTAssertFalse(app.buttons["chat.title"].exists)
+            let point = position("chat.title")
+            point.tap()
+            point.press(forDuration: 0.7)
+            XCTAssertFalse(app.sheets.firstMatch.exists)
+            XCTAssertFalse(app.popovers.firstMatch.exists)
+            XCTAssertFalse(app.menus.firstMatch.exists)
+            XCTAssertTrue(item("chat.more").isHittable)
+            tap("chat.more")
+            let action = disconnected ? "chat-connection-action" : "chat-overview-action"
+            XCTAssertTrue(item(action).waitForExistence(timeout: 8), action)
+            tap(action)
+            if disconnected {
+                XCTAssertTrue(app.popovers.firstMatch.waitForExistence(timeout: 8))
+            } else {
+                XCTAssertTrue(app.sheets.firstMatch.waitForExistence(timeout: 8))
+            }
+            app.terminate()
+        }
     }
 
     func testTitleAndMoreMenuInOrdinaryAndMainChats() throws {

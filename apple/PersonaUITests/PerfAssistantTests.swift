@@ -171,7 +171,7 @@ final class PerfAssistantTests: PerfTestCase {
         let before = ProcessInfo.processInfo.environment["PERSONA_PERF_AGENT_BASELINE"] == "1"
         let key = "macbook/a1f3c2d4-0000-4000-8000-000000000001"
         launch(["-labs.phoneChats", "YES", "-showScrollState", "YES", "-openSession", key, "-dev.openChat", "",
-                "-AppleLanguages", "(zh-Hans)", "-holdChromeOpen", "YES"])
+                "-AppleLanguages", "(zh-Hans)", "-holdChromeOpen", "YES", "-probes", "YES"])
         let exact = app.staticTexts.matching(identifier: "chat.scrollState")
             .matching(NSPredicate(format: "label CONTAINS %@", "key=" + key)).firstMatch
         let list = app.buttons["agents-new"].firstMatch
@@ -182,16 +182,28 @@ final class PerfAssistantTests: PerfTestCase {
             control.tap()
         }
         func verifyAgents() {
-            if before { see(list, "the baseline list") }
-            else { see(exact, "the exact Agent, not just its tab") }
+            XCTAssertTrue(app.waitAgentsDrawn(true), app.shellTrace)
+            XCTAssertEqual(app.shellShown?.drawerOpen, false)
+            if before {
+                XCTAssertTrue(see(list, "the baseline list").isHittable)
+            } else {
+                see(exact, "the exact Agent, not just its tab")
+                XCTAssertTrue(see(app.buttons["phone-agent-history"].firstMatch, "Agent history").isHittable)
+            }
+        }
+        func verifyChats() {
+            XCTAssertTrue(app.waitAgentsDrawn(false), app.shellTrace)
+            XCTAssertEqual(app.shellShown?.drawerOpen, false)
+            XCTAssertTrue(see(assistant, "Chats in front").isHittable)
         }
         see(exact, "the synthetic Agent", timeout: 30)
+        XCTAssertTrue(app.waitAgentsDrawn(true), app.shellTrace)
         if before {
             // The previous trial hides the strip on pushed Agent details.
             app.buttons["返回"].firstMatch.tap()
         }
         tap("phone-tab-assistant")
-        see(assistant, "Chats")
+        verifyChats()
         if app.descendants(matching: .any)["phone-tab-agents"].firstMatch.exists {
             tap("phone-tab-agents")
         } else {
@@ -200,18 +212,18 @@ final class PerfAssistantTests: PerfTestCase {
         }
         verifyAgents()
         tap("phone-tab-assistant")
-        see(assistant, "Chats before measuring")
+        verifyChats()
         measureTransition(navigation: false) {
             darwinPost("com.persona.perf.tab.chats")
             RunLoop.current.run(until: Date().addingTimeInterval(1))
             darwinPost("com.persona.perf.tab.assistant")
             RunLoop.current.run(until: Date().addingTimeInterval(1))
         }
-        see(assistant, "Chats after measuring")
+        verifyChats()
         darwinPost("com.persona.perf.tab.chats")
         verifyAgents()
         darwinPost("com.persona.perf.tab.assistant")
-        see(assistant, "Chats after the verified return")
+        verifyChats()
     }
 
     /// The task board sheet from the action bar's Progress tray (#2879), presented and closed.

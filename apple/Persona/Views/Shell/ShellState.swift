@@ -317,14 +317,19 @@ import SwiftUI
     func pick(_ choice: ShellTabChoice) {
         Keyboard.dismiss()
         #if os(iOS)
-        if phoneChats, choice != .page(1) { model?.phoneChats.agents.cancelRestore() }
+        if phoneChats {
+            switch choice {
+            case .more, .pin: model?.leavePhoneAgentRequest()
+            case .page: break // An actual tab change invalidates its requests in selectedTab.
+            }
+        }
         if phoneChats, choice == .page(1), !phoneAgentPath.isEmpty {
             phoneAgentPath = NavigationPath()
         }
         if phoneChats, case .page(1) = choice, page == 1, !isCoveringTab, let model {
             // Reselecting the visible destination explicitly asks for the list. Coming back from
             // More is an entry, even though More leaves selectedTab unchanged underneath it.
-            model.phoneChats.agents.cancelRestore()
+            model.leavePhoneAgentRequest()
             if model.phoneChats.agents.selected != nil { drawer.open() }
             return
         }

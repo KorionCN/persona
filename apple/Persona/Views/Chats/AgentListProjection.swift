@@ -363,7 +363,7 @@ nonisolated struct AgentListProjection: Sendable {
     /// Bot Home Chats omitted from this projection because Bots is shown and lists them (#42034).
     var omittedBotHomeKeys = Set<SessionKey>()
     /// The same request home must not be repeated as an ordinary chat (even when pinned).
-    nonisolated struct PhoneRows {
+    struct PhoneRows: Sendable {
         var running: [Session] = []
         var recent: [Session] = []
 

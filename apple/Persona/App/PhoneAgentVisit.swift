@@ -8,6 +8,58 @@ import PersonaWire
 @MainActor @Observable final class PhoneAgentVisit {
     typealias Scope = PhoneChatResume.Scope
 
+    /// A callback can outlive the tree, an owner switch, or a later open of exactly the same key.
+    /// A launch request may precede the first binding, but never transfers between two owners.
+    nonisolated struct Request: Equatable, Sendable {
+        let serial: Int
+        let owner: Scope?
+        let group: String
+        let account: String?
+
+        @MainActor init(in model: AppModel, group: String) {
+            serial = model.agentsNavigationRevision
+            owner = model.phoneChatScope
+            self.group = group
+            account = model.phoneAccount(in: group)
+        }
+
+        @MainActor func ownsResponse(in model: AppModel) -> Bool {
+            model.usesPhoneChats && (owner == nil || model.phoneChatScope == owner)
+                && (account == nil || model.phoneAccount(in: group) == account)
+        }
+
+        @MainActor func current(in model: AppModel) -> Bool {
+            serial == model.agentsNavigationRevision && ownsResponse(in: model)
+        }
+    }
+
+    enum Target {
+        case agent(SessionKey)
+        case personal(PersonalAgentSession)
+    }
+
+    /// Consume once, only from the front stack. A stale completion must not clear a newer event.
+    func take(_ request: Request, in model: AppModel) -> Target? {
+        guard request.serial == model.agentsNavigationRevision, model.phoneAgentRequest == request,
+              model.openChat != nil || model.openPersonalAgent != nil else { return nil }
+        guard request.ownsResponse(in: model), model.selectedTabNow == .chats,
+              model.tabRouter?.isCoveringTab != true else {
+            model.leavePhoneAgentRequest()
+            return nil
+        }
+        if let key = model.openChat {
+            open(key, in: model)
+            model.openChat = nil
+            return .agent(key)
+        }
+        if let bot = model.openPersonalAgent {
+            showList()
+            model.openPersonalAgent = nil
+            return .personal(bot)
+        }
+        return nil
+    }
+
     nonisolated struct Place: Equatable, Sendable {
         let key: SessionKey
         let space: String
@@ -65,26 +117,25 @@ import PersonaWire
         return model.sideParent(of: row.key) == nil && model.localChildHome(row.key) == nil
     }
 
-    /// Only a visit to Agents may resume. Do not subscribe to a missing row or mark it read just
-    /// because it was in a preference. An exact lookup can find a row outside the current page.
-    func enter(in model: AppModel, lookup: ((SessionKey) -> Void)? = nil) {
+    /// Only a visit to Agents may resume. Never read a missing row's messages or mark it seen
+    /// just because it was in a preference. A detail lookup can find it outside the current page.
+    /// The caller can await the coalescing fetch, not its outcome. Only publication completes a visit.
+    @discardableResult func enter(in model: AppModel) -> Task<Void, Never>? {
         guard model.usesPhoneChats, let owner = model.phoneChatScope, model.openChat == nil,
-              model.openPersonalAgent == nil else { return }
-        if owner != model.phoneChats.scope { model.phoneChats.resume(owner, in: model) }
+              model.openPersonalAgent == nil else { return nil }
         bind(owner)
         cancelRestore()
-        guard let place = saved else { showList(); return }
+        guard let place = saved else { showList(); return nil }
         if model.latest(place.key) != nil {
             restore(place, in: model)
-            return
+            return nil
         }
         showList()
-        guard !model.isDeletedConversation(place.key) else { forget(place.key); return }
+        guard !model.isDeletedConversation(place.key) else { forget(place.key); return nil }
         pending = model.agentsNavigationRevision
         // A second request may join an in-flight read and return before the row. Reconciliation
         // runs on publication, not on return from this call. No polling or cancellation of shared IO.
-        if let lookup { lookup(place.key); return }
-        Task { [weak self, weak model] in
+        return Task { [weak self, weak model] in
             guard let self, let model, self.pending != nil, self.saved == place, self.scope == owner else { return }
             await model.refreshSessionDetail(place.key)
         }
@@ -135,6 +186,14 @@ import PersonaWire
     func invalidateRestoration(of key: SessionKey) {
         guard key == saved?.key else { return }
         if restoring || pending != nil { forget(key) }
+    }
+
+    /// Only a complete landing for this owner can evict a previously listed selection. A first
+    /// visit with no row is still waiting for exact detail, not an empty or filtered window.
+    func landedCompleteList(group: String, manager: String?, in model: AppModel) {
+        guard let key = selected, key == saved?.key, key.group == group, model.latest(key) == nil,
+              manager?.isEmpty != false || manager == scope?.assistant else { return }
+        forget(key)
     }
 
     func forget(_ key: SessionKey) {

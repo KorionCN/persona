@@ -672,7 +672,8 @@ final class AppModel {
             if openChat != nil {
                 agentsNavigationRevision += 1
                 #if os(iOS)
-                if usesPhoneChats {
+                if usesPhoneChats, let key = openChat {
+                    phoneAgentRequest = .init(in: self, group: key.group)
                     phoneChats.agents.cancelRestore()
                     if openPersonalAgent != nil { openPersonalAgent = nil }
                 }
@@ -682,8 +683,30 @@ final class AppModel {
     }
     /// The side session to show over its parent's chat once that chat is on screen (`openChat`); taken by the chat.
     var sideLanding: SideLanding?
-    /// Cancels deferred list resets even after a newer targeted open has already been consumed.
-    @ObservationIgnored private(set) var agentsNavigationRevision = 0
+    /// Every nonempty assignment is a request, even two links to different messages in the
+    /// same Agent. The phone root watches this serial instead of comparing session keys.
+    private(set) var agentsNavigationRevision = 0
+    #if os(iOS)
+    @ObservationIgnored private(set) var phoneAgentRequest: PhoneAgentVisit.Request?
+
+    /// Cancel only navigation. An in-flight detail read can still serve another subscriber.
+    func leavePhoneAgentRequest() {
+        guard usesPhoneChats else { return }
+        phoneChats.agents.cancelRestore()
+        archivedLinkLookup?.cancel()
+        archivedLinkLookup = nil
+        provisionalChat = nil
+        if let key = openChat {
+            if latestAnswerFor == key { latestAnswerFor = nil }
+            if messageJump?.key == key { messageJump = nil }
+            if sideLanding?.parent == key { sideLanding = nil }
+        }
+        openChat = nil
+        openPersonalAgent = nil
+        phoneAgentRequest = nil
+        agentsNavigationRevision &+= 1
+    }
+    #endif
     /// An external link without a group can open the first hub before any hub has listed its sessions.
     @ObservationIgnored private var provisionalChat: (key: SessionKey, latestAnswer: Bool, revision: Int)?
     /// An explicit Agents-tab selection returns to its list; targeted opens do not change this request.
@@ -695,7 +718,7 @@ final class AppModel {
     /// A home tap is distinct from an open request. Only the opt-in phone root resumes an Agent.
     func selectHomeTab(_ tab: AppTab) {
         #if os(iOS)
-        if tab == .chats, usesPhoneChats, (tabRouter as? ShellState)?.phoneChats != false {
+        if usesPhoneChats, (tabRouter == nil || (tabRouter as? ShellState)?.phoneChats == true), tab == .chats {
             if selectedTab != tab { selectedTab = tab }
             phoneChats.agents.enter(in: self)
             return
@@ -718,6 +741,7 @@ final class AppModel {
                 agentsNavigationRevision += 1
                 #if os(iOS)
                 if usesPhoneChats {
+                    phoneAgentRequest = .init(in: self, group: hub?.group ?? "")
                     phoneChats.agents.cancelRestore()
                     if openChat != nil { openChat = nil }
                 }
@@ -791,10 +815,10 @@ final class AppModel {
             // The shell routes it now, not when a view is next drawn (docs/apple/shell.md).
             // Forward same-tab assignments while the router covers the tab with More or a pinned place (#39284).
             if selectedTab != oldValue || tabRouter?.isCoveringTab == true { tabRouter?.route(selectedTab, in: self) }
-            // A to-dos push held while the Persona tab was not in front is read as it comes back.
             #if os(iOS)
-            if selectedTab != .chats { phoneChats.agents.cancelRestore() }
+            if usesPhoneChats, oldValue == .chats, selectedTab != .chats { leavePhoneAgentRequest() }
             #endif
+            // A to-dos push held while the Persona tab was not in front is read as it comes back.
             if selectedTab != oldValue { TodoStore.frontChanged() }
             #if os(visionOS)
             // The Inbox's own tab, which the TabView keeps up: picked, or routed to again while in front (a widget).
@@ -1483,6 +1507,7 @@ final class AppModel {
         #if os(iOS)
         if usesPhoneChats, let old = phoneChats.scope, let next = phoneChatScope,
            old.group == next.group, old.account != next.account {
+            if phoneAgentRequest?.owner == old || archivedLinkLookup != nil { leavePhoneAgentRequest() }
             phoneChats.changedPairing(from: old, to: next, in: self)
             phoneChats.resume(next, in: self)
         }
@@ -3916,8 +3941,14 @@ final class AppModel {
 
     private func loadSessionDetail(_ key: SessionKey, api: APIClient, listHint: String?, read: DetailRead) async {
         let generation = read.listGeneration
+        #if os(iOS)
+        let account = usesPhoneChats ? phoneAccount(in: key.group) : nil
+        #endif
         func current() -> Bool {
-            !Task.isCancelled && detailReads[key] === read && generation == read.listGeneration
+            #if os(iOS)
+            if let account, phoneAccount(in: key.group) != account || !api.sameSettingsScope(as: self.api(key.group)) { return false }
+            #endif
+            return !Task.isCancelled && detailReads[key] === read && generation == read.listGeneration
                 && self.api(key.group)?.config.url == api.config.url && !isDeletedConversation(key)
         }
         #if canImport(PersonaAgentSwitch)
@@ -5887,6 +5918,9 @@ final class AppModel {
         // manager held rows; a row of this filter that really left the list (deleted, archived) still drops.
         retainHeldSessionRows(&updates, group: group, manager: manager)
         applySessions(updates)
+        #if os(iOS)
+        phoneChats.agents.landedCompleteList(group: group, manager: manager, in: self)
+        #endif
     }
 
     /// Keys of chats this group is still showing or streaming: candidates to keep across a filtered complete landing.
@@ -6146,6 +6180,9 @@ final class AppModel {
             for id in remove {
                 let key = SessionKey(group: group, machineID: machineID, sessionID: id)
                 if resolvingLink == key { resolvingLink = nil }
+                #if os(iOS)
+                if usesPhoneChats, !upsert.contains(where: { $0.key == key }) { phoneChats.agents.forget(key) }
+                #endif
                 detailReads[key]?.listGeneration &+= 1
                 detailAt[key] = nil
                 if sessionIndex[key]?.unlisted == true {

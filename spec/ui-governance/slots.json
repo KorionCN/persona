@@ -579,11 +579,14 @@
           "builders": ["menuItems", "sessionActions", "phoneChatActions", "availableSessionActions"],
           "bindings": ["knowledgeShortcut", "menu", "namePill", "newChatShortcut", "sidebarFace", "moshiCenter", "moshiTrailing", "MoshiTopBarDrawerFace", "AssistantTopBarMenuView", "sessionAction", "copySessionIDMenuItem", "PhoneHeaderVisibility"]
         },
-        "apple/Persona/Views/Chats/PhoneAgentHome.swift": {"bindings": ["PhoneAgentHistoryButton"]},
         "apple/Persona/Views/Chat/ChatView.swift": {
           "containers": ["devChrome", "foldingAgentChrome", "phoneAgentChrome", "phoneAgentDetails", "headerRowOne", "sideHeader", "sideHeaderRows", "toolbar"],
           "builders": ["hostedMenuActions", "legacyMoreMenuItems", "moreMenuItems", "sideButtons"],
           "bindings": [
+            "AgentCapsuleDrawerFace",
+            "agentCapsuleTitleLabel",
+            "agentCapsuleTitleControl",
+            "compactTitleControl",
             "headerBack",
             "headerBackButton",
             "hostedMenuItems",
@@ -622,10 +625,8 @@
       "adapter": "swiftui",
       "binding": {
         "apple/Persona/Views/Chats/PhoneAgentHome.swift": {
-          "containers": ["PhoneAgentList", "bar", "directory"], "bindings": ["open", "creation", "close"]
-        },
-        "apple/Persona/Views/Chats/ChatsView.swift": {
-          "containers": ["phoneFilters", "phoneGroups"], "bindings": ["agentNavigationLink", "openFromSearch", "openFromList", "needsYouSection"]
+          "containers": ["PhoneAgentList", "PhoneAgentListTitle", "PhoneAgentSearch", "directory"],
+          "bindings": ["open", "creation", "close", "dismiss", "claimList"]
         },
         "apple/Persona/Views/Chats/AgentsMenus.swift": {
           "containers": ["AgentsListMenu", "AgentRowMenu", "PinnedAgentOrderMenu", "SpaceHeaderMenu", "AgentsGroupingMenu"]

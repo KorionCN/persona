@@ -159,6 +159,7 @@ import UIKit
     /// Reopen the regular layout's place before turning off the trial, while neither setter writes it back.
     func leave(in model: AppModel) {
         guard enabled else { return }
+        model.leavePhoneAgentRequest()
         applying = true
         defer { applying = false; setEnabled(false) }
         let original = Choice(saved: defaults.string(forKey: "assistant.current"), group: model.hub?.group ?? "")

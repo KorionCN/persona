@@ -492,6 +492,14 @@ steady typing.
   behind a page, `safeAreaInsets.top` was 0 where the page's was 82, and the top bar's region ran on under the clock. Ask the
   enclosing view controller's view for the layout guide and the insets (`StatusBarRow`).
 
+## Agent restoration waits for publication, not a fetch return (#47664)
+
+A second detail read of the same key can join a running fetch and return before either request has a row.
+Keep the scoped intent until a valid publication, a confirmed removal or a newer choice. Cancelling a visit must not
+cancel another subscriber's read. A filtered page is not a deletion. Conversely, two notifications can carry the
+same key but different message targets. Observe the request serial, not just the key. Consume it once, after the
+stack settles, checking ownership, the visible page and the serial again. A server URL alone does not identify a pairing.
+
 ## Tab selection and targeted opens are different navigation intents (#5641)
 
 - An Agent pushed on Assistant's stack still uses the dev chat view, which writes the shared last-opened Agent marker.

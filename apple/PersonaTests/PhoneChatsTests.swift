@@ -14,6 +14,10 @@ import Testing
         let name = "test-phone-" + UUID().uuidString
         let defaults = try #require(UserDefaults(suiteName: name))
         defer { defaults.removePersistentDomain(forName: name) }
+        try body(makePhone(name: name, defaults: defaults), defaults)
+    }
+
+    private func makePhone(name: String, defaults: UserDefaults) throws -> AppModel {
         let folder = FileManager.default.temporaryDirectory.appending(path: name)
         let registry = HubRegistry(hubs: [PairedHub(id: "first", config: ServerConfig(url: URL(string: "https://example.com")!, token: "sample"))])
         let model = AppModel(stateFolder: folder, readHubRegistry: { .registry(registry) }, hubSelectionDefaults: defaults,
@@ -28,7 +32,7 @@ import Testing
         let scope = try #require(model.phoneChatScope)
         model.phoneChats.setEnabled(true)
         model.phoneChats.resume(scope, in: model)
-        try body(model, defaults)
+        return model
     }
 
     @Test func inheritedOrderAllowsFourAndPreservesUnavailableSlots() {
@@ -250,37 +254,130 @@ import Testing
         }
     }
 
-    @Test func coalescedLookupRestoresOnPublicationButCannotStealANewerChoice() throws {
+    @Test func duplicateKeyRequestsDeliverOnlyTheLatestMessageOnce() throws {
         try withPhone { model, _ in
+            var agent = try session("target")
+            agent.assistant = false
+            model.adopt(agent)
             let visit = model.phoneChats.agents
-            var a = try session("agent-a"), b = try session("agent-b")
-            a.assistant = false
-            b.assistant = false
-            model.selectedTab = .chats
-            model.applySessions([a.machineRef: [a, b]])
-            visit.open(a.key, in: model)
-            visit.showList()
-            model.applySessions([a.machineRef: [b]])
-            var joined: [SessionKey] = []
-            visit.enter(in: model) { joined.append($0) }
+            model.openLinked(agent.key, item: "earlier")
+            let first = try #require(model.phoneAgentRequest)
+            model.openLinked(agent.key, item: "later")
+            let second = try #require(model.phoneAgentRequest)
+            #expect(second.serial > first.serial)
+            #expect(visit.take(first, in: model) == nil)
+            #expect(model.openChat == agent.key && model.messageJump?.item == "later")
+            #expect(visit.take(second, in: model) != nil)
+            #expect(visit.selected == agent.key && model.openChat == nil && model.messageJump?.item == "later")
+            #expect(visit.take(second, in: model) == nil)
+            model.openLinked(agent.key, item: "abandoned")
+            let third = try #require(model.phoneAgentRequest)
             model.selectedTab = .assistant
-            model.selectedTab = .chats
-            visit.enter(in: model) { joined.append($0) }
-            #expect(joined == [a.key, a.key] && visit.selected == nil)
-            model.applySessions([a.machineRef: [a, b]])
-            #expect(visit.selected == a.key && visit.pending == nil)
-            visit.showList()
-            model.applySessions([a.machineRef: [b]])
-            visit.enter(in: model) { _ in }
-            visit.cancelRestore() // search, create or explicit list
-            model.applySessions([a.machineRef: [a, b]])
-            #expect(visit.selected == nil)
-            model.applySessions([a.machineRef: [b]])
-            visit.enter(in: model) { _ in }
-            visit.open(b.key, in: model)
-            model.applySessions([a.machineRef: [a, b]])
-            #expect(visit.selected == b.key && visit.saved?.key == b.key)
+            #expect(visit.take(third, in: model) == nil)
+            #expect(model.openChat == nil && model.messageJump == nil && model.selectedTab == .assistant)
+            model.selectHomeTab(.chats)
+            #expect(visit.selected == agent.key)
+            model.openLinked(agent.key, item: "obsolete")
+            let old = try #require(model.phoneAgentRequest)
+            var next = agent
+            next.sessionID = "other"
+            model.adopt(next)
+            model.openLinked(next.key, item: "latest")
+            #expect(visit.take(old, in: model) == nil)
+            let last = try #require(model.phoneAgentRequest)
+            #expect(visit.take(last, in: model) != nil)
+            #expect(visit.selected == next.key && model.messageJump?.item == "latest")
         }
+    }
+
+    @Test(arguments: ["detail", "list", "search", "select", "link", "switchOff", "manager"])
+    func coalescedLookupRestoresOnPublicationButCannotStealANewerChoice(event: String) async throws {
+        let name = "test-phone-" + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let model = try makePhone(name: name, defaults: defaults)
+        var a = try session("agent-a"), b = try session("agent-b")
+        a.assistant = false
+        b.assistant = false
+        let visit = model.phoneChats.agents
+        model.selectedTab = .chats
+        model.applySessions([a.machineRef: [a, b]])
+        visit.open(a.key, in: model)
+        visit.showList()
+        model.applySessions([a.machineRef: [b]])
+
+        // Hold a real detail read across a tab round trip. The second call joins the running
+        // FetchHint and returns *before* the owner of the read publishes its result.
+        let hub = FakeHub()
+        let list = "/api/v1/sessions"
+        var api = hub.client
+        api.sessionLookup = true
+        model.apiForTests = api
+        let (arrivals, started) = AsyncStream<Void>.makeStream()
+        let (release, finish) = AsyncStream<Void>.makeStream()
+        let answer = Data(#"{"sessions":[{"machine_id":"box","session_id":"agent-a","manager":"assistant","title":"A","status":"idle"}],"total":1,"revision":"one"}"#.utf8)
+        hub.onAsync("GET", list) { _ in
+            started.yield(())
+            for await _ in release { break }
+            try Task.checkCancellation()
+            return answer
+        }
+        let first = try #require(visit.enter(in: model))
+        for await _ in arrivals { break }
+        model.selectedTab = .assistant
+        model.selectedTab = .chats
+        let joined = try #require(visit.enter(in: model))
+        await joined.value
+        #expect(hub.sent("GET", list).count == 1)
+        #expect(visit.pending != nil && visit.selected == nil)
+        switch event {
+        case "list": model.applySessions([a.machineRef: [a, b]])
+        case "search": visit.cancelRestore()
+        case "select": visit.open(b.key, in: model)
+        case "link": model.open(b.key)
+        case "switchOff": model.setPhoneChats(false)
+        case "manager": visit.bind(.init(group: "", account: "other", assistant: "second"))
+        default: break
+        }
+        finish.finish()
+        await first.value
+        started.finish()
+        #expect(!first.isCancelled)
+        #expect(visit.pending == nil)
+        switch event {
+        case "detail", "list": #expect(visit.selected == a.key)
+        case "select": #expect(visit.selected == b.key && visit.saved?.key == b.key)
+        case "link": #expect(model.openChat == b.key && visit.selected == nil)
+        default: #expect(visit.selected == nil)
+        }
+    }
+
+    @Test func replacementAtTheSameAddressRejectsLateLinksAndNewAgentReturns() async throws {
+        let name = "test-agent-link-" + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let model = try makePhone(name: name, defaults: defaults)
+        let key = SessionKey(machineID: "box", sessionID: "abcd1234")
+        let hub = FakeHub()
+        var api = hub.client
+        api.sessionLookup = true
+        model.apiForTests = api
+        let creation = PhoneAgentVisit.Request(in: model, group: key.group)
+        hub.on("GET", "/api/v1/sessions") { _ in
+            model.registry.hubs[0].id = "replacement"
+            model.buildLinks()
+            return Data(#"{"sessions":[{"machine_id":"box","session_id":"abcd1234","status":"idle","title":"Previous"}],"total":1}"#.utf8)
+        }
+        model.openLinkedAgent(key, item: "old-message")
+        await model.archivedLinkLookup?.value
+        #expect(!hub.sent("GET", "/api/v1/sessions").isEmpty)
+        #expect(!creation.ownsResponse(in: model))
+        #expect(model.openChat == nil && model.messageJump == nil && model.latest(key) == nil)
+        let next = PhoneAgentVisit.Request(in: model, group: key.group)
+        model.openChat = key
+        #expect(next.ownsResponse(in: model) && !next.current(in: model))
+        #expect(model.phoneChats.agents.saved == nil)
+        await model.phoneChats.replacement?.value
     }
 
     @Test func replacingAPairingInTheSameGroupCannotInheritDraftsOrOverrideADirectOpen() async throws {

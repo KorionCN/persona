@@ -1728,6 +1728,18 @@ Android's `JMenu` takes a choice list in groups: an action can open a group with
   changing the owner discards the edit. Keep a full touch target for each shortcut even at the smallest width.
   `Theme.PhoneChats` owns the inset, tile and strip metrics, hold threshold and history travel. Reduce Transparency
   uses an opaque page and Reduce Motion removes settling and reordering animations.
+- **Agents in Chats first (iPhone trial, #47664)**: for people working directly with multiple Agents. Entering
+  Agents for the first time shows its searchable directory. Later entries resume the last eligible Agent for this
+  pairing and assistant. The app still opens in Chats. The two-stroke button or a leading-edge swipe brings the
+  directory over the stationary conversation. Close, swipe back or choose a row. The button carries the existing
+  Agents waiting badge, not the unread count or a count of loaded rows. Its first section is Needs You, then
+  Running and Recent. Keep each request at its existing home, each Agent in one section, and omit empty sections.
+  Search uses the same session rows, scopes and matches. Display offers the usual project, repository and other
+  groupings. New Session opens the usual creation sheet; computer, project and model choices stay there.
+  Use a static Agent name and state. Connection details, visible session information and the collapsed controls
+  move to the overflow. Keep the same permission prompts and destructive confirmations. Share the reading
+  margins, row rhythm and expanding phone field, not the assistant's message processing or model controls.
+  This is part of the same device-only opt-in, not a new default or another primary destination.
 - **Phone tab bar (web, opt-in, #16761)**: Settings › Appearance › **Phone navigation** › **Tab bar** puts four
   places along the bottom of a narrow web page: the main chat, Agents, **External** (the chats Lark /agent and other
   extensions opened, `/history/external`) and Settings (`web/src/views/shell/navigation/PhoneTabBar.tsx`, `web/src/lib/phone-nav.ts`).

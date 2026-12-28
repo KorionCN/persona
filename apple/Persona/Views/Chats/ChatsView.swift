@@ -1054,7 +1054,7 @@ struct AgentsList: View {
     var sidebarRows: AnyView? = nil
     var phoneOpen: ((any Hashable) -> Void)? = nil
     @Environment(\.phoneAgentDirectory) private var phoneDirectory
-    private var phoneSections: Bool { phoneDirectory?.grouping == .recent }
+    private var phoneSections: Bool { phoneDirectory?.grouping == .recent && !showingHighlights }
     @Environment(\.unifiedSidebar) private var unified
     /// The split it is in (the Sidebar layout on a phone: the drawer's, `SplitDetail.drawer`).
     @Environment(\.splitDetail) private var split
@@ -1188,18 +1188,18 @@ struct AgentsList: View {
         /// The Needs You section's rows (`AgentsNeedsYou`), which its filter counts too: sessions, not cards.
         var needsYou: Int?
         private var partition: UUID?
-        private var requestHomes = Set<SessionKey>()
-        private var rows = AgentListProjection.PhoneRows()
+        private var requestHomes: Set<SessionKey> = []
+        private var rows: AgentListProjection.PhoneRows?
 
         func phoneRows(excluding requests: [AgentsNeedsYou.Row]) -> AgentListProjection.PhoneRows {
             guard let projection else { return .init() }
             let homes = Set(requests.map(\.key))
-            if partition != projection.identity || homes != requestHomes {
-                rows = .init(projection, excluding: homes)
-                partition = projection.identity
-                requestHomes = homes
-            }
-            return rows
+            if partition == projection.identity, homes == requestHomes, let rows { return rows }
+            let next = AgentListProjection.PhoneRows(projection, excluding: homes)
+            rows = next
+            partition = projection.identity
+            requestHomes = homes
+            return next
         }
 
         func update(_ projection: AgentListProjection) {
@@ -1728,6 +1728,18 @@ struct AgentsList: View {
                 }
             }
         }
+        #if DEBUG || PERF_SIGNPOST
+        .overlay {
+            if phoneSections, ScreenProbe.enabled {
+                let requests = appliedScope.isSearch(query: query) ? [] : needsYou
+                let groups = lookup.phoneRows(excluding: requests)
+                Color.clear.allowsHitTesting(false).screenProbe("phone-agent-groups", page: "agents", [
+                    "needs": requests.map(\.key.path), "running": groups.running.map(\.key.path),
+                    "recent": groups.recent.map(\.key.path)
+                ])
+            }
+        }
+        #endif
         #if os(iOS)
         // The one sidebar's column (#18438): what runs on down to its foot (the Needs You jump, the usage, New Chat) fades
         // out into the column's color instead of stopping flush against it, where the jump read as laid over the rows.
@@ -2006,7 +2018,7 @@ struct AgentsList: View {
     /// A quick filter chosen (again): it starts from what matches now, without the rows read during the visit (#12514).
     private func choose(_ f: AgentFilter, _ base: [Session]) {
         #if os(iOS)
-        if phoneDirectory != nil { model.phoneChats.agents.cancelRestore() }
+        if phoneDirectory != nil { model.leavePhoneAgentRequest() }
         #endif
         Haptics.tap()
         storedHighlightsSelected = false
@@ -3236,17 +3248,7 @@ struct AgentsList: View {
     @ViewBuilder private func phoneFilters(_ base: [Session]) -> some View {
         VStack(alignment: .leading, spacing: Theme.Space.xs) {
             if showsDirectorySearch {
-                HStack(spacing: Theme.Space.s) {
-                    AgentsSearchField(text: $query, active: searching, scope: searchScope,
-                                      clearScope: { searchScope = .all }, begin: beginSearch)
-                        .id(searching)
-                        .tapTargetHeight()
-                    if searching {
-                        Button("Cancel") { Keyboard.dismiss(); query = ""; searching = false }
-                            .lineLimit(1).tapTargetHeight().buttonStyle(.plain)
-                    }
-                }
-                .padding(.horizontal, Theme.Space.page)
+                PhoneAgentSearch(query: $query, searching: $searching, scope: $searchScope, begin: beginSearch)
             }
             filterBar(base)
             machineFilterChip
@@ -6173,6 +6175,7 @@ private struct AgentsTop: ViewModifier {
 private struct AgentsCoverWatch: View {
     @Environment(AppModel.self) private var model
     @Environment(\.shell) private var shell
+    @Environment(\.tabIsActive) private var tabActive
     @Environment(\.unifiedSidebar) private var unified
     @Environment(\.splitDetail) private var split
     let pushedOver: Bool
@@ -6194,7 +6197,7 @@ private struct AgentsCoverWatch: View {
         #else
         if unified != nil { return false }
         #endif
-        if pushedOver { return true }
+        if pushedOver || (shell?.phoneChats == true && !tabActive) { return true }
         if model.selectedTab != .chats && shell?.pager.moving != true { return true }
         return false
     }
@@ -6543,6 +6546,7 @@ struct AgentsTopBar: View, Equatable {
     @Environment(\.shellRailEdge) private var railEdge
     let shell: ShellState
     var menuActions: AgentsListMenu.Actions
+    var dismiss: (() -> Void)? = nil
     var newSession: () -> Void // sets the page's state: the same each time
 
     /// The bar holds the list's options menu: built again with the page (a new `newSession` each time), an open menu
@@ -6576,7 +6580,11 @@ struct AgentsTopBar: View, Equatable {
         } else if shell.tabBar {
             // The Tab Bar layout (#24480): no switch, the places are along the foot. ⋯ and New Session stay.
             HStack(alignment: .top, spacing: Theme.Space.s) {
-                ShellPersonaButton(id: "work-sidebar-button") { shell.drawer.open() }
+                if shell.phoneChats {
+                    PhoneAgentListTitle(dismiss: dismiss)
+                } else {
+                    ShellPersonaButton(id: "work-sidebar-button") { shell.drawer.open() }
+                }
                 Spacer(minLength: 0)
                 Menu { AgentsListMenu(actions: menuActions, inline: true) } label: {
                     ShellCircleLabel(symbol: Theme.Icon.more)
