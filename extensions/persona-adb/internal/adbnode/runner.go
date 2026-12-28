@@ -119,21 +119,29 @@ func (r *Runner) redactHostText(s, bin string, extra ...string) string {
 		return s
 	}
 	if bin != "" {
-		base := filepath.Base(bin)
+		cleanBin := filepath.Clean(bin)
+		base := filepath.Base(cleanBin)
 		if base == "." || base == string(filepath.Separator) || base == "" {
 			base = "adb"
 		}
 		s = redactPathText(s, bin, base)
+		if cleanBin != bin {
+			s = redactPathText(s, cleanBin, base)
+		}
 	}
 	for _, p := range extra {
 		if p == "" || p == "." || p == string(filepath.Separator) {
 			continue
 		}
-		base := filepath.Base(p)
+		cleanP := filepath.Clean(p)
+		base := filepath.Base(cleanP)
 		if base == "." || base == string(filepath.Separator) || base == "" {
 			base = "path"
 		}
 		s = redactPathText(s, p, base)
+		if cleanP != p {
+			s = redactPathText(s, cleanP, base)
+		}
 	}
 	if home, err := os.UserHomeDir(); err == nil && len(home) > 1 {
 		s = redactPathText(s, home, "~")
@@ -298,6 +306,7 @@ func (r *Runner) runWithRedactions(ctx context.Context, timeoutS, maxOut int, ex
 	}
 	res.OK = true
 	res.ExitCode = 0
+	r.redactResultHostText(&res, bin, extraPaths...)
 	return res
 }
 
@@ -608,7 +617,7 @@ func (r *Runner) Install(ctx context.Context, serial, apkPath string, reinstall 
 		_ = apkFile.Close()
 		return adbwire.Result{OK: false, ExitCode: -1, Error: "bad_args", Message: "install path is not accessible"}
 	}
-	if !fstat.Mode().IsRegular() {
+	if !fstat.Mode().IsRegular() || !os.SameFile(fi, fstat) {
 		_ = apkFile.Close()
 		return adbwire.Result{OK: false, ExitCode: -1, Error: "bad_args", Message: "install path must be a regular file"}
 	}
