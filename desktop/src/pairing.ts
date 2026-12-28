@@ -11,11 +11,16 @@ export interface AppPairingOptions {
 
 /** The hub-hosted login exchanges a temporary app-pairing token for a device credential in its own encrypted session. */
 export function appPairingURL(hub: HubAddress, raw: string, options?: AppPairingOptions): string | undefined {
-  if (!raw || /[\u0000-\u001f\u007f\s]/.test(raw)) return undefined;
+  if (!raw || /[\u0000-\u001f\u007f\s#]/.test(raw)) return undefined;
+  const schemeEnd = raw.indexOf("://");
+  const rest = schemeEnd === -1 ? "" : raw.slice(schemeEnd + 3);
+  const authEnd = rest.search(/[/?#]/);
+  const authority = authEnd === -1 ? rest : rest.slice(0, authEnd);
+  if (authority.includes("@") || authority.includes(":")) return undefined;
   let link: URL;
   try { link = new URL(raw); } catch { return undefined; }
   if (link.protocol !== "persona:" && link.protocol !== "jarvis:") return undefined;
-  if (link.host !== "pair" || (link.pathname && link.pathname !== "/") || link.username || link.password || link.port || link.hash) return undefined;
+  if (link.host.toLowerCase() !== "pair" || (link.pathname && link.pathname !== "/") || link.username || link.password || link.port || link.hash) return undefined;
   const address = link.searchParams.get("url");
   const token = link.searchParams.get("token");
   if (!address || !token || address.length > 2048 || token.length > 2048 || /[\u0000- \u007f]/.test(token)) return undefined;

@@ -84,3 +84,21 @@ test("the Windows overlay is a visible local asset", () => {
   const svg = Buffer.from(NEEDS_YOU_OVERLAY.split(",")[1]!, "base64").toString("utf8");
   assert.match(svg, /<circle[^>]*fill="#df3f3f"/);
 });
+
+test("appPairingURL accepts mixed-case pair hosts and rejects bare fragments and empty authority markers", () => {
+  assert.equal(
+    appPairingURL(hub, "persona://PAIR?url=https%3A%2F%2Fhub.example%2Fpersona&token=jp_upper"),
+    "https://hub.example/persona/?token=jp_upper",
+  );
+  assert.equal(
+    appPairingURL(hub, "JARVIS://PAIR/?url=https%3A%2F%2Fhub.example%2Fpersona&token=jp_jarvis"),
+    "https://hub.example/persona/?token=jp_jarvis",
+  );
+  for (const bad of [
+    "persona://pair?url=https%3A%2F%2Fhub.example%2Fpersona&token=jp_ok#",
+    "persona://@pair?url=https%3A%2F%2Fhub.example%2Fpersona&token=jp_ok",
+    "persona://pair:/?url=https%3A%2F%2Fhub.example%2Fpersona&token=jp_ok",
+  ]) {
+    assert.equal(appPairingURL(hub, bad), undefined, bad);
+  }
+});
