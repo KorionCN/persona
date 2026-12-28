@@ -143,9 +143,12 @@ func applyAssistantConversationTopicProgressTx(ctx context.Context, tx pgx.Tx, k
 				continue
 			}
 			if _, err := tx.Exec(ctx, `DELETE FROM assistant_conversation_topic_progress p
-				WHERE p.logical_conversation_id=$1 AND p.topic_id=$2 AND EXISTS (
-				SELECT 1 FROM assistant_conversation_topics t WHERE t.logical_conversation_id=p.logical_conversation_id
-				AND t.id=p.topic_id AND t.user_override=false AND t.deleted_at IS NULL)`, key.LogicalConversationID, topic.ID); err != nil {
+				WHERE p.logical_conversation_id=$1 AND p.topic_id=$2 AND p.board_version <= $3 AND EXISTS (
+				SELECT 1 FROM assistant_conversation_topics t
+				JOIN assistant_conversation_topic_boards b ON b.logical_conversation_id=t.logical_conversation_id
+				WHERE t.logical_conversation_id=p.logical_conversation_id
+				AND t.id=p.topic_id AND t.user_override=false AND t.deleted_at IS NULL AND b.version=$3)`,
+				key.LogicalConversationID, topic.ID, boardVersion); err != nil {
 				return err
 			}
 			continue
