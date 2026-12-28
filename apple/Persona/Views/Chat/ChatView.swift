@@ -1129,6 +1129,9 @@ struct ChatView: View {
                 model.sawChat(key)
             }
             #if os(iOS)
+            // A menu action on the current history row returns to this mounted root. The key
+            // has not changed, so neither onAppear nor the key-based detail task runs again.
+            if phoneAgentRoot { takeAgentMenuDestination() }
             updateQuestionReads(shown: true)
             if !backgroundActivity {
                 fullPage.document = { fullPageDocument() }
@@ -3556,6 +3559,11 @@ struct ChatView: View {
         #else
         paneContent
             .gesture(SwipeTo(direction: .right, enabled: style == .dev && pane != .chat) { swipePane(forward: false) })
+            #if os(iOS)
+            .background {
+                if phoneAgentRoot, pane != .chat { AgentPaneSwipeOwner() }
+            }
+            #endif
         #endif
     }
 

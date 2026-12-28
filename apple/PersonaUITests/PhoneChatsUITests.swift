@@ -284,6 +284,36 @@ import XCTest
         XCTAssertEqual(app.shellShown?.drawerOpen, false)
     }
 
+    func testCurrentAgentRowOpensFilesAndItsEdgeReturnsToChat() throws {
+        try launch(["-openSession", agent, "-probes", "YES", "-dev.compact", "NO"])
+        let history = item("phone-agent-history")
+        XCTAssertTrue(history.waitForExistence(timeout: 20))
+        XCTAssertTrue(app.waitAgentsDrawn(true), app.shellTrace)
+        tap("phone-agent-history")
+        let field = app.searchFields.firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 8))
+        field.tap()
+        app.typeText("小组件")
+        let current = app.buttons.matching(NSPredicate(format: "identifier == %@ AND label CONTAINS %@", "agents.row", "小组件")).firstMatch
+        XCTAssertTrue(current.waitForExistence(timeout: 10) && current.isHittable)
+        current.press(forDuration: 1.2)
+        app.openAgentMenuMore()
+        let files = app.buttons["文件"].firstMatch
+        XCTAssertTrue(files.waitForExistence(timeout: 8) && files.isHittable)
+        files.tap()
+        let pane = item("files.pane")
+        XCTAssertTrue(pane.waitForExistence(timeout: 15))
+        XCTAssertEqual(app.shellShown?.drawerOpen, false)
+        let edge = app.coordinate(withNormalizedOffset: .init(dx: 0.015, dy: 0.5))
+        edge.press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: .init(dx: 0.9, dy: 0.5)),
+                   withVelocity: .fast, thenHoldForDuration: 0)
+        XCTAssertTrue(pane.waitForNonExistence(timeout: 8))
+        XCTAssertTrue(history.waitForExistence(timeout: 8) && history.isHittable)
+        XCTAssertEqual(app.shellShown?.drawerOpen, false)
+        XCTAssertTrue(app.waitAgentsDrawn(true), app.shellTrace)
+        XCTAssertTrue(item("chat.scrollState").label.contains("key=" + agent))
+    }
+
     func testAgentTitleIsStaticAndInfoLivesInMore() throws {
         for disconnected in [false, true] {
             let extra = disconnected ? ["-showConnection", "waiting"] : []

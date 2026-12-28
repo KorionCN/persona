@@ -191,7 +191,7 @@ import PersonaWire
     /// Only a complete landing for this owner can evict a previously listed selection. A first
     /// visit with no row is still waiting for exact detail, not an empty or filtered window.
     func landedCompleteList(group: String, manager: String?, in model: AppModel) {
-        guard let key = selected, key == saved?.key, key.group == group, model.latest(key) == nil,
+        guard restoring, let key = selected, key == saved?.key, key.group == group, model.latest(key) == nil,
               manager?.isEmpty != false || manager == scope?.assistant else { return }
         forget(key)
     }

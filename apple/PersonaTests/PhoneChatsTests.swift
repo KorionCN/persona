@@ -254,6 +254,25 @@ import Testing
         }
     }
 
+    @Test func aSlowListCannotPopASelectionButAConfirmedRemovalEndsRestoration() throws {
+        try withPhone { model, _ in
+            var agent = try session("created")
+            agent.assistant = false
+            model.adopt(agent)
+            let visit = model.phoneChats.agents
+            model.selectedTab = .chats
+            visit.open(agent.key, in: model)
+            model.landCompleteSessionList([], group: "") // a request already out when creation succeeded
+            #expect(visit.selected == agent.key)
+            model.applySessions([agent.machineRef: [agent]])
+            model.selectHomeTab(.chats)
+            model.landSessionSummaries([], group: "")
+            #expect(visit.selected == agent.key)
+            model.landCompleteSessionList([], group: "")
+            #expect(visit.selected == nil && visit.saved == nil)
+        }
+    }
+
     @Test func duplicateKeyRequestsDeliverOnlyTheLatestMessageOnce() throws {
         try withPhone { model, _ in
             var agent = try session("target")

@@ -114,6 +114,15 @@ struct PhoneAgentHome: View {
     }
 }
 
+/// A file or Git pane owns its back swipe. Only mark it while it is in front: retained pages
+/// occupy the same window bounds as Chats and must never block the other page's edge.
+struct AgentPaneSwipeOwner: View {
+    @Environment(\.tabIsActive) private var active
+    var body: some View {
+        if active { SwipePageMark() }
+    }
+}
+
 private struct PhoneAgentFront: ViewModifier {
     @Environment(\.tabIsActive) private var active
     let drawer: AssistantDrawer
