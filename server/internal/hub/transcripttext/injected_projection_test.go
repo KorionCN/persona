@@ -1,7 +1,10 @@
 package transcripttext
 
 import (
+	"sync"
 	"testing"
+
+	"pgregory.net/rapid"
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -400,4 +403,163 @@ func TestWithInjectedRefusal(t *testing.T) {
 			t.Errorf("%s: read as it is: %q", lang, one[0].Text)
 		}
 	}
+}
+
+func TestProjectDoesNotMutateCallerSliceAcrossLocalesAndHandlesGuards(t *testing.T) {
+	notice := prompts.RenderTaskNotice(prompts.TaskNotice{
+		Title: "build", Machine: "box", State: "done", Text: "ok",
+	})
+	inbox := prompts.RenderInboxHandoffNote(prompts.InboxHandoffNote{
+		ID: "lark:1", Title: "quote", Note: "updated",
+	})
+	raw := []proto.Item{
+		{ID: "1", Role: "user", Kind: proto.KindText, Text: notice},
+		{ID: "2", Role: "user", Kind: proto.KindText, Text: inbox},
+		{ID: "3", Role: "user", Kind: proto.KindText, Text: "plain user text"},
+	}
+
+	t.Run("multi_locale_projection_on_shared_slice_produces_distinct_locales", func(t *testing.T) {
+		zh := Project(raw, i18n.ZhHans, func(title string) string { return "td_" + title })
+		en := Project(raw, i18n.En, func(title string) string { return "td_" + title })
+		ja := Project(raw, i18n.Ja, func(title string) string { return "td_" + title })
+
+		// Original slice must remain unmutated.
+		for i, it := range raw {
+			if it.Injected != nil || it.Source != nil {
+				t.Fatalf("caller raw[%d] mutated in place: injected=%+v source=%+v", i, it.Injected, it.Source)
+			}
+		}
+		if zh[0].Injected == nil || en[0].Injected == nil || ja[0].Injected == nil {
+			t.Fatalf("expected all locales to project task notice: zh=%+v en=%+v ja=%+v", zh[0].Injected, en[0].Injected, ja[0].Injected)
+		}
+		if zh[0].Injected.Line == en[0].Injected.Line {
+			t.Fatalf("English projection reused Chinese line %q", en[0].Injected.Line)
+		}
+		if en[1].Injected == nil || en[1].Injected.Line != "Inbox: an update on “quote”" {
+			t.Fatalf("English inbox line = %+v", en[1].Injected)
+		}
+		if ja[1].Injected == nil || ja[1].Injected.Line != "受信箱：「quote」に動きがありました" {
+			t.Fatalf("Japanese inbox line = %+v", ja[1].Injected)
+		}
+	})
+
+	t.Run("concurrent_projection_on_shared_slice_is_race_free", func(t *testing.T) {
+		shared := []proto.Item{
+			{ID: "1", Role: "user", Kind: proto.KindText, Text: notice},
+			{ID: "2", Role: "user", Kind: proto.KindText, Text: inbox},
+		}
+		langs := []i18n.Lang{i18n.ZhHans, i18n.En, i18n.Ja}
+		var wg sync.WaitGroup
+		for _, lang := range langs {
+			wg.Go(func() {
+				for range 32 {
+					out := Project(shared, lang, func(string) string { return "td_1" })
+					if out[0].Injected == nil || out[1].Injected == nil {
+						t.Errorf("lang %s: nil projected Injected", lang)
+					}
+				}
+			})
+		}
+		wg.Wait()
+		if shared[0].Injected != nil || shared[1].Injected != nil {
+			t.Fatalf("shared slice mutated by concurrent Project: %+v", shared)
+		}
+	})
+
+	t.Run("nil_taskByTitle_and_nil_injected_and_lost_tasks_overflow", func(t *testing.T) {
+		got := Project([]proto.Item{{ID: "1", Role: "user", Kind: proto.KindText, Text: notice}}, i18n.En, nil)
+		if got[0].Injected == nil || got[0].Injected.TodoID != "" {
+			t.Fatalf("nil taskByTitle projection = %+v", got[0].Injected)
+		}
+		if s := Line(i18n.En, nil); s != "" {
+			t.Fatalf("Line(En, nil) = %q, want empty", s)
+		}
+		// Overflowing digit run in lost_tasks must fall back cleanly instead of wrapping signed int.
+		overflow := &proto.Injected{
+			Kind:  proto.InjectedSystem,
+			State: "lost_tasks",
+			Line:  "node restarted, 999999999999999999999999999999 background tasks stopped",
+		}
+		wantFallback := i18n.T(i18n.En, "injected.lost_tasks")
+		if gotLine := Line(i18n.En, overflow); gotLine != wantFallback {
+			t.Fatalf("Line(lost_tasks overflow) = %q, want %q", gotLine, wantFallback)
+		}
+		// Normal count still formats with count.
+		normal := &proto.Injected{
+			Kind:  proto.InjectedSystem,
+			State: "lost_tasks",
+			Line:  "node restarted, 3 background tasks stopped",
+		}
+		wantNormal := i18n.T(i18n.En, "injected.lost_tasks_n", i18n.Args{"count": 3})
+		if gotLine := Line(i18n.En, normal); gotLine != wantNormal {
+			t.Fatalf("Line(lost_tasks 3) = %q, want %q", gotLine, wantNormal)
+		}
+	})
+}
+
+func TestProjectImmutabilityAndLocaleIndependenceRapid(t *testing.T) {
+	notice := prompts.RenderTaskNotice(prompts.TaskNotice{Title: "t", Machine: "m", State: "done", Text: "ok"})
+	inbox := prompts.RenderInboxHandoffNote(prompts.InboxHandoffNote{ID: "i1", Title: "t", Note: "n"})
+	wake := prompts.RenderAgentWake(prompts.AgentWake{Language: "English", Attempt: 1, Wait: "w"})
+	langs := []i18n.Lang{i18n.ZhHans, i18n.En, i18n.Ja}
+
+	rapid.Check(t, func(rt *rapid.T) {
+		n := rapid.IntRange(0, 8).Draw(rt, "n")
+		input := make([]proto.Item, n)
+		for i := range n {
+			kind := rapid.IntRange(0, 4).Draw(rt, "itemKind")
+			switch kind {
+			case 0:
+				input[i] = proto.Item{ID: "id", Role: "user", Kind: proto.KindText, Text: notice}
+			case 1:
+				input[i] = proto.Item{ID: "id", Role: "user", Kind: proto.KindText, Text: inbox}
+			case 2:
+				input[i] = proto.Item{ID: "id", Role: "user", Kind: proto.KindText, Text: wake}
+			case 3:
+				input[i] = proto.Item{ID: "id", Role: "system", Kind: proto.KindNotice, Text: transcript.RefusedNotice}
+			case 4:
+				input[i] = proto.Item{ID: "id", Role: "user", Kind: proto.KindText, Text: "ordinary"}
+			}
+		}
+
+		// Snapshot original item fields before repeated projections across random locales.
+		origText := make([]string, n)
+		origRole := make([]string, n)
+		origKind := make([]string, n)
+		for i := range n {
+			origText[i], origRole[i], origKind[i] = input[i].Text, input[i].Role, input[i].Kind
+		}
+
+		rounds := rapid.IntRange(2, 5).Draw(rt, "rounds")
+		var fn func(string) string
+		if rapid.Bool().Draw(rt, "hasLookup") {
+			fn = func(title string) string { return "todo_" + title }
+		}
+		for r := range rounds {
+			lang := langs[rapid.IntRange(0, len(langs)-1).Draw(rt, "lang")]
+			got := Project(input, lang, fn)
+			if len(got) != n {
+				rt.Fatalf("round %d: len(got)=%d != %d", r, len(got), n)
+			}
+			// Input slice must be completely untouched after every round.
+			for i := range n {
+				if input[i].Injected != nil || input[i].Source != nil ||
+					input[i].Text != origText[i] || input[i].Role != origRole[i] || input[i].Kind != origKind[i] {
+					rt.Fatalf("round %d: input[%d] was mutated: %+v", r, i, input[i])
+				}
+			}
+			// Projecting an isolated fresh copy must produce the exact same Line for every item.
+			fresh := make([]proto.Item, n)
+			copy(fresh, input)
+			ref := Project(fresh, lang, fn)
+			for i := range n {
+				if (got[i].Injected == nil) != (ref[i].Injected == nil) {
+					rt.Fatalf("round %d item %d: Injected presence mismatch", r, i)
+				}
+				if got[i].Injected != nil && got[i].Injected.Line != ref[i].Injected.Line {
+					rt.Fatalf("round %d item %d: Line=%q != ref %q", r, i, got[i].Injected.Line, ref[i].Injected.Line)
+				}
+			}
+		}
+	})
 }
