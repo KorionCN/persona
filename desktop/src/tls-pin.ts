@@ -13,10 +13,18 @@ export interface CertificateVerifyRequest {
 
 const PIN_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 
-/** Normalize hostnames from URLs or Chromium callbacks (strip IPv6 brackets, lowercase, and drop trailing DNS dots). */
+/** Normalize hostnames from URLs or Chromium callbacks (strip IPv6 brackets, canonicalize IPv6, lowercase, and drop trailing DNS dots). */
 function normalizeHostname(hostname: string): string {
   const trimmed = hostname.trim().toLowerCase();
   const bare = trimmed.startsWith("[") && trimmed.endsWith("]") ? trimmed.slice(1, -1) : trimmed;
+  if (bare.includes(":")) {
+    try {
+      const canonical = new URL(`https://[${bare}]/`).hostname;
+      return canonical.startsWith("[") && canonical.endsWith("]") ? canonical.slice(1, -1) : canonical;
+    } catch {
+      return bare;
+    }
+  }
   return bare.replace(/\.+$/, "");
 }
 
@@ -45,9 +53,28 @@ function effectivePort(url: URL): string {
 }
 
 function parsePinnedOrigin(pin: HubPin): URL | undefined {
+  const raw = pin.origin.trim();
+  if (!raw || raw.includes("#")) return undefined;
+  const schemeEnd = raw.indexOf("://");
+  if (schemeEnd === -1) return undefined;
+  const rest = raw.slice(schemeEnd + 3);
+  const authEnd = rest.search(/[/?#]/);
+  const authority = authEnd === -1 ? rest : rest.slice(0, authEnd);
+  if (authority.includes("@")) return undefined;
   try {
-    const parsed = new URL(pin.origin);
-    return parsed.protocol === "https:" && normalizeHostname(parsed.hostname) ? parsed : undefined;
+    const parsed = new URL(raw);
+    if (
+      parsed.protocol !== "https:" ||
+      parsed.username ||
+      parsed.password ||
+      parsed.search ||
+      parsed.hash ||
+      parsed.port === "0" ||
+      !normalizeHostname(parsed.hostname)
+    ) {
+      return undefined;
+    }
+    return parsed;
   } catch {
     return undefined;
   }

@@ -217,3 +217,54 @@ test("supplied HubPin with malformed fingerprint or dot-only origin fails closed
   assert.equal(allowPinnedSessionRequest("http://192.0.2.10:18662/", { origin: "https://192.0.2.10:18662", fp: "" }), false);
   assert.equal(allowPinnedSessionRequest("https://192.0.2.10:18662/", { origin: "https://./", fp: pinA }), false);
 });
+
+test("IPv6 pin verification canonicalizes non-compressed addresses and rejects malformed pin origins", () => {
+  const { pem: certA, pin: pinA } = makeSelfSignedECert();
+  const { pem: certB } = makeSelfSignedECert();
+  const ipv6Pin = { origin: "https://[2001:db8::1]:18662", fp: pinA };
+
+  for (const host of ["2001:0db8::1", "2001:0db8:0000:0000:0000:0000:0000:0001", "[2001:0db8::0001]"]) {
+    assert.equal(
+      verifyPinnedCertificate({ hostname: host, certificateData: certA, verificationResult: "CERT_AUTHORITY_INVALID" }, ipv6Pin),
+      0,
+      `matching cert for ${host} must be trusted`,
+    );
+    assert.equal(
+      verifyPinnedCertificate({ hostname: host, certificateData: certB, verificationResult: "OK" }, ipv6Pin),
+      -2,
+      `mismatched cert for ${host} must be rejected instead of falling back to system CA`,
+    );
+  }
+
+  // IPv4-mapped IPv6 forms canonicalize identically.
+  const mappedPin = { origin: "https://[::ffff:192.0.2.10]:18662", fp: pinA };
+  assert.equal(
+    verifyPinnedCertificate({ hostname: "::ffff:c000:020a", certificateData: certB, verificationResult: "OK" }, mappedPin),
+    -2,
+  );
+  assert.equal(
+    verifyPinnedCertificate({ hostname: "0:0:0:0:0:ffff:192.0.2.10", certificateData: certA, verificationResult: "CERT_AUTHORITY_INVALID" }, mappedPin),
+    0,
+  );
+
+  // Pin origins with credentials, port 0, query, or fragment must fail closed.
+  for (const badOrigin of [
+    "https://user:pass@192.0.2.10:18662",
+    "https://@192.0.2.10:18662",
+    "https://192.0.2.10:0",
+    "https://192.0.2.10:18662/?q=1",
+    "https://192.0.2.10:18662/#frag",
+    "https://192.0.2.10:18662/#",
+  ]) {
+    assert.equal(
+      verifyPinnedCertificate({ hostname: "192.0.2.10", certificateData: certA, verificationResult: "OK" }, { origin: badOrigin, fp: pinA }),
+      -2,
+      badOrigin,
+    );
+    assert.equal(
+      allowPinnedSessionRequest("https://192.0.2.10:18662/", { origin: badOrigin, fp: pinA }),
+      false,
+      badOrigin,
+    );
+  }
+});
