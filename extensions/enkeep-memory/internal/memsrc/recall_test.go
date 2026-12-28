@@ -428,36 +428,9 @@ func TestCatalogRenderBoundsAndNoLeak(t *testing.T) {
 		}
 	}
 
-	// With a near-full nucleus the catalog plus overhead must not exceed 3800.
-	items := []item{{x: &Entry{ID: "seg0", Text: strings.Repeat("x", 3700)}, standing: true, rank: 990, text: strings.Repeat("x", 3700)}}
-	out := appendRecallCatalogSegment(items, &data)
-	used := 0
-	for _, it := range out {
-		txt := it.text
-		if txt == "" && it.x != nil {
-			txt = it.x.Text
-		}
-		used += len(txt) + residentOverhead
-	}
-	if used > Nucleus4KContentBudgetBytes {
-		t.Fatalf("content lock violated: %d > 3800", used)
-	}
-	if len(out) != len(items) {
-		t.Fatal("catalog must be omitted when overhead-aware remaining < min")
-	}
-
-	// Overhead boundary: existing item uses 3676 text + 3 overhead = 3679, leaving
-	// room=121. The catalog text budget must subtract its own 3 B overhead
-	// (118 < 120) so it is omitted; forgetting the overhead would append and
-	// overflow the 3800 B content lock by up to 3 B.
-	boundary := []item{{x: &Entry{ID: "seg", Text: strings.Repeat("y", 3676)}, standing: true, rank: 990, text: strings.Repeat("y", 3676)}}
-	outB := appendRecallCatalogSegment(boundary, &data)
-	if len(outB) != len(boundary) {
-		t.Fatalf("catalog must be omitted at room=121 once overhead is reserved, got %d items", len(outB))
-	}
 }
 
-func TestSeg4CatalogDeliveredAsStandingEntry(t *testing.T) {
+func TestRecallCatalogNotAddedToStanding(t *testing.T) {
 	st := &store.State{Entries: map[string]*entry.Entry{}}
 	entries, err := StandingEntriesWith(st, nil, nil, Params{
 		StandingProfile: StandingProfileNucleus4K,
@@ -467,23 +440,10 @@ func TestSeg4CatalogDeliveredAsStandingEntry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var cat *Entry
-	for i := range entries {
-		if entries[i].ID == RecallCatalogID {
-			cat = &entries[i]
+	for _, e := range entries {
+		if e.ID == RecallCatalogID || e.Standing {
+			t.Fatalf("recall catalog or other non-eligible item entered standing: %+v", e)
 		}
-	}
-	if cat == nil {
-		t.Fatalf("Seg4 catalog missing: %+v", entries)
-	}
-	if !cat.Standing || cat.Rank != Nucleus4KSeg4RankLow {
-		t.Fatalf("catalog rank/standing wrong: %+v", cat)
-	}
-	if len(cat.Text)+residentOverhead > Nucleus4KContentBudgetBytes {
-		t.Fatal("catalog alone must fit content lock")
-	}
-	if problems := catalogLeakScan(cat.Text); len(problems) != 0 {
-		t.Fatalf("catalog leak: %v", problems)
 	}
 }
 

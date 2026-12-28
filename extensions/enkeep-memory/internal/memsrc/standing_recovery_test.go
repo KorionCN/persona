@@ -173,7 +173,8 @@ func TestLifeHealthAndPrivateEmotionExcludedFromNucleus4KStanding(t *testing.T) 
 			{
 				ID:             "lr-private-sit",
 				Kind:           entry.LedgerKindRule,
-				Status:         entry.LedgerStatusActive,
+				Status:         entry.LedgerStatusHard,
+				HardReason:     "seed_hard",
 				Origin:         "seed_confirmed",
 				ConfirmedBy:    "seed",
 				Scope:          "global",
@@ -185,7 +186,8 @@ func TestLifeHealthAndPrivateEmotionExcludedFromNucleus4KStanding(t *testing.T) 
 			{
 				ID:             "lr-private-backing",
 				Kind:           entry.LedgerKindRule,
-				Status:         entry.LedgerStatusActive,
+				Status:         entry.LedgerStatusHard,
+				HardReason:     "seed_hard",
 				Origin:         "seed_confirmed",
 				ConfirmedBy:    "seed",
 				Scope:          "global",

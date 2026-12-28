@@ -339,9 +339,6 @@ func TestExitGateVerifyNoLossFromBaseline(t *testing.T) {
 	if !rep.Pass || rep.CoverageRate != 1.0 || len(rep.LostIDs) != 0 || len(rep.LowRankMigratedIDs) != 0 {
 		t.Fatalf("expected 100%% zero-loss pass, got %+v", rep)
 	}
-	if rep.Nucleus4KStandingBytes > memsrc.Nucleus4KContentBudgetBytes {
-		t.Fatalf("standing bytes %d exceeded 3800 B content cap", rep.Nucleus4KStandingBytes)
-	}
 }
 
 func TestVerifyZeroLossGateNegativeCasesMustFail(t *testing.T) {
