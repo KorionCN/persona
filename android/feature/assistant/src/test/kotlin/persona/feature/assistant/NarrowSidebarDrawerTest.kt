@@ -264,7 +264,7 @@ class NarrowSidebarDrawerTest {
         val prefs = SidebarPrefs(
             groups = listOf(SidebarPageGroup("u:work", "工作"), SidebarPageGroup("")),
             assign = mapOf("machines" to "u:work"),
-            shown = listOf("inbox"),
+            shown = listOf("inbox", "p:ext/solo", "machines"),
         )
         rule.setContent {
             PersonaTheme(style = AppStyle.Board, darkTheme = false, reduceMotion = true) {
@@ -295,9 +295,10 @@ class NarrowSidebarDrawerTest {
             }
         }
         rule.onNodeWithTag("sidebar-nav-grid-inbox").assertExists()
-        // The ungrouped extension is not a default top page, so it waits under More; the assigned Machines row is
-        // rendered inside the custom group below the grid.
-        rule.onNodeWithTag("sidebar-more-toggle").assertExists()
+        // The explicitly shown ungrouped extension stays as a concise row below the grid; the assigned Machines row is
+        // rendered inside the custom group. With every enabled page in the list there is no More tile.
+        rule.onNodeWithText("独立扩展").assertExists()
+        rule.onAllNodesWithTag("sidebar-more-toggle").assertCountEquals(0)
         rule.onNodeWithText("工作").assertExists()
         rule.onNodeWithText("电脑").assertExists()
     }
@@ -540,7 +541,16 @@ class NarrowSidebarDrawerTest {
         rule.onAllNodesWithText("4").assertCountEquals(1)
         rule.onAllNodesWithTag("sidebar-footer-settings").assertCountEquals(0)
 
+        // A word badge (the demo "New" tag) moves to the list row too, rendered exactly once.
+        settingsCount = 0
+        settingsBadge = "New"
+        rule.waitForIdle()
+        rule.onAllNodesWithText("New").assertCountEquals(1)
+        rule.onAllNodesWithTag("sidebar-footer-settings").assertCountEquals(0)
+
         // Hiding Settings moves it under More: the host footer gear returns as the single entry carrying the badge.
+        settingsBadge = null
+        settingsCount = 4
         prefs = SidebarPrefs(hidden = listOf("settings"))
         rule.waitForIdle()
         rule.onNodeWithTag("sidebar-more-toggle").performClick()
@@ -560,12 +570,14 @@ class NarrowSidebarDrawerTest {
         rule.waitForIdle()
         rule.onAllNodesWithTag("sidebar-more-dot", useUnmergedTree = true).assertCountEquals(0)
 
-        // In the narrow drawer the same single-entry rule holds: Settings is in the NavGrid, no footer gear.
+        // In the narrow drawer the same single-entry rule holds: Settings is in the NavGrid, no footer gear, and the
+        // word badge is drawn on the grid tile exactly once.
         prefs = SidebarPrefs.Empty
         fullWindowSearch = false
         rule.waitForIdle()
         rule.onNodeWithTag("sidebar-nav-grid-settings").assertExists()
         rule.onAllNodesWithTag("sidebar-footer-settings").assertCountEquals(0)
+        rule.onAllNodesWithText("New").assertCountEquals(1)
 
         // When the hub's visibility list hides Settings entirely, the host gear stays reachable in the footer.
         settingsDot = false
@@ -579,6 +591,74 @@ class NarrowSidebarDrawerTest {
         rule.onNodeWithTag("sidebar-more-toggle").performClick()
         rule.waitForIdle()
         rule.onAllNodesWithText("4").assertCountEquals(1)
+    }
+
+    @Test fun mergedSidebarFoldedPagesKeepsSettingsGearAndBadgeReachable() {
+        var settingsOpened = 0
+        val main = Session(machineId = "hub", sessionId = "main", title = "主对话", status = "idle")
+        var settingsBadge by mutableStateOf<String?>(null)
+        val merged = MergedSidebarContent(
+            list = { state, content, footer, _ ->
+                LazyColumn(state = state) {
+                    content()
+                    item { footer() }
+                }
+            },
+            usage = {},
+            agents = emptyList(),
+            agentMachines = emptyMap(),
+            pinnedAgents = emptySet(),
+            onSearchAgent = {},
+            agentsInFront = false,
+            showKnowledge = true,
+        )
+        rule.setContent {
+            PersonaTheme(style = AppStyle.Brief, darkTheme = true, reduceMotion = true) {
+                CompositionLocalProvider(LocalHomeDrawer provides true) {
+                    Box(Modifier.width(400.dp).height(1200.dp).background(PersonaTheme.palette.background)) {
+                        AssistantDrawer(
+                            query = "",
+                            onQuery = {},
+                            groups = ConversationGroups(main, emptyList(), emptyList()),
+                            active = main.key,
+                            hasMain = true,
+                            onEnd = null,
+                            onMain = {},
+                            onOpen = {},
+                            onInfo = {},
+                            onNew = {},
+                            onSettings = { settingsOpened++ },
+                            onInbox = {},
+                            onTodos = {},
+                            settingsBadge = settingsBadge,
+                            merged = merged,
+                            navigation = SidebarNavigationState(sidebarEnabled = listOf("settings")),
+                        )
+                    }
+                }
+            }
+        }
+        // Expanded Pages: Settings is in the list, so the footer gear is hidden and the badge is on the row once.
+        rule.onNodeWithText("设置").assertExists()
+        rule.onAllNodesWithTag("sidebar-footer-settings").assertCountEquals(0)
+        settingsBadge = "New"
+        rule.waitForIdle()
+        rule.onAllNodesWithText("New").assertCountEquals(1)
+
+        // Folding Pages removes the rows; the host gear returns as the single Settings entry carrying the badge.
+        rule.onNodeWithText("页面").performClick()
+        rule.waitForIdle()
+        rule.onAllNodesWithText("设置").assertCountEquals(0)
+        rule.onNodeWithTag("sidebar-footer-settings").assertExists()
+        rule.onAllNodesWithText("New").assertCountEquals(1)
+        rule.onNodeWithTag("sidebar-footer-settings").performClick()
+        assertEquals(1, settingsOpened)
+
+        // Expanding again hides the gear and shows the row once.
+        rule.onNodeWithText("页面").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("设置").assertExists()
+        rule.onAllNodesWithTag("sidebar-footer-settings").assertCountEquals(0)
     }
 
     @Test fun narrowDrawerWithoutHubEnabledListKeepsSettingsReachableViaFooter() {

@@ -254,6 +254,7 @@ class SidebarPagesTest {
         assertTrue(arrangedAllHidden.sections.all { it.pages.isEmpty() })
         assertEquals(listOf("inbox", "todos", "routines", "health", "settings"), arrangedAllHidden.more.map { it.key })
     }
+
     @Test fun arrangeSidebarSectionsHandlesCustomExtensionAndRemovedGroups() {
         val finance = SidebarPageGroup("finance", "Finance")
         val tools = SidebarPageGroup("tools", "Tools")

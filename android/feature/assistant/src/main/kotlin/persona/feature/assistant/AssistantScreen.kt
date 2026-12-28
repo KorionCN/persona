@@ -2805,9 +2805,10 @@ internal fun AssistantDrawer(
             tasksSplit = tasksSplit, onHomeTerminal = onHomeTerminal,
         )
         val hasVisiblePages = hasVisibleSidebarPages(sidebarPageEntries, navigation)
-        // Once the Settings row is in the main list or a group, the footer gear steps aside and its badge moves to
-        // that row; while Settings waits under More or is hidden, the host gear stays the single entry.
-        val settingsInList = sidebarSettingsInMainList(sidebarPageEntries, navigation)
+        // Once the Settings row is actually drawn (main list or a group, and Pages is expanded in a merged sidebar),
+        // the footer gear steps aside and its badge moves to that row. When Pages is folded the rows are not drawn,
+        // so the host gear stays the single entry even though the row's placement is in the list; the fold persists.
+        val settingsInList = (merged == null || !pagesFolded) && sidebarSettingsInMainList(sidebarPageEntries, navigation)
         val sidebarPageEntriesWithSettingsBadge = if (settingsInList) {
             sidebarPageEntries.map { entry ->
                 if (entry.navKey == SIDEBAR_SETTINGS_PAGE) {

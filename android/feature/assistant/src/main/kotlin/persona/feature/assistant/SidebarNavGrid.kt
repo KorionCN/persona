@@ -35,6 +35,7 @@ import persona.core.designsystem.JHue
 import persona.core.designsystem.JIcon
 import persona.core.designsystem.JSectionHeader
 import persona.core.designsystem.JStatusDot
+import persona.core.designsystem.JTag
 import persona.core.designsystem.LocalAppStyleStore
 import persona.core.designsystem.PersonaTheme
 import persona.core.designsystem.SidebarIconColors
@@ -208,6 +209,7 @@ private fun SidebarNavGrid(
                                 iconHue = entry.iconHue,
                                 iconMode = resolvedMode,
                                 badge = entry.badge,
+                                badgeText = entry.badgeText,
                                 showDot = entry.badge == 0 && entry.dot,
                                 selected = entry.selected,
                                 highlighted = entry.selected,
@@ -227,6 +229,7 @@ private fun SidebarNavGrid(
                                 iconHue = null,
                                 iconMode = resolvedMode,
                                 badge = if (showCollapsedIndicator) summary.badgeCount else 0,
+                                badgeText = null,
                                 showDot = showCollapsedIndicator && summary.showDot,
                                 selected = !moreExpanded && summary.hasSelected,
                                 highlighted = moreExpanded || summary.hasSelected,
@@ -254,6 +257,7 @@ private fun SidebarNavGridTile(
     iconHue: JHue?,
     iconMode: SidebarIconMode,
     badge: Int,
+    badgeText: String?,
     showDot: Boolean,
     selected: Boolean,
     highlighted: Boolean,
@@ -292,6 +296,7 @@ private fun SidebarNavGridTile(
                 tint = resolvedTint,
             )
             when {
+                badgeText != null -> JTag(badgeText, Modifier.align(Alignment.TopEnd))
                 badge > 0 -> JBadge(badge, Modifier.align(Alignment.TopEnd))
                 showDot -> JStatusDot(
                     status = Status.NeedsYou,

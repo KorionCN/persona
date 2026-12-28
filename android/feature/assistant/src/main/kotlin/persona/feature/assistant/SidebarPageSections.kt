@@ -205,7 +205,7 @@ internal fun buildSidebarPageEntries(
 
 internal fun hasVisibleSidebarPages(
     entries: List<SidebarPageEntry>,
-    navigation: persona.core.contracts.api.SidebarNavigationState,
+    navigation: SidebarNavigationState,
 ): Boolean {
     val arranged = arrangeSidebarPages(
         pages = entries,
@@ -226,7 +226,7 @@ internal fun hasVisibleSidebarPages(
  */
 internal fun sidebarSettingsInMainList(
     entries: List<SidebarPageEntry>,
-    navigation: persona.core.contracts.api.SidebarNavigationState,
+    navigation: SidebarNavigationState,
 ): Boolean {
     val arranged = arrangeSidebarPages(
         pages = entries,
@@ -356,6 +356,7 @@ internal fun SidebarPageRow(
             onClick = entry.onClick,
             selected = entry.selected,
             trailing = when {
+                entry.badgeText != null -> ({ JTag(entry.badgeText) })
                 entry.badge > 0 -> ({ JBadge(entry.badge) })
                 entry.dot -> ({ JStatusDot(Status.NeedsYou, Modifier.testTag("sidebar-page-dot-${entry.navKey}"), breathes = false) })
                 else -> null

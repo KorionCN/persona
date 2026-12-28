@@ -114,6 +114,11 @@ class SidebarPageSectionsTest {
         rule.onNodeWithTag("sidebar-more-toggle").assertExists()
         rule.onNodeWithTag("sidebar-more-item-health").assertExists().performClick()
         assertEquals("health", opened)
+
+        // Collapsing More hides the folded rows again.
+        rule.onNodeWithTag("sidebar-more-toggle").performClick()
+        rule.waitForIdle()
+        rule.onAllNodesWithTag("sidebar-more-item-health").assertCountEquals(0)
     }
 
     @Test fun settingsFollowsCustomGroupsWhenOptedInAndHidesWhenDisabled() {
