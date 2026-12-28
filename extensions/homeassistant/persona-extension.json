@@ -8,7 +8,7 @@
   "publisher": "nwverse",
   "tags": ["智能家居", "Home Assistant", "设备"],
   "engines": {
-    "persona": ">=202612280713",
+    "persona": ">=202612280801",
     "plugin_protocol": 1
   },
   "runtime": {
