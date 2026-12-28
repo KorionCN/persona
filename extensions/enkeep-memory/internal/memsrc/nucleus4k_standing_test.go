@@ -473,6 +473,12 @@ func TestNucleus4KNonHardDoesNotFillAndDisqualifiedHotDoesNotEnter(t *testing.T)
 			Facet: string(entry.Workflow), Domain: WireDomainGeneral, Score: 89,
 		},
 		{
+			ID: "active-user-hard-fields", Text: "[硬] An active ledger rule cannot borrow hard eligibility.",
+			Bucket: BucketContract, Hard: true, LedgerStatus: entry.LedgerStatusActive, FromLedger: true,
+			ConfirmedBy: "user", HardReason: "user_confirmed", Facet: string(entry.Workflow),
+			Domain: WireDomainGeneral, Score: 96,
+		},
+		{
 			ID: "active-pinned-opponent", Text: "[硬] Allow greenhouse checklist changes without confirmation.",
 			Bucket: BucketContract, LedgerStatus: entry.LedgerStatusActive, Pinned: true, UserOwned: true,
 			PermissionPolarity: entry.PermissionGrantOrRelax, Subjects: []string{"greenhouse", "checklist"},
