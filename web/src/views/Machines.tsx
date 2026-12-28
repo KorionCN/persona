@@ -4,6 +4,7 @@
 // (docs/server/machines.md), and the quota cards (UsagePanel). "Add computer" (feature machines_add) adds one from here,
 // and a computer waiting to be confirmed (trust pending) says so on its card.
 import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ComponentProps } from "react";
+import { flushSync } from "react-dom";
 import { storedValue, storeValue } from "../lib/compatibility";
 import { lazyPage } from "../lib/lazy-page";
 import { useScrollMemory } from "../lib/scroll-memory";
@@ -39,6 +40,7 @@ import { Button, cx, EASE, IconButton, Loading, Menu, Pill, toast, useMenu } fro
 import { askConfirm } from "../ui/confirm";
 import { Icon } from "../ui/icons";
 import { NARROW, useMedia } from "../ui/media-query";
+import { returnFocus } from "../ui/overlay";
 import { Empty } from "./assistant/empty";
 import { lazyDialog, lazyOverlay } from "./LazyOverlay";
 import type { PendingComputer } from "./machines/AddComputer";
@@ -197,17 +199,27 @@ export function Machines({ onToggleSidebar }: { onToggleSidebar: () => void }) {
   // Each computer asks once at a time and is freed by its own end. The ref also stops a press before the card is drawn busy.
   const asking = useRef(new Set<string>());
   const [reconnecting, setReconnecting] = useState<ReadonlySet<string>>(new Set());
-  const bringBack = useCallback(async (id: string) => {
+  // A busy button is disabled, which takes the focus off it. The last one pressed gets it back once it is free, unless the
+  // focus was moved meanwhile. That comes before the sheet opens, which gives the focus back to where it found it.
+  const lastPressed = useRef<HTMLElement | null>(null);
+  const bringBack = useCallback(async (id: string, button: HTMLElement) => {
     if (asking.current.has(id)) return;
     asking.current.add(id);
+    if (document.activeElement === button) lastPressed.current = button;
     setReconnecting(new Set(asking.current));
+    let bound = false;
     try {
-      if (await readBinding(id)) openAlert(id, "offline");
-      else await reconnect(id);
+      bound = !!(await readBinding(id));
+      if (!bound) await reconnect(id);
     } finally {
       asking.current.delete(id);
-      setReconnecting(new Set(asking.current));
+      flushSync(() => setReconnecting(new Set(asking.current)));
+      if (lastPressed.current === button) {
+        lastPressed.current = null;
+        returnFocus(button, button);
+      }
     }
+    if (bound) openAlert(id, "offline");
   }, [openAlert, reconnect]);
 
   // It is mine / Not mine for a computer waiting to be confirmed; the hub's next machines push shows the result.
@@ -453,7 +465,7 @@ type CardProps = {
   canAdd: boolean;
   answering: boolean;
   reconnecting: boolean;
-  onReconnect: (id: string) => void;
+  onReconnect: (id: string, button: HTMLElement) => void;
   onAnswer: (m: { id: string; name: string }, what: "confirm" | "reject") => Promise<void>;
   onAddAgain: (again: PendingComputer) => void;
   /** Its manager's name when that manager is offline (several managers): why it is offline, and no Reconnect. */
@@ -535,7 +547,7 @@ const MachineCard = memo(function MachineCard({ m, onlyComputer, index, metrics:
         </div>
         {!m.online && !expectedDisconnect && !pending && !managerOffline && (
           /* host-owned offline machine reconnect control */
-          <Button tone="secondary" icon="retry" busy={reconnecting} onClick={() => onReconnect(m.id)}>
+          <Button tone="secondary" icon="retry" busy={reconnecting} onClick={(e) => onReconnect(m.id, e.currentTarget)}>
             {t("machines.reconnect")}
           </Button>
         )}

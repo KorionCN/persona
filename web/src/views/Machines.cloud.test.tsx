@@ -168,6 +168,78 @@ describe("Machines with cloud hosts", () => {
       expect(posts("a") + posts("b"), "nothing is asked before the bindings are read").toBe(0);
     });
 
+    // A pointer or a key leaves the focus on the button it presses, and a browser takes it off one that is disabled.
+    // jsdom does neither, so the test does both.
+    const pressFocused = async (name: string) => {
+      button(name).focus();
+      await press(name);
+      expect(button(name).disabled).toBe(true);
+      const other = document.body.appendChild(document.createElement("input"));
+      other.focus();
+      other.remove();
+      expect(document.activeElement).toBe(document.body);
+    };
+    // the bindings are read and nobody is asked; neither button was pressed with the focus on it
+    const idle = async () => {
+      await release([]);
+      await until(() => posts("a") > 0 && posts("b") > 0);
+      for (const mid of ["a", "b"]) for (const r of answers[mid]!.splice(0)) await act(async () => r(json({ ok: true })));
+      await until(() => !busy().a && !busy().b);
+      expect(document.activeElement).toBe(document.body);
+    };
+
+    it("gives the focus back to the button that lost it by being busy, after a failure too", async () => {
+      await idle();
+      for (const r of [json({ error: "no route" }, 502), json({ ok: true })]) {
+        const before = posts("a");
+        await pressFocused("Computer A");
+        await until(() => answers.a!.length > 0);
+        await answer("a", r);
+        await until(() => !busy().a);
+        expect(document.activeElement).toBe(button("Computer A"));
+        expect(posts("a"), "one press, one request").toBe(before + 1);
+      }
+    });
+
+    it("gives it to the last one pressed, whichever is free first", async () => {
+      await idle();
+      await pressFocused("Computer A");
+      await pressFocused("Computer B");
+      await until(() => answers.a!.length > 0 && answers.b!.length > 0);
+      await answer("a", json({ error: "no route" }, 502));
+      await until(() => !busy().a);
+      expect(document.activeElement, "B was pressed after A").toBe(document.body);
+      await answer("b", json({ error: "no route" }, 502));
+      await until(() => !busy().b);
+      expect(document.activeElement).toBe(button("Computer B"));
+    });
+
+    it("leaves the focus where it was moved while the button was busy", async () => {
+      await idle();
+      await pressFocused("Computer A");
+      button("Computer B").focus();
+      await until(() => answers.a!.length > 0);
+      await answer("a", json({ error: "no route" }, 502));
+      await until(() => !busy().a);
+      expect(document.activeElement).toBe(button("Computer B"));
+    });
+
+    it("moves it into the sheet of a linked computer, and back to its button when the sheet closes", async () => {
+      act(() => root.unmount());
+      resetCloudStore();
+      root = createRoot(host);
+      act(() => root.render(<Machines onToggleSidebar={() => {}} />));
+      await flush();
+      await pressFocused("Computer A");
+      await release([linked("a")]);
+      await until(() => !!$("[data-testid=alert-sheet]"));
+      expect($("[role=dialog]")!.contains(document.activeElement)).toBe(true);
+      await click($("[role=dialog] button")); // its Close
+      await until(() => !$("[data-testid=alert-sheet]"));
+      expect(document.activeElement).toBe(button("Computer A"));
+      expect(posts("a"), "a linked computer is never asked directly").toBe(0);
+    });
+
     it("asks once for each computer that is not linked, and each is freed by its own answer", async () => {
       await release([]);
       await until(() => posts("a") > 0 && posts("b") > 0);
