@@ -19,15 +19,14 @@ import { Icon } from "../../ui/icons";
 import { t } from "../../i18n";
 import {
   HANDOFF_COLLAPSE_MIN,
-  HandoffCard,
   HandoffGroupStateContext,
   isMainHandover,
   planTaskTodo,
-  sessionIn,
   whyNotStarted,
   type Handoff,
   type HandoffWake,
 } from "./Handoff";
+import { HandoffCard, sessionIn } from "./HandoffTaskCard";
 
 const SAME_HANDOFF_MS = 120_000;
 export const TASK_LINE_SLACK_MS = 30_000;

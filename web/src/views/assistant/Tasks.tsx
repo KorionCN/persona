@@ -68,7 +68,7 @@ export const NeedsYouPart = lazy(() => import("./TaskDecision"));
 const ruleLine = (of: RuleCard) => (of.suggestion || underCard.made?.has(of.id!)) && <Suspense fallback={null}><NeedsYouPart rule={of} /></Suspense>;
 underCard.line = ruleLine;
 import { SentLine } from "./Sent";
-import { HandoffCard, HandoffFeedRun, InboxForwardFeedLine, isInboxAutoForward } from "./Handoff";
+import { HandoffFeedRun, InboxForwardFeedLine, isInboxAutoForward } from "./Handoff";
 import {  useShownManager } from "../../lib/manager-choice";
 import { underCard } from "../chat/under-card";
 import type { RuleCard } from "../../lib/rule-suggestion";
@@ -487,8 +487,10 @@ function SummaryLine({ conversation, card }: { conversation: string; card: Assis
 /** Under a message to a task whose Agents had all stopped: the hand-off card of the new Agent it started (#4754, #5096).
  *  Without its computer (an older hub, a to-do not refreshed yet) the card opens the task, which leads to the same Agent. */
 function NewAgentHandoff({ sid, mid, title, todo }: { sid: string; mid?: string; title: string; todo?: string }) {
-  return <HandoffCard handoff={{ key: sid, title, wake: "created", mid, sid: mid ? sid : undefined, todo }} />;
+  return <Suspense fallback={rowLoading}><LazyHandoffTaskCard handoff={{ key: sid, title, wake: "created", mid, sid: mid ? sid : undefined, todo }} /></Suspense>;
 }
+// the card's module, which the hand-off runs load too (HandoffGroup.tsx)
+const LazyHandoffTaskCard = lazy(() => import("./HandoffTaskCard").then((m) => ({ default: m.HandoffCard })));
 
 /** A card of a task's agent the user dealt with (`answered`), or a hub-relayed decision/conclusion/acceptance answer
  *  (`routed` with `relay: "answer"`, #19825), kept as a line "✓ task · answer". Click it for the full details (every

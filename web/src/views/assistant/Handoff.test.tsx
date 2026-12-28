@@ -26,13 +26,10 @@ import { TODO_STATUS_INFO, type Todo, type TodoAgent } from "../../lib/todos";
 import type { Session } from "../../lib/types";
 import {
   groupAssistantLines,
-  HandoffCard,
   HandoffFeedRun,
   HandoffGroupStateContext,
-  lastActive,
-  sessionIn,
-  shortSessionId,
 } from "./Handoff";
+import { HandoffCard, lastActive, sessionIn, shortSessionId } from "./HandoffTaskCard";
 import { handoffAgents, handoffLiveBucket, TASK_LINE_SLACK_MS, taskHandoffs } from "./HandoffGroup";
 import { todoID } from "../../lib/ids-wire";
 import { AssistantActionBar, FeedLineView } from "./Tasks";
