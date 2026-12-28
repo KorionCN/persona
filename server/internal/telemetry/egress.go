@@ -43,8 +43,6 @@ var (
 	nonASCII = lazyre.New(`[^\x00-\x7f]+(?:[\s\p{P}]*[^\x00-\x7f]+)*`)
 	// long numbers: phone numbers, account and chat ids
 	longNumber = lazyre.New(`\+?\d[\d-]{6,}`)
-	// a bracketed word, which is how a log line names a computer ("[<id>] relay …")
-	bracketWord = lazyre.New(`\[[^\[\]\n]{1,64}\]`)
 	// what a bracket may hold and still leave: a process tag, errreport's marker, a number, a placeholder already there,
 	// or an error code a host name cannot be (host names have no "_")
 	keptBracket = lazyre.New(`^(?:slot [a-z0-9]+|reported|[0-9]+|<[a-z]+>|[a-z]+(?:_[a-z]+)+|[A-Z][A-Z0-9]*_[A-Z0-9_]+|E[A-Z]{2,})$`)
@@ -133,15 +131,55 @@ func (e *Egress) Text(s string) string {
 	return s
 }
 
-// bracketed is s with every bracketed word that may name a computer as [<machine>]: one the name list does not have
-// is caught by its brackets, rather too much than a name. A request line's id, a process tag ([slot a]), errreport's
-// [reported], a number, a placeholder or an error code stays.
+// bracketed is s with every matched bracketed span that may name a computer (including long peer lists, nested
+// brackets, and multiline spans) replaced with [<machine>]: one the name list does not have is caught by its brackets,
+// rather too much than a name. A request line's id, a process tag ([slot a]), errreport's [reported], a number, a
+// placeholder or an error code stays.
 func bracketed(s string) string {
 	kept := requestLineID.FindString(s)
-	return kept + bracketWord.ReplaceAllStringFunc(s[len(kept):], func(m string) string {
-		if keptBracket.MatchString(m[1 : len(m)-1]) {
-			return m
+	rest := s[len(kept):]
+	if !strings.ContainsRune(rest, '[') {
+		return s
+	}
+	type span struct{ start, end int }
+	var opens []int
+	var spans []span
+	for i := 0; i < len(rest); i++ {
+		switch rest[i] {
+		case '[':
+			opens = append(opens, i)
+		case ']':
+			if len(opens) == 0 {
+				continue
+			}
+			start := opens[len(opens)-1]
+			opens = opens[:len(opens)-1]
+			if i == start+1 {
+				continue
+			}
+			for len(spans) > 0 && spans[len(spans)-1].start > start {
+				spans = spans[:len(spans)-1]
+			}
+			spans = append(spans, span{start: start, end: i + 1})
 		}
-		return "[<machine>]"
-	})
+	}
+	if len(spans) == 0 {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	b.WriteString(kept)
+	last := 0
+	for _, sp := range spans {
+		b.WriteString(rest[last:sp.start])
+		inner := rest[sp.start+1 : sp.end-1]
+		if keptBracket.MatchString(inner) {
+			b.WriteString(rest[sp.start:sp.end])
+		} else {
+			b.WriteString("[<machine>]")
+		}
+		last = sp.end
+	}
+	b.WriteString(rest[last:])
+	return b.String()
 }
