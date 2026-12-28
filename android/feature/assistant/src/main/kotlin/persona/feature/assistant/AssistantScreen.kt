@@ -75,6 +75,7 @@ import persona.core.contracts.api.DraftKey
 import persona.core.contracts.api.ChatComposerService
 import persona.core.designsystem.row
 import persona.core.domain.ConversationTitle
+import persona.core.domain.navigation.SIDEBAR_SETTINGS_PAGE
 import persona.core.domain.sort.isForegroundWorking
 import persona.feature.chat.ChatComposerState
 import persona.feature.chat.ChatDraftEditor
@@ -2804,6 +2805,20 @@ internal fun AssistantDrawer(
             tasksSplit = tasksSplit, onHomeTerminal = onHomeTerminal,
         )
         val hasVisiblePages = hasVisibleSidebarPages(sidebarPageEntries, navigation)
+        // Once the Settings row is in the main list or a group, the footer gear steps aside and its badge moves to
+        // that row; while Settings waits under More or is hidden, the host gear stays the single entry.
+        val settingsInList = sidebarSettingsInMainList(sidebarPageEntries, navigation)
+        val sidebarPageEntriesWithSettingsBadge = if (settingsInList) {
+            sidebarPageEntries.map { entry ->
+                if (entry.navKey == SIDEBAR_SETTINGS_PAGE) {
+                    entry.copy(
+                        badge = settingsCount,
+                        dot = settingsDot,
+                        badgeText = settingsBadge,
+                    )
+                } else entry
+            }
+        } else sidebarPageEntries
         val chatRows: androidx.compose.foundation.lazy.LazyListScope.() -> Unit = {
             // Regular window: the field lives in full-window search; any stale query typed before unfolding remains clearable.
             if (!narrowDrawer && !arranging && merged == null && query.isNotBlank()) {
@@ -3112,7 +3127,7 @@ internal fun AssistantDrawer(
             }
             if (hasVisiblePages && (merged == null || !pagesFolded)) {
                 sidebarPageSections(
-                    sidebarPageEntries, navigation.prefs, drawer, merged != null, morePagesExpanded,
+                    sidebarPageEntriesWithSettingsBadge, navigation.prefs, drawer, merged != null, morePagesExpanded,
                     sidebarOmitted = navigation.sidebarOmitted, sidebarEnabled = navigation.sidebarEnabled,
                     narrowDrawer = narrowDrawer, onToggleMore = { morePagesExpanded = !morePagesExpanded },
                 )
@@ -3148,7 +3163,7 @@ internal fun AssistantDrawer(
             }
         }
         val footer: @Composable () -> Unit = {
-            SidebarDrawerFooter(drawer, merged, onNew, onFullSearch, onSettings, settingsCount, settingsDot, settingsBadge, narrowDrawer)
+            SidebarDrawerFooter(drawer, merged, onNew, onFullSearch, onSettings, settingsCount, settingsDot, settingsBadge, narrowDrawer, settingsInList)
         }
         if (merged != null) {
             Box(Modifier.weight(1f)) { merged.list(listState, assistantRows, footer, onAgentSearch) }

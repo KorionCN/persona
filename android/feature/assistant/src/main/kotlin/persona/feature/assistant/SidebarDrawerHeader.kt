@@ -515,7 +515,9 @@ internal fun WideSidebarHead(
 /**
  * Bottom footer for sidebars. In narrow non-merged drawers (where New chat lives on the Persona Chats header), renders
  * only the host-protected Settings button so Settings stays reachable even when the optional sidebar `settings` row is
- * hidden by default (#44362 / #44500).
+ * hidden by the hub's visibility list (#44362 / #44500). Once Settings is drawn in the sidebar's main list or a group
+ * (the hub's everyday default since #45073), [settingsInList] hides this gear so the entry never appears twice; its
+ * extension badge then lives on the sidebar Settings row.
  */
 @Composable
 internal fun SidebarDrawerFooter(
@@ -528,13 +530,14 @@ internal fun SidebarDrawerFooter(
     settingsDot: Boolean,
     settingsBadge: String?,
     narrowDrawer: Boolean = false,
+    settingsInList: Boolean = false,
 ) {
     merged?.usage?.invoke()
     val footerPadding = Modifier
         .then(if (drawer && !narrowDrawer) Modifier.padding(horizontal = Tokens.Space.l) else Modifier.padding(horizontal = Tokens.Space.xs))
         .padding(vertical = if (drawer && !narrowDrawer) Tokens.Space.m else Tokens.Space.s)
     val newChatLabel = stringResource(R.string.assistant_new_conversation)
-    val settings: @Composable () -> Unit = {
+    val settings: (@Composable () -> Unit)? = if (settingsInList) null else ({
         Box {
             JIconButton(
                 icon = PersonaIcons.settings,
@@ -549,7 +552,7 @@ internal fun SidebarDrawerFooter(
                 settingsDot -> JStatusDot(Status.NeedsYou, Modifier.align(Alignment.TopEnd), breathes = false)
             }
         }
-    }
+    })
     if (merged != null) {
         JSidebarFooterActions(newChatLabel, onNew, footerPadding) {
             JIconButton(
@@ -558,18 +561,20 @@ internal fun SidebarDrawerFooter(
                 onClick = onFullSearch,
                 raised = false,
             )
-            settings()
+            settings?.invoke()
         }
     } else if (narrowDrawer) {
-        Row(Modifier.fillMaxWidth().then(footerPadding), verticalAlignment = Alignment.CenterVertically) {
-            Spacer(Modifier.weight(1f))
-            settings()
+        if (settings != null) {
+            Row(Modifier.fillMaxWidth().then(footerPadding), verticalAlignment = Alignment.CenterVertically) {
+                Spacer(Modifier.weight(1f))
+                settings()
+            }
         }
     } else {
         Row(footerPadding, verticalAlignment = Alignment.CenterVertically) {
             JSidebarNewChat(newChatLabel, onNew, if (drawer) Modifier else Modifier.weight(1f))
             if (drawer) Spacer(Modifier.weight(1f))
-            settings()
+            settings?.invoke()
         }
     }
 }

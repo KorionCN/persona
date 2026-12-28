@@ -28,7 +28,7 @@ import persona.core.designsystem.icons.PersonaIcons
 class SidebarPageSectionsTest {
     @get:Rule val rule = createComposeRule()
 
-    @Test fun defaultVisibilityHidesAllBuiltInsAndKeepsExtensionsVisible() {
+    @Test fun defaultVisibilityShowsEverydayBuiltInsAndKeepsExtensionsVisible() {
         var opened: String? = null
         var moreExpanded by mutableStateOf(false)
         val extensions = listOf(
@@ -38,7 +38,7 @@ class SidebarPageSectionsTest {
             NavItem("extension:fin/p3", "Fin 3", PersonaIcons.skills, groupId = "finance", groupTitle = "Finance"),
             NavItem("extension:fin/p4", "Fin 4", PersonaIcons.skills, groupId = "finance", groupTitle = "Finance"),
         )
-        var enabled by mutableStateOf<List<String>>(emptyList())
+        var enabled by mutableStateOf(emptyList<String>())
         rule.setContent {
             PersonaTheme(reduceMotion = true) {
                 val entries = buildSidebarPageEntries(
@@ -70,7 +70,7 @@ class SidebarPageSectionsTest {
                 }
             }
         }
-        // Default v2: all built-in pages (including Settings) are hidden; first 3 grouped extensions are visible,
+        // With no hub answer (empty sidebarEnabled), built-ins stay hidden; the first 3 grouped extensions are visible,
         // ungrouped extension and 4th grouped extension wait under More. Engineering items never appear in Places.
         rule.onAllNodesWithText("Inbox").assertCountEquals(0)
         rule.onAllNodesWithText("To-dos").assertCountEquals(0)
@@ -98,18 +98,22 @@ class SidebarPageSectionsTest {
         assertEquals("extension:ext/ungrouped", opened)
         rule.onNodeWithTag("sidebar-more-item-p:fin/p4").assertExists()
 
-        // Opting built-in pages in via sidebarEnabled reveals them and dispatches clicks.
-        rule.runOnIdle { enabled = listOf("routines", "kb", "health", "settings") }
+        // The hub's current default enables the everyday pages; the top set keeps them in the main list, while
+        // Health waits under More even though enabled.
+        rule.runOnIdle {
+            enabled = listOf("inbox", "todos", "routines", "kb", "health", "settings")
+        }
         rule.waitForIdle()
-        rule.onNodeWithTag("sidebar-more-item-routines").assertExists()
-        rule.onNodeWithTag("sidebar-more-item-kb").assertExists()
-        rule.onNodeWithTag("sidebar-more-item-health").assertExists()
-        rule.onNodeWithTag("sidebar-more-item-settings").assertExists().performClick()
+        rule.onNodeWithText("Inbox").assertExists()
+        rule.onNodeWithText("To-dos").assertExists()
+        rule.onNodeWithText("Scheduled tasks").assertExists()
+        rule.onNodeWithText("Knowledge").assertExists()
+        rule.onNodeWithText("Settings").assertExists().performClick()
         assertEquals("settings", opened)
-
-        // Collapsing hides them again.
-        rule.onNodeWithTag("sidebar-more-toggle").performClick()
-        rule.onAllNodesWithTag("sidebar-more-item-settings").assertCountEquals(0)
+        // Health is enabled but not a default top page, so it is reachable under More.
+        rule.onNodeWithTag("sidebar-more-toggle").assertExists()
+        rule.onNodeWithTag("sidebar-more-item-health").assertExists().performClick()
+        assertEquals("health", opened)
     }
 
     @Test fun settingsFollowsCustomGroupsWhenOptedInAndHidesWhenDisabled() {
@@ -162,10 +166,12 @@ class SidebarPageSectionsTest {
         rule.onNodeWithText("Pages").assertExists()
         rule.onNodeWithText("Finance").assertExists()
         rule.onNodeWithText("Budget").assertExists()
+        // Settings is a default top page and explicitly assigned to Daily, so it renders there.
         rule.onNodeWithText("Settings").assertExists().performClick()
         assertEquals("settings", opened)
-        // Todos is opted in without explicit shown placement -> sits under More.
-        rule.onNodeWithTag("sidebar-more-toggle").assertExists()
+        // Todos is a default top page too: with no explicit group assignment it stays in Pages.
+        rule.onNodeWithText("To-dos").assertExists()
+        rule.onAllNodesWithTag("sidebar-more-toggle").assertCountEquals(0)
 
         // Folding every enabled page under More keeps More visible and Settings inside More.
         opened = null

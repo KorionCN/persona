@@ -155,7 +155,11 @@ class LarkMessagesShellShotsTest {
                                 layout = sidebarLayout
                             }
                             rule.waitForIdle()
-                            if (rule.onAllNodesWithText("Computers").fetchSemanticsNodes().isEmpty()) {
+                            // Messages is not a default top page, so expand More when it is enabled but folded away.
+                            val messagesWanted = enabled
+                            if (rule.onAllNodesWithText("Computers").fetchSemanticsNodes().isEmpty() ||
+                                (messagesWanted && rule.onAllNodesWithText("Messages").fetchSemanticsNodes().isEmpty())
+                            ) {
                                 if (sidebarLayout == SidebarLayout.Merged) {
                                     rule.onNodeWithTag("merged-sidebar-list").performScrollToNode(hasTestTag("sidebar-more-toggle"))
                                 }
@@ -171,8 +175,10 @@ class LarkMessagesShellShotsTest {
                                 val healthTop = rule.onNodeWithText("Health").fetchSemanticsNode().boundsInRoot.top
                                 val messagesTop = rule.onNodeWithText("Messages").fetchSemanticsNode().boundsInRoot.top
                                 val computersTop = rule.onNodeWithText("Computers").fetchSemanticsNode().boundsInRoot.top
+                                // Health and Messages stay under More (in declared order); Computers is a default
+                                // top page (#45073), so it is rendered in the main list before the More entries.
                                 assertTrue("Messages must follow Health", healthTop < messagesTop)
-                                assertTrue("Messages must precede Computers", messagesTop < computersTop)
+                                assertTrue("Computers in the main list must precede Messages under More", computersTop < messagesTop)
                             } else {
                                 rule.onNodeWithText("Messages").assertDoesNotExist()
                             }

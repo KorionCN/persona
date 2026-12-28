@@ -225,14 +225,12 @@ class AssistantDrawerShotsTest {
         // Engineering links (Launcher / Session info) no longer appear in everyday sidebar Places.
         rule.onAllNodesWithText("启动器").assertCountEquals(0)
         rule.onAllNodesWithText("会话信息").assertCountEquals(0)
-        // Built-in pages sit in the compact horizontal NavGrid; Settings stays reachable under More.
+        // Everyday built-in pages sit in the compact horizontal NavGrid; Settings is one of its tiles.
         rule.onNodeWithTag("sidebar-nav-grid").assertExists()
         rule.onNodeWithText("收件箱").performClick()
         assertTrue(inboxTapped)
-        rule.onNodeWithTag("sidebar-more-toggle").performClick()
-        rule.onNodeWithTag("sidebar-more-item-settings").performClick()
+        rule.onNodeWithTag("sidebar-nav-grid-settings").performClick()
         assertTrue(settingsTapped)
-        rule.onNodeWithTag("sidebar-more-toggle").performClick()
         // The leader is the 常驻 group; every other chat waits under one row, which opens the list in place (#4331).
         rule.onNodeWithText("方向").assertExists()
         rule.onNodeWithText("周报草稿").assertExists()

@@ -13,11 +13,23 @@ import persona.core.contracts.api.isValidSidebarGroupId
 import kotlin.random.Random
 
 /**
- * Built-in pages that stay in the main sidebar list by default once enabled. Empty since #44362: all built-in pages
- * (including `settings`) default to hidden until explicitly enabled via `sidebar_enabled`
- * (matching `TOP_PAGES` in `web/src/lib/sidebar-pages.ts`).
+ * Everyday built-in pages that stay in the main sidebar list by default once enabled (matching `TOP_PAGES` in
+ * `web/src/lib/sidebar-pages.ts` and the hub's `DefaultSidebarEnabled` since #45073). Tasks and Personal To-dos stand
+ * in To-dos' place while it is split. The hub still gates visibility through `sidebarEnabled`; pages without a stored
+ * choice arrive from the hub with this same default, while an older hub that omits `sidebar_enabled` leaves the
+ * built-ins to the v2 opt-in path (see [isSidebarPageVisible]).
  */
-val SIDEBAR_TOP_PAGES: Set<String> = emptySet()
+val SIDEBAR_TOP_PAGES: Set<String> = setOf(
+    "home",
+    "inbox",
+    "todos",
+    "tasks",
+    "personal-todos",
+    "kb",
+    "machines",
+    "routines",
+    "settings",
+)
 
 /** Canonical key for the Settings sidebar page (`"settings"` in `/api/v1/navigation`). */
 const val SIDEBAR_SETTINGS_PAGE = "settings"
@@ -55,10 +67,12 @@ fun orderedSidebarPages(keys: List<String>, order: List<String>): List<String> {
  * (matching `inList` in `web/src/lib/sidebar-pages.ts`):
  * - Explicit `hidden` always folds the page under More.
  * - Explicit `shown` or assignment to a valid active group (`prefs.assign[k]` in active group ids) keeps it in the list.
- * - Everyday built-in pages in [SIDEBAR_TOP_PAGES] (`home`, `inbox`, `todos`) stay in the list by default.
+ * - Everyday built-in pages in [SIDEBAR_TOP_PAGES] (`home`, `inbox`, `todos`, `tasks`, `personal-todos`, `kb`,
+ *   `machines`, `routines`, `settings`) stay in the list by default once visible.
  * - Extension pages whose manifest declares an active (non-removed) group stay in that group while fewer than
  *   [SIDEBAR_EXTENSION_CAP] extension pages are in the list (counted in the order of [pages]).
- * - Every other page (other built-in pages, Settings, and ungrouped extension pages) waits under More by default.
+ * - Every other page (feature-module pages such as Health or Messages, and ungrouped extension pages) waits under
+ *   More by default. Visibility itself is gated separately by [isSidebarPageVisible].
  */
 fun <T> inSidebarList(
     pages: List<T>,
@@ -114,9 +128,15 @@ fun SidebarPrefs.sidebarOmissions(sidebarOmitted: List<String>): List<String> =
 
 /**
  * Whether a sidebar page is visible in the sidebar / More list given `sidebar_enabled` (opt-in built-in pages) and
- * `sidebar_omitted` (omitted pages). Built-in pages (non-`p:`) stay hidden by default on both fresh and upgraded
- * accounts unless explicitly listed in [sidebarEnabled] and not listed in [sidebarOmitted]; extension pages (`p:`)
- * stay visible unless listed in [sidebarOmitted] (`isSidebarPageVisible` in `web/src/lib/sidebar-eligibility.ts`).
+ * `sidebar_omitted` (omitted pages). Built-in pages (non-`p:`) are visible only when explicitly listed in
+ * [sidebarEnabled] and not listed in [sidebarOmitted]; extension pages (`p:`) stay visible unless listed in
+ * [sidebarOmitted] (`isSidebarPageVisible` in `web/src/lib/sidebar-eligibility.ts`).
+ *
+ * The hub owns the default: a current hub answers with the nine everyday pages (the same set as
+ * [SIDEBAR_TOP_PAGES], #45073), so those pages pass the filter and [inSidebarList] then places them in the main
+ * list. An older hub without `navigation_sidebar_visibility_v2` sends no `sidebar_enabled`; the repository keeps the
+ * device's cached list (empty on a fresh install), so built-in pages stay hidden until enabled locally or on the
+ * hub, and [SIDEBAR_TOP_PAGES] only decides list-vs-More placement once a key is visible.
  */
 fun isSidebarPageVisible(
     key: String,

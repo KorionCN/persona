@@ -12,6 +12,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import persona.core.contracts.api.SidebarPageGroup
 import persona.core.contracts.api.SidebarPrefs
+import persona.core.contracts.api.SidebarNavigationState
 import persona.core.contracts.api.canonicalSidebarPageKey
 import persona.core.designsystem.GroupPosition
 import persona.core.designsystem.JBadge
@@ -21,6 +22,7 @@ import persona.core.designsystem.JIcon
 import persona.core.designsystem.JRow
 import persona.core.designsystem.JSectionHeader
 import persona.core.designsystem.JStatusDot
+import persona.core.designsystem.JTag
 import persona.core.designsystem.LocalAppStyleStore
 import persona.core.designsystem.NavItem
 import persona.core.designsystem.PersonaTheme
@@ -31,6 +33,7 @@ import persona.core.designsystem.Tokens
 import persona.core.designsystem.icons.PersonaIcons
 import persona.core.designsystem.icons.PhIcon
 import persona.core.domain.navigation.SIDEBAR_SETTINGS_PAGE
+import persona.core.domain.navigation.arrangeSidebarPages
 import persona.core.domain.navigation.arrangeSidebarSections
 
 internal data class SidebarPageEntry(
@@ -44,6 +47,7 @@ internal data class SidebarPageEntry(
     val group: SidebarPageGroup? = null,
     val usesNavItemStyle: Boolean = false,
     val top: Boolean = false,
+    val badgeText: String? = null,
     val onClick: () -> Unit,
 )
 
@@ -203,7 +207,7 @@ internal fun hasVisibleSidebarPages(
     entries: List<SidebarPageEntry>,
     navigation: persona.core.contracts.api.SidebarNavigationState,
 ): Boolean {
-    val arranged = persona.core.domain.navigation.arrangeSidebarPages(
+    val arranged = arrangeSidebarPages(
         pages = entries,
         prefs = navigation.prefs,
         keyOf = { it.navKey },
@@ -213,6 +217,27 @@ internal fun hasVisibleSidebarPages(
         sidebarEnabled = navigation.sidebarEnabled,
     )
     return arranged.shown.isNotEmpty() || arranged.more.isNotEmpty()
+}
+
+/**
+ * Whether the Settings row is currently drawn in the main list or a group (not folded under More or hidden by the
+ * hub's visibility list). The host footer's Settings gear only stays while this is false, so the two entries never
+ * duplicate (#45073 parity with Web `settingsInSidebar`).
+ */
+internal fun sidebarSettingsInMainList(
+    entries: List<SidebarPageEntry>,
+    navigation: persona.core.contracts.api.SidebarNavigationState,
+): Boolean {
+    val arranged = arrangeSidebarPages(
+        pages = entries,
+        prefs = navigation.prefs,
+        keyOf = { it.navKey },
+        groupOf = { it.group },
+        topOf = { it.top },
+        sidebarOmitted = navigation.sidebarOmitted,
+        sidebarEnabled = navigation.sidebarEnabled,
+    )
+    return arranged.shown.any { it.navKey == SIDEBAR_SETTINGS_PAGE }
 }
 
 /**
@@ -317,7 +342,8 @@ internal fun SidebarPageRow(
             chevron = true,
             selected = entry.selected,
             trailing = {
-                if (entry.badge > 0) JBadge(entry.badge)
+                if (entry.badgeText != null) JTag(entry.badgeText)
+                else if (entry.badge > 0) JBadge(entry.badge)
                 else if (entry.dot) JStatusDot(Status.NeedsYou, Modifier.testTag("sidebar-page-dot-${entry.navKey}"), breathes = false)
             },
         )

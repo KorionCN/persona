@@ -655,15 +655,18 @@ class PersonaShellOverlayTest {
             sidebarEnabled = listOf("health", "messages", "machines")) { scenario ->
             awaitText("The trip outline is ready.")
             sidebar()
+            // Computers is a default top page (#45073), while Health and Messages wait under More.
+            rule.onNodeWithTag("merged-sidebar-list").performScrollToNode(hasText("Computers"))
+            val computersTop = rule.onNodeWithText("Computers").fetchSemanticsNode().boundsInRoot.top
             rule.onNodeWithTag("merged-sidebar-list").performScrollToNode(hasTestTag("sidebar-more-toggle"))
             rule.onNodeWithTag("sidebar-more-toggle").performClick()
             frames()
-            rule.onNodeWithTag("merged-sidebar-list").performScrollToNode(hasText("Computers"))
+            rule.onNodeWithTag("merged-sidebar-list").performScrollToNode(hasText("Health"))
             val healthTop = rule.onNodeWithText("Health").fetchSemanticsNode().boundsInRoot.top
+            rule.onNodeWithTag("merged-sidebar-list").performScrollToNode(hasText("Messages"))
             val messagesTop = rule.onNodeWithText("Messages").fetchSemanticsNode().boundsInRoot.top
-            val computersTop = rule.onNodeWithText("Computers").fetchSemanticsNode().boundsInRoot.top
             assertTrue("Messages must follow Health in the merged sidebar", healthTop < messagesTop)
-            assertTrue("Messages must precede Computers in the merged sidebar", messagesTop < computersTop)
+            assertTrue("Computers stays in the main list before More", computersTop < healthTop)
             clickText("Messages")
             close().assertDoesNotExist()
             awaitText("Listed Lark chat")

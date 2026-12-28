@@ -95,6 +95,7 @@ import persona.core.contracts.api.AssistantManagerChoice
 import persona.core.contracts.api.AssistantRepository
 import persona.core.contracts.api.AssistantSnapshot
 import persona.core.contracts.api.ConnectionState
+import persona.core.contracts.api.SidebarPrefs
 import persona.core.contracts.api.InboxEntry
 import persona.core.designsystem.AppStyle
 import persona.core.designsystem.HomeChrome
@@ -597,6 +598,11 @@ private fun SidebarRootsHarness(
                     todoCount = 1, showTodos = true, inboxCount = 2, settingsCount = 0, settingsDot = false,
                     settingsBadge = null, pages = emptyList(), onPage = { _ -> }, onRetired = { _ -> },
                     fullWindowSearch = true,
+                    sidebarPrefs = SidebarPrefs(hidden = listOf("routines")),
+                    sidebarEnabled = listOf(
+                        "home", "inbox", "todos", "tasks", "personal-todos",
+                        "kb", "machines", "routines", "settings",
+                    ),
                     shadedPlace = hosts.current.firstOrNull()?.let { sidebarShadeKey(it) })
             },
             width = if (overlay) persona.android.navigation.PaneSplits.DefaultLeft.dp else 320.dp,

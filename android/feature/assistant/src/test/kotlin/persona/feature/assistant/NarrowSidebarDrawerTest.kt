@@ -167,12 +167,14 @@ class NarrowSidebarDrawerTest {
             rule.onAllNodesWithTag("sidebar-inline-search").assertCountEquals(0)
             rule.onAllNodesWithText("新对话").assertCountEquals(0)
             rule.onAllNodesWithText("页面").assertCountEquals(0)
-            // Horizontal NavGrid renders Inbox, To-dos, More on the same row.
+            // Horizontal NavGrid renders the everyday built-in pages (Inbox, To-dos, Schedules, Knowledge, Settings)
+            // in one row; with all of them enabled there is no More tile.
             val inboxTop = rule.onNodeWithTag("sidebar-nav-grid-inbox").fetchSemanticsNode().boundsInRoot.top
             val todosTop = rule.onNodeWithTag("sidebar-nav-grid-todos").fetchSemanticsNode().boundsInRoot.top
-            val moreTop = rule.onNodeWithTag("sidebar-more-toggle").fetchSemanticsNode().boundsInRoot.top
+            val settingsTop = rule.onNodeWithTag("sidebar-nav-grid-settings").fetchSemanticsNode().boundsInRoot.top
             assertEquals("Inbox and To-dos share one row in $nextStyle", inboxTop, todosTop, 2f)
-            assertEquals("Inbox and More share one row in $nextStyle", inboxTop, moreTop, 2f)
+            assertEquals("Inbox and Settings share one row in $nextStyle", inboxTop, settingsTop, 2f)
+            rule.onAllNodesWithTag("sidebar-more-toggle").assertCountEquals(0)
             // Header main button reflects active selection.
             rule.onNodeWithTag("sidebar-header-main").assertIsSelected()
         }
@@ -194,8 +196,8 @@ class NarrowSidebarDrawerTest {
         assertTrue(copiedMain)
         rule.onNodeWithTag("sidebar-new-chat").performClick()
         assertEquals(1, newClicked)
-        // Host-protected Settings button stays reachable in the narrow drawer footer.
-        rule.onNodeWithTag("sidebar-footer-settings").performClick()
+        // With Settings in the NavGrid the host footer gear steps aside; the grid tile opens it.
+        rule.onNodeWithTag("sidebar-nav-grid-settings").performClick()
         assertEquals(1, settingsClicked)
 
         // Moving active away from main clears main button selection.
@@ -262,7 +264,7 @@ class NarrowSidebarDrawerTest {
         val prefs = SidebarPrefs(
             groups = listOf(SidebarPageGroup("u:work", "工作"), SidebarPageGroup("")),
             assign = mapOf("machines" to "u:work"),
-            shown = listOf("inbox", "p:ext/solo", "machines"),
+            shown = listOf("inbox"),
         )
         rule.setContent {
             PersonaTheme(style = AppStyle.Board, darkTheme = false, reduceMotion = true) {
@@ -293,8 +295,9 @@ class NarrowSidebarDrawerTest {
             }
         }
         rule.onNodeWithTag("sidebar-nav-grid-inbox").assertExists()
+        // The ungrouped extension is not a default top page, so it waits under More; the assigned Machines row is
+        // rendered inside the custom group below the grid.
         rule.onNodeWithTag("sidebar-more-toggle").assertExists()
-        rule.onNodeWithText("独立扩展").assertExists()
         rule.onNodeWithText("工作").assertExists()
         rule.onNodeWithText("电脑").assertExists()
     }
@@ -500,13 +503,14 @@ class NarrowSidebarDrawerTest {
         rule.onNodeWithText("周报整理").assertExists()
     }
 
-    @Test fun wideDrawerDoesNotDuplicateSettingsBadgeOrDotOnMoreAndSettingsRows() {
+    @Test fun settingsBadgeLivesOnceOnTheVisibleSettingsEntry() {
         val main = Session(machineId = "hub", sessionId = "main", title = "主对话", status = "idle")
         val chat = Session(machineId = "hub", sessionId = "c1", title = "日常对话", status = "idle")
         var fullWindowSearch by mutableStateOf(true)
         var settingsCount by mutableStateOf(4)
         var settingsDot by mutableStateOf(false)
         var settingsBadge by mutableStateOf<String?>(null)
+        var prefs by mutableStateOf(SidebarPrefs.Empty)
         rule.setContent {
             PersonaTheme(style = AppStyle.Brief, darkTheme = true, reduceMotion = true) {
                 Box(Modifier.width(340.dp).height(900.dp).background(PersonaTheme.palette.background)) {
@@ -526,43 +530,49 @@ class NarrowSidebarDrawerTest {
                         settingsDot = settingsDot,
                         settingsBadge = settingsBadge,
                         fullWindowSearch = fullWindowSearch,
-                        navigation = SidebarNavigationState(sidebarEnabled = listOf("settings")),
+                        navigation = SidebarNavigationState(prefs = prefs, sidebarEnabled = listOf("settings")),
                     )
                 }
             }
         }
-        // Wide mode keeps the footer Settings gear badge, so collapsed More and expanded Settings must not duplicate "4".
+        // Settings is a default top page, so the footer gear steps aside and the badge lives on its list row.
+        rule.onNodeWithText("设置").assertExists()
         rule.onAllNodesWithText("4").assertCountEquals(1)
+        rule.onAllNodesWithTag("sidebar-footer-settings").assertCountEquals(0)
+
+        // Hiding Settings moves it under More: the host footer gear returns as the single entry carrying the badge.
+        prefs = SidebarPrefs(hidden = listOf("settings"))
+        rule.waitForIdle()
         rule.onNodeWithTag("sidebar-more-toggle").performClick()
         rule.waitForIdle()
         rule.onNodeWithTag("sidebar-more-item-settings").assertExists()
+        rule.onNodeWithTag("sidebar-footer-settings").assertExists()
         rule.onAllNodesWithText("4").assertCountEquals(1)
 
-        // Wide mode with settingsDot or settingsBadge must not duplicate a dot on Settings or collapsed More.
-        rule.runOnIdle {
-            settingsCount = 0
-            settingsDot = true
-            settingsBadge = "New"
-        }
+        // Dot and text badge likewise live once on the footer gear while Settings waits under More.
+        settingsCount = 0
+        settingsDot = true
+        settingsBadge = "New"
         rule.waitForIdle()
+        rule.onNodeWithTag("sidebar-footer-settings").assertExists()
         rule.onAllNodesWithTag("sidebar-page-dot-settings", useUnmergedTree = true).assertCountEquals(0)
         rule.onNodeWithTag("sidebar-more-toggle").performClick()
         rule.waitForIdle()
         rule.onAllNodesWithTag("sidebar-more-dot", useUnmergedTree = true).assertCountEquals(0)
 
-        // Narrow drawer also has the host-protected footer Settings gear (#44500), so badges live once on the footer
-        // gear and are never duplicated on the optional sidebar Settings row or More tile.
-        rule.runOnIdle { fullWindowSearch = false }
+        // In the narrow drawer the same single-entry rule holds: Settings is in the NavGrid, no footer gear.
+        prefs = SidebarPrefs.Empty
+        fullWindowSearch = false
         rule.waitForIdle()
-        rule.onNodeWithTag("sidebar-footer-settings").assertExists()
-        rule.onNodeWithTag("sidebar-more-toggle").performClick()
-        rule.waitForIdle()
-        rule.onAllNodesWithTag("sidebar-page-dot-settings", useUnmergedTree = true).assertCountEquals(0)
+        rule.onNodeWithTag("sidebar-nav-grid-settings").assertExists()
+        rule.onAllNodesWithTag("sidebar-footer-settings").assertCountEquals(0)
 
+        // When the hub's visibility list hides Settings entirely, the host gear stays reachable in the footer.
+        settingsDot = false
+        settingsBadge = null
+        settingsCount = 4
         rule.runOnIdle {
-            settingsDot = false
-            settingsBadge = null
-            settingsCount = 4
+            prefs = SidebarPrefs(hidden = listOf("settings"))
         }
         rule.waitForIdle()
         rule.onAllNodesWithText("4").assertCountEquals(1)
@@ -571,7 +581,7 @@ class NarrowSidebarDrawerTest {
         rule.onAllNodesWithText("4").assertCountEquals(1)
     }
 
-    @Test fun narrowDrawerDefaultHiddenBuiltInsStillKeepSettingsReachableViaFooter() {
+    @Test fun narrowDrawerWithoutHubEnabledListKeepsSettingsReachableViaFooter() {
         var settingsOpened = 0
         val main = Session(machineId = "hub", sessionId = "main", title = "主对话", status = "idle")
         rule.setContent {
@@ -596,7 +606,7 @@ class NarrowSidebarDrawerTest {
                 }
             }
         }
-        // All built-in pages (including the sidebar Settings row) are hidden by default: no NavGrid or More tile.
+        // Without a hub answer (empty sidebarEnabled) built-ins are hidden: no NavGrid or More tile.
         rule.onAllNodesWithTag("sidebar-nav-grid").assertCountEquals(0)
         rule.onAllNodesWithTag("sidebar-more-toggle").assertCountEquals(0)
         // Host-protected Settings footer entry remains directly reachable.

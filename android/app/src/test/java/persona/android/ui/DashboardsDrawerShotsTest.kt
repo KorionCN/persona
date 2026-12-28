@@ -151,12 +151,24 @@ class DashboardsDrawerShotsTest {
                 } }
                 all.forEachIndexed { index, (name, places) ->
                     rule.runOnIdle { case = index }
+                    // Machines is a default top page since #45073; extension pages without a group wait under More.
                     rule.waitUntil(5_000) {
-                        rule.onAllNodes(androidx.compose.ui.test.hasTestTag("sidebar-more-toggle")).fetchSemanticsNodes().isNotEmpty()
+                        rule.onAllNodes(androidx.compose.ui.test.hasText(w.machines)).fetchSemanticsNodes().isNotEmpty() ||
+                            rule.onAllNodes(androidx.compose.ui.test.hasTestTag("sidebar-more-toggle")).fetchSemanticsNodes().isNotEmpty()
                     }
                     if (rule.onAllNodes(androidx.compose.ui.test.hasText(w.machines)).fetchSemanticsNodes().isEmpty()) {
                         rule.onNodeWithTag("sidebar-more-toggle").performClick()
                         rule.waitForIdle()
+                    }
+                    // The case's last extension page waits under More until expanded; Machines alone can satisfy the
+                    // wait above, so expand whenever that title is not rendered yet.
+                    places.lastOrNull()?.let { last ->
+                        if (rule.onAllNodes(androidx.compose.ui.test.hasText(last.title)).fetchSemanticsNodes().isEmpty() &&
+                            rule.onAllNodes(androidx.compose.ui.test.hasTestTag("sidebar-more-toggle")).fetchSemanticsNodes().isNotEmpty()
+                        ) {
+                            rule.onNodeWithTag("sidebar-more-toggle").performClick()
+                            rule.waitForIdle()
+                        }
                     }
                     places.lastOrNull()?.let { last -> rule.waitUntil(5_000) {
                         rule.onAllNodes(androidx.compose.ui.test.hasText(last.title)).fetchSemanticsNodes().isNotEmpty()

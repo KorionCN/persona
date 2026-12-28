@@ -39,8 +39,14 @@ class SidebarPagesTest {
             arrange(shown.withSidebarPageShown("todos", true).withSidebarPageShown("home", true), enabled = listOf("todos", "published", "home")).shown,
         )
         assertEquals(
-            listOf("published", "settings"),
+            listOf("published"),
             arrange(reordered.withSidebarPageShown("published", false), enabled = listOf("published", "settings")).more,
+        )
+        // Settings is a default top page once the hub enables it, so it stays in the list without explicit placement;
+        // home and todos are not enabled in this call and are filtered out before placement.
+        assertEquals(
+            listOf("settings"),
+            arrange(reordered.withSidebarPageShown("published", false), enabled = listOf("published", "settings")).shown,
         )
         assertEquals(
             arrange(shown, enabled = listOf("published")),
@@ -129,44 +135,69 @@ class SidebarPagesTest {
             Page("settings"),
         )
         val listed = inSidebarList(pages, SidebarPrefs.Empty, { it.key }, { it.group })
-        // TOP_PAGES is empty (#44362); only the first EXTENSION_CAP (3) grouped extensions stay in the list by default.
-        assertTrue(SIDEBAR_TOP_PAGES.isEmpty())
-        assertEquals(setOf("p:fin/1", "p:fin/2", "p:fin/3"), listed)
-        assertFalse("home" in listed)
-        assertFalse("inbox" in listed)
-        assertFalse("todos" in listed)
-        assertFalse("routines" in listed)
-        assertFalse("kb" in listed)
+        // The nine everyday built-in pages stay in the list by default (matching Web TOP_PAGES and the hub's
+        // DefaultSidebarEnabled since #45073); only the first EXTENSION_CAP (3) grouped extensions join them.
+        assertEquals(
+            setOf("home", "inbox", "todos", "tasks", "personal-todos", "kb", "machines", "routines", "settings"),
+            SIDEBAR_TOP_PAGES,
+        )
+        assertEquals(
+            setOf(
+                "home", "inbox", "todos", "routines", "kb", "machines", "settings",
+                "p:fin/1", "p:fin/2", "p:fin/3",
+            ),
+            listed,
+        )
+        assertTrue("home" in listed)
+        assertTrue("inbox" in listed)
+        assertTrue("todos" in listed)
+        assertTrue("routines" in listed)
+        assertTrue("kb" in listed)
+        assertTrue("machines" in listed)
+        assertTrue("settings" in listed)
         assertFalse("health" in listed)
         assertFalse("starred" in listed)
         assertFalse("messages" in listed)
-        assertFalse("machines" in listed)
         assertFalse("p:ungrouped/1" in listed)
         assertFalse("p:fin/4" in listed)
-        assertFalse("settings" in listed)
 
         // Bare-key overload treats pages as ungrouped (same as Web inList(string[], prefs)).
         assertEquals(
-            emptySet<String>(),
+            setOf("home", "inbox", "todos", "routines", "kb", "machines", "settings"),
             inSidebarList(pages.map { it.key }, SidebarPrefs.Empty),
         )
 
-        // Removing the finance group folds its default extension pages under More as well.
+        // Removing the finance group folds its default extension pages under More; the built-in default pages stay.
         val removedFinance = SidebarPrefs(removed = listOf("finance"))
         val afterRemove = inSidebarList(pages, removedFinance, { it.key }, { it.group })
-        assertEquals(emptySet<String>(), afterRemove)
+        assertEquals(
+            setOf("home", "inbox", "todos", "routines", "kb", "machines", "settings"),
+            afterRemove,
+        )
 
         // Explicitly shown or group-assigned extensions count toward EXTENSION_CAP before undecided grouped ones.
         val explicitThree = SidebarPrefs(shown = listOf("p:ungrouped/1", "p:fin/3", "p:fin/4"))
         val listedExplicit = inSidebarList(pages, explicitThree, { it.key }, { it.group })
-        assertEquals(setOf("p:ungrouped/1", "p:fin/3", "p:fin/4"), listedExplicit)
+        assertEquals(
+            setOf(
+                "home", "inbox", "todos", "routines", "kb", "machines", "settings",
+                "p:ungrouped/1", "p:fin/3", "p:fin/4",
+            ),
+            listedExplicit,
+        )
         assertFalse("p:fin/1" in listedExplicit)
         assertFalse("p:fin/2" in listedExplicit)
 
         // Hiding a grouped extension moves it under More and frees a grouped slot.
         val hiddenSome = SidebarPrefs(hidden = listOf("todos", "p:fin/1"))
         val afterHide = inSidebarList(pages, hiddenSome, { it.key }, { it.group })
-        assertEquals(setOf("p:fin/2", "p:fin/3", "p:fin/4"), afterHide)
+        assertEquals(
+            setOf(
+                "home", "inbox", "routines", "kb", "machines", "settings",
+                "p:fin/2", "p:fin/3", "p:fin/4",
+            ),
+            afterHide,
+        )
     }
 
     @Test fun settingsIsConfigurableNotLockedAndPreservesLegacyPrefs() {
@@ -174,18 +205,20 @@ class SidebarPagesTest {
             Page("inbox"),
             Page("todos"),
             Page("routines"),
+            Page("health"),
             Page("settings"),
         )
-        val allEnabled = listOf("inbox", "todos", "routines", "settings")
-        // Fresh default with no sidebar_enabled: all built-in pages (including settings) are hidden.
+        val allEnabled = listOf("inbox", "todos", "routines", "health", "settings")
+        // Without a hub answer (empty sidebar_enabled), all built-in pages (including settings) are hidden.
         val defaultFresh = arrangeSidebarSections(pages, SidebarPrefs.Empty, { it.key }, { it.group })
         assertTrue(defaultFresh.sections.all { it.pages.isEmpty() })
         assertTrue(defaultFresh.more.isEmpty())
 
-        // Once opted in via sidebar_enabled without explicit placement, built-in pages wait under More.
+        // Once the hub enables the everyday pages (its current default), they stay in the main list without explicit
+        // placement; health is not in SIDEBAR_TOP_PAGES, so it waits under More.
         val initial = arrangeSidebarSections(pages, SidebarPrefs.Empty, { it.key }, { it.group }, sidebarEnabled = allEnabled)
-        assertTrue(initial.sections.all { it.pages.isEmpty() })
-        assertEquals(listOf("inbox", "todos", "routines", "settings"), initial.more.map { it.key })
+        assertEquals(listOf("inbox", "todos", "routines", "settings"), initial.sections.single().pages.map { it.key })
+        assertEquals(listOf("health"), initial.more.map { it.key })
 
         // Toggling Settings ON puts it in the main sidebar list.
         val shownSettings = SidebarPrefs.Empty.withSidebarPageShown(SIDEBAR_SETTINGS_PAGE, true)
@@ -205,23 +238,22 @@ class SidebarPagesTest {
         assertFalse(SIDEBAR_SETTINGS_PAGE in withGroup.hidden)
         assertEquals("u:daily", withGroup.assign[SIDEBAR_SETTINGS_PAGE])
         val grouped = arrangeSidebarSections(pages, withGroup, { it.key }, { it.group }, sidebarEnabled = allEnabled)
-        assertEquals(listOf("inbox", "todos"), grouped.sections[0].pages.map { it.key })
+        assertEquals(listOf("inbox", "todos", "routines"), grouped.sections[0].pages.map { it.key })
         assertEquals(listOf("settings"), grouped.sections[1].pages.map { it.key })
-        assertEquals(listOf("routines"), grouped.more.map { it.key })
+        assertEquals(listOf("health"), grouped.more.map { it.key })
 
         // Legacy `assign: { settings: "" }` keeps Settings visible in Pages when enabled.
         val legacyAssigned = SidebarPrefs(shown = listOf("inbox", "todos"), assign = mapOf("settings" to ""))
         val legacyArranged = arrangeSidebarSections(pages, legacyAssigned, { it.key }, { it.group }, sidebarEnabled = allEnabled)
-        assertEquals(listOf("inbox", "todos", "settings"), legacyArranged.sections.single().pages.map { it.key })
-        assertEquals(listOf("routines"), legacyArranged.more.map { it.key })
+        assertEquals(listOf("inbox", "todos", "routines", "settings"), legacyArranged.sections.single().pages.map { it.key })
+        assertEquals(listOf("health"), legacyArranged.more.map { it.key })
 
         // Hiding EVERY page under More leaves all enabled pages under More.
-        val allHidden = SidebarPrefs(hidden = listOf("inbox", "todos", "routines", "settings"))
+        val allHidden = SidebarPrefs(hidden = listOf("inbox", "todos", "routines", "health", "settings"))
         val arrangedAllHidden = arrangeSidebarSections(pages, allHidden, { it.key }, { it.group }, sidebarEnabled = allEnabled)
         assertTrue(arrangedAllHidden.sections.all { it.pages.isEmpty() })
-        assertEquals(listOf("inbox", "todos", "routines", "settings"), arrangedAllHidden.more.map { it.key })
+        assertEquals(listOf("inbox", "todos", "routines", "health", "settings"), arrangedAllHidden.more.map { it.key })
     }
-
     @Test fun arrangeSidebarSectionsHandlesCustomExtensionAndRemovedGroups() {
         val finance = SidebarPageGroup("finance", "Finance")
         val tools = SidebarPageGroup("tools", "Tools")
