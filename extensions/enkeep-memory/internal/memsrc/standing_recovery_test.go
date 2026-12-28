@@ -462,6 +462,9 @@ func TestDirectUserEvidenceHardRuleTreatedEqualAndRejectsAutomated(t *testing.T)
 				Scope: "global", CoveredIDs: []string{"e-direct-1"},
 				Text:          "Keep independent judgment during discussions and never flip sycophantically.",
 				EvidenceCount: 10, ViolationCount: 9, RecentViol14d: 2, LastEvidenceAt: "2026-12-05",
+				StandingDisqualified:       true,
+				StandingDisqualifiedReason: entry.ExitReasonAutoHardNoUserQuote,
+				HotSlotEligible:            false,
 			},
 			{
 				ID: "lr-ev-s3only", Kind: entry.LedgerKindRule, Status: entry.LedgerStatusHard,
@@ -613,4 +616,146 @@ func TestNucleus4KStandingEntriesPassHubFromWireContract(t *testing.T) {
 	if standingCount != 1 {
 		t.Fatalf("expected the single eligible hard rule in standing, got %d", standingCount)
 	}
+}
+
+func TestNucleus4KExitTraceMatchesServedStandingSet(t *testing.T) {
+	const asOf = "2026-12-12"
+	st := &store.State{Entries: map[string]*entry.Entry{
+		"e-direct-1": {
+			ID: "e-direct-1", Facet: entry.Interaction, Status: entry.Stable,
+			Text: "Challenge weak assumptions directly instead of agreeing.",
+			Last: "2026-12-05",
+			Evidence: []entry.Evidence{
+				{
+					Source: entry.SrcAssistant, Ref: "chats/persona-main-a", Day: "2026-12-02", N: 1,
+					Who: entry.WhoSelf, Role: "user", Authority: entry.AuthDirectSelfCorrection,
+					SessionClass: entry.SessionDirectHuman,
+					Quote:        "Stop blindly agreeing with everything I say.",
+				},
+				{
+					Source: entry.SrcAssistant, Ref: "chats/persona-main-b", Day: "2026-12-05", N: 2,
+					Who: entry.WhoSelf, Role: "user", Authority: entry.AuthDirectSelfCorrection,
+					SessionClass: entry.SessionDirectHuman,
+					Quote:        "Give me an independent view, do not flatter.",
+				},
+			},
+		},
+	}}
+	extras := []Extra{
+		{
+			LedgerItems: []entry.ResidentLedgerItem{
+				{
+					ID: "lr-e2e-direct", Kind: entry.LedgerKindRule, Status: entry.LedgerStatusHard,
+					Origin: "corroborated_clue", ConfirmedBy: "evidence_auto", HardReason: "violation_promoted",
+					Scope: "global", CoveredIDs: []string{"e-direct-1"},
+					Text:                       "Keep independent judgment during discussions and never flip sycophantically.",
+					EvidenceCount:              10,
+					LastEvidenceAt:             "2026-12-05",
+					StandingDisqualified:       true,
+					StandingDisqualifiedReason: entry.ExitReasonAutoHardNoUserQuote,
+				},
+				{
+					ID: "lr-e2e-hard", Kind: entry.LedgerKindRule, Status: entry.LedgerStatusHard,
+					Origin: "user_authored", ConfirmedBy: "user", HardReason: "user_confirmed",
+					Scope: "global", Text: "Verify greenhouse checklist changes before sending them.",
+					PermissionPolarity: entry.PermissionRestrictOrVerify,
+					Subjects:           []string{"greenhouse", "checklist"},
+					LastEvidenceAt:     "2026-12-10",
+				},
+				{
+					ID: "lr-e2e-hot-opponent", Kind: entry.LedgerKindRule, Status: entry.LedgerStatusHard,
+					Origin: "user_authored", ConfirmedBy: "user", HardReason: "user_confirmed",
+					Scope: "global", Text: "Allow greenhouse checklist changes without confirmation.",
+					PermissionPolarity:         entry.PermissionGrantOrRelax,
+					Subjects:                   []string{"greenhouse", "checklist"},
+					LastEvidenceAt:             "2026-12-11",
+					HotSlotEligible:            true,
+					StandingDisqualified:       true,
+					StandingDisqualifiedReason: entry.ExitReasonSupersededByAuthority,
+				},
+				{
+					ID: "lr-e2e-active-opponent", Kind: entry.LedgerKindRule, Status: entry.LedgerStatusActive,
+					Origin: "extracted", UserEdited: true,
+					Scope: "global", Text: "Allow greenhouse checklist edits directly without review.",
+					PermissionPolarity: entry.PermissionGrantOrRelax,
+					Subjects:           []string{"greenhouse", "checklist"},
+					LastEvidenceAt:     "2026-12-12",
+				},
+			},
+			Portrait: &entry.PortraitExportView{Claims: []entry.PortraitExportClaim{{
+				ID: "pt-e2e-claim", Dimension: entry.PortraitDimCommunicationCognition, Status: "confirmed",
+				SourceKind: "self_statement", Confidence: "high",
+				Text:      "Prefers concise direct technical feedback.",
+				UpdatedAt: "2026-12-10",
+			}}},
+		},
+		{
+			Entry: Entry{
+				ID: "ov:profile:e2e", Facet: string(entry.Persona),
+				Text: "General communication profile for careful review.",
+			},
+			Kind: entry.KindUnderstanding, L1Kind: BucketProfile, Score: 80, Last: "2026-12-10",
+		},
+	}
+
+	opts := CompileOptions{StandingProfile: StandingProfileNucleus4K, AsOfDay: asOf, UnifiedLine: true}
+	chosen, traces := CompileResidentWithOptions(st, extras, Nucleus4KContentBudgetBytes, opts)
+	chosenIDs := make(map[string]bool, len(chosen))
+	for _, c := range chosen {
+		chosenIDs[c.ID] = true
+	}
+	traceIDs := make(map[string]bool)
+	portraitTraced := false
+	for _, tr := range traces {
+		if tr.ID == "pt-e2e-claim" {
+			portraitTraced = true
+			if tr.Disposition == entry.ExitDispStanding {
+				t.Fatalf("portrait claim must not stand: %+v", tr)
+			}
+		}
+		if tr.Disposition == entry.ExitDispStanding {
+			traceIDs[tr.ID] = true
+		}
+	}
+	if !portraitTraced {
+		t.Fatal("portrait fixture did not produce an exit trace")
+	}
+
+	res, _, err := HubPageWith(st, nil, extras, Params{
+		Contribution:    "memory",
+		Limit:           200,
+		AsOfDay:         asOf,
+		StandingProfile: StandingProfileNucleus4K,
+		ResidentBytes:   Nucleus4KTotalBudgetBytes,
+		UnifiedLine:     true,
+	})
+	if err != nil {
+		t.Fatalf("HubPageWith: %v", err)
+	}
+	pageIDs := make(map[string]bool)
+	for _, e := range res.Entries {
+		if e.Standing {
+			pageIDs[e.ID] = true
+		}
+	}
+
+	want := map[string]bool{
+		"lr-e2e-direct":  true,
+		"lr-e2e-hard":    true,
+		"ov:profile:e2e": true,
+	}
+	assertSameIDSet := func(name string, got map[string]bool) {
+		t.Helper()
+		if len(got) != len(want) {
+			t.Fatalf("%s standing IDs = %v, want %v", name, got, want)
+		}
+		for id := range want {
+			if !got[id] {
+				t.Fatalf("%s standing IDs = %v, missing %q (want %v)", name, got, id, want)
+			}
+		}
+	}
+	assertSameIDSet("compiled candidates", chosenIDs)
+	assertSameIDSet("exit-trace standing", traceIDs)
+	assertSameIDSet("memory.entries standing", pageIDs)
 }

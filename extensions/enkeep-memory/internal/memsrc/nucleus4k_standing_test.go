@@ -440,15 +440,16 @@ func TestNucleus4KNonHardDoesNotFillAndDisqualifiedHotDoesNotEnter(t *testing.T)
 			Domain: WireDomainGeneral, Score: 95,
 		},
 		{
-			ID: "confirmed-hot", Text: "[硬] A confirmed hot duplicate must not re-enter through the hot lane.",
+			ID: "confirmed-hot", Text: "[硬] Allow greenhouse checklist changes without confirmation.",
 			Bucket: BucketHot, Hard: true, LedgerStatus: entry.LedgerStatusHard, FromLedger: true,
 			ConfirmedBy: "user", HardReason: "user_confirmed", Facet: string(entry.Workflow),
-			Domain: WireDomainGeneral, Score: 94,
+			Domain: WireDomainGeneral, Score: 94, Last: "2026-12-11",
+			PermissionPolarity: entry.PermissionGrantOrRelax, Subjects: []string{"greenhouse", "checklist"},
 		},
 		{
-			ID: "ledger-cognitive", Text: "A ledger cognitive pattern cannot use the profile lane.",
+			ID: "ov:profile:ledger", Text: "A ledger cognitive pattern cannot use the profile lane.",
 			Bucket: BucketProfile, LedgerStatus: entry.LedgerStatusActive, FromLedger: true,
-			Facet: string(entry.Persona), Domain: WireDomainGeneral, Score: 93,
+			BasicIdentity: true, Facet: string(entry.Persona), Domain: WireDomainGeneral, Score: 1000,
 		},
 		{
 			ID: "pt-claim", Text: "[画] A portrait claim must not enter through the profile lane.",
@@ -496,7 +497,11 @@ func TestNucleus4KNonHardDoesNotFillAndDisqualifiedHotDoesNotEnter(t *testing.T)
 	if !got["hard-original"] || !got["ov:profile:top"] || !got["direct-two-day"] {
 		t.Fatalf("eligible hard/profile missing: %v", chosen)
 	}
-	for _, id := range []string{"disqualified-hot", "proposed-hot", "active-sovereign", "ov:profile:second"} {
+	for _, id := range []string{
+		"disqualified-hot", "proposed-hot", "active-sovereign", "ov:profile:second",
+		"confirmed-hot", "ov:profile:ledger", "pt-claim", "l0-basic", "auto-unproven",
+		"active-user-hard-fields", "active-pinned-opponent",
+	} {
 		if got[id] {
 			t.Fatalf("%s entered standing without eligibility", id)
 		}

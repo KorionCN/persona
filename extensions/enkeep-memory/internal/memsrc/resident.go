@@ -979,7 +979,8 @@ func (c Candidate) isWorkflowPolicy() bool {
 }
 
 // IsConfirmedHard reports whether c is a hard ledger rule carrying explicit user or
-// confirmed-seed authority, delegating exclusively to the shared entry predicate.
+// confirmed-seed authority, or verified direct owner evidence on two distinct days.
+// It delegates ledger authority to the shared entry predicate.
 func (c Candidate) IsConfirmedHard() bool {
 	if !c.FromLedger || !c.Hard {
 		return false

@@ -301,7 +301,7 @@ func nucleus4KResident(cands []Candidate, _ int, asOfDay string, wantTrace bool,
 	var profilePool, hardPool []Candidate
 	for _, c := range eligible {
 		if c.LedgerStatus == entry.LedgerStatusHard && c.Bucket != BucketHot {
-			if c.IsConfirmedHard() || c.DirectEvidenceConfirmed {
+			if c.IsConfirmedHard() {
 				hardPool = append(hardPool, c)
 			} else {
 				recordExcl(c, entry.ExitDispRecallOnly, entry.ExitReasonAutoHardNoUserQuote, "")
