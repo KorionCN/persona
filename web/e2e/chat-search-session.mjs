@@ -47,6 +47,7 @@ try {
       const search = async (word) => {
         if (!await panel.isVisible()) await page.keyboard.press(`${MOD}+f`);
         await panel.locator("input").fill(word);
+        await page.waitForTimeout(450); // the query settles first: until then the panel answers the last one
         await panel.locator('[data-search-scope="whole"]').waitFor({ timeout: 10_000 });
         return panel.locator("[data-search-result]").evaluateAll((els) => els.map((e) => [e.getAttribute("data-search-result"), e.textContent ?? ""]));
       };
