@@ -436,22 +436,28 @@ func (s *RecordStore) commitAttempt(
 	}
 
 	sampleOps := append([]wire.RecordOperation(nil), base.sampleOps...)
+	stalePartData := make(map[string][]byte)
 	staleOps := make([]wire.RecordOperation, 0, len(reconcile.stale))
 	for _, candidate := range reconcile.stale {
-		op, err := staleTombstoneOp(candidate, now)
+		op, err := staleTombstoneOp(candidate, now, stalePartData)
 		if err != nil {
 			return Result{}, false, err
 		}
 		staleOps = append(staleOps, op)
 	}
+	stalePartOps, err := s.partPutOps(ctx, stalePartData)
+	if err != nil {
+		return Result{}, false, err
+	}
 
 	// If the whole publication fits, including reconciliation deletions, it is
 	// one atomic commit. Otherwise prepare one bounded deletion chunk without
 	// touching progress, anchor or the receipt and retry the plan.
-	probeOps := make([]wire.RecordOperation, 0, len(sampleOps)+len(base.observationOps)+len(staleOps)+8)
+	probeOps := make([]wire.RecordOperation, 0, len(sampleOps)+len(base.observationOps)+len(staleOps)+len(stalePartOps)+8)
 	probeOps = append(probeOps, sampleOps...)
 	probeOps = append(probeOps, base.observationOps...)
 	probeOps = append(probeOps, staleOps...)
+	probeOps = append(probeOps, stalePartOps...)
 	if len(reconcile.stale) > 0 && !planFitsExtra(probeOps, 5) {
 		chunk := selectStaleChunk(reconcile.stale, now)
 		if len(chunk) == 0 {
@@ -464,6 +470,9 @@ func (s *RecordStore) commitAttempt(
 			return Result{}, false, err
 		}
 		return Result{}, true, nil
+	}
+	for key, data := range stalePartData {
+		base.partData[key] = data
 	}
 
 	result := base.result
@@ -652,6 +661,8 @@ func (s *RecordStore) buildBatchBase(
 
 	for _, id := range batch.Deleted {
 		base.deleted[id] = true
+		delete(base.newLive, id)
+		delete(base.observed, id)
 		prior, priorExists := working[id]
 		if priorExists && prior.Op == OpDelete && prior.Reason == DeletedByHealthKit {
 			continue
@@ -955,6 +966,9 @@ func (s *RecordStore) scanReconcile(ctx context.Context, batch Batch, base *batc
 		}
 	}
 	for id := range base.newLive {
+		if base.deleted[id] {
+			continue
+		}
 		live++
 		if base.observed[id] {
 			round++
@@ -974,24 +988,78 @@ func recordKeyID(key, prefix string) string {
 	return key
 }
 
-func staleTombstoneOp(candidate staleCandidate, now time.Time) (wire.RecordOperation, error) {
+func (s *RecordStore) partPutOps(ctx context.Context, partData map[string][]byte) ([]wire.RecordOperation, error) {
+	if len(partData) == 0 {
+		return nil, nil
+	}
+	partKeys := sortedKeys(partData)
+	existingParts, err := recordio.GetMany(ctx, s.hub, colParts, partKeys)
+	if err != nil {
+		return nil, err
+	}
+	ops := make([]wire.RecordOperation, 0, len(partKeys))
+	for _, key := range partKeys {
+		if _, found := existingParts[key]; found {
+			continue
+		}
+		op, err := ext.RecordPut(colParts, key, 0, []byte(key), partData[key])
+		if err != nil {
+			return nil, err
+		}
+		ops = append(ops, op)
+	}
+	return ops, nil
+}
+
+func staleTombstoneOp(candidate staleCandidate, now time.Time, partData map[string][]byte) (wire.RecordOperation, error) {
 	dto := candidate.dto
 	dto.Op = OpDelete
 	dto.Reason = DeletedByReconcile
 	dto.DeletedAt = At(now)
 	dto.ReceivedAt = At(now)
+	if err := fitSampleDTO(&dto, partData); err != nil {
+		return wire.RecordOperation{}, err
+	}
 	return ext.RecordPut(colSamples, string(candidate.id), candidate.rec.Seq, candidate.rec.SortKey, mustJSON(dto))
 }
 
 func selectStaleChunk(stale []staleCandidate, now time.Time) []staleCandidate {
 	chunk := make([]staleCandidate, 0, min(len(stale), sweepChunkOps))
+	partSeen := make(map[string]struct{})
+	opCount := 0
 	bytes := 0
 	for _, candidate := range stale {
-		if len(chunk) >= sweepChunkOps || len(chunk) > 0 && bytes+len(candidate.rec.Data) > sweepChunkBytes {
+		probeParts := make(map[string][]byte)
+		op, err := staleTombstoneOp(candidate, now, probeParts)
+		if err != nil {
+			if len(chunk) == 0 {
+				return nil
+			}
+			break
+		}
+		addedOps := 1
+		addedBytes := len(candidate.rec.Data)
+		if op.DataB64 != nil {
+			addedBytes = len(*op.DataB64)
+		}
+		for key, data := range probeParts {
+			if _, ok := partSeen[key]; !ok {
+				addedOps++
+				addedBytes += len(data)
+			}
+		}
+		if len(chunk) > 0 && (opCount+addedOps > sweepChunkOps || bytes+addedBytes > sweepChunkBytes) {
 			break
 		}
 		chunk = append(chunk, candidate)
-		bytes += len(candidate.rec.Data)
+		opCount += addedOps
+		bytes += addedBytes
+		for key := range probeParts {
+			partSeen[key] = struct{}{}
+		}
+		if opCount >= sweepChunkOps {
+			break
+		}
 	}
 	return chunk
 }
@@ -1001,14 +1069,22 @@ func (s *RecordStore) commitSweepChunk(
 	reconcile reconcilePlan, prep sweepPrepDTO, prepRec recordio.Record, prepFound bool,
 	chunk []staleCandidate,
 ) error {
-	ops := make([]wire.RecordOperation, 0, len(chunk)+2)
+	partData := make(map[string][]byte)
+	staleOps := make([]wire.RecordOperation, 0, len(chunk))
 	for _, candidate := range chunk {
-		op, err := staleTombstoneOp(candidate, now)
+		op, err := staleTombstoneOp(candidate, now, partData)
 		if err != nil {
 			return err
 		}
-		ops = append(ops, op)
+		staleOps = append(staleOps, op)
 	}
+	partOps, err := s.partPutOps(ctx, partData)
+	if err != nil {
+		return err
+	}
+	ops := make([]wire.RecordOperation, 0, len(partOps)+len(staleOps)+2)
+	ops = append(ops, partOps...)
+	ops = append(ops, staleOps...)
 	prep.Batch = batch.Batch
 	prep.Stream = batch.Stream.Install
 	prep.Of = batch.Of
