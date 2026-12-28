@@ -2,11 +2,37 @@ package db
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"strings"
 	"time"
 )
+
+const (
+	// maxPGTimeoutMillis is PostgreSQL's INT_MAX upper bound (in milliseconds) for
+	// statement_timeout, idle_in_transaction_session_timeout, and lock_timeout.
+	maxPGTimeoutMillis   = math.MaxInt32
+	maxPGTimeoutDuration = time.Duration(maxPGTimeoutMillis) * time.Millisecond
+)
+
+func clampPGSessionTimeout(d time.Duration) time.Duration {
+	if d <= 0 {
+		return 0
+	}
+	if d > maxPGTimeoutDuration {
+		return maxPGTimeoutDuration
+	}
+	return d
+}
+
+func formatPGTimeoutMillis(d time.Duration) string {
+	ms := clampPGSessionTimeout(d).Milliseconds()
+	if ms < 1 {
+		ms = 1
+	}
+	return fmt.Sprintf("%d", ms)
+}
 
 // EnvSessionTimeouts disables all per-pool Postgres session timeouts when set to "0", "false", or "off" (#18578).
 const EnvSessionTimeouts = "PERSONA_DB_SESSION_TIMEOUTS"
@@ -55,10 +81,13 @@ func parsePGTimeoutEnv(key string) (time.Duration, bool) {
 		return 0, true
 	}
 	if ms, err := strconv.ParseInt(raw, 10, 64); err == nil && ms >= 0 {
+		if ms > maxPGTimeoutMillis {
+			ms = maxPGTimeoutMillis
+		}
 		return time.Duration(ms) * time.Millisecond, true
 	}
 	if d, err := time.ParseDuration(raw); err == nil && d >= 0 {
-		return d, true
+		return clampPGSessionTimeout(d), true
 	}
 	return 0, false
 }
@@ -94,11 +123,11 @@ func resolvePoolSessionTimeouts(role PoolRole, cfg *openConfig) PoolSessionTimeo
 	}
 	if cfg != nil {
 		if cfg.sessionTimeoutsSet {
-			out.IdleInTx = cfg.sessionTimeouts.IdleInTx
-			out.LockTimeout = cfg.sessionTimeouts.LockTimeout
+			out.IdleInTx = clampPGSessionTimeout(cfg.sessionTimeouts.IdleInTx)
+			out.LockTimeout = clampPGSessionTimeout(cfg.sessionTimeouts.LockTimeout)
 		}
 		if cfg.statementTimeoutSet {
-			out.Statement = cfg.sessionTimeouts.Statement
+			out.Statement = clampPGSessionTimeout(cfg.sessionTimeouts.Statement)
 		}
 	}
 	return out
@@ -114,21 +143,21 @@ func applySessionTimeouts(params map[string]string, role PoolRole, cfg *openConf
 	transactionExplicit := allOff || cfg != nil && cfg.sessionTimeoutsSet
 	if t.Statement > 0 {
 		if _, exists := params["statement_timeout"]; !exists || statementExplicit {
-			params["statement_timeout"] = fmt.Sprintf("%d", max(int64(1), t.Statement.Milliseconds()))
+			params["statement_timeout"] = formatPGTimeoutMillis(t.Statement)
 		}
 	} else if statementExplicit {
 		delete(params, "statement_timeout")
 	}
 	if t.IdleInTx > 0 {
 		if _, exists := params["idle_in_transaction_session_timeout"]; !exists || transactionExplicit {
-			params["idle_in_transaction_session_timeout"] = fmt.Sprintf("%d", max(int64(1), t.IdleInTx.Milliseconds()))
+			params["idle_in_transaction_session_timeout"] = formatPGTimeoutMillis(t.IdleInTx)
 		}
 	} else if transactionExplicit {
 		delete(params, "idle_in_transaction_session_timeout")
 	}
 	if t.LockTimeout > 0 {
 		if _, exists := params["lock_timeout"]; !exists || transactionExplicit {
-			params["lock_timeout"] = fmt.Sprintf("%d", max(int64(1), t.LockTimeout.Milliseconds()))
+			params["lock_timeout"] = formatPGTimeoutMillis(t.LockTimeout)
 		}
 	} else if transactionExplicit {
 		delete(params, "lock_timeout")
