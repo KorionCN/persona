@@ -126,10 +126,12 @@ type Host interface {
 }
 
 type entry struct {
+	epoch               int64
 	phys                Ref
 	rev                 int64
 	updated             time.Time
 	probeChecks         probeChecks
+	probeGen            uint64
 	compactions         int
 	itemCount           int
 	probed              bool
@@ -242,11 +244,14 @@ func (b *Book) NoteSuccess(ref Ref, now time.Time, cooldown time.Duration) {
 	e := b.entryLocked(ref)
 	e.consecutiveFailures = 0
 	e.probed = false
+	e.epoch = 0
 	e.phys = Ref{}
 	e.rev = 0
 	e.updated = time.Time{}
 	e.compactions = 0
 	e.itemCount = 0
+	e.retryProbeAt = time.Time{}
+	e.probeGen++
 	e.cooldownUntil = now.Add(cooldown)
 }
 
@@ -328,7 +333,7 @@ func (b *Book) metrics(ctx context.Context, host Host, logical Ref, seg ActiveSe
 	}
 	b.mu.Lock()
 	e := b.entryLocked(logical)
-	sameProbe := e.phys == seg.phys && e.rev == seg.rev && e.updated.Equal(seg.updated) && e.probeChecks == checks
+	sameProbe := e.epoch == seg.epoch && e.phys == seg.phys && e.rev == seg.rev && e.updated.Equal(seg.updated) && e.probeChecks == checks
 	if sameProbe && e.probed {
 		c, n := e.compactions, e.itemCount
 		b.mu.Unlock()
@@ -338,14 +343,24 @@ func (b *Book) metrics(ctx context.Context, host Host, logical Ref, seg ActiveSe
 		b.mu.Unlock()
 		return 0, 0, false
 	}
+	gen := e.probeGen
 	b.mu.Unlock()
 
 	compactions, itemCount, ok = host.ProbeMetrics(ctx, seg, policy)
 
 	b.mu.Lock()
 	e = b.entryLocked(logical)
-	e.phys, e.rev, e.updated = seg.phys, seg.rev, seg.updated
+	if e.probeGen != gen {
+		b.mu.Unlock()
+		return compactions, itemCount, ok
+	}
+	if !ok && ctx.Err() != nil {
+		b.mu.Unlock()
+		return 0, 0, false
+	}
+	e.epoch, e.phys, e.rev, e.updated = seg.epoch, seg.phys, seg.rev, seg.updated
 	e.probeChecks = checks
+	e.probeGen++
 	if ok {
 		e.compactions, e.itemCount, e.probed = compactions, itemCount, true
 		e.retryProbeAt = time.Time{}
