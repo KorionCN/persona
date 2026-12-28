@@ -1,7 +1,7 @@
 // Progressive-disclosure "Options" popover for low-frequency pre-session options
 // (Git worktree, compare runs, engine host) and `core/agents.launch-surface`
 // extension slots, plus active indicator buttons on the pre-session configuration strip.
-import { Fragment, type ReactNode } from "react";
+import { Fragment, useEffect, useRef, type ReactNode } from "react";
 import { t } from "../../i18n";
 import { MAX_RUNS } from "../../lib/compare-runs";
 import { engineName } from "../../lib/engines";
@@ -132,6 +132,12 @@ export function MoreOptionsSelector({
   const renderableMore = moreOrder.filter(isSectionRenderable);
   const hasExtensionSlot = Array.isArray(extensionSlot) ? extensionSlot.length > 0 : Boolean(extensionSlot);
   const hasPopoverContent = renderableMore.length > 0 || hasExtensionSlot || Boolean(wtError);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  useEffect(() => {
+    if (open && !hasPopoverContent) onCloseRef.current();
+  }, [open, hasPopoverContent]);
 
   const worktreeActive = inWorktree && canWorktree && worktreeInMore && !pinnedSet.has(AGENTS_LAUNCH_WORKTREE);
   const runsActive = runCount > 1 && runsOffered && runsInMore && !pinnedSet.has(AGENTS_LAUNCH_COMPARE_RUNS);
@@ -231,7 +237,14 @@ export function MoreOptionsSelector({
             >
               <Icon name="branch" size={14} stroke={2} className="shrink-0 text-ink-3" />
               <span className="min-w-0 flex-1 truncate text-meta font-medium text-ink">{t("newagent.worktree")}</span>
-              <Switch on={inWorktree} onChange={setInWorktree} label={t("newagent.worktree")} />
+              <Switch
+                on={inWorktree}
+                onChange={(on) => {
+                  setInWorktree(on);
+                  if (!on) clearWtError();
+                }}
+                label={t("newagent.worktree")}
+              />
             </div>
             {(inWorktree || wtError) && (
               <div className="flex flex-col gap-1.5 px-2.5 pt-1 pb-1.5 pl-7">
@@ -355,7 +368,7 @@ export function MoreOptionsSelector({
       )}
 
       <AnchoredPopover
-        open={open}
+        open={open && hasPopoverContent}
         anchor={anchor}
         onClose={onClose}
         label={t("newagent.more_options")}
