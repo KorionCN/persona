@@ -192,33 +192,42 @@ function preconditionStatus(headers, object) {
   return 412;
 }
 
+function textError(request, message, init) {
+  return new Response(request.method === "HEAD" ? null : message, init);
+}
+
+function jsonError(request, payload, init) {
+  const r = Response.json(payload, init);
+  return request.method === "HEAD" ? new Response(null, { status: r.status, headers: r.headers }) : r;
+}
+
 async function serveDownload(request, env, name, version) {
   if (request.method !== "GET" && request.method !== "HEAD") {
     return new Response("method not allowed", { status: 405, headers: { allow: "GET, HEAD" } });
   }
-  if (!env.DL) return new Response("downloads not configured", { status: 503 });
+  if (!env.DL) return textError(request, "downloads not configured", { status: 503 });
   let key = `release/${version}/${name}`;
   if (version === undefined) {
     const slot = await servedSlot(request, env);
-    if (!slot) return new Response("not found", { status: 404 });
+    if (!slot) return textError(request, "not found", { status: 404 });
     key = `${slot}/${name}`;
   }
   const ifRange = request.headers.get("if-range");
   let ranged = request.method === "GET" && request.headers.has("range");
   if (ranged && ifRange !== null) {
     const head = await env.DL.head(key);
-    if (!head) return new Response("not found", { status: 404 });
+    if (!head) return textError(request, "not found", { status: 404 });
     ranged = ifRangeMatches(ifRange, head);
   }
   let object = request.method === "HEAD"
     ? await env.DL.head(key)
     : await env.DL.get(key, { onlyIf: request.headers, ...(ranged ? { range: request.headers } : {}) });
-  if (!object) return new Response("not found", { status: 404 });
+  if (!object) return textError(request, "not found", { status: 404 });
   if (ranged && ifRange !== null && "body" in object && object.body && !ifRangeMatches(ifRange, object)) {
     await object.body.cancel?.();
     ranged = false;
     object = await env.DL.get(key, { onlyIf: request.headers });
-    if (!object) return new Response("not found", { status: 404 });
+    if (!object) return textError(request, "not found", { status: 404 });
   }
   const headers = new Headers();
   object.writeHttpMetadata(headers);
@@ -270,16 +279,16 @@ export default {
     if (kept) return serveDownload(request, env, kept[2], kept[1]);
     if (!url.pathname.startsWith("/relay/")) return serveSite(request, env);
     if (!env.RELAY_ORIGIN || !env.RELAY_PROXY_SECRET) {
-      return Response.json({ error: "push relay not configured" }, { status: 503 });
+      return jsonError(request, { error: "push relay not configured" }, { status: 503 });
     }
     let target;
     try {
       target = new URL(url.pathname + url.search, env.RELAY_ORIGIN);
     } catch {
-      return Response.json({ error: "push relay not configured" }, { status: 503 });
+      return jsonError(request, { error: "push relay not configured" }, { status: 503 });
     }
     if (target.protocol !== "https:" && target.protocol !== "http:") {
-      return Response.json({ error: "push relay not configured" }, { status: 503 });
+      return jsonError(request, { error: "push relay not configured" }, { status: 503 });
     }
     const headers = new Headers(request.headers);
     headers.delete("cookie");
@@ -291,7 +300,7 @@ export default {
     try {
       return await fetch(target, { method: request.method, headers, body: request.body, redirect: "manual" });
     } catch {
-      return Response.json({ error: "push relay unavailable" }, { status: 502 });
+      return jsonError(request, { error: "push relay unavailable" }, { status: 502 });
     }
   },
 };

@@ -207,6 +207,37 @@ test("a stale copy outlives GitHub, marked; with no copy the route answers 503",
   assert.equal((await none.json()).releases_page, "https://github.com/nwverse/persona/releases");
 });
 
+test("HEAD error responses on /releases/data.json, /dl/*, and /relay/* return empty bodies", async (t) => {
+  const empty = fakeEdge(() => { throw new Error("offline"); });
+  t.after(empty.restore);
+  const relHead = await get("/releases/data.json", "HEAD");
+  assert.equal(relHead.status, 503);
+  assert.equal(relHead.headers.get("cache-control"), "no-store");
+  assert.equal(relHead.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(await relHead.text(), "");
+
+  const dlUnconfigured = await worker.fetch(
+    new Request("https://site.example/dl/personad-linux-amd64.gz", { method: "HEAD" }),
+    { ASSETS: assets },
+  );
+  assert.equal(dlUnconfigured.status, 503);
+  assert.equal(await dlUnconfigured.text(), "");
+
+  const dlMissing = await worker.fetch(
+    new Request("https://site.example/dl/v0.3.0/missing.gz", { method: "HEAD" }),
+    { ASSETS: assets, DL: { async head() { return null; } } },
+  );
+  assert.equal(dlMissing.status, 404);
+  assert.equal(await dlMissing.text(), "");
+
+  const relayHead = await worker.fetch(
+    new Request("https://site.example/relay/v1/health", { method: "HEAD" }),
+    { ASSETS: assets },
+  );
+  assert.equal(relayHead.status, 503);
+  assert.equal(await relayHead.text(), "");
+});
+
 test("/releases/data.json ignores malformed cached entries and cancels non-OK upstream bodies", async (t) => {
   let fail = false;
   let cancelled = 0;
