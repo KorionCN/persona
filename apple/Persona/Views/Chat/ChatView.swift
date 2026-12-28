@@ -195,7 +195,7 @@ struct ChatView: View {
     #if os(iOS)
     /// Only an explicit phone navigation owns an entry. Reading anchors, ordinary unread
     /// landings and inline jumps must not be cancelled when that navigation is superseded.
-    @State private var phoneEntry: PhoneAgentVisit.Request?
+    @State private var phoneEntry: PhoneAgentVisit.FirstPosition?
     #endif
     /// Lines on screen (for remembering where you were).
     /// Bookkeeping written while scrolling (visible rows, finger down) and the cached lines: kept out of SwiftUI's
@@ -845,6 +845,9 @@ struct ChatView: View {
         }
         #endif
         .onChange(of: pane) { _, p in
+            #if os(iOS)
+            if p != .chat, phoneEntry != nil { entry = nil }
+            #endif
             invalidateScrollWork()
             showChrome()
             // The chat's scroll view is rebuilt when you come back to it: start at the latest message.
@@ -1128,7 +1131,7 @@ struct ChatView: View {
             if entry != nil { landEntry(currentLines()) }
         }, disappear: {
             scratch.presentationActive = false
-            invalidateScrollWork()
+            invalidateScrollWork(suspending: true)
             pin.unregisterCallbacks()
             #if DEBUG
             if ScrollTrace.enabled { ScrollTrace.shared.stop(owner: ObjectIdentifier(pin)) }
@@ -2532,7 +2535,7 @@ struct ChatView: View {
     /// Lands on the entry target once its line exists (the cache or the first page may not hold it yet).
     private func landEntry(_ lines: [ChatLine]) {
         #if os(iOS)
-        if retireStalePhoneEntry() { return }
+        if retireStalePhoneEntry() || phoneEntry?.queued != nil { return }
         #endif
         guard scratch.presentationActive, let target = entry, !lines.isEmpty || (store.clearFloorSeq != nil && store.backlogBuilt) else { return }
         var id: String?
@@ -2545,7 +2548,7 @@ struct ChatView: View {
             // little longer, as the chat has just opened (`landingHold`); further up than what is loaded, older pages
             // the same way as for a saved place; not found, the chat stays at the newest.
             if jumpToMessage(item, hold: Theme.Quote.landingHold, opening: questionReadOpening, stillMatches: entryStillCurrent) {
-                entry = nil
+                entryQueued()
             } else if store.backlogBuilt {
                 #if os(iOS)
                 if store.clearFloorSeq != nil {
@@ -2586,7 +2589,7 @@ struct ChatView: View {
                 let current = entryStillCurrent
                 if jumpToMessage(source.item, hold: Theme.Quote.landingHold, opening: questionReadOpening, stillMatches: {
                     current?() != false && shownKey == jump.key && store.items.contains(where: source.matches)
-                }) { entry = nil; return }
+                }) { entryQueued(); return }
             }
             if store.backlogBuilt {
                 if store.clearFloorSeq != nil {
@@ -2619,13 +2622,13 @@ struct ChatView: View {
             }
         }
         guard let id else { return }
-        let current = entryStillCurrent
-        entry = nil
         setFollow { $0.land() }
         if target == .latestAnswer, let i = lines.lastIndex(where: \.isInput) {
-            landUnderInput(lines[i].id, stillCurrent: current)
+            landUnderInput(lines[i].id, stillCurrent: entryStillCurrent)
+            entryQueued()
             return
         }
+        entry = nil
         scratch.landingSpan = nil
         pin.touched = false
         land(on: id) {
@@ -2683,7 +2686,34 @@ struct ChatView: View {
         jumpRun.land(action)
     }
 
-    private func invalidateScrollWork() {
+    /// `land` yields before it can move the transcript. Keep only an explicit phone target
+    /// through that gap. Other entries are consumed on scheduling, just as before.
+    private func entryQueued() {
+        #if os(iOS)
+        if phoneEntry != nil {
+            phoneEntry?.queued = jumpRun.generation
+            return
+        }
+        #endif
+        entry = nil
+    }
+
+    private func wroteEntryPosition() {
+        #if os(iOS)
+        if phoneEntry?.queued == jumpRun.generation { entry = nil }
+        #endif
+    }
+
+    private func invalidateScrollWork(suspending: Bool = false) {
+        #if os(iOS)
+        if let phoneEntry, phoneEntry.queued != nil {
+            if suspending, let retry = phoneEntry.interrupted(generation: jumpRun.generation, pane: pane, for: key, in: model) {
+                self.phoneEntry = retry
+            } else {
+                entry = nil
+            }
+        }
+        #endif
         jumpRun.cancel()
         if landing != nil { landing = nil }
         if follow.mode == .landing { setFollow { $0.landed() } }
@@ -3089,6 +3119,7 @@ struct ChatView: View {
         land(on: input) {
             guard stillCurrent?() != false else { invalidateScrollWork(); return }
             position.scrollTo(id: input, anchor: .bottomLeading)
+            wroteEntryPosition()
             for n in 0..<8 {
                 try await Task.sleep(for: .milliseconds(60))
                 guard stillCurrent?() != false else { invalidateScrollWork(); return }
@@ -4263,6 +4294,7 @@ struct ChatView: View {
             try await Task.sleep(for: .milliseconds(120)) // an opened work line's steps are laid out first
             guard stillMatches?() != false else { return }
             withAnimation(Theme.Motion.standard) { position.scrollTo(id: target, anchor: .center) }
+            wroteEntryPosition()
             try await Task.sleep(for: .milliseconds(250))
             guard stillMatches?() != false else { return }
             quoteFlash = QuoteFlashMark(line: target, hold: hold)
@@ -7854,8 +7886,8 @@ struct ChatView: View {
     /// request now instead of looking up whatever is pending when the scroll finally runs.
     private var entryStillCurrent: (() -> Bool)? {
         #if os(iOS)
-        if phoneAgentRoot, let phoneEntry {
-            return { [model, key] in phoneEntry.ownsEntry(key, in: model) }
+        if phoneAgentRoot, let request = phoneEntry?.request {
+            return { [model, key] in request.ownsEntry(key, in: model) }
         }
         #endif
         return nil
@@ -7888,13 +7920,13 @@ struct ChatView: View {
         case .latestAnswer: entry = .latestAnswer
         case .message(let jump): _ = prepareMessageJump(jump)
         }
-        phoneEntry = entry == nil ? nil : request
+        phoneEntry = entry == nil ? nil : .init(request: request)
         landEntry(currentLines())
         return true
     }
 
     private func retireStalePhoneEntry() -> Bool {
-        guard let phoneEntry, !phoneEntry.ownsEntry(key, in: model) else { return false }
+        guard let phoneEntry, !phoneEntry.request.ownsEntry(key, in: model) else { return false }
         self.phoneEntry = nil
         entry = nil
         directionLinkRequest = nil

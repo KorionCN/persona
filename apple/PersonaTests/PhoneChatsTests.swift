@@ -609,6 +609,45 @@ import Testing
         }
     }
 
+    @Test(arguments: [false, true])
+    func onlyTheCurrentUnwrittenPhoneJumpCanResumeAfterLosingFocus(done: Bool) throws {
+        try withPhone { model, _ in
+            var row = try session("first-position")
+            row.assistant = false
+            model.adopt(row)
+            let key = row.key, visit = model.phoneChats.agents
+            if done { model.open(key, latestAnswer: true) }
+            else { model.openLinked(key, item: "target") }
+            let request = try #require(model.phoneAgentRequest)
+            #expect(visit.take(request, in: model) != nil)
+            #expect(visit.takeLanding(for: key, pane: .chat, in: model) != nil && visit.delivery == nil)
+
+            // Interrupt the real landing before it gets its first main-actor turn, twice.
+            let run = ChatJumpRun()
+            defer { run.cancel() }
+            var position = PhoneAgentVisit.FirstPosition(request: request)
+            for _ in 0..<2 {
+                run.land { Issue.record("An interrupted task wrote a position") }
+                position.queued = run.generation
+                for pane in [SessionPane.files, .git, .terminal] {
+                    #expect(position.interrupted(generation: run.generation, pane: pane, for: key, in: model) == nil)
+                }
+                let retry = try #require(position.interrupted(generation: run.generation, pane: .chat, for: key, in: model))
+                run.cancel()
+                #expect(position.interrupted(generation: run.generation, pane: .chat, for: key, in: model) == nil,
+                        "A drag or another scroll has taken the list")
+                #expect(retry.request == request && retry.queued == nil)
+                position = retry
+            }
+            #expect(position.interrupted(generation: run.generation, pane: .chat, for: key, in: model) == nil,
+                    "A visibility change with no queued write is not another jump")
+            position.queued = run.generation
+            model.open(key)
+            #expect(position.interrupted(generation: run.generation, pane: .chat, for: key, in: model) == nil,
+                    "A plain re-selection supersedes the target even on the same Agent")
+        }
+    }
+
     @Test func aNewPhoneJumpCanReadAnotherPageBeforeTheOldReadFinishes() throws {
         var reads = ChatScratch.EntrySearch()
         let initial = reads.begin(generation: 1, targeted: true)

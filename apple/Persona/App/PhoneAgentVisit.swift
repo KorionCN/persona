@@ -39,6 +39,18 @@ import PersonaWire
         }
     }
 
+    /// A queued landing hasn't written a position yet. Only a visibility interruption can
+    /// release it for another attempt. A different scroll generation means someone took over.
+    struct FirstPosition {
+        let request: Request
+        var queued: UInt?
+
+        func interrupted(generation: UInt, pane: SessionPane, for key: SessionKey, in model: AppModel) -> Self? {
+            guard queued == generation, pane == .chat, request.ownsEntry(key, in: model) else { return nil }
+            return Self(request: request)
+        }
+    }
+
     enum Target {
         case agent(SessionKey)
         case personal(PersonalAgentSession)
