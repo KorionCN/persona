@@ -52,40 +52,68 @@ type program struct {
 	// options adjusts the robot's options before it starts (tests: a fake WeCom, a clock).
 	options func(*Options)
 
-	mu  sync.Mutex
-	bot *Bot
+	mu      sync.Mutex
+	bot     *Bot
+	cancel  context.CancelFunc
+	initGen uint64
 	// sent are the refs of the latest channel.send done or still running: the hub sends one again when it did not
 	// hear back, and WeCom keeps no idempotency key of its own.
 	sent sentRefs
 }
 
 func (p *program) init(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[string]any, error) {
+	if p == nil {
+		return nil, errors.New("wecom: missing initialize parameters")
+	}
 	if in == nil || hub == nil {
+		p.mu.Lock()
+		prevCancel := p.cancel
+		p.bot = nil
+		p.cancel = nil
+		p.initGen++
+		p.mu.Unlock()
+		if prevCancel != nil {
+			prevCancel()
+		}
+		p.sent.reset()
 		return nil, errors.New("wecom: missing initialize parameters")
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.bot == nil {
-		opt := Options{Hub: channelHub{hub}, Lang: in.Hub.Locale}
-		if p.options != nil {
-			p.options(&opt)
-		}
-		p.bot = New(opt, hubSecrets{hub})
-		go p.bot.Run(ctx)
+	runCtx, cancel := context.WithCancel(ctx)
+	opt := Options{Hub: channelHub{hub}, Lang: in.Hub.Locale}
+	if p.options != nil {
+		p.options(&opt)
 	}
+	bot := New(opt, hubSecrets{hub})
+
+	p.mu.Lock()
+	prevCancel := p.cancel
+	p.bot = bot
+	p.cancel = cancel
+	p.initGen++
+	p.mu.Unlock()
+	if prevCancel != nil {
+		prevCancel()
+	}
+	p.sent.reset()
+	go bot.Run(runCtx)
 	return map[string]any{"connectors": []wire.ConnectorItem{Item()}}, nil
 }
 
 func (p *program) theBot() (*Bot, error) {
+	b, _, err := p.currentBot()
+	return b, err
+}
+
+func (p *program) currentBot() (*Bot, uint64, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.bot == nil {
-		return nil, &ext.Error{Code: wire.ErrorCodeNotInitialized, Message: "not initialized"}
+		return nil, 0, &ext.Error{Code: wire.ErrorCodeNotInitialized, Message: "not initialized"}
 	}
-	return p.bot, nil
+	return p.bot, p.initGen, nil
 }
 
 type contributionEnvelope struct {
@@ -139,7 +167,7 @@ func (p *program) channel(ctx context.Context, method string, params json.RawMes
 	if c := env.Contribution; c != "" && c != ID {
 		return nil, &ext.Error{Code: wire.ErrorCodeNoContribution, Message: "no channel " + c}
 	}
-	b, err := p.theBot()
+	b, initGen, err := p.currentBot()
 	if err != nil {
 		return nil, err
 	}
@@ -156,7 +184,8 @@ func (p *program) channel(ctx context.Context, method string, params json.RawMes
 			return nil, err
 		}
 		gen, sendCtx := b.sendContext()
-		res, err := p.sent.do(ctx, sp.Ref, strconv.FormatUint(gen, 10), func() (wire.ChannelSendResult, error) {
+		key := strconv.FormatUint(initGen, 10) + ":" + strconv.FormatUint(gen, 10)
+		res, err := p.sent.do(ctx, sp.Ref, key, func() (wire.ChannelSendResult, error) {
 			return b.sendForGeneration(sendCtx, gen, sp)
 		})
 		if errors.Is(err, errCannotSend) {
@@ -202,6 +231,13 @@ type sentRef struct {
 	done chan struct{}
 	res  wire.ChannelSendResult
 	err  error
+}
+
+func (r *sentRefs) reset() {
+	r.mu.Lock()
+	r.sent = nil
+	r.order = nil
+	r.mu.Unlock()
 }
 
 func (r *sentRefs) do(ctx context.Context, ref, key string, send func() (wire.ChannelSendResult, error)) (wire.ChannelSendResult, error) {
@@ -265,7 +301,7 @@ func (r *sentRefs) do(ctx context.Context, ref, key string, send func() (wire.Ch
 			if r.sent[ref] == cur {
 				delete(r.sent, ref) // forget a failed send before waking its waiters, so the ref may be sent again
 			}
-		} else {
+		} else if r.sent[ref] == cur {
 			r.order = append(r.order, cur)
 			if len(r.order) > doneMost {
 				old := r.order[0]
