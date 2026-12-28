@@ -13,7 +13,7 @@ import (
 )
 
 // NoLossReport summarizes zero-loss verification when migrating from a baseline
-// standing set (e.g. applicability 32 KB) to the <=4 KB nucleus4k standing profile.
+// standing set (e.g. applicability 32 KB) to the hard-only nucleus4k profile.
 type NoLossReport struct {
 	Pass                      bool     `json:"pass"`
 	BaselineStandingCount     int      `json:"baseline_standing_count"`
@@ -283,8 +283,10 @@ func nucleus4KResident(cands []Candidate, _ int, asOfDay string, wantTrace bool,
 	}
 	sortPool(profilePool, false)
 	sortPool(hardPool, true)
-	for _, c := range profilePool[1:] {
-		recordExcl(c, entry.ExitDispRecallOnly, "nucleus4k_non_nucleus_recall_only", "")
+	if len(profilePool) > 1 {
+		for _, c := range profilePool[1:] {
+			recordExcl(c, entry.ExitDispRecallOnly, "nucleus4k_non_nucleus_recall_only", "")
+		}
 	}
 
 	dedup := newApplicabilityGlobalDedup(32)
