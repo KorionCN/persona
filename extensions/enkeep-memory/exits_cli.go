@@ -197,6 +197,10 @@ func exitsCmd(args []string) error {
 			fmt.Printf("standing (%s): %d lines, %dB (main_warn=%dB over=%t; other_count=%d other=%d/%dB over_other=%t)\n",
 				listName, n.Count, n.Bytes, n.MainWarnBytes, n.OverMain,
 				n.OtherCount, n.OtherBytes, n.OtherWarnBytes, n.OverOther)
+			if isApp {
+				fmt.Printf("  (yielded: primarily_elsewhere=%d no_evidence_here=%d evidence_here=%d wire_no_send=%d)\n",
+					yieldStats.PrimarilyElsewhere, yieldStats.NoEvidenceHere, yieldStats.EvidenceHere, yieldStats.WireNoSend)
+			}
 		} else if isApp {
 			if yieldStats.WireNoSend > 0 {
 				fmt.Printf("standing (%s): %d lines, %d/%d bytes (yielded: primarily_elsewhere=%d no_evidence_here=%d evidence_here=%d wire_no_send=%d)\n",
