@@ -13,7 +13,7 @@ const NONE: DesktopLive = { offers: { call: false, meeting: false } };
 
 function name(value: unknown): string {
   if (typeof value !== "string") return "";
-  const clean = value.replace(/\s+/g, " ").trim();
+  const clean = value.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "").replace(/\s+/g, " ").trim();
   return clean.length <= NAME_MOST ? clean : [...clean.slice(0, NAME_MOST * 2)].slice(0, NAME_MOST).join("");
 }
 
@@ -118,10 +118,13 @@ export class DesktopLiveState {
     const next = parseLive(value);
     if (JSON.stringify(next) === JSON.stringify(this.live)) return;
     this.live = next;
-    if (busy(next) && this.blocker === undefined) this.blocker = this.power.start("prevent-app-suspension");
+    if (busy(next) && this.blocker === undefined) {
+      try { this.blocker = this.power.start("prevent-app-suspension"); } catch { /* stay notified even if OS power blocker fails */ }
+    }
     if (!busy(next) && this.blocker !== undefined) {
-      this.power.stop(this.blocker);
+      const id = this.blocker;
       this.blocker = undefined;
+      try { this.power.stop(id); } catch { /* blocker already released or invalid */ }
     }
     this.changed(next);
   }

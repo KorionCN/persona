@@ -7,6 +7,7 @@ import type { LiveLabels } from "../src/live.js";
 import { updateMenu } from "../src/update-state.js";
 import { trayTemplate } from "../src/tray-menu.js";
 import { loadStrings } from "../src/strings.js";
+import { seeded } from "./seeded.js";
 
 // Calls and meetings in the desktop app (#21379): what the page sends is kept to the bridge's shape, the tray's section
 // follows it, and the computer is kept awake only while a call or a recording is live.
@@ -126,4 +127,105 @@ test("offers need independent opt-ins, while active calls, recordings and update
   ]);
   for (const item of tray(true)) if (item.click) Reflect.apply(item.click, undefined, []);
   assert.deepEqual(picked, ["open", "unmute", "hang-up", "stop-recording", "restart", "quit"]);
+});
+
+test("parseLive strips non-whitespace ASCII control characters and ignores control-only call/recording names", () => {
+  assert.equal(busy(parseLive({ call: { name: "\u0000" }, offers: {} })), false);
+  assert.equal(busy(parseLive({ recording: { name: "\u001b\u007f\u0007" }, offers: {} })), false);
+  const parsed = parseLive({ call: { name: "Per\u0000sona\u0007\nLive", muted: false }, offers: {} });
+  assert.equal(parsed.call?.name, "Persona Live");
+});
+
+test("DesktopLiveState recovers cleanly when powerSaveBlocker start or stop throws and across 60-seed transitions", () => {
+  let failStart = true;
+  let failStop = false;
+  let nextId = 1;
+  const active = new Set<number>();
+  const changes: unknown[] = [];
+  const state = new DesktopLiveState(
+    {
+      start() {
+        if (failStart) throw new Error("power start failed");
+        const id = nextId++;
+        active.add(id);
+        return id;
+      },
+      stop(id) {
+        active.delete(id);
+        if (failStop) throw new Error("power stop failed");
+      },
+    },
+    live => { changes.push(live); },
+  );
+
+  // 1. Throwing power.start() must still update live state and notify changed() so tray/island stay accurate.
+  state.set({ call: { name: "Persona", muted: false }, offers: {} });
+  assert.equal(state.busy(), true);
+  assert.equal(changes.length, 1);
+
+  // 2. Subsequent busy transition retries power.start() once healthy, and throwing power.stop() still clears blocker & notifies.
+  failStart = false;
+  state.set({ call: { name: "Persona", muted: true }, offers: {} });
+  assert.equal(active.size, 1);
+  failStop = true;
+  state.clear();
+  assert.equal(state.busy(), false);
+  assert.equal(active.size, 0);
+  assert.equal(changes.length, 3);
+
+  // 3. After a throwing power.stop(), a new call must acquire a fresh power blocker rather than staying poisoned.
+  failStop = false;
+  state.set({ recording: { name: "Weekly", paused: false }, offers: {} });
+  assert.equal(active.size, 1);
+  state.clear();
+  assert.equal(active.size, 0);
+
+  // 4. 60-seed deterministic interleaving of busy/idle transitions, start/stop throws, and re-entrant clear().
+  for (let seed = 1; seed <= 60; seed++) {
+    const next = seeded(seed);
+    let idSeq = 1;
+    const held = new Set<number>();
+    let throwOnStart = false;
+    let throwOnStop = false;
+    let reenterClear = false;
+    let notified = 0;
+    const live = new DesktopLiveState(
+      {
+        start() {
+          if (throwOnStart) throw new Error("start fail");
+          const id = idSeq++;
+          held.add(id);
+          return id;
+        },
+        stop(id) {
+          assert.ok(held.has(id), `seed ${seed}: stop called on unheld blocker ${id}`);
+          held.delete(id);
+          if (throwOnStop) throw new Error("stop fail");
+        },
+      },
+      nextState => {
+        notified++;
+        if (reenterClear && busy(nextState)) {
+          reenterClear = false;
+          live.clear();
+        }
+      },
+    );
+    for (let step = 0; step < 30; step++) {
+      throwOnStart = next(4) === 0;
+      throwOnStop = next(4) === 0;
+      reenterClear = next(8) === 0;
+      const mode = next(4);
+      if (mode === 0) live.clear();
+      else if (mode === 1) live.set({ call: { name: `C${step}`, muted: next(2) === 0 }, offers: {} });
+      else if (mode === 2) live.set({ recording: { name: `R${step}`, paused: next(2) === 0 }, offers: {} });
+      else live.set({ offers: { call: next(2) === 0, meeting: next(2) === 0 } });
+      assert.ok(held.size <= 1, `seed ${seed} step ${step}: at most one power blocker held`);
+      if (!live.busy()) assert.equal(held.size, 0, `seed ${seed} step ${step}: idle state holds no power blocker`);
+    }
+    throwOnStop = false;
+    live.clear();
+    assert.equal(held.size, 0, `seed ${seed}: clear releases blocker`);
+    assert.ok(notified >= 0);
+  }
 });
