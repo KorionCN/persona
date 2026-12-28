@@ -1,8 +1,8 @@
 // Quota answers for the unified model panel's rail (SessionModelPanel, AssistantModelPanel): each provider's gateway
 // quota from GET /api/v1/launchers/{name}/quota, falling back to the live local subscription window (useUsageWindows)
 // for plain local `codex` / `claude` / `agy` launchers so the rail matches the sidebar's subscription bars.
-import { useEffect, useMemo, useRef, useState } from "react";
-import { api, enc, pastHub } from "./api";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { api, credentialOwner, enc, onCredentialChange, pastHub, subscribeCredentialOwner } from "./api";
 import { isExecutionProviderId } from "./execution-id";
 import { isAgyAccount } from "./agy-account-group";
 import type { LauncherQuotaAnswer, QuotaPoolSummary } from "./quota";
@@ -221,40 +221,67 @@ function activeModelForProvider(provider: QuotaProviderHint, active?: QuotaTarge
   return undefined;
 }
 
+const EMPTY_QUOTAS: Readonly<Record<string, LauncherQuotaAnswer>> = {};
+const subscribeOwner = (l: () => void) => (
+  typeof window !== "undefined" && typeof subscribeCredentialOwner === "function"
+    ? subscribeCredentialOwner(l)
+    : typeof onCredentialChange === "function"
+      ? onCredentialChange(l)
+      : () => {}
+);
+const readOwner = () => (typeof credentialOwner === "function" ? credentialOwner() : "");
+
 export function usePanelQuotas(
   mid: string,
   providers: readonly QuotaProviderHint[],
   launchers?: readonly QuotaLauncher[] | null,
   active?: QuotaTargets,
 ): Readonly<Record<string, LauncherQuotaAnswer>> {
-  const [fetched, setFetched] = useState<Readonly<Record<string, LauncherQuotaAnswer>>>({});
+  const owner = useSyncExternalStore(subscribeOwner, readOwner, readOwner);
   const usage = useUsageWindows();
   const machineName = useStore((s) => s.machines.find((m) => m.id === mid)?.name);
   const providerIDs = JSON.stringify(providers.map((p) => p.id));
+  const scopeKey = mid ? `${owner}\0${mid}\0${providerIDs}` : "";
+  const [fetched, setFetched] = useState<{ scopeKey: string; items: Readonly<Record<string, LauncherQuotaAnswer>> }>(
+    () => ({ scopeKey: "", items: EMPTY_QUOTAS }),
+  );
   // The effect's identity stays on the provider ids (a launcher-list refresh must not refetch every quota); the
   // latest launcher metadata is read through the ref to decide which providers have no inferable gateway.
   const launchersRef = useRef(launchers);
   launchersRef.current = launchers;
 
   useEffect(() => {
-    if (!mid) return;
+    if (!mid) {
+      setFetched({ scopeKey: "", items: EMPTY_QUOTAS });
+      return;
+    }
     let dead = false;
-    setFetched({});
+    const ctrl = new AbortController();
+    setFetched({ scopeKey, items: EMPTY_QUOTAS });
     for (const name of JSON.parse(providerIDs) as string[]) {
       const launcher = launchersRef.current?.find((x) => x.name === name);
       if (isAgyAccount(name) || quotaFetchSkipped(name, launcher)) continue;
       // No refresh=1: the hub's one-minute answer is the cheap read; unsupported gateways simply draw no bar.
-      api<LauncherQuotaAnswer>(`/launchers/${enc(name)}/quota?machine=${enc(mid)}`, { timeout: pastHub(45_000) })
+      api<LauncherQuotaAnswer>(`/launchers/${enc(name)}/quota?machine=${enc(mid)}`, {
+        signal: ctrl.signal,
+        timeout: pastHub(45_000),
+      })
         .then((answer) => {
-          if (!dead) setFetched((was) => ({ ...was, [name]: answer }));
+          if (dead || ctrl.signal.aborted || readOwner() !== owner) return;
+          setFetched((was) => (was.scopeKey === scopeKey
+            ? { scopeKey, items: { ...was.items, [name]: answer } }
+            : { scopeKey, items: { [name]: answer } }));
         })
         .catch(() => {});
     }
     return () => {
       dead = true;
+      ctrl.abort();
     };
     // providerIDs stands for the launchers, not every model-list refresh.
-  }, [mid, providerIDs]);
+  }, [mid, providerIDs, owner, scopeKey]);
+
+  const activeFetched = scopeKey && fetched.scopeKey === scopeKey ? fetched.items : EMPTY_QUOTAS;
 
   const activeKey = JSON.stringify(
     (!active ? [] : Array.isArray(active) ? active : [active]).map((t) => (t?.provider && t?.model ? [t.provider, t.model] : null)),
@@ -262,11 +289,11 @@ export function usePanelQuotas(
 
   return useMemo(() => {
     const live = liveAccounts(usage);
-    if (!live.length) return fetched;
+    if (!live.length) return activeFetched;
     const targets: QuotaTarget[] = (JSON.parse(activeKey) as ([string, string] | null)[])
       .filter((entry): entry is [string, string] => entry !== null)
       .map(([provider, model]) => ({ provider, model }));
-    const out: Record<string, LauncherQuotaAnswer> = { ...fetched };
+    const out: Record<string, LauncherQuotaAnswer> = { ...activeFetched };
     for (const p of providers) {
       const { id } = p;
       if (!id || isAgyAccount(id) || isExecutionProviderId(id) || out[id]?.quota) continue;
@@ -281,5 +308,5 @@ export function usePanelQuotas(
       if (local) out[id] = local;
     }
     return out;
-  }, [fetched, usage, providers, launchers, machineName, mid, activeKey]);
+  }, [activeFetched, usage, providers, launchers, machineName, mid, activeKey]);
 }
