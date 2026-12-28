@@ -31,6 +31,29 @@ type hubNotifier interface{ Invalidate(string) error }
 
 func newApp() *app { return &app{client: newClient("", ""), receipts: newWriteStore("")} }
 
+func toHubNotifier(hub *ext.Hub) hubNotifier {
+	if hub == nil {
+		return nil
+	}
+	return hub
+}
+
+func closeClientIdle(c *client) {
+	if c != nil && c.http != nil {
+		c.http.CloseIdleConnections()
+	}
+}
+
+func (a *app) clearCredentials() {
+	a.mu.Lock()
+	old := a.client
+	a.client = newClient("", "")
+	a.hub = nil
+	a.lastOK, a.lastErr = time.Time{}, nil
+	a.mu.Unlock()
+	closeClientIdle(old)
+}
+
 func (a *app) snapshot() (*client, hubNotifier, *writeStore) {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
@@ -39,6 +62,7 @@ func (a *app) snapshot() (*client, hubNotifier, *writeStore) {
 
 func (a *app) init(_ context.Context, in *ext.Init, hub *ext.Hub) (map[string]any, error) {
 	if in == nil {
+		a.clearCredentials()
 		return nil, errors.New("missing Outline initialization parameters")
 	}
 	var cfg struct {
@@ -51,35 +75,45 @@ func (a *app) init(_ context.Context, in *ext.Init, hub *ext.Hub) (map[string]an
 		allowNullAsEmpty: true,
 		allowUnknown:     true,
 	}); err != nil {
+		a.clearCredentials()
 		return nil, err
 	}
 	token, err := parseToken(in.Secrets["api_token"])
 	if err != nil {
+		a.clearCredentials()
 		return nil, err
 	}
+	notifier := toHubNotifier(hub)
 	if strings.TrimSpace(cfg.InstanceURL) == "" && token == "" {
 		store, err := openWriteStore(in.Info().DataDir)
 		if err != nil {
+			a.clearCredentials()
 			return nil, err
 		}
 		a.mu.Lock()
-		a.client, a.hub, a.receipts = newClient("", ""), hub, store
+		old := a.client
+		a.client, a.hub, a.receipts = newClient("", ""), notifier, store
 		a.lastOK, a.lastErr = time.Time{}, nil
 		a.mu.Unlock()
+		closeClientIdle(old)
 		return nil, nil
 	}
 	base, err := instanceURL(cfg.InstanceURL)
 	if err != nil {
+		a.clearCredentials()
 		return nil, err
 	}
 	store, err := openWriteStore(in.Info().DataDir)
 	if err != nil {
+		a.clearCredentials()
 		return nil, err
 	}
 	a.mu.Lock()
-	a.client, a.hub, a.receipts = newClient(base, token), hub, store
+	old := a.client
+	a.client, a.hub, a.receipts = newClient(base, token), notifier, store
 	a.lastOK, a.lastErr = time.Time{}, nil
 	a.mu.Unlock()
+	closeClientIdle(old)
 	return nil, nil
 }
 
