@@ -1,17 +1,30 @@
 // The dictionary card for one word (#10977). Loaded the first time a lookup can run, not with the first screen.
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import { t } from "../i18n";
+import { credentialOwner, onCredentialChange, subscribeCredentialOwner } from "../lib/api";
 import { Button, IconButton, Spinner } from "../ui/atoms";
 import { focusables, placeMenu, trapTabIn, useEscapeClose } from "../ui/overlay";
 import { lookupKey, lookupRefresh, lookupSetSaved, lookupSnapshot, lookupUnavailable, subscribeLookup, textLookupApi, type LookupEntry } from "./client";
 import type { LookupOpen } from "./listen";
 
 const WIDTH = 320;
+const subscribeOwner = (l: () => void) => (
+  typeof window !== "undefined" && typeof subscribeCredentialOwner === "function"
+    ? subscribeCredentialOwner(l)
+    : typeof onCredentialChange === "function"
+      ? onCredentialChange(l)
+      : () => {}
+);
+const readOwner = () => (typeof credentialOwner === "function" ? credentialOwner() : "");
 
 export default function LookupPopover({ hit, onClose }: { hit: LookupOpen; onClose: () => void }) {
   const label = useId();
   const box = useRef<HTMLDivElement>(null);
+  const mountedRef = useRef(true);
+  const epochRef = useRef(0);
+  const savingRef = useRef(false);
+  const owner = useSyncExternalStore(subscribeOwner, readOwner, readOwner);
   const [attempt, setAttempt] = useState(0);
   const [phase, setPhase] = useState<"loading" | "ready" | "error">("loading");
   const [entry, setEntry] = useState<LookupEntry | null>(null);
@@ -27,14 +40,27 @@ export default function LookupPopover({ hit, onClose }: { hit: LookupOpen; onClo
   useEscapeClose(true, () => close.current());
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      epochRef.current += 1;
+      savingRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
     let live = true;
+    epochRef.current += 1;
+    savingRef.current = false;
     setPhase("loading");
     setEntry(null);
     setError(null);
+    setSaved(false);
+    setSaving(false);
     setSaveFailed(false);
     textLookupApi().lookup(hit.word, hit.context).then(
       (next) => {
-        if (!live) return;
+        if (!live || !mountedRef.current || readOwner() !== owner) return;
         setEntry(next);
         const key = lookupKey(next);
         const surface = lookupKey({ word: next.word });
@@ -45,7 +71,7 @@ export default function LookupPopover({ hit, onClose }: { hit: LookupOpen; onClo
         setPhase("ready");
       },
       (err: unknown) => {
-        if (!live) return;
+        if (!live || !mountedRef.current || readOwner() !== owner) return;
         setError(err);
         setPhase("error");
         if (lookupUnavailable(err)) lookupRefresh();
@@ -54,7 +80,7 @@ export default function LookupPopover({ hit, onClose }: { hit: LookupOpen; onClo
     return () => {
       live = false;
     };
-  }, [hit.word, hit.context, attempt]);
+  }, [hit.word, hit.context, attempt, owner]);
 
   useEffect(() => subscribeLookup(() => {
     if (!lookupSnapshot()?.available) close.current();
@@ -107,7 +133,11 @@ export default function LookupPopover({ hit, onClose }: { hit: LookupOpen; onClo
   const name = lookupSnapshot()?.name;
   const gone = lookupUnavailable(error);
   const toggle = async () => {
-    if (saving || !entry) return;
+    if (savingRef.current || !entry) return;
+    savingRef.current = true;
+    const myEpoch = epochRef.current;
+    const myOwner = owner;
+    const isLive = () => mountedRef.current && epochRef.current === myEpoch && readOwner() === myOwner;
     const next = !saved;
     setSaved(next);
     setSaving(true);
@@ -116,13 +146,18 @@ export default function LookupPopover({ hit, onClose }: { hit: LookupOpen; onClo
     try {
       if (next) await textLookupApi().save(key, hit.context);
       else await textLookupApi().remove(key);
-      lookupSetSaved(key, next);
+      if (readOwner() === myOwner) lookupSetSaved(key, next);
     } catch (err) {
-      setSaved(!next);
-      setSaveFailed(true);
-      if (lookupUnavailable(err)) lookupRefresh();
+      if (isLive()) {
+        setSaved(!next);
+        setSaveFailed(true);
+      }
+      if (lookupUnavailable(err) && readOwner() === myOwner) lookupRefresh();
     } finally {
-      setSaving(false);
+      if (isLive()) {
+        savingRef.current = false;
+        setSaving(false);
+      }
     }
   };
 
