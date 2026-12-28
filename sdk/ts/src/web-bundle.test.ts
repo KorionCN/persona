@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildWebBundle } from "@persona/extension/web-bundle";
@@ -64,4 +64,81 @@ test("the build adapter rejects unsupported output and enforces generated page a
   rmSync(join(assets, "app.js"));
   for (let index = 0; index < WEB_BUNDLE_FILES_MOST; index++) writeFileSync(join(assets, `${index}.js`), "");
   expect(() => buildWebBundle(root, page)).toThrow("Too many");
+});
+
+test("the build adapter validates tier, entry, and privileged capability contracts", () => {
+  const root = output();
+  writeFileSync(join(root, "index.html"), "<main/>");
+  writeFileSync(join(root, "app.js"), "export const ok = 1;");
+
+  // Static pages cannot declare privileged actions, queries, or action_metadata.
+  expect(() => buildWebBundle(root, { tier: "static", entry: "index.html", allowed_actions: ["save"] })).toThrow();
+  expect(() => buildWebBundle(root, { tier: "static", entry: "index.html", allowed_queries: ["list"] })).toThrow();
+  expect(() => buildWebBundle(root, { tier: "static", entry: "index.html", action_metadata: { save: { confirm: true } } })).toThrow();
+
+  // Privileged action_metadata must reference declared allowed_actions and valid metadata fields.
+  expect(() => buildWebBundle(root, {
+    tier: "privileged",
+    entry: "index.html",
+    allowed_actions: ["save"],
+    action_metadata: { delete: { destructive: true } },
+  })).toThrow();
+  expect(() => buildWebBundle(root, {
+    tier: "privileged",
+    entry: "index.html",
+    allowed_actions: ["save"],
+    action_metadata: { save: { verify: "invalid" as "biometric" } },
+  })).toThrow();
+
+  // Duplicate or invalid action/query names and unknown manifest fields are rejected.
+  expect(() => buildWebBundle(root, {
+    tier: "privileged",
+    entry: "index.html",
+    allowed_actions: ["save", "save"],
+  })).toThrow();
+  expect(() => buildWebBundle(root, {
+    tier: "privileged",
+    entry: "index.html",
+    allowed_queries: ["bad name!"],
+  })).toThrow();
+  expect(() => buildWebBundle(root, {
+    tier: "invalid" as "static",
+    entry: "index.html",
+  })).toThrow();
+  expect(() => buildWebBundle(root, {
+    tier: "static",
+    entry: "app.js",
+  })).toThrow();
+  expect(() => buildWebBundle(root, {
+    tier: "privileged",
+    entry: "index.html",
+    ...({ allowedActions: ["save"] } as Record<string, unknown>),
+  })).toThrow();
+
+  // Valid privileged bundle succeeds and snapshots capability collections.
+  const actions = ["save", "remove"];
+  const queries = ["summary.read"];
+  const meta = { remove: { destructive: true, verify: "biometric_or_confirm" as const } };
+  const bundle = buildWebBundle(root, {
+    tier: "privileged",
+    entry: "index.html",
+    allowed_actions: actions,
+    allowed_queries: queries,
+    action_metadata: meta,
+  });
+  actions.push("mutated");
+  expect(bundle.allowed_actions).toEqual(["save", "remove"]);
+  expect(bundle.allowed_queries).toEqual(["summary.read"]);
+  expect(bundle.action_metadata).toEqual({ remove: { destructive: true, verify: "biometric_or_confirm" } });
+
+  // Hardlinked files and symlinked bundle roots are rejected.
+  const outside = output();
+  const external = join(outside, "shared.js");
+  writeFileSync(external, "export const leaked = 1;");
+  linkSync(external, join(root, "hardlink.js"));
+  expect(() => buildWebBundle(root, page)).toThrow("regular file");
+  rmSync(join(root, "hardlink.js"));
+  const rootLink = join(outside, "bundle-link");
+  symlinkSync(root, rootLink);
+  expect(() => buildWebBundle(rootLink, page)).toThrow("directory");
 });
