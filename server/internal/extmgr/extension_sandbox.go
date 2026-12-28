@@ -133,6 +133,11 @@ func sandboxApplies(p *extension.Extension) bool {
 }
 
 // sandboxOf is whether p runs in a sandbox, and why.
+func (ps *extensions) sandboxActive(ctx context.Context, p *extension.Extension) bool {
+	st := ps.sandboxOf(ctx, p)
+	return st.applies && st.Enabled && st.Active
+}
+
 func (ps *extensions) sandboxOf(ctx context.Context, p *extension.Extension) sandboxState {
 	if p != nil && p.Manifest.Runtime.IsDeno() {
 		st := sandboxState{applies: true, SandboxView: SandboxView{Enabled: true, Default: true}}
@@ -454,7 +459,7 @@ func (ps *extensions) confine(ctx context.Context, p *extension.Extension, hp *h
 			}
 		}
 		plan := sandbox.Plan{ID: id, Command: command, Args: args, Pkg: pkg, Data: data, Run: run, Tools: tools, MachineTools: machineTools,
-			MemoryMB: limits.MemoryMB, CPUPercent: limits.CPUPercent, OOMScoreAdj: s.OOMScoreAdj, Scope: sup.Scope, Env: os.Environ()}
+			MemoryMB: limits.MemoryMB, CPUPercent: limits.CPUPercent, OOMScoreAdj: s.OOMScoreAdj, Scope: sup.Scope, Env: os.Environ(), AllowedSockets: ps.h.sandboxSockets(id)}
 		if runtime.GOOS == "darwin" {
 			plan.ProxyURL = proxyURL
 			// Checked again at every start, so a path changed since (a link moved, a folder made writable) is caught.
