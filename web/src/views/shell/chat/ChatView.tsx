@@ -5029,49 +5029,20 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     setSearch((x) => ({ ...x, open: false }));
     setPicked(true);
     const current = beginNavigation();
-    void (async () => {
-      // A hit the hub found in a turn that is not loaded (chat-search-remote.ts): page back to it first, the view
-      // held still as each page lands, then go to it as to any other hit.
-      const seq = hit.seq;
-      const loaded = () => trNow.current.items.some((i) => i.id === hit.itemId);
-      if (seq !== undefined && !fold && !loaded()) {
-        prioritizeFeedHistory();
-        follow(false);
-        const deadline = Date.now() + 120_000;
-        await loadEarlierForSearch({
-          get: () => trNow.current,
-          load: () => loadWithScrollAnchor(() => trNow.current.loadEarlier({ waitForRetry: true })),
-          frame: nextFrame,
-          stopped: () => !current() || Date.now() >= deadline || loaded() || (trNow.current.items[0]?.seq ?? 0) <= seq,
-          onPage: () => {},
-          pages: Number.MAX_SAFE_INTEGER,
-          joinEarlier: true,
-        });
-        if (!current()) return;
-      }
-      const { landSearchHit } = await import("../../chat/land-message");
-      await landSearchHit(hit.itemId, fold, messageView, current);
-    })().catch(() => { if (current()) toast(t("chat-chatview.search_not_found")); });
-  }, [beginNavigation, messageView, follow, loadWithScrollAnchor, prioritizeFeedHistory]);
+    void import("../../chat/land-message").then(({ landChatHit }) => landChatHit(hit, fold, messageView, current, () => {
+      follow(false);
+      return loadWithScrollAnchor(() => trNow.current.loadEarlier({ waitForRetry: true }));
+    })).catch(() => { if (current()) toast(t("chat-chatview.search_not_found")); });
+  }, [beginNavigation, messageView, follow, loadWithScrollAnchor]);
   // Whole-session search asks the session's own computer; an Assistant conversation is not one it searches.
   const searchRemoteSession = useMemo(() => (assistant ? undefined : { mid, sid }), [assistant, mid, sid]);
-  // Cmd/Ctrl+F opens Search in chat while this chat is the page's own (not embedded, not behind the terminal view or
-  // another dialog). With the panel already open the key is left alone, so a second press reaches the browser's find.
-  const searchOpenNow = useRef(false);
-  searchOpenNow.current = search.open;
+  // Cmd/Ctrl+F opens Search in chat while this chat is the page's own (chat/search-shortcut.ts)
   useEffect(() => {
-    if (embedded) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || e.key.toLowerCase() !== "f" || e.shiftKey || e.altKey || (e.metaKey === e.ctrlKey)) return;
-      if (e.metaKey !== /Mac|iPhone|iPad/.test(navigator.platform)) return;
-      if (searchOpenNow.current || !scroller.current?.isConnected || scroller.current.offsetParent === null) return;
-      if (document.querySelector('[role="dialog"][aria-modal="true"]') || (e.target instanceof Element && e.target.closest(".xterm"))) return;
-      e.preventDefault();
-      openSearch();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [embedded, openSearch]);
+    if (embedded || search.open) return;
+    const ctl = new AbortController();
+    void import("../../chat/search-shortcut").then((m) => m.listenForSearch(() => scroller.current, openSearch, ctl.signal), () => {});
+    return () => ctl.abort();
+  }, [embedded, search.open, openSearch]);
   const backToOrigin = useCallback(() => {
     const o = origin.current;
     origin.current = null;
