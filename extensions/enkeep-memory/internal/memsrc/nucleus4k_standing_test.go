@@ -518,6 +518,9 @@ func TestNucleus4KHardEntryKeepsItsFullCarrier(t *testing.T) {
 		ID: "full-hard", Text: longText, Bucket: BucketContract, Hard: true,
 		LedgerStatus: entry.LedgerStatusHard,
 		FromLedger:   true,
+		Origin:       "user_authored",
+		ConfirmedBy:  "user",
+		HardReason:   "user_confirmed",
 		Facet:        string(entry.Workflow), Domain: WireDomainGeneral,
 		FallbackShort: &Candidate{ID: "short-hard", Text: shortText, Bucket: BucketContract},
 	}}

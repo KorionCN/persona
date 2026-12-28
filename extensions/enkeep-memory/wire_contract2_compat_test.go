@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/ledger"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/memsrc"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/settle"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
@@ -138,7 +139,30 @@ func TestAppMemoryRPCForwardCompatUnknownFieldsAndRetiredSourceWiring(t *testing
 		t.Fatal(err)
 	}
 
+	lh, err := ledger.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = lh.Close() })
+	if err := lh.Update(func(ls *ledger.State) (bool, error) {
+		for id, text := range map[string]string{
+			"lr-retired-standing": "Follow docs/legacy-greenhouse.md for valve sealing.",
+			"lr-valid-readme":     "Check README.md before releasing updates.",
+		} {
+			ls.Rules[id] = &ledger.LedgerRule{
+				ID: id, Kind: ledger.KindRule, Scope: "global", Status: ledger.StatusHard,
+				Origin: ledger.OriginUserAuthored, ConfirmedBy: "user", HardReason: ledger.HardUserConfirmed,
+				Text: text, CompactText: text, EvidenceCount: 1, FirstSeen: "2026-12-10", LastEvidenceAt: "2026-12-10",
+			}
+		}
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
 	a := newApp()
+	a.dataDir = dir
+	a.led = lh
 	a.c = &curate.Curator{St: st, Cfg: curate.Defaults(), Live: &curate.Live{}}
 	a.c.Publish()
 
@@ -210,10 +234,10 @@ func TestAppMemoryRPCForwardCompatUnknownFieldsAndRetiredSourceWiring(t *testing
 			standingByID[e.ID] = true
 		}
 	}
-	if standingByID["e-retired-standing"] {
+	if standingByID["lr-retired-standing"] {
 		t.Fatalf("explicitly retired source entry must be excluded from nucleus4k standing via production wiring")
 	}
-	if !standingByID["e-valid-readme"] {
+	if !standingByID["lr-valid-readme"] {
 		t.Fatalf("unregistered README.md entry must remain in nucleus4k standing; standing=%v", standingByID)
 	}
 }

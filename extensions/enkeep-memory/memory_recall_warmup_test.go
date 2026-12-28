@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/kbsrc"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/ledger"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/memsrc"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 	"github.com/nwverse/persona/sdk/go/ext"
@@ -741,6 +742,8 @@ func TestMemoryRecallAsyncWarmup_ColdEntriesCatalogNotifiesOnceAndCacheUpdates(t
 		t.Fatalf("store.Save: %v", err)
 	}
 
+	writeNucleusHardLedger(t, dir, "lr-standing-1", "Always summarize verification commands before closing a release.")
+
 	cfg := curate.Defaults()
 	cfg.ClaimsRead = curate.ClaimsReadOff
 	cfg.StandingProfile = memsrc.StandingProfileNucleus4K
@@ -755,6 +758,12 @@ func TestMemoryRecallAsyncWarmup_ColdEntriesCatalogNotifiesOnceAndCacheUpdates(t
 	a.dataDir = dir
 	a.asOfDay = day
 	a.c = c
+	lh, err := ledger.Open(dir)
+	if err != nil {
+		t.Fatalf("ledger.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = lh.Close() })
+	a.led = lh
 
 	var notifyMu sync.Mutex
 	var notifyEvents []memoryChangedParams
@@ -802,9 +811,9 @@ func TestMemoryRecallAsyncWarmup_ColdEntriesCatalogNotifiesOnceAndCacheUpdates(t
 	}
 
 	coldIDs := readStandingIDs()
-	if !coldIDs["e-standing-1"] {
+	if !coldIDs["lr-standing-1"] {
 		close(release)
-		t.Fatalf("cold memory.entries missing regular standing entry e-standing-1: %v", coldIDs)
+		t.Fatalf("cold memory.entries missing ledger-hard standing entry lr-standing-1: %v", coldIDs)
 	}
 	if coldIDs[memsrc.RecallCatalogID] {
 		close(release)
@@ -831,10 +840,11 @@ func TestMemoryRecallAsyncWarmup_ColdEntriesCatalogNotifiesOnceAndCacheUpdates(t
 		t.Fatalf("expected exactly 1 memory.changed(recall_index_ready) after initial build, got count=%d reason=%q", afterFirst, firstReason)
 	}
 
-	// Step 3: Re-read on the same snapshot without invalidating local caches -> recall:catalog must appear.
+	// Step 3: Re-read on the same snapshot without invalidating local caches. The
+	// catalog no longer enters standing, and the eligible hard rule remains.
 	warmIDs := readStandingIDs()
-	if !warmIDs["e-standing-1"] || !warmIDs[memsrc.RecallCatalogID] {
-		t.Fatalf("warm memory.entries must contain both e-standing-1 and %s (cache must not serve stale catalog-less page), got %v", memsrc.RecallCatalogID, warmIDs)
+	if !warmIDs["lr-standing-1"] || warmIDs[memsrc.RecallCatalogID] {
+		t.Fatalf("warm memory.entries must keep lr-standing-1 without %s, got %v", memsrc.RecallCatalogID, warmIDs)
 	}
 
 	// Step 4a: Publish a change that does NOT alter catalog buckets (ordinary
