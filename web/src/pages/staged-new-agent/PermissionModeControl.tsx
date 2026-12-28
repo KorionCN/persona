@@ -1,7 +1,7 @@
 // Compact permission mode pill and popover inside the staged New Agent composer action row.
 // Aligns visually with ChatView's PermissionPicker while supporting both Claude/Antigravity modes
 // and provider-listed modes, keeping shared icons, calm warning styling, and bypassWarning().
-import { useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { t } from "../../i18n";
 import { permissionModeLook, permissionModeToneClass } from "../../lib/header-mode";
 import { BYPASS_MODE, bypassWarning, listedModeOption, modeTitle, type ModeOption } from "../../lib/session-actions";
@@ -44,15 +44,28 @@ export function PermissionModeControl({
   resolvedProviderMode,
   onChooseProviderMode,
 }: PermissionModeControlProps) {
-  const triggerRef = useRef<HTMLButtonElement>(null);
+  const [anchor, setAnchor] = useState<HTMLButtonElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   const showProviderModes = Boolean(providerModes && providerModes.some((m) => m !== "default"));
-  if (!claudeModes && !showProviderModes) return null;
+  const visible = claudeModes || showProviderModes;
+  useEffect(() => {
+    if (open && !visible) onCloseRef.current();
+  }, [open, visible]);
+  if (!visible) return null;
 
+  const effectiveProviderMode =
+    providerModes && providerMode && providerMode !== "default" && providerModes.includes(providerMode)
+      ? providerMode
+      : "";
   const activeMode = claudeModes ? resolvedClaudeMode : resolvedProviderMode;
   const bypass = activeMode === BYPASS_MODE;
   const listedDefault = Boolean(showProviderModes && !resolvedProviderMode);
   const look = permissionModeLook(activeMode || undefined, { listedDefault });
+  const providerFollowLook = permissionModeLook(resolvedProviderDefault || undefined, {
+    listedDefault: !resolvedProviderDefault,
+  });
 
   const chipLabel = claudeModes
     ? (effectiveClaudeMode
@@ -73,7 +86,7 @@ export function PermissionModeControl({
   return (
     <>
       <button
-        ref={triggerRef}
+        ref={setAnchor}
         type="button"
         data-testid="new-agent-permission-trigger"
         data-ui-placement={COMPOSER_PERMISSION_PLACEMENT}
@@ -102,7 +115,7 @@ export function PermissionModeControl({
 
       <AnchoredPopover
         open={open}
-        anchor={triggerRef.current}
+        anchor={anchor}
         onClose={onClose}
         label={t("newagent.permission_mode")}
         width={340}
@@ -173,10 +186,12 @@ export function PermissionModeControl({
               className="flex flex-col gap-0.5"
             >
               <ModeRow
-                selected={providerMode === "" || providerMode === "default" || !providerModes.includes(providerMode)}
-                icon={permissionModeLook(undefined, { listedDefault: true }).icon}
-                toneClass="text-ink-2"
-                title={t("newagent.follow_launcher")}
+                selected={effectiveProviderMode === ""}
+                icon={providerFollowLook.icon}
+                toneClass={resolvedProviderDefault ? permissionModeToneClass(providerFollowLook.tone) : "text-ink-2"}
+                title={resolvedProviderDefault
+                  ? t("newagent.follow_launcher_mode", { mode: listedModeOption(resolvedProviderDefault).title })
+                  : t("newagent.follow_launcher")}
                 onClick={() => {
                   onChooseProviderMode("");
                   onClose();
@@ -188,9 +203,9 @@ export function PermissionModeControl({
                 return (
                   <ModeRow
                     key={m.id}
-                    selected={providerMode === m.id}
+                    selected={effectiveProviderMode === m.id}
                     icon={itemLook.icon}
-                    toneClass={isBypass && providerMode === m.id ? "text-red" : permissionModeToneClass(itemLook.tone)}
+                    toneClass={isBypass && effectiveProviderMode === m.id ? "text-red" : permissionModeToneClass(itemLook.tone)}
                     title={m.title}
                     detail={m.detail}
                     onClick={() => {
@@ -202,14 +217,18 @@ export function PermissionModeControl({
               })}
             </div>
             <p className={cx("mt-2 border-t border-line px-2 pt-2 text-submeta leading-snug", resolvedProviderMode === BYPASS_MODE ? "text-red" : "text-ink-3")}>
-              {resolvedProviderMode === BYPASS_MODE
+              {effectiveProviderMode === BYPASS_MODE
                 ? bypassWarning()
-                : !providerMode && resolvedProviderDefault
-                  ? t("newagent.permission_mode_resolved", {
-                      mode: listedModeOption(resolvedProviderDefault).title,
-                      detail: listedModeOption(resolvedProviderDefault).detail || t("newagent.provider_mode_hint"),
-                    })
-                  : t("newagent.provider_mode_hint")}
+                : effectiveProviderMode
+                  ? listedModeOption(effectiveProviderMode).detail || t("newagent.provider_mode_hint")
+                  : resolvedProviderDefault
+                    ? t("newagent.permission_mode_resolved", {
+                        mode: listedModeOption(resolvedProviderDefault).title,
+                        detail: resolvedProviderDefault === BYPASS_MODE
+                          ? bypassWarning()
+                          : listedModeOption(resolvedProviderDefault).detail || t("newagent.provider_mode_hint"),
+                      })
+                    : t("newagent.provider_mode_hint")}
             </p>
           </>
         )}
