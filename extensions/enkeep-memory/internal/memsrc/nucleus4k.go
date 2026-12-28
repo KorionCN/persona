@@ -227,7 +227,8 @@ func nucleus4KResident(cands []Candidate, _ int, asOfDay string, wantTrace bool,
 	for _, c := range arbitrated {
 		// BucketHot can be a recall-only duplicate for a disqualified rule; the
 		// original ledger candidate carries the permanent standing status.
-		if c.LedgerStatus == entry.LedgerStatusHard && c.Bucket != BucketHot {
+		if c.LedgerStatus == entry.LedgerStatusHard && c.Bucket != BucketHot &&
+			(c.IsConfirmedHard() || c.DirectEvidenceConfirmed) {
 			hardPool = append(hardPool, c)
 			continue
 		}

@@ -610,7 +610,7 @@ func TestNucleus4KStandingEntriesPassHubFromWireContract(t *testing.T) {
 			t.Errorf("%s: len(Categories)=%d > 16", e.ID, len(e.Categories))
 		}
 	}
-	if standingCount < 2 {
-		t.Fatalf("expected >=2 standing entries to validate against Hub FromWire contract, got %d", standingCount)
+	if standingCount != 1 {
+		t.Fatalf("expected the single eligible hard rule in standing, got %d", standingCount)
 	}
 }
