@@ -335,9 +335,43 @@ func gateRawRouteSuspectsOutbound(method, rawRoute string) bool {
 // route, where failing closed (a card) is the safe direction.
 var LarkLooseOutboundKeyword = lazyre.New(`/(?:messages?|batch_messages|threads|comments?|replies?|send|reply|forward|urgent)(?:/|$)`)
 
+// classifyGateBoundary checks the action boundary across raw, query-stripped, percent-decoded,
+// and case-folded spellings so mixed-case or percent-encoded routes cannot evade deletion or
+// outbound confirmation boundaries.
+func classifyGateBoundary(method, p string) int {
+	upperMethod := strings.ToUpper(method)
+	check := func(candidate string) int {
+		candidate = LarkStripRouteQuery(candidate)
+		best := larkgateport.BoundaryOrdinary
+		for _, m := range []string{method, upperMethod} {
+			if m == "" {
+				continue
+			}
+			for _, sp := range []string{candidate, strings.ToLower(candidate)} {
+				if _, b := ClassifyGateAction(m, sp); b != larkgateport.BoundaryOrdinary {
+					if b == larkgateport.BoundaryDeletion {
+						return larkgateport.BoundaryDeletion
+					}
+					best = b
+				}
+			}
+		}
+		return best
+	}
+	best := check(p)
+	if best == larkgateport.BoundaryDeletion {
+		return best
+	}
+	if decoded := LarkDecodeBoundaryRoute(p); decoded != p {
+		if b := check(decoded); b != larkgateport.BoundaryOrdinary {
+			return b
+		}
+	}
+	return best
+}
+
 func LarkDeletionCall(c LarkCall) bool {
-	_, boundary := ClassifyGateAction(c.Method, c.Path) // the lark module's rules live in modules/lark/larkgate now
-	return boundary == larkgateport.BoundaryDeletion
+	return classifyGateBoundary(c.Method, c.Path) == larkgateport.BoundaryDeletion
 }
 
 // LarkSummary is the phone card's text: what each write does, then its method, path and body.
@@ -424,7 +458,7 @@ func LarkBypassSafe(c LarkCall) bool {
 			return r.CLIBypassSafe(c.Path, c.Risk, c.Args)
 		}
 	}
-	if _, boundary := ClassifyGateAction(c.Method, c.Path); boundary != larkgateport.BoundaryOrdinary {
+	if LarkCallOutboundMessage(c) || classifyGateBoundary(c.Method, c.Path) != larkgateport.BoundaryOrdinary {
 		return false
 	}
 	return HttpMethod.MatchString(c.Method) && !strings.Contains(c.Path, "$")
