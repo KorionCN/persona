@@ -209,6 +209,9 @@ func CanonicalTools(tools []string) []string {
 func pruneExpired[H comparable](tokens map[string]*PendingToken[H], now time.Time) {
 	for tok, rec := range tokens {
 		if rec == nil || (!rec.expiresAt.IsZero() && !now.Before(rec.expiresAt)) {
+			if rec != nil && rec.attestedSessionID == "" {
+				rec.aborted = true
+			}
 			delete(tokens, tok)
 		}
 	}
@@ -250,6 +253,9 @@ func Begin[H comparable](tokens map[string]*PendingToken[H], rec *PendingToken[H
 			}
 			if oldestTok == "" {
 				break
+			}
+			if evicted := tokens[oldestTok]; evicted != nil && evicted.attestedSessionID == "" {
+				evicted.aborted = true
 			}
 			delete(tokens, oldestTok)
 		}
@@ -328,10 +334,16 @@ func ConsumeOrigin[H comparable](tokens map[string]*PendingToken[H], host H, tok
 		return nil, fmt.Errorf("invalid origin_token")
 	}
 	rec := tokens[tok]
-	if rec == nil || rec.host != host || rec.consumed {
+	if rec == nil || rec.host != host || rec.consumed || rec.aborted {
+		if rec != nil && rec.aborted {
+			delete(tokens, tok)
+		}
 		return nil, fmt.Errorf("invalid or expired origin_token")
 	}
 	if !rec.expiresAt.IsZero() && !now.Before(rec.expiresAt) {
+		if rec.attestedSessionID == "" {
+			rec.aborted = true
+		}
 		delete(tokens, tok)
 		return nil, fmt.Errorf("invalid or expired origin_token")
 	}
@@ -353,10 +365,16 @@ func ConsumeGuest[H comparable](tokens map[string]*PendingToken[H], host H, tok,
 		return nil, fmt.Errorf("invalid guest_token")
 	}
 	rec := tokens[tok]
-	if rec == nil || rec.host != host || rec.consumed {
+	if rec == nil || rec.host != host || rec.consumed || rec.aborted {
+		if rec != nil && rec.aborted {
+			delete(tokens, tok)
+		}
 		return nil, fmt.Errorf("invalid or expired guest_token")
 	}
 	if !rec.expiresAt.IsZero() && !now.Before(rec.expiresAt) {
+		if rec.attestedSessionID == "" {
+			rec.aborted = true
+		}
 		delete(tokens, tok)
 		return nil, fmt.Errorf("invalid or expired guest_token")
 	}
@@ -406,6 +424,9 @@ func RevokeForSession[H comparable](tokens map[string]*PendingToken[H], sessionI
 	}
 	for tok, rec := range tokens {
 		if rec != nil && rec.expectedSessionID == sessionID && hostMatch(rec) {
+			if rec.attestedSessionID == "" {
+				rec.aborted = true
+			}
 			delete(tokens, tok)
 		}
 	}
