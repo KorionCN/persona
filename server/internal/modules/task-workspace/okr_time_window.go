@@ -3,6 +3,7 @@ package taskworkspace
 import (
 	"time"
 
+	"github.com/nwverse/persona/server/internal/modules/task-workspace/okr"
 	"github.com/nwverse/persona/server/internal/modules/task-workspace/okr/okrwire"
 )
 
@@ -15,11 +16,33 @@ var okrTimedWindows = []struct {
 	{name: "30d", duration: 30 * 24 * time.Hour},
 }
 
-// okrLatestMeasuredAt returns the newest real measurement time in the series' comparable environment. Suspect and
-// invalid observations are excluded: they cannot serve as the last valid reading. Reconciliation time is never used.
-func okrLatestMeasuredAt(series okrwire.MetricSeries, observations []okrwire.Observation) time.Time {
+// okrReconciledMeasuredAt returns the newest real measurement time among observations actually reconciled into result
+// in the series' comparable environment. Post-migration incomparable observations, suspect/invalid observations, and
+// reconciliation timestamps are excluded.
+func okrReconciledMeasuredAt(series okrwire.MetricSeries, result okr.Result, observations []okrwire.Observation) time.Time {
+	included := make(map[okrwire.ObservationID]bool, len(result.Entries)+2)
+	if result.BaselineObservationID != "" {
+		included[result.BaselineObservationID] = true
+	}
+	if result.CurrentObservationID != "" {
+		included[result.CurrentObservationID] = true
+	}
+	for _, entry := range result.Entries {
+		if entry.FromObsID != "" {
+			included[entry.FromObsID] = true
+		}
+		if entry.ToObsID != "" {
+			included[entry.ToObsID] = true
+		}
+	}
+	if len(included) == 0 {
+		return time.Time{}
+	}
 	var latest time.Time
 	for _, observation := range observations {
+		if !included[observation.ID] {
+			continue
+		}
 		if observation.SeriesID != "" && observation.SeriesID != series.ID {
 			continue
 		}

@@ -159,7 +159,7 @@ func (s *okrStore) reconcileSeries(snapshot okrwire.CycleSnapshot, series okrwir
 	}
 	var lastMeasuredAt time.Time
 	if result.Current != nil {
-		lastMeasuredAt = okrLatestMeasuredAt(series, observations)
+		lastMeasuredAt = okrReconciledMeasuredAt(series, result, observations)
 	}
 	hasTimestamps, windows := okrWindowSummaries(result.Entries, lastMeasuredAt, now)
 	if result.Current == nil {
