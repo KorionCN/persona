@@ -5,6 +5,7 @@ go 1.24
 require (
 	github.com/nwverse/persona/sdk/go v0.0.0
 	github.com/skip2/go-qrcode v0.0.0-20200617195104-da1b6568686e
+	pgregory.net/rapid v1.3.0
 )
 
 require golang.org/x/text v0.3.7

@@ -148,23 +148,34 @@ func (c *webClient) uploadFile(ctx context.Context, driveID, parentID, localPath
 		urlByPart[p.PartNumber] = p.UploadURL
 	}
 	uploaded := 0
-	buf := make([]byte, nativePartSize)
-	for partNo := 1; partNo <= partCount; partNo++ {
-		n, rerr := io.ReadFull(f, buf)
-		if rerr != nil && rerr != io.ErrUnexpectedEOF && rerr != io.EOF {
-			return nil, rerr
+	if size > 0 {
+		var totalUploaded int64
+		buf := make([]byte, nativePartSize)
+		for partNo := 1; partNo <= partCount; partNo++ {
+			want := min(nativePartSize, size-totalUploaded)
+			n, rerr := io.ReadFull(f, buf[:want])
+			if rerr != nil {
+				if errors.Is(rerr, io.EOF) || errors.Is(rerr, io.ErrUnexpectedEOF) {
+					return nil, fmt.Errorf("local file shrank during upload: expected %d bytes, read %d", size, totalUploaded+int64(n))
+				}
+				return nil, rerr
+			}
+			u := urlByPart[partNo]
+			if u == "" {
+				return nil, fmt.Errorf("server did not return upload url for part %d", partNo)
+			}
+			if err := c.putPart(ctx, u, buf[:n]); err != nil {
+				return nil, fmt.Errorf("upload part %d: %w", partNo, err)
+			}
+			totalUploaded += int64(n)
+			uploaded++
 		}
-		if n == 0 {
-			break
-		}
-		u := urlByPart[partNo]
-		if u == "" {
-			return nil, fmt.Errorf("server did not return upload url for part %d", partNo)
-		}
-		if err := c.putPart(ctx, u, buf[:n]); err != nil {
-			return nil, fmt.Errorf("upload part %d: %w", partNo, err)
-		}
-		uploaded++
+	}
+	var trailing [1]byte
+	if extra, rerr := f.Read(trailing[:]); extra > 0 {
+		return nil, fmt.Errorf("local file grew during upload: expected %d bytes", size)
+	} else if rerr != nil && !errors.Is(rerr, io.EOF) {
+		return nil, rerr
 	}
 
 	if proof.UploadID != "" {
@@ -184,13 +195,21 @@ func (c *webClient) uploadFile(ctx context.Context, driveID, parentID, localPath
 // canonical string and OSS rejects the PUT with 403 SignatureDoesNotMatch
 // (verified against a live account). With a *bytes.Reader and no header set,
 // Go sends no Content-Type at all, which matches the signature.
+type redactedUploadErr struct {
+	msg string
+	err error
+}
+
+func (e *redactedUploadErr) Error() string { return e.msg }
+func (e *redactedUploadErr) Unwrap() error { return e.err }
+
 func redactUploadTransportError(err error) error {
 	if err == nil {
 		return nil
 	}
 	var ue *url.Error
 	if !errors.As(err, &ue) {
-		return err
+		return &redactedUploadErr{msg: redactOutput(err.Error()), err: err}
 	}
 	clean := *ue
 	if u, perr := url.Parse(ue.URL); perr == nil {
@@ -201,13 +220,21 @@ func redactUploadTransportError(err error) error {
 	} else {
 		clean.URL = redactOutput(ue.URL)
 	}
+	if ue.Err != nil {
+		var nested *url.Error
+		if errors.As(ue.Err, &nested) {
+			clean.Err = redactUploadTransportError(ue.Err)
+		} else {
+			clean.Err = &redactedUploadErr{msg: redactOutput(ue.Err.Error()), err: ue.Err}
+		}
+	}
 	return &clean
 }
 
 func (c *webClient) putPart(ctx context.Context, uploadURL string, data []byte) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, uploadURL, bytes.NewReader(data))
 	if err != nil {
-		return err
+		return redactUploadTransportError(err)
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
