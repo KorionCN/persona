@@ -10,6 +10,9 @@ import UIKit
     private let defaults: UserDefaults
     let agents: PhoneAgentVisit
     private(set) var enabled: Bool
+    /// Only a change of this switch writes its key. An explicit opt-out still has trial
+    /// preferences to invalidate when a pairing goes; an untouched device has none.
+    @ObservationIgnored private(set) var hasRun: Bool
 
     nonisolated struct Scope: Equatable, Sendable {
         let group: String
@@ -58,6 +61,7 @@ import UIKit
         self.defaults = defaults
         agents = PhoneAgentVisit(defaults: defaults)
         enabled = phone && defaults.bool(forKey: Self.setting)
+        hasRun = phone && defaults.object(forKey: Self.setting) != nil
     }
 
     @ObservationIgnored private var starters: [String: StarterDraft] = [:]
@@ -147,6 +151,7 @@ import UIKit
         starterWriter.flush()
         guard enabled != value else { return }
         defaults.set(value, forKey: Self.setting)
+        hasRun = true
         enabled = value
         agents.bind(nil)
         scope = nil
@@ -160,6 +165,8 @@ import UIKit
     func leave(in model: AppModel) {
         guard enabled else { return }
         model.leavePhoneAgentRequest()
+        model.sessionLists.leavePhoneDirectory()
+        model.agentListFilters.leavePhone()
         applying = true
         defer { applying = false; setEnabled(false) }
         let original = Choice(saved: defaults.string(forKey: "assistant.current"), group: model.hub?.group ?? "")
@@ -256,12 +263,17 @@ import UIKit
     }
 }
 
+extension PairedHub {
+    // Retain the account through a pairing-to-device credential trade, not a replacement pairing.
+    nonisolated var phoneAccountID: String {
+        id + "-" + (tradedPairing ?? DeviceCredentialTrade.fingerprint(config.token))
+    }
+}
+
 extension AppModel {
     func phoneAccount(in group: String) -> String? {
         if link(group)?.isDemo == true { return NavigationCounts.demo }
-        guard let pairing = registry.primary(group) else { return nil }
-        // Retain the account through a pairing-to-device credential trade, not a replacement pairing.
-        return pairing.id + "-" + (pairing.tradedPairing ?? DeviceCredentialTrade.fingerprint(pairing.config.token))
+        return registry.primary(group)?.phoneAccountID
     }
 
     var phoneChatScope: PhoneChatResume.Scope? {

@@ -1735,7 +1735,10 @@ Android's `JMenu` takes a choice list in groups: an action can open a group with
   Agents waiting badge, not the unread count or a count of loaded rows. Its first section is Needs You, then
   Running and Recent. Keep each request at its existing home, each Agent in one section, and omit empty sections.
   Search uses the same session rows, scopes and matches. Display offers the usual project, repository and other
-  groupings. New Session opens the usual creation sheet; computer, project and model choices stay there.
+  groupings. Apply a computer filter only while the menu offers it, including offline computers. A missing
+  list must not erase the saved choice. Trial filter changes leave the regular layout's computer and hub picks
+  alone. A message link or Done notification returns from Files or Git to its target in Chat, even on the
+  same Agent. New Session opens the usual creation sheet; computer, project and model choices stay there.
   Use a static Agent name and state. Connection details, visible session information and the collapsed controls
   move to the overflow. Keep the same permission prompts and destructive confirmations. Share the reading
   margins, row rhythm and expanding phone field, not the assistant's message processing or model controls.

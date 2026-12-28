@@ -182,7 +182,21 @@ struct ChatView: View {
     #endif
     /// Where to land on entry, once the lines are there: the start of the latest answer (finished, unread) or where
     /// you left off (finished, read), or the message a hub link named (`?at=`, #2696).
-    @State private var entry: Entry?
+    @State private var entryTarget: Entry?
+    private var entry: Entry? {
+        get { entryTarget }
+        nonmutating set {
+            entryTarget = newValue
+            #if os(iOS)
+            if phoneAgentRoot { phoneEntry = nil }
+            #endif
+        }
+    }
+    #if os(iOS)
+    /// Only an explicit phone navigation owns an entry. Reading anchors, ordinary unread
+    /// landings and inline jumps must not be cancelled when that navigation is superseded.
+    @State private var phoneEntry: PhoneAgentVisit.Request?
+    #endif
     /// Lines on screen (for remembering where you were).
     /// Bookkeeping written while scrolling (visible rows, finger down) and the cached lines: kept out of SwiftUI's
     /// state so writing it never re-renders the page.
@@ -822,6 +836,14 @@ struct ChatView: View {
             }
         }
         .onChange(of: computerActivity, initial: true) { _, a in if let a { model.computerActivities[a.machine] = a } }
+        #if os(iOS)
+        .onChange(of: phoneAgentRoot ? model.phoneChats.agents.delivery : nil) { _, _ in
+            deliverPhoneLanding()
+        }
+        .onChange(of: phoneEntry == nil ? nil : model.agentsNavigationRevision) { _, _ in
+            _ = retireStalePhoneEntry()
+        }
+        #endif
         .onChange(of: pane) { _, p in
             invalidateScrollWork()
             showChrome()
@@ -829,6 +851,9 @@ struct ChatView: View {
             if p == .chat {
                 scratch.scrollGesture.reset()
                 visiblePlanCallID = nil
+                #if os(iOS)
+                if deliverPhoneLanding() { return }
+                #endif
                 position = ScrollPosition(edge: .top)
                 settled = false
                 setFollow { $0.follow() }
@@ -1097,6 +1122,9 @@ struct ChatView: View {
             registerScrollCallbacks()
             scratch.presentationActive = true
             scratch.reading.beginVisit()
+            #if os(iOS)
+            if deliverPhoneLanding() { return }
+            #endif
             if entry != nil { landEntry(currentLines()) }
         }, disappear: {
             scratch.presentationActive = false
@@ -2503,6 +2531,9 @@ struct ChatView: View {
     /// `scrollTo(edge: .bottom)`, which trusts the lazy stack's estimated height and can land in unrendered space.
     /// Lands on the entry target once its line exists (the cache or the first page may not hold it yet).
     private func landEntry(_ lines: [ChatLine]) {
+        #if os(iOS)
+        if retireStalePhoneEntry() { return }
+        #endif
         guard scratch.presentationActive, let target = entry, !lines.isEmpty || (store.clearFloorSeq != nil && store.backlogBuilt) else { return }
         var id: String?
         switch target {
@@ -2513,7 +2544,7 @@ struct ChatView: View {
             // A hub link's or a search result's message (#6284): brought to the middle and lit up as a quote's is, a
             // little longer, as the chat has just opened (`landingHold`); further up than what is loaded, older pages
             // the same way as for a saved place; not found, the chat stays at the newest.
-            if jumpToMessage(item, hold: Theme.Quote.landingHold, opening: questionReadOpening) {
+            if jumpToMessage(item, hold: Theme.Quote.landingHold, opening: questionReadOpening, stillMatches: entryStillCurrent) {
                 entry = nil
             } else if store.backlogBuilt {
                 #if os(iOS)
@@ -2535,7 +2566,7 @@ struct ChatView: View {
             // Not in what is loaded: older pages as for a link; none at all, the chat stays at its newest.
             guard store.backlogBuilt else { return }
             if let item = CardSource.source(for: card, in: store.items) {
-                entry = .message(item)
+                entryTarget = .message(item) // keep the card's entry owner while resolving its message
                 landEntry(lines)
             } else if !(card.toolUseID ?? "").isEmpty, store.hasMore, scratch.entryPages < Self.entryPageLimit {
                 searchOlderForEntry() // a card without an id takes the newest question loaded, never an older page's
@@ -2552,8 +2583,9 @@ struct ChatView: View {
                     model.toast = Toast(String(localized: "The original message is unavailable."))
                     return
                 }
+                let current = entryStillCurrent
                 if jumpToMessage(source.item, hold: Theme.Quote.landingHold, opening: questionReadOpening, stillMatches: {
-                    shownKey == jump.key && store.items.contains(where: source.matches)
+                    current?() != false && shownKey == jump.key && store.items.contains(where: source.matches)
                 }) { entry = nil; return }
             }
             if store.backlogBuilt {
@@ -2587,10 +2619,11 @@ struct ChatView: View {
             }
         }
         guard let id else { return }
+        let current = entryStillCurrent
         entry = nil
         setFollow { $0.land() }
         if target == .latestAnswer, let i = lines.lastIndex(where: \.isInput) {
-            landUnderInput(lines[i].id)
+            landUnderInput(lines[i].id, stillCurrent: current)
             return
         }
         scratch.landingSpan = nil
@@ -2620,21 +2653,26 @@ struct ChatView: View {
     /// One older page for the saved place, then the look again once its lines are built. A page that fails or brings
     /// nothing ends the search (stay at the newest), as does leaving for another chat; each wait gives up after 10 s.
     private func searchOlderForEntry() {
-        guard !scratch.entrySearching else { return }
-        scratch.entrySearching = true
+        // The next target can already be waiting for a different older page. Never let a
+        // superseded read's defer clear that target's lock.
+        let current = entryStillCurrent
+        guard let search = scratch.entrySearch.begin(generation: jumpRun.generation, targeted: current != nil) else { return }
         scratch.entryPages += 1
         let store = store, key = shownKey, generation = jumpRun.generation
         Task { @MainActor in
-            defer { scratch.entrySearching = false }
+            defer { scratch.entrySearch.finish(search) }
             let deadline = ContinuousClock.now + .seconds(10)
             while store.isLoadingOlder, ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(50)) }
+            if current != nil {
+                guard current?() == true, generation == jumpRun.generation, shownKey == key, entry != nil else { return }
+            }
             let before = store.items.count
             let loaded = await model.loadOlder(key, turns: Self.entryPageTurns)
-            guard generation == jumpRun.generation, shownKey == key, entry != nil else { return } // another chat, or the user took the list
+            guard generation == jumpRun.generation, shownKey == key, entry != nil, current?() != false else { return }
             guard loaded, store.items.count > before else { entry = nil; return }
             while store.isRebuilding, ContinuousClock.now < deadline + .seconds(10) { try? await Task.sleep(for: .milliseconds(20)) }
             guard generation == jumpRun.generation else { return }
-            scratch.entrySearching = false
+            scratch.entrySearch.finish(search)
             landEntry(currentLines())
         }
     }
@@ -3045,13 +3083,15 @@ struct ChatView: View {
     /// Jumps to the message, then moves by what is measured (rows not drawn yet only have estimated heights). The
     /// header folds to its slim bar at once (you came to read; it would fold a moment later anyway and uncover more of
     /// your message), so the page is laid out against the slim bar.
-    private func landUnderInput(_ input: String) {
+    private func landUnderInput(_ input: String, stillCurrent: (() -> Bool)?) {
         scratch.landingSpan = nil
         pin.touched = false
         land(on: input) {
+            guard stillCurrent?() != false else { invalidateScrollWork(); return }
             position.scrollTo(id: input, anchor: .bottomLeading)
             for n in 0..<8 {
                 try await Task.sleep(for: .milliseconds(60))
+                guard stillCurrent?() != false else { invalidateScrollWork(); return }
                 if n == 1 { hideChrome() } // once the header has measured itself
                 guard let bottom = scratch.landingSpan?.upperBound, scratch.listFrame.height > 0 else { continue }
                 let want = scratch.listFrame.minY + (style == .dev ? (sideBars ? sideHeaderHeight : chrome.settledHeight) : AssistantTopBar.room(railEdge) + topExtra) + Self.inputTail
@@ -7810,10 +7850,71 @@ struct ChatView: View {
         pane == .chat ? shownTitle : shownTitle + " · " + pane.title
     }
 
+    /// The scroll runs after layout. The target may have left `entry` by then, so capture the
+    /// request now instead of looking up whatever is pending when the scroll finally runs.
+    private var entryStillCurrent: (() -> Bool)? {
+        #if os(iOS)
+        if phoneAgentRoot, let phoneEntry {
+            return { [model, key] in phoneEntry.ownsEntry(key, in: model) }
+        }
+        #endif
+        return nil
+    }
+
+    private var hasPhoneLanding: Bool {
+        #if os(iOS)
+        phoneAgentRoot && model.phoneChats.agents.delivery?.key == key
+        #else
+        false
+        #endif
+    }
+
+    #if os(iOS)
+    /// Only the accepted root request may replace a workspace. Never remount the whole chat:
+    /// the same Agent can still own a draft, a menu destination or a confirmation.
+    @discardableResult private func deliverPhoneLanding() -> Bool {
+        guard phoneAgentRoot, entered, scratch.presentationActive,
+              let request = model.phoneChats.agents.delivery?.request,
+              let landing = model.phoneChats.agents.takeLanding(for: key, pane: pane, in: model) else { return false }
+        invalidateScrollWork()
+        phoneEntry = nil
+        entry = nil
+        directionLinkRequest = nil
+        if viewing != nil { view(nil) }
+        switch landing {
+        case .showChat:
+            pane = .chat
+            return true
+        case .latestAnswer: entry = .latestAnswer
+        case .message(let jump): _ = prepareMessageJump(jump)
+        }
+        phoneEntry = entry == nil ? nil : request
+        landEntry(currentLines())
+        return true
+    }
+
+    private func retireStalePhoneEntry() -> Bool {
+        guard let phoneEntry, !phoneEntry.ownsEntry(key, in: model) else { return false }
+        self.phoneEntry = nil
+        entry = nil
+        directionLinkRequest = nil
+        invalidateScrollWork()
+        return true
+    }
+    #endif
+
     /// A hub link asked for one of this chat's messages (AppModel.messageJump): the entry target from now; taken once.
     private func takeMessageJump() -> Bool {
         guard let j = model.messageJump, j.key == key else { return false }
+        #if os(iOS)
+        if model.usesPhoneChats, !model.phoneChats.agents.canTakeInline(.message(j.id), for: key, root: phoneAgentRoot,
+                                                                       visible: scratch.presentationActive, in: model) { return false }
+        #endif
         model.messageJump = nil
+        return prepareMessageJump(j)
+    }
+
+    private func prepareMessageJump(_ j: MessageJump) -> Bool {
         #if os(iOS)
         directionLinkRequest = nil
         #endif
@@ -7853,6 +7954,10 @@ struct ChatView: View {
     /// A "Done" notification for this chat asked for its latest answer (AppModel.latestAnswerFor); taken once.
     private func takeLatestAnswer() -> Bool {
         guard model.latestAnswerFor == key else { return false }
+        #if os(iOS)
+        if model.usesPhoneChats, !model.phoneChats.agents.canTakeInline(.latestAnswer, for: key, root: phoneAgentRoot,
+                                                                       visible: scratch.presentationActive, in: model) { return false }
+        #endif
         model.latestAnswerFor = nil
         return true
     }
@@ -7882,8 +7987,8 @@ struct ChatView: View {
             #endif
             if !entered { // only on entry: coming back from a full-screen cover must not move what you were reading
                 entered = true
-                if takeMessageJump() {
-                    // opened from a hub link to one of its messages (#2696): that message, not the newest
+                if hasPhoneLanding || takeMessageJump() {
+                    // The phone target is taken when the transcript is in front, before the unread fallback.
                 } else if style == .dev, session?.state == .unread || takeLatestAnswer() || Self.debugAsUnread {
                     entry = .latestAnswer // finished, not seen (or opened from its notification): the latest answer from its start
                 } else if let saved = savedReadPosition() {
@@ -7892,6 +7997,9 @@ struct ChatView: View {
                     #endif
                     entry = .line(saved) // where you left off (Persona's conversations too, #1666)
                 }
+                #if os(iOS)
+                deliverPhoneLanding()
+                #endif
                 settleAtEnd()
                 #if DEBUG && os(iOS)
                 if style == .assistant, Self.debugEdgeScrub > 0 { Task { await showEdgeScrub(Self.debugEdgeScrub) } }
@@ -13205,8 +13313,25 @@ final class ChatScratch {
     /// Headers opened or folded (`ChatView.holdFollow`): only the last one's hold ends the follow state's.
     var holds = 0
     /// The saved place's search for older pages (`ChatView.searchOlderForEntry`).
+    /// A new targeted entry can start while an older read for this chat is still finishing.
+    /// The late completion must not release the next read, even on a recursive page of the same jump.
+    struct EntrySearch {
+        private var generation: UInt?
+        private var serial = 0
+
+        mutating func begin(generation: UInt, targeted: Bool) -> Int? {
+            guard self.generation == nil || (targeted && self.generation != generation) else { return nil }
+            self.generation = generation
+            serial &+= 1
+            return serial
+        }
+
+        mutating func finish(_ read: Int) {
+            if read == serial { generation = nil }
+        }
+    }
     var entryPages = 0
-    var entrySearching = false
+    var entrySearch = EntrySearch()
     /// Per-gesture automatic older-page fill budget (`ChatOlderPagingBudget`).
     var olderPaging = ChatOlderPagingBudget()
     /// Last time the user scrolled or touched the header: the chrome folds itself after a few idle seconds.

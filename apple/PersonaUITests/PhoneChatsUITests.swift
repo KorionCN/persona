@@ -1,6 +1,7 @@
 import XCTest
 
-/// A paired, isolated iPhone. Every interaction uses the actual shell, including touches that cross stacks.
+/// A paired, isolated iPhone. Use MOCK_MANAGERS=1 for the shared Agent list, search and return cases.
+/// Every interaction uses the actual shell, including touches that cross stacks.
 @MainActor final class PhoneChatsUITests: XCTestCase {
     private let app = XCUIApplication()
     private let longChat = "server/b2e4d6f8-0000-4000-8000-000000000004"
@@ -250,7 +251,7 @@ import XCTest
         verifyFront()
     }
 
-    /// Default mock: two different Agent sessions wait, one with several cards. A waiting
+    /// With one assistant, two different Agent sessions wait, one with several cards. A waiting
     /// session has one home even if it would otherwise be pinned, running or recently updated.
     func testAgentGroupsAndAnotherAgentsRequest() throws {
         try launch(["-openSession", agent, "-probes", "YES", "-dev.compact", "YES"])
@@ -284,8 +285,7 @@ import XCTest
         XCTAssertEqual(app.shellShown?.drawerOpen, false)
     }
 
-    func testCurrentAgentRowOpensFilesAndItsEdgeReturnsToChat() throws {
-        try launch(["-openSession", agent, "-probes", "YES", "-dev.compact", "NO"])
+    private func openCurrentAgentFiles() {
         let history = item("phone-agent-history")
         XCTAssertTrue(history.waitForExistence(timeout: 20))
         XCTAssertTrue(app.waitAgentsDrawn(true), app.shellTrace)
@@ -304,6 +304,32 @@ import XCTest
         let pane = item("files.pane")
         XCTAssertTrue(pane.waitForExistence(timeout: 15))
         XCTAssertEqual(app.shellShown?.drawerOpen, false)
+    }
+
+    func testSameAgentMessageLinkReturnsFromFilesAndHighlightsTheTarget() throws {
+        try launch(["-openSession", agent, "-probes", "YES", "-dev.compact", "NO"])
+        let answer = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH %@", "chat.answer.")).firstMatch
+        XCTAssertTrue(answer.waitForExistence(timeout: 20))
+        let identifier = answer.identifier
+        let target = String(identifier.dropFirst("chat.answer.".count))
+        XCTAssertFalse(target.isEmpty)
+        openCurrentAgentFiles()
+        var link = try XCTUnwrap(URLComponents(string: "persona://open/s/" + agent))
+        link.queryItems = [URLQueryItem(name: "at", value: target)]
+        app.open(try XCTUnwrap(link.url))
+        XCTAssertTrue(item("files.pane").waitForNonExistence(timeout: 10))
+        let highlighted = app.descendants(matching: .any).matching(identifier: "probe.chat")
+            .matching(NSPredicate(format: "value CONTAINS %@ AND value CONTAINS %@", "highlighted", target)).firstMatch
+        XCTAssertTrue(highlighted.waitForExistence(timeout: 12), "The message was not reached in the remounted transcript")
+        XCTAssertTrue(item(identifier).isHittable)
+        XCTAssertTrue(item("phone-agent-history").isHittable && item("chat.scrollState").label.contains("key=" + agent))
+    }
+
+    func testCurrentAgentRowOpensFilesAndItsEdgeReturnsToChat() throws {
+        try launch(["-openSession", agent, "-probes", "YES", "-dev.compact", "NO"])
+        openCurrentAgentFiles()
+        let pane = item("files.pane")
+        let history = item("phone-agent-history")
         let edge = app.coordinate(withNormalizedOffset: .init(dx: 0.015, dy: 0.5))
         edge.press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: .init(dx: 0.9, dy: 0.5)),
                    withVelocity: .fast, thenHoldForDuration: 0)

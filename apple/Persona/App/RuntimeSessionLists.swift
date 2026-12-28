@@ -15,6 +15,8 @@ import Observation
     @ObservationIgnored private weak var model: AppModel?
     /// The query each group's list was last selected with, before the current assistant went into it (`managed`).
     @ObservationIgnored private var bases: [String: SessionListQuery] = [:]
+    /// A drawer can be off screen when the assistant changes. Keep the root intent, not its old machine.
+    @ObservationIgnored private var phoneRequest: AgentListSettings.Request?
     /// Each hub's heading counts are read again for hints at most once a window (#9487): the pending read, its window,
     /// and the latest hint's revision (nil: read every scope's).
     @ObservationIgnored private var countsReads: [String: Task<Void, Never>] = [:]
@@ -70,6 +72,14 @@ import Observation
     /// is another now, and its sections and counts, which were the query's before, go.
     func rescope(_ group: String, model: AppModel) async {
         self.model = model
+        if let phoneRequest, model.usesPhoneChats {
+            let selection = phoneRequest.resolve(model)
+            if selection.query != selected || selection.selectedHub != hubFilter {
+                await select(phoneRequest, model: model)
+                return
+            }
+            guard hubFilter == nil || hubFilter == group else { return }
+        }
         guard let list = lists[group] else { return }
         let query = managed(bases[group] ?? SessionListQuery(), group: group)
         guard query != list.query else { return }
@@ -79,6 +89,38 @@ import Observation
         }
         for scope in aggregates.keys where scope.hub == group { aggregates[scope] = nil }
         await list.select(query)
+    }
+
+    func leavePhoneDirectory() {
+        guard phoneRequest != nil else { return }
+        phoneRequest = nil
+        bases = [:]
+    }
+
+    /// The group ID can be reused. No cursor, queued count or delayed selection belongs to the
+    /// replacement. Wait for buildLinks to publish its links before asking for the new selection.
+    func phonePairingChanged(_ group: String, in model: AppModel) {
+        guard phoneRequest != nil, model.usesPhoneChats else { return }
+        bases[group] = nil
+        lists.removeValue(forKey: group)?.cancel()
+        for scope in sections.keys where scope.hub == group { sections.removeValue(forKey: scope)?.cancel() }
+        for scope in aggregates.keys where scope.hub == group { aggregates[scope] = nil }
+        countsReads.removeValue(forKey: group)?.cancel()
+        countsHints[group] = nil
+        countsWindows[group] = nil
+        unreadAtCounts[group] = nil
+    }
+
+    /// The first full machine list can arrive after a restore, with no directory mounted to run its task.
+    func phoneMachinesChanged(in model: AppModel) {
+        guard let phoneRequest, model.usesPhoneChats else { return }
+        let selection = phoneRequest.resolve(model)
+        guard selection.query != selected || selection.selectedHub != hubFilter ||
+                model.links.contains(where: { (hubFilter == nil || hubFilter == $0.group) && lists[$0.group] == nil }) else { return }
+        Task { [weak self, weak model] in
+            guard let self, let model, let current = self.phoneRequest else { return }
+            await select(current, model: model)
+        }
     }
 
     func bind(_ model: AppModel) { self.model = model }
@@ -290,7 +332,14 @@ import Observation
         return result
     }
 
-    func select(_ query: SessionListQuery, hub: String?, model: AppModel) async {
+    func select(_ request: AgentListSettings.Request, model: AppModel) async {
+        guard !request.phone || model.usesPhoneChats else { return }
+        let selection = request.resolve(model)
+        await select(selection.query, hub: selection.selectedHub, model: model, phone: request.phone ? request : nil)
+    }
+
+    func select(_ query: SessionListQuery, hub: String?, model: AppModel, phone: AgentListSettings.Request? = nil) async {
+        phoneRequest = phone
         if selected != query || hubFilter != hub {
             sections.values.forEach { $0.cancel() }
             sections = [:]
@@ -303,10 +352,25 @@ import Observation
             for link in model.links where hub == nil || hub == link.group {
                 let list = list(link, model: model)
                 bases[link.group] = query
-                let asked = managed(query, group: link.group)
-                tasks.addTask { await list.select(asked) }
+                if let phone {
+                    // A task queued before the switch must not put the previous machine back after rescope.
+                    let group = link.group
+                    tasks.addTask { await self.selectPhonePage(list, group: group, request: phone, query: query, hub: hub) }
+                } else {
+                    let asked = managed(query, group: link.group)
+                    tasks.addTask { await list.select(asked) }
+                }
             }
         }
+    }
+
+    private func selectPhonePage(_ list: SessionListModel<Session>, group: String, request: AgentListSettings.Request,
+                                 query: SessionListQuery, hub: String?) async {
+        guard let model, !Task.isCancelled, model.usesPhoneChats, phoneRequest == request,
+              lists[group] === list, selected == query, hubFilter == hub else { return }
+        let current = request.resolve(model)
+        guard current.query == query, current.selectedHub == hub else { return }
+        await list.select(managed(query, group: group))
     }
 
     func expand(_ scope: Scope) async {
@@ -341,8 +405,10 @@ import Observation
         let scope = managed(scope)
         guard aggregate(scope) == nil, let model, let link = model.link(scope.hub), lists[scope.hub]?.paged == true else { return }
         let query = selected
+        let phonePage = phoneRequest == nil ? nil : lists[scope.hub]
         let counts = try? await link.api.sessionListCounts(scope.query)
         guard selected == query else { return }
+        if let phonePage, phonePage !== lists[scope.hub] || managed(scope) != scope { return }
         aggregates[scope] = counts
     }
 
@@ -397,6 +463,7 @@ import Observation
         sections = [:]
         aggregates = [:]
         bases = [:]
+        phoneRequest = nil
         model?.forgetListedRows() // an older pairing's or query's rows are no hub's list any more
         model = nil
     }

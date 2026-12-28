@@ -31,11 +31,86 @@ import PersonaWire
         @MainActor func current(in model: AppModel) -> Bool {
             serial == model.agentsNavigationRevision && ownsResponse(in: model)
         }
+
+        /// Reading older pages can outlive both the stack open and the transcript's first appearance.
+        /// A temporary cover does not change the selection or revision. A plain re-selection does.
+        @MainActor func ownsEntry(_ key: SessionKey, in model: AppModel) -> Bool {
+            current(in: model) && model.selectedTabNow == .chats && model.phoneChats.agents.selected == key
+        }
     }
 
     enum Target {
         case agent(SessionKey)
         case personal(PersonalAgentSession)
+    }
+
+    /// The navigation stack and the transcript accept a targeted open at different times. Keep
+    /// ownership until both have accepted it. A new jump (even to the same item) has its own ID.
+    enum Destination: Equatable {
+        case message(UUID)
+        case latestAnswer
+    }
+
+    struct Delivery: Equatable {
+        let request: Request
+        let key: SessionKey
+        let destination: Destination
+        var accepted = false
+    }
+
+    private(set) var delivery: Delivery?
+
+    func reserve(_ request: Request, for key: SessionKey, in model: AppModel) {
+        discardDelivery(in: model)
+        guard model.usesPhoneAgentRoot else { return }
+        if model.latestAnswerFor == key {
+            delivery = Delivery(request: request, key: key, destination: .latestAnswer)
+        } else if let jump = model.messageJump, jump.key == key {
+            delivery = Delivery(request: request, key: key, destination: .message(jump.id))
+        }
+    }
+
+    /// A pushed chat can have the same key as the retained Agents root. The root must not take a
+    /// card from that stack, nor can a pushed chat take a link reserved for root navigation.
+    func canTakeInline(_ destination: Destination, for key: SessionKey, root: Bool, visible: Bool, in model: AppModel) -> Bool {
+        if model.usesPhoneAgentRoot, delivery?.key == key, delivery?.destination == destination { return false }
+        guard root else { return true }
+        return visible && model.usesPhoneAgentRoot && selected == key && model.selectedTabNow == .chats && model.tabRouter?.isCoveringTab != true
+    }
+
+    func discardDelivery(in model: AppModel) {
+        guard let delivery else { return }
+        self.delivery = nil
+        switch delivery.destination {
+        case .message(let id):
+            if model.messageJump?.id == id { model.messageJump = nil }
+        case .latestAnswer:
+            if model.latestAnswerFor == delivery.key { model.latestAnswerFor = nil }
+        }
+    }
+
+    enum Landing: Equatable {
+        case showChat, latestAnswer, message(MessageJump)
+    }
+
+    /// A workspace can replace the entire transcript. Let the pane change cancel its old scroll
+    /// work first, then take the target once from the chat. No new request means no pane change.
+    func takeLanding(for key: SessionKey, pane: SessionPane, in model: AppModel) -> Landing? {
+        guard let delivery, delivery.accepted, delivery.key == key, selected == key,
+              model.selectedTabNow == .chats, model.tabRouter?.isCoveringTab != true,
+              delivery.request.current(in: model) else { return nil }
+        let landing: Landing
+        switch delivery.destination {
+        case .message(let id):
+            guard let jump = model.messageJump, jump.id == id else { return nil }
+            landing = .message(jump)
+        case .latestAnswer:
+            guard model.latestAnswerFor == key else { return nil }
+            landing = .latestAnswer
+        }
+        guard pane == .chat else { return .showChat }
+        discardDelivery(in: model)
+        return landing
     }
 
     /// Consume once, only from the front stack. A stale completion must not clear a newer event.
@@ -50,6 +125,7 @@ import PersonaWire
         if let key = model.openChat {
             open(key, in: model)
             model.openChat = nil
+            if delivery?.request == request { delivery?.accepted = true }
             return .agent(key)
         }
         if let bot = model.openPersonalAgent {

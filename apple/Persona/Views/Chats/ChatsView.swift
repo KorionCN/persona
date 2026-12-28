@@ -1065,11 +1065,12 @@ struct AgentsList: View {
     private var compactTop: Bool { ownsTop && header.compact }
     // What the list keeps is read by the keys and rules Forward To reads it by too (`AgentListSettings`, #28723); the
     // machine menu and Search In are read here as well, for the controls that show them.
-    @StoredValue(AgentListSettings.machineKey) private var machineFilter = ""
+    private var machineSelection: Binding<String> { model.agentListFilters.selection(model, phone: phoneDirectory != nil) }
+    private var machineFilter: String { model.agentListFilters.machine(model, phone: phoneDirectory != nil) }
     /// What the search reads (#7443; the ⋯ menu's Search In), applied only while something is searched.
     @StoredValue(AgentSearchScope.key) private var searchScope: AgentSearchScope = .all
     /// The group the list shows when narrowed: the current hub's (`HubFilter.shown`, #11657).
-    private var hubFilter: String { AgentListSettings.hubFilter(model) }
+    private var hubFilter: String { model.agentListFilters.hub(model, phone: phoneDirectory != nil) }
     /// The grouping in use (`DevGrouping.resolved`), by repository first (#2108).
     private var grouping: DevGrouping {
         if let phoneDirectory { return DevGrouping.resolvedNow(phoneDirectory.grouping) }
@@ -1118,17 +1119,18 @@ struct AgentsList: View {
                                      agentConsole: agentConsole)
     }
 
-    private var selectedHub: String? { AgentListSettings.selectedHub(model) }
+    private var listRequest: AgentListSettings.Request { .init(live) }
+    private var selectedHub: String? { listRequest.resolve(model).selectedHub }
 
     /// What this open list holds on top of what it keeps (`AgentListSettings.Live`).
     private var live: AgentListSettings.Live {
-        .init(console: agentConsole, grouping: phoneDirectory == nil ? nil : grouping, phoneSections: phoneSections,
+        .init(console: agentConsole, phoneGrouping: phoneDirectory == nil ? nil : grouping, phoneSections: phoneSections,
               quick: quick, query: query, scope: appliedScope, kept: kept, includeHidden: showHiddenDirectories,
               revealAgentIntroducedUnread: showHiddenAgentIntroduced,
               botsShown: showsPersonalEntry, listedBotChats: listedBotChats)
     }
 
-    private var listQuery: SessionListQuery { AgentListSettings.listQuery(model, live: live) }
+    private var listQuery: SessionListQuery { listRequest.resolve(model).query }
     /// Under a quick filter, the agents it showed stay until it is chosen again: one opened from Unread is seen now
     /// but keeps its place, so the next one is still right below it.
     @State private var kept = Set<SessionKey>()
@@ -1185,6 +1187,7 @@ struct AgentsList: View {
         var sessions: [SessionKey: Session] = [:]
         var scopes: [String: RuntimeSessionLists.Scope] = [:]
         var projection: AgentListProjection?
+        var allMachines = true
         /// The Needs You section's rows (`AgentsNeedsYou`), which its filter counts too: sessions, not cards.
         var needsYou: Int?
         private var partition: UUID?
@@ -1373,6 +1376,7 @@ struct AgentsList: View {
         #endif
         let projection = listProjection()
         let _ = lookup.update(projection)
+        let _ = (lookup.allMachines = machineFilter.isEmpty)
         let base = projection.base
         let matching = projection.matching
         let filtered = projection.filtered
@@ -1893,9 +1897,12 @@ struct AgentsList: View {
             paginationArmed = false
             if !query.isEmpty { try? await Task.sleep(for: .milliseconds(250)) }
             guard !Task.isCancelled else { return }
-            await model.sessionLists.select(listQuery, hub: selectedHub, model: model)
+            await model.sessionLists.select(listRequest, model: model)
         }
-        .task(id: hubFilter) { await model.sessionLists.select(listQuery, hub: selectedHub, model: model) }
+        .task(id: phoneDirectory == nil ? hubFilter : selectedHub.map(HubFilter.value) ?? "") {
+            guard !Task.isCancelled else { return }
+            await model.sessionLists.select(listRequest, model: model)
+        }
         let matchingObserved = queryTasks
         .onChange(of: matching) { _, now in
             // Mark All as Seen lets its rows go while the hub acknowledges them one at a time (#22027).
@@ -1930,7 +1937,7 @@ struct AgentsList: View {
         let list = AnyView(AnyView(filterObserved)
         // Narrowed to one hub, another one made current (#11657): a computer of the hub before is not on this list, also
         // when the switch was made while the list was not there.
-        .modifier(MachineFilterFollowsHub(hubFilter: hubFilter, machineFilter: $machineFilter))
+        .modifier(MachineFilterFollowsHub(hubFilter: hubFilter, machineFilter: machineSelection))
         .onAppear {
             #if DEBUG && os(iOS)
             sortShadow.enable()
@@ -1999,10 +2006,11 @@ struct AgentsList: View {
     /// nothing while closed, so a machine chosen once hid every other computer's agents with no trace (#1659). A tap
     /// shows every machine again.
     @ViewBuilder private var machineFilterChip: some View {
-        if shell != nil, !machineFilter.isEmpty, let chosen = model.machineChoices.first(where: { $0.id == machineFilter }) {
+        let path = machineFilter
+        if shell != nil, !path.isEmpty, let chosen = model.machineChoices.first(where: { $0.id == path }) {
             Button {
                 Haptics.tap()
-                withAnimation(Theme.Motion.standard) { machineFilter = "" }
+                withAnimation(Theme.Motion.standard) { machineSelection.wrappedValue = "" }
             } label: {
                 Chip(text: String(localized: "Only \(chosen.name)"), symbol: Theme.Icon.clear, look: .tint(Theme.accent))
             }
@@ -2529,11 +2537,11 @@ struct AgentsList: View {
     private func rowMachine(_ s: Session, context: Bool, forHighlights: Bool = false) -> String? {
         guard context else { return nil }
         if forHighlights {
-            guard machineFilter.isEmpty else { return nil }
+            guard lookup.allMachines else { return nil }
             if listRowStyle != nil, !AppStyle.current.usesBeautifulUI, machines.count <= 1 { return nil }
             return machine(s.machineRef)?.title
         }
-        guard grouping != .machine, machineFilter.isEmpty else { return nil }
+        guard grouping != .machine, lookup.allMachines else { return nil }
         if listRowStyle != nil, !AppStyle.current.usesBeautifulUI, lookup.projection?.byHost == false { return nil }
         return machine(s.machineRef)?.title
     }
@@ -2554,8 +2562,8 @@ struct AgentsList: View {
                 }
             }
         } else {
-            ForEach(active) { g in spaceSection(g, namesMachine: machineFilter.isEmpty) }
-            quietSection(quiet, title: String(localized: "Idle Spaces"), namesMachine: machineFilter.isEmpty)
+            ForEach(active) { g in spaceSection(g, namesMachine: lookup.allMachines) }
+            quietSection(quiet, title: String(localized: "Idle Spaces"), namesMachine: lookup.allMachines)
         }
     }
 
@@ -4078,7 +4086,7 @@ struct AgentsList: View {
         let open = treeSelected(s.key)
         let key = SlotRowKey(session: shown, context: context, inStateSection: inStateSection, cardLast: cardLast, showHost: showHost,
                              depth: depth, pane: pane, branch: branch, searching: searching, query: searching ? query : "",
-                             compact: compact, floating: floating, grouping: grouping.rawValue, allMachines: machineFilter.isEmpty,
+                             compact: compact, floating: floating, grouping: grouping.rawValue, allMachines: lookup.allMachines,
                              machine: rowMachine(s, context: context, forHighlights: forHighlights), rowStyle: listRowStyle?.rawValue, dense: !ownsTop,
                              pinned: model.isPinned(s.key),
                              muted: model.isMuted(s), open: open, highlightReason: highlightReason,

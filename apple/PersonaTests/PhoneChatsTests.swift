@@ -273,6 +273,204 @@ import Testing
         }
     }
 
+    private func computer(_ id: String, manager: String = "assistant", online: Bool = true) throws -> Machine {
+        let data = #"{"id":"\#(id)","name":"\#(id)","kind":"ssh","online":\#(online),"manager":"\#(manager)"}"#
+        return try JSON.decoder.decode(Machine.self, from: Data(data.utf8))
+    }
+
+    private func permission(on key: SessionKey, manager: String) throws -> Interaction {
+        let data = #"{"id":"ask","machine_id":"\#(key.machineID)","session_id":"\#(key.sessionID)","kind":"permission","manager":"\#(manager)"}"#
+        var card = try JSON.decoder.decode(Interaction.self, from: Data(data.utf8))
+        card.group = key.group
+        return card
+    }
+
+    @Test func phoneMachineFilterFollowsTheAssistantInPagesCountsAndWaitingCards() async throws {
+        let name = "phone-agents-" + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        defaults.set("first-box", forKey: AgentListSettings.machineKey)
+        let model = try makePhone(name: name, defaults: defaults)
+        let hub = FakeHub()
+        let link = try #require(model.link(""))
+        link.transportForTests = try #require(hub.client.transport)
+        link.received(HubHello(features: ["sessions_list", SessionListQuery.sessionsManagerFeature]))
+        hub.on("GET", "/api/v1/sessions") { req in
+            let second = req.query["manager"] == "second"
+            let box = second ? "second-box" : "first-box"
+            let owner = second ? "second" : "assistant"
+            if req.query["counts"] == "1" {
+                return Data(#"{"total":1,"machine":{},"project":{},"group":{},"state":{},"revision":"r"}"#.utf8)
+            }
+            let row = #"{"machine_id":"\#(box)","session_id":"active","manager":"\#(owner)","state":"needs_you"}"#
+            let match = req.query["machine_id"].map { $0 == box } ?? true
+            return Data(#"{"sessions":[\#(match ? row : "")],"remove":[],"has_more":false,"revision":"r","total":\#(match ? 1 : 0)}"#.utf8)
+        }
+        model.replaceMachines("", [try computer("first-box"), try computer("second-box", manager: "second")])
+        let live = AgentListSettings.Live(phoneGrouping: .recent, phoneSections: true)
+        let request = AgentListSettings.Request(live)
+        let picker = model.agentListFilters.selection(model, phone: true)
+        #expect(picker.wrappedValue == "first-box" && request.resolve(model).selectedHub == "")
+        await model.sessionLists.select(request, model: model)
+        #expect(hub.sent("GET", "/api/v1/sessions").contains { $0.query["machine_id"] == "first-box" && $0.query["manager"] == "assistant" })
+
+        // No mounted list or SwiftUI task to repair a bad rescope after the fact.
+        model.assistantPicks[""] = "second"
+        await model.sessionLists.rescope("", model: model)
+        let reads = hub.sent("GET", "/api/v1/sessions").filter { $0.query["manager"] == "second" }
+        #expect(reads.contains { $0.query["limit"] == "50" } && reads.contains { $0.query["counts"] == "1" })
+        #expect(reads.allSatisfy { $0.query["machine_id"] == nil && $0.query["cursor"] == nil })
+        #expect(model.sessionLists.hubFilter == nil && model.sessionLists.selected.machine.isEmpty)
+        let key = SessionKey(machineID: "second-box", sessionID: "active")
+        model.replaceInteractions("", [try permission(on: key, manager: "second")])
+        #expect(picker.wrappedValue.isEmpty && request.resolve(model).selectedHub == nil)
+        for mode in [DevGrouping.recent, .repo] {
+            let settings = AgentListSettings.projection(model, live: .init(phoneGrouping: mode, phoneSections: mode == .recent))
+            #expect(settings.machine.isEmpty && settings.listQuery.machine.isEmpty)
+            let projection = AgentListProjection.build(.init(sessions: model.sessionLists.sessions, machines: model.scopedMachines(), settings: settings))
+            let cards = AgentsNeedsYou.cards(model.scopedInteractions, session: model.cardSessionResolver(), machine: picker.wrappedValue)
+            #expect(projection.base.map(\.key) == [key] && cards.map(\.sessionKey) == [key])
+            #expect(AgentsNeedsYou.rows(cards: cards, waiting: AgentsNeedsYou.waiting(projection.base)).map(\.key) == [key])
+        }
+        picker.wrappedValue = "second-box"
+        #expect(request.resolve(model).query.machine == "second-box")
+        #expect(AgentListSettings.projection(model).machine == "first-box")
+        #expect(defaults.string(forKey: AgentListSettings.machineKey) == "first-box")
+    }
+
+    @Test func phoneMachineFilterSurvivesLateAndOfflineListsWithoutEditingTheRegularPick() throws {
+        try withPhone { model, defaults in
+            let filters = model.agentListFilters
+            let regular = filters.selection(model, phone: false)
+            regular.wrappedValue = "box"
+            let phone = filters.selection(model, phone: true)
+            let live = AgentListSettings.Live(phoneGrouping: .recent, phoneSections: true)
+            let request = AgentListSettings.Request(live)
+            let offline = try computer("box", online: false)
+            #expect(phone.wrappedValue.isEmpty && request.resolve(model).query.machine.isEmpty)
+            model.replaceMachines("", [offline])
+            #expect(phone.wrappedValue == "box" && request.resolve(model).query.machine == "box")
+            model.replaceMachines("", [try computer("replacement")])
+            #expect(phone.wrappedValue.isEmpty && request.resolve(model).selectedHub == nil)
+            #expect(AgentListSettings.projection(model, live: live).machine.isEmpty)
+            phone.wrappedValue = "replacement"
+            model.replaceMachines("", [])
+            #expect(phone.wrappedValue.isEmpty)
+            model.replaceMachines("", [try computer("replacement", online: false), offline])
+            #expect(phone.wrappedValue == "replacement")
+            phone.wrappedValue = ""
+            #expect(request.resolve(model).machine.isEmpty && regular.wrappedValue == "box")
+            model.phoneChats.leave(in: model)
+            #expect(AgentListSettings.projection(model).listQuery.machine == "box")
+            #expect(defaults.string(forKey: AgentListSettings.machineKey) == "box")
+        }
+    }
+
+    @Test func phoneMachineSelectionRespectsOtherHubsAndAReplacementPairing() async throws {
+        let name = "phone-pairing-" + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let model = try makePhone(name: name, defaults: defaults)
+        model.registry.hubs.append(PairedHub(id: "elsewhere", config: ServerConfig(url: URL(string: "https://example.org")!, token: "sample"), group: "other"))
+        model.buildLinks()
+        model.replaceMachines("", [try computer("box")])
+        model.replaceMachines("other", [try computer("box", manager: "second")])
+        let filters = model.agentListFilters
+        let phone = filters.selection(model, phone: true)
+        let request = AgentListSettings.Request(.init(phoneGrouping: .recent))
+        phone.wrappedValue = "other|box"
+        #expect(request.resolve(model).selectedHub == "other" && request.resolve(model).query.machine == "box")
+        filters.chooseHub(HubFilter.value(""), phone: true)
+        #expect(phone.wrappedValue.isEmpty && request.resolve(model).selectedHub == "")
+        #expect(defaults.string(forKey: HubFilter.key) == nil)
+        phone.wrappedValue = "box"
+        model.registry.hubs[0].id = "replacement"
+        model.buildLinks()
+        #expect(phone.wrappedValue.isEmpty && request.resolve(model).query.machine.isEmpty)
+        model.replaceMachines("", [try computer("box")])
+        #expect(phone.wrappedValue.isEmpty, "A reused group and machine ID are not a pairing")
+        await model.phoneChats.replacement?.value
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func phoneMachineOwnerTracksTheFilteredGroupEvenWhenItIsNotCurrent(inherited: Bool, remove: Bool) throws {
+        try withPhone { model, _ in
+            let other = PairedHub(id: "other-owner", config: ServerConfig(url: URL(string: "https://example.org")!, token: "sample"), group: "other")
+            model.registry.hubs.append(other)
+            model.buildLinks()
+            let original = try #require(model.phoneChatScope)
+            let filters = model.agentListFilters
+            let regular = filters.selection(model, phone: false)
+            regular.wrappedValue = inherited ? "other|box" : ""
+            model.replaceMachines("other", [try computer("box")])
+            let phone = filters.selection(model, phone: true)
+            if !inherited { phone.wrappedValue = "other|box" }
+            let live = AgentListSettings.Live(phoneGrouping: .recent, phoneSections: true)
+            let request = AgentListSettings.Request(live)
+            #expect(request.resolve(model).selectedHub == "other" && phone.wrappedValue == "other|box")
+            model.registry = try #require(DeviceCredentialTrade.registry(model.registry, hub: other.id, old: "sample", token: "device", deviceID: "temporary"))
+            model.buildLinks()
+            #expect(phone.wrappedValue == "other|box", "A normal device credential upgrade keeps the pairing")
+            var replacement = model.registry.hubs[1]
+            if remove {
+                model.registry.hubs.remove(at: 1)
+                model.buildLinks()
+                #expect(phone.wrappedValue.isEmpty)
+                model.registry.hubs.append(replacement)
+            } else {
+                replacement.config.token = "new-sample"
+                replacement.tradedPairing = nil
+                model.registry.hubs[1] = replacement
+            }
+            model.buildLinks()
+            model.replaceMachines("other", [try computer("box"), try computer("second")])
+            #expect(model.phoneChatScope == original, "The foreground pairing never changed")
+            #expect(phone.wrappedValue.isEmpty && request.resolve(model).selectedHub == nil)
+            let second = SessionKey(group: "other", machineID: "second", sessionID: "needs-help")
+            model.replaceInteractions("other", [try permission(on: second, manager: "assistant")])
+            let settings = AgentListSettings.projection(model, live: live)
+            let cards = AgentsNeedsYou.cards(model.scopedInteractions, session: model.cardSessionResolver(), machine: settings.machine, hub: settings.hub)
+            #expect(settings.listQuery.machine.isEmpty && cards.map(\.sessionKey) == [second])
+            model.phoneChats.leave(in: model)
+            #expect(regular.wrappedValue == (inherited ? "other|box" : ""))
+            model.phoneChats.setEnabled(true)
+            model.phoneChats.resume(model.phoneChatScope, in: model)
+            #expect(phone.wrappedValue.isEmpty && request.resolve(model).query.machine.isEmpty)
+            phone.wrappedValue = "other|box"
+            #expect(request.resolve(model).selectedHub == "other", "The new pairing still allows an explicit pick")
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func phoneMachineInheritanceDoesNotCrossAReplacementWhileOptedOut(remove: Bool) throws {
+        try withPhone { model, defaults in
+            let other = PairedHub(id: "previous", config: ServerConfig(url: URL(string: "https://example.org")!, token: "sample"), group: "other")
+            model.registry.hubs.append(other)
+            model.buildLinks()
+            model.replaceMachines("other", [try computer("box")])
+            let regular = model.agentListFilters.selection(model, phone: false)
+            regular.wrappedValue = "other|box"
+            let phone = model.agentListFilters.selection(model, phone: true)
+            #expect(phone.wrappedValue == "other|box")
+            model.phoneChats.leave(in: model)
+            #expect(!model.usesPhoneChats && PhoneChatResume(defaults: defaults, phone: true).hasRun)
+            if remove {
+                model.registry.hubs.remove(at: 1)
+                model.buildLinks()
+                model.registry.hubs.append(other)
+            } else {
+                model.registry.hubs[1].id = "replacement"
+            }
+            model.buildLinks()
+            model.replaceMachines("other", [try computer("box"), try computer("second")])
+            #expect(regular.wrappedValue == "other|box")
+            model.phoneChats.setEnabled(true)
+            model.phoneChats.resume(model.phoneChatScope, in: model)
+            #expect(phone.wrappedValue.isEmpty && regular.wrappedValue == "other|box")
+            #expect(AgentListSettings.Request(.init(phoneGrouping: .recent)).resolve(model).selectedHub == nil)
+        }
+    }
+
     @Test func duplicateKeyRequestsDeliverOnlyTheLatestMessageOnce() throws {
         try withPhone { model, _ in
             var agent = try session("target")
@@ -306,6 +504,166 @@ import Testing
             let last = try #require(model.phoneAgentRequest)
             #expect(visit.take(last, in: model) != nil)
             #expect(visit.selected == next.key && model.messageJump?.item == "latest")
+        }
+    }
+
+    @Test(arguments: [SessionPane.files, .git])
+    func sameAgentTargetsWaitForChatAndOnlyTheNewestRequestLands(pane: SessionPane) throws {
+        try withPhone { model, _ in
+            var row = try session("same-agent")
+            row.assistant = false
+            row.state = .unread
+            model.adopt(row)
+            let visit = model.phoneChats.agents
+            let key = row.key
+            @MainActor func accept() throws {
+                let request = try #require(model.phoneAgentRequest)
+                #expect(visit.take(request, in: model) != nil)
+            }
+            model.open(key)
+            try accept()
+            #expect(visit.takeLanding(for: key, pane: pane, in: model) == nil, "A plain selection or row menu owns its pane")
+            model.openLinked(key, item: "old")
+            let old = try #require(model.phoneAgentRequest)
+            model.open(key, latestAnswer: true)
+            let firstNotice = try #require(model.phoneAgentRequest)
+            model.open(key, latestAnswer: true)
+            #expect(visit.take(old, in: model) == nil && visit.take(firstNotice, in: model) == nil)
+            #expect(model.messageJump == nil && model.latestAnswerFor == key)
+            #expect(visit.takeLanding(for: key, pane: pane, in: model) == nil, "The stack has not accepted the tap")
+            try accept()
+            #expect(visit.takeLanding(for: key, pane: pane, in: model) == .showChat)
+            #expect(model.latestAnswerFor == key)
+            #expect(visit.takeLanding(for: key, pane: .chat, in: model) == .latestAnswer)
+            #expect(model.latestAnswerFor == nil, "Already unread still consumes Done")
+            #expect(visit.takeLanding(for: key, pane: .chat, in: model) == nil)
+
+            model.open(key, latestAnswer: true)
+            try accept()
+            model.openLinked(key, item: "new")
+            let jump = try #require(model.messageJump)
+            #expect(model.latestAnswerFor == nil)
+            try accept()
+            #expect(!visit.canTakeInline(.message(jump.id), for: key, root: true, visible: true, in: model))
+            #expect(visit.takeLanding(for: key, pane: pane, in: model) == .showChat)
+            #expect(model.messageJump == jump)
+            #expect(visit.takeLanding(for: key, pane: .chat, in: model) == .message(jump))
+            #expect(visit.takeLanding(for: key, pane: .chat, in: model) == nil && model.messageJump == nil)
+        }
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func leavingAnAgentBeforeAppearanceRetiresOnlyItsOwnTarget(done: Bool, accepted: Bool) throws {
+        try withPhone { model, _ in
+            var first = try session("first-agent")
+            first.assistant = false
+            var second = first
+            second.sessionID = "second-agent"
+            model.adopt(first)
+            model.adopt(second)
+            let visit = model.phoneChats.agents
+            for leaveTab in [false, true] {
+                if done { model.open(first.key, latestAnswer: true) }
+                else { model.openLinked(first.key, item: "stale") }
+                let original = try #require(model.phoneAgentRequest)
+                if accepted { #expect(visit.take(original, in: model) != nil) }
+                if leaveTab { model.selectedTab = .assistant }
+                else { model.open(second.key) }
+                #expect(model.messageJump == nil && model.latestAnswerFor == nil)
+                model.open(first.key)
+                let plain = try #require(model.phoneAgentRequest)
+                #expect(visit.take(original, in: model) == nil)
+                #expect(visit.take(plain, in: model) != nil)
+                #expect(visit.takeLanding(for: first.key, pane: .files, in: model) == nil)
+            }
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func acceptedPhoneTargetCannotLandAfterLeavingOrReselectingTheSameAgent(done: Bool) throws {
+        try withPhone { model, _ in
+            var row = try session("waiting-for-lines")
+            row.assistant = false
+            model.adopt(row)
+            let key = row.key
+            let visit = model.phoneChats.agents
+            for returnViaTab in [true, false] {
+                if done { model.open(key, latestAnswer: true) }
+                else { model.openLinked(key, item: "not-loaded") }
+                let owner = try #require(model.phoneAgentRequest)
+                #expect(visit.take(owner, in: model) != nil)
+                #expect(visit.takeLanding(for: key, pane: .chat, in: model) != nil)
+                #expect(visit.delivery == nil && owner.ownsEntry(key, in: model))
+                visit.cancelRestore() // a temporary cover is not another navigation
+                #expect(owner.ownsEntry(key, in: model))
+                if returnViaTab {
+                    model.selectedTab = .assistant
+                    model.selectHomeTab(.chats)
+                } else {
+                    model.open(key)
+                    let reselect = try #require(model.phoneAgentRequest)
+                    #expect(visit.take(reselect, in: model) != nil)
+                }
+                #expect(visit.selected == key && !owner.ownsEntry(key, in: model), "A late page cannot bring the old target back")
+            }
+        }
+    }
+
+    @Test func aNewPhoneJumpCanReadAnotherPageBeforeTheOldReadFinishes() throws {
+        var reads = ChatScratch.EntrySearch()
+        let initial = reads.begin(generation: 1, targeted: true)
+        let old = try #require(initial)
+        #expect(reads.begin(generation: 1, targeted: true) == nil)
+        #expect(reads.begin(generation: 2, targeted: false) == nil, "Ordinary saved-place paging stays serialized")
+        let replacement = reads.begin(generation: 2, targeted: true)
+        let next = try #require(replacement)
+        reads.finish(old) // old read failed while the new one waited for the network
+        #expect(reads.begin(generation: 2, targeted: true) == nil)
+        reads.finish(next)
+        let recursive = reads.begin(generation: 2, targeted: true)
+        let more = try #require(recursive)
+        reads.finish(next) // returning from a recursive page must not unlock its successor
+        #expect(reads.begin(generation: 2, targeted: true) == nil)
+        reads.finish(more)
+        #expect(reads.begin(generation: 3, targeted: false) != nil)
+    }
+
+    @Test func hiddenAgentRootLeavesPushedCardsAndNewerStarsAlone() throws {
+        try withPhone { model, _ in
+            var row = try session("card-agent")
+            row.assistant = false
+            model.adopt(row)
+            let key = row.key
+            let visit = model.phoneChats.agents
+            model.open(key)
+            let plain = try #require(model.phoneAgentRequest)
+            #expect(visit.take(plain, in: model) != nil)
+            model.selectedTab = .assistant
+            let card = MessageJump(key: key, item: "", card: try permission(on: key, manager: "assistant"))
+            model.messageJump = card
+            var pushed: SessionKey?
+            model.openInPage(key, push: { pushed = $0 })
+            #expect(pushed == key && model.phoneAgentRequest == nil)
+            #expect(!visit.canTakeInline(.message(card.id), for: key, root: true, visible: true, in: model))
+            #expect(visit.canTakeInline(.message(card.id), for: key, root: false, visible: true, in: model))
+            #expect(model.messageJump == card)
+            model.open(key)
+            let cardRequest = try #require(model.phoneAgentRequest)
+            #expect(visit.take(cardRequest, in: model) != nil)
+            #expect(visit.takeLanding(for: key, pane: .chat, in: model) == .message(card))
+
+            model.openLinked(key, item: "old")
+            let source = StarredSource(machine: key.machineID, session: key.sessionID, item: "saved", conversation: .agent, fingerprint: nil)
+            let star = MessageJump(key: key, item: source.item, starred: source)
+            model.messageJump = star
+            model.open(key)
+            let latest = try #require(model.phoneAgentRequest)
+            #expect(visit.take(latest, in: model) != nil)
+            #expect(visit.takeLanding(for: key, pane: .chat, in: model) == .message(star))
+            model.openLinked(key, item: "obsolete")
+            model.messageJump = card
+            model.leavePhoneAgentRequest()
+            #expect(model.messageJump == card, "Cancelling an older link cannot erase another stack's target")
         }
     }
 

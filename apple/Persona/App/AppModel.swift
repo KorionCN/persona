@@ -71,7 +71,23 @@ final class AppModel {
 
     /// Every hub paired and the groups they form (HubStore, docs/protocol/multi-hub.md). Changed only through the group
     /// functions (HubLinks.swift), which save it (`saveRegistry`).
-    var registry: HubRegistry
+    var registry: HubRegistry {
+        didSet {
+            #if os(iOS)
+            guard phoneChats.hasRun else { return }
+            // All Hubs can be narrowed to a background group's computer. Compare that group's
+            // pairing too, including removal followed by a new pairing under the same group ID.
+            for group in oldValue.groups {
+                guard let old = oldValue.primary(group) else { continue }
+                let next = registry.primary(group)
+                guard old.id != next?.id || old.config.token != next?.config.token || old.tradedPairing != next?.tradedPairing,
+                      old.phoneAccountID != next?.phoneAccountID else { continue }
+                agentListFilters.forgetMachine(in: group)
+                sessionLists.phonePairingChanged(group, in: self)
+            }
+            #endif
+        }
+    }
     #if os(iOS)
     @ObservationIgnored lazy var workoutReports = WorkoutReports.shared
     /// The personal to-dos page's copy on this phone, on this model's own disk in a test.
@@ -170,7 +186,10 @@ final class AppModel {
             machinesNow = machineStore
             linkSwitches.reconcile(machineStore)
             let choices = machineStore.map(MachineChoice.init)
-            if choices != machineChoices { machineChoices = choices }
+            if choices != machineChoices {
+                machineChoices = choices
+                sessionLists.phoneMachinesChanged(in: self)
+            }
             saveSnapshot()
         }
     }
@@ -673,7 +692,9 @@ final class AppModel {
                 agentsNavigationRevision += 1
                 #if os(iOS)
                 if usesPhoneChats, let key = openChat {
-                    phoneAgentRequest = .init(in: self, group: key.group)
+                    let request = PhoneAgentVisit.Request(in: self, group: key.group)
+                    phoneAgentRequest = request
+                    phoneChats.agents.reserve(request, for: key, in: self)
                     phoneChats.agents.cancelRestore()
                     if openPersonalAgent != nil { openPersonalAgent = nil }
                 }
@@ -688,6 +709,10 @@ final class AppModel {
     private(set) var agentsNavigationRevision = 0
     #if os(iOS)
     @ObservationIgnored private(set) var phoneAgentRequest: PhoneAgentVisit.Request?
+    /// A launch link can precede the router. An attached regular-width tree has its own stack instead.
+    var usesPhoneAgentRoot: Bool {
+        usesPhoneChats && (tabRouter == nil || (tabRouter as? ShellState)?.phoneChats == true)
+    }
 
     /// Cancel only navigation. An in-flight detail read can still serve another subscriber.
     func leavePhoneAgentRequest() {
@@ -696,11 +721,8 @@ final class AppModel {
         archivedLinkLookup?.cancel()
         archivedLinkLookup = nil
         provisionalChat = nil
-        if let key = openChat {
-            if latestAnswerFor == key { latestAnswerFor = nil }
-            if messageJump?.key == key { messageJump = nil }
-            if sideLanding?.parent == key { sideLanding = nil }
-        }
+        phoneChats.agents.discardDelivery(in: self)
+        if let key = openChat, sideLanding?.parent == key { sideLanding = nil }
         openChat = nil
         openPersonalAgent = nil
         phoneAgentRequest = nil
@@ -718,7 +740,7 @@ final class AppModel {
     /// A home tap is distinct from an open request. Only the opt-in phone root resumes an Agent.
     func selectHomeTab(_ tab: AppTab) {
         #if os(iOS)
-        if usesPhoneChats, (tabRouter == nil || (tabRouter as? ShellState)?.phoneChats == true), tab == .chats {
+        if usesPhoneAgentRoot, tab == .chats {
             if selectedTab != tab { selectedTab = tab }
             phoneChats.agents.enter(in: self)
             return
@@ -742,6 +764,7 @@ final class AppModel {
                 #if os(iOS)
                 if usesPhoneChats {
                     phoneAgentRequest = .init(in: self, group: hub?.group ?? "")
+                    phoneChats.agents.discardDelivery(in: self)
                     phoneChats.agents.cancelRestore()
                     if openChat != nil { openChat = nil }
                 }
@@ -1503,6 +1526,7 @@ final class AppModel {
         syncCountsPairings()
         applyPersonaPalette()
         relabelMachines()
+        sessionLists.phoneMachinesChanged(in: self)
         syncExtensionSurfaces()
         #if os(iOS)
         if usesPhoneChats, let old = phoneChats.scope, let next = phoneChatScope,
@@ -3575,7 +3599,13 @@ final class AppModel {
         } else {
             revealChild = nil
         }
-        if latestAnswer { latestAnswerFor = key }
+        if latestAnswer {
+            #if os(iOS)
+            // Two Done taps can name the same key. Retire the first before publishing the second.
+            if usesPhoneChats, session(key)?.assistant != true { phoneChats.agents.discardDelivery(in: self) }
+            #endif
+            latestAnswerFor = key
+        }
         if session(key)?.assistant == true {
             // A conversation of another group's Persona: that group's Persona. Also off the shell's Settings sheet and back
             // at the conversation from a page pushed on it, even when it is the one already open (#3818).
@@ -5745,6 +5775,7 @@ final class AppModel {
         }
     }
     let sessionLists = RuntimeSessionLists()
+    @ObservationIgnored private(set) lazy var agentListFilters = AgentListSettings.Filters(store: hubSelectionDefaults)
     @ObservationIgnored private var sessionsFlushScheduled = false
     /// Agents marked seen that the hub has not taken yet (#1588): shown seen, sent again until it has.
     @ObservationIgnored private var seenOutbox = SeenOutbox()
@@ -9596,6 +9627,9 @@ final class AppModel {
     /// One group's machines, sessions and interactions.
     private func readSnapshot(_ link: HubLink) async {
         let api = link.api, group = link.group
+        #if os(iOS)
+        let phoneOwner = usesPhoneChats ? phoneAccount(in: group) : nil
+        #endif
         let asked = Date.now
         let removalRevision = machineRemovalRevision[group]
         do {
@@ -9605,6 +9639,9 @@ final class AppModel {
             async let i = api.interactions()
             let (machines, _, ixs) = try await (m, s, i)
             guard self.link(group) === link else { return } // removed meanwhile
+            #if os(iOS)
+            if let phoneOwner, phoneOwner != phoneAccount(in: group) { return }
+            #endif
             if removalRevision == machineRemovalRevision[group] { replaceMachines(group, machines) }
             // refresh() already reconciles the loaded paging window and its counts.
             replaceInteractions(group, ixs, askedAt: asked)

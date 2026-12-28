@@ -500,6 +500,12 @@ cancel another subscriber's read. A filtered page is not a deletion. Conversely,
 same key but different message targets. Observe the request serial, not just the key. Consume it once, after the
 stack settles, checking ownership, the visible page and the serial again. A server URL alone does not identify a pairing.
 
+Taking the route is not the same as landing on its message. A retained Agent may be showing Files with no
+transcript mounted. Return to Chat before consuming a message or Done target, and retire only the superseded
+request: a card for the same Agent can belong to a different stack. Likewise, resolve a saved computer against
+the menu's current assistant before paging, including when the drawer is closed. A manager change can reissue a
+page before a view observes it. Test the shared list with `MOCK_MANAGERS=1` and the switch with multiple assistants.
+
 ## Tab selection and targeted opens are different navigation intents (#5641)
 
 - An Agent pushed on Assistant's stack still uses the dev chat view, which writes the shared last-opened Agent marker.
