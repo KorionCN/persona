@@ -1011,7 +1011,7 @@ struct ChatsView: View {
 }
 
 /// The Agents list itself: what follows the hub's pushes (`ChatsView` holds the navigation and the toolbar).
-private struct AgentsList: View {
+struct AgentsList: View {
     @State private var workspaceCatalog = WorkspaceCatalog()
     @State private var openedWorkspace: String?
     @State private var creatingChild: HostWorkspace?
@@ -1052,6 +1052,9 @@ private struct AgentsList: View {
     /// The Sidebar layout (#6332): the Persona sidebar's rows (the pages, Persona's chats), held above the Agents, which
     /// get a heading of their own with the list's ⋯, Bots and New Session (`UnifiedSidebarColumn`).
     var sidebarRows: AnyView? = nil
+    var phoneOpen: ((any Hashable) -> Void)? = nil
+    @Environment(\.phoneAgentDirectory) private var phoneDirectory
+    private var phoneSections: Bool { phoneDirectory?.grouping == .recent }
     @Environment(\.unifiedSidebar) private var unified
     /// The split it is in (the Sidebar layout on a phone: the drawer's, `SplitDetail.drawer`).
     @Environment(\.splitDetail) private var split
@@ -1068,7 +1071,10 @@ private struct AgentsList: View {
     /// The group the list shows when narrowed: the current hub's (`HubFilter.shown`, #11657).
     private var hubFilter: String { AgentListSettings.hubFilter(model) }
     /// The grouping in use (`DevGrouping.resolved`), by repository first (#2108).
-    private var grouping: DevGrouping { AgentListSettings.grouping(console: agentConsole) }
+    private var grouping: DevGrouping {
+        if let phoneDirectory { return DevGrouping.resolvedNow(phoneDirectory.grouping) }
+        return AgentListSettings.grouping(console: agentConsole)
+    }
     /// The order in use: the hub's where it keeps one (#21953), else this device's (`AgentSort`).
     private var sort: AgentSort { AgentListSettings.sort(model) }
     /// Compact List: one line per agent.
@@ -1080,7 +1086,14 @@ private struct AgentsList: View {
     /// The notice that read rows now stay (`seenRowsNotice`, #12514) was closed, or the choice made in Settings.
     @StoredValue(SeenRows.noticedKey) private var seenRowsNoticed = false
     /// Whether the user manually picked the experimental Highlights tab (#18803, #18885); never auto-enabled.
-    @StoredValue(AgentHighlightsTab.storedSelectionKey) private var storedHighlightsSelected = false
+    @StoredValue(AgentHighlightsTab.storedSelectionKey) private var highlightsPreference = false
+    private var storedHighlightsSelected: Bool {
+        get { phoneDirectory?.highlights ?? highlightsPreference }
+        nonmutating set {
+            if let phoneDirectory { phoneDirectory.highlights = newValue }
+            else { highlightsPreference = newValue }
+        }
+    }
     @State private var quick: AgentFilter = .all
     @State private var directorySearchRequested = false
 
@@ -1109,7 +1122,8 @@ private struct AgentsList: View {
 
     /// What this open list holds on top of what it keeps (`AgentListSettings.Live`).
     private var live: AgentListSettings.Live {
-        .init(console: agentConsole, quick: quick, query: query, scope: appliedScope, kept: kept, includeHidden: showHiddenDirectories,
+        .init(console: agentConsole, grouping: phoneDirectory == nil ? nil : grouping, phoneSections: phoneSections,
+              quick: quick, query: query, scope: appliedScope, kept: kept, includeHidden: showHiddenDirectories,
               revealAgentIntroducedUnread: showHiddenAgentIntroduced,
               botsShown: showsPersonalEntry, listedBotChats: listedBotChats)
     }
@@ -1173,6 +1187,20 @@ private struct AgentsList: View {
         var projection: AgentListProjection?
         /// The Needs You section's rows (`AgentsNeedsYou`), which its filter counts too: sessions, not cards.
         var needsYou: Int?
+        private var partition: UUID?
+        private var requestHomes = Set<SessionKey>()
+        private var rows = AgentListProjection.PhoneRows()
+
+        func phoneRows(excluding requests: [AgentsNeedsYou.Row]) -> AgentListProjection.PhoneRows {
+            guard let projection else { return .init() }
+            let homes = Set(requests.map(\.key))
+            if partition != projection.identity || homes != requestHomes {
+                rows = .init(projection, excluding: homes)
+                partition = projection.identity
+                requestHomes = homes
+            }
+            return rows
+        }
 
         func update(_ projection: AgentListProjection) {
             guard self.projection?.identity != projection.identity else { return }
@@ -1502,7 +1530,9 @@ private struct AgentsList: View {
                     #if os(iOS)
                     if unified != nil { unifiedAgentsHeading }
                     #endif
-                    if ownsTop {
+                    if phoneDirectory != nil {
+                        phoneFilters(base)
+                    } else if ownsTop {
                         // The room for the shell's bar and the search field above the filters (`AgentsHeader`).
                         AgentsHeaderRow(header: header, query: $query, begin: beginSearch, showsSearch: showsDirectorySearch) {
                             VStack(alignment: .leading, spacing: 0) {
@@ -1581,7 +1611,9 @@ private struct AgentsList: View {
                     }
                 }
 
-                if !pinnedAgents.isEmpty {
+                if phoneSections {
+                    phoneGroups(lookup.phoneRows(excluding: appliedScope.isSearch(query: query) ? [] : needsYou))
+                } else if !pinnedAgents.isEmpty {
                     let pinnedKeys = pinnedAgents.map(\.key)
                     let canReorderPinned = pinnedAgents.count > 1
                     listSection {
@@ -1610,7 +1642,10 @@ private struct AgentsList: View {
                 }
                 #endif
 
-                if grouping == .recent {
+                if phoneSections {
+                    // Rendered above, including pinned Agents.
+                    EmptyView()
+                } else if grouping == .recent {
                     recentSection(unpinned)
                 } else if grouping == .todo {
                     todoSections(unpinned.filter { $0.state.isLive })
@@ -1713,7 +1748,7 @@ private struct AgentsList: View {
 
     private func styledAgentList<Content: View>(_ list: Content, base: [Session], interactions: [Interaction]) -> some View {
         list
-        .modifier(AgentsListStyle(capsules: floating, room: ownsTop && shell != nil && railEdge == nil && !compactTop, ownsTop: ownsTop))
+        .modifier(AgentsListStyle(capsules: floating, room: phoneDirectory == nil && ownsTop && shell != nil && railEdge == nil && !compactTop, ownsTop: ownsTop))
         // Between the two layouts, slid with the field (`AgentsHeader.compact`); the page's color behind it.
         .modifier(ListShift(progress: ownsTop && header.up ? 1 : 0, compact: ownsTop && header.compact,
                             shift: AgentsHeader.shift(shell: shell != nil)) { [header] in
@@ -1749,7 +1784,7 @@ private struct AgentsList: View {
         // (toolbar(removing: .title) would hide that too).
         .navigationBarTitleDisplayMode(.inline)
         .modifier(AgentsTop(ownsTop: ownsTop, searchClose: searchClose,
-                            retainsQuery: AgentsSearchVisibility.retained(query: query)))
+                            retainsQuery: phoneDirectory != nil || AgentsSearchVisibility.retained(query: query)))
         #if (DEBUG || PERF_SIGNPOST) && (os(iOS) || os(visionOS))
         .background { if ScreenProbe.enabled { AgentsScrollProbe(page: shell == nil ? nil : "agents") } }
         #endif
@@ -1899,6 +1934,9 @@ private struct AgentsList: View {
             PerfScroll.mark("Agents list \(phase)")
             #endif
             if phase != .idle { feed.reader.cancel(); paginationArmed = true }
+            #if os(iOS)
+            if phoneDirectory != nil, phase == .interacting { model.phoneChats.agents.cancelRestore() }
+            #endif
             if ownsTop, phase == .idle { header.settle() }
             feed.hold.set(.scrolling, phase != .idle)
             if showingHighlights { highlights.setHeld(phase != .idle) }
@@ -1967,6 +2005,9 @@ private struct AgentsList: View {
 
     /// A quick filter chosen (again): it starts from what matches now, without the rows read during the visit (#12514).
     private func choose(_ f: AgentFilter, _ base: [Session]) {
+        #if os(iOS)
+        if phoneDirectory != nil { model.phoneChats.agents.cancelRestore() }
+        #endif
         Haptics.tap()
         storedHighlightsSelected = false
         quick = f
@@ -2277,6 +2318,7 @@ private struct AgentsList: View {
     /// this is the same as pushing it.
     private func openFromList(_ value: some Hashable) {
         openedWorkspace = nil
+        if let phoneOpen { phoneOpen(value); return }
         #if os(iOS)
         if let unified {
             // The page beside the one sidebar (#8359, #8603): its root replaced, not pushed. A space at the root is index -1 (`openSpace`).
@@ -2398,6 +2440,7 @@ private struct AgentsList: View {
     /// Opens a search result: the search closes first (open, it keeps the system navigation bar up over the chat), and
     /// the chat is pushed once it has folded away. The search's text and results stay for coming back.
     private func openFromSearch(_ key: SessionKey) {
+        if let phoneOpen { phoneOpen(key); return }
         if ownsTop {
             // The compact path binding closes the custom field before pushing (`AgentsHeader.closeSearchForPush`).
             // Nothing to wait for: our own field holds no navigation bar up. The text and results stay.
@@ -3190,6 +3233,45 @@ private struct AgentsList: View {
         }
     }
 
+    @ViewBuilder private func phoneFilters(_ base: [Session]) -> some View {
+        VStack(alignment: .leading, spacing: Theme.Space.xs) {
+            if showsDirectorySearch {
+                HStack(spacing: Theme.Space.s) {
+                    AgentsSearchField(text: $query, active: searching, scope: searchScope,
+                                      clearScope: { searchScope = .all }, begin: beginSearch)
+                        .id(searching)
+                        .tapTargetHeight()
+                    if searching {
+                        Button("Cancel") { Keyboard.dismiss(); query = ""; searching = false }
+                            .lineLimit(1).tapTargetHeight().buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, Theme.Space.page)
+            }
+            filterBar(base)
+            machineFilterChip
+        }
+    }
+
+    @ViewBuilder private func phoneGroups(_ rows: AgentListProjection.PhoneRows) -> some View {
+        if !rows.running.isEmpty {
+            listSection {
+                cappedRows(rows.running, key: "phone-running") { row in slotRow(row, context: true) }
+            } header: {
+                SectionHeader(title: String(localized: "Running [Phone Agents]"), count: nil, tone: StatusPalette.working)
+                    .accessibilityAddTraits(.isHeader)
+            }
+        }
+        if !rows.recent.isEmpty {
+            listSection {
+                cappedRows(rows.recent, key: "phone-recent") { row in slotRow(row, context: true) }
+            } header: {
+                SectionHeader(title: String(localized: "Recent [Phone Agents]"), count: nil, tone: StatusPalette.idle)
+                    .accessibilityAddTraits(.isHeader)
+            }
+        }
+    }
+
     @ViewBuilder private func recentSection(_ sessions: [Session]) -> some View {
         if !sessions.isEmpty {
             listSection {
@@ -3258,11 +3340,11 @@ private struct AgentsList: View {
     /// The Needs You section: one row per session that waits for the user, its cards under it (`AgentsNeedsYou`), the
     /// questions and approvals answered in place. Not while searching.
     @ViewBuilder private func needsYouSection(_ needsYou: [AgentsNeedsYou.Row]) -> some View {
-        if !needsYou.isEmpty && query.isEmpty {
+        if !needsYou.isEmpty && query.isEmpty && (!phoneSections || appliedScope == .all) {
             listSection {
                 ForEach(needsYou) { row in needsYouRow(row).modifier(NeedsAnchor(unified: unified)) }
             } header: {
-                SectionHeader(title: StateName.needsYou.text, count: needsYou.count, tone: StatusPalette.needsYou)
+                SectionHeader(title: StateName.needsYou.text, count: phoneSections ? nil : needsYou.count, tone: StatusPalette.needsYou)
                     .searchTraceMark("needs")
                     .modifier(NeedsAnchor(unified: unified))
             }
@@ -4127,7 +4209,7 @@ private struct AgentsList: View {
     @ViewBuilder private func agentNavigationLink<Content: View>(_ key: SessionKey, @ViewBuilder content: () -> Content) -> some View {
         #if os(iOS)
         // A split's sidebar can read compact: use the parent page's layout, not the column's width class.
-        if !ownsTop {
+        if !ownsTop || phoneOpen != nil {
             Button { openFromList(key) } label: { content() }
                 .buttonStyle(.plain)
         } else {
@@ -5994,7 +6076,7 @@ struct MachineSectionHeader: View {
 }
 
 /// The pages the Agents list opens, in either layout (`SplitNavigation`).
-private struct AgentsDestinations: ViewModifier {
+struct AgentsDestinations: ViewModifier {
     @Binding var path: NavigationPath
     /// The Sidebar layout (#6332): the Persona page's places (Inbox, To-dos, Machines, extension pages) open on the same
     /// path, registered here with the Agents' own; nil elsewhere. `path` stays present in both layouts for task lineage.
@@ -6425,7 +6507,7 @@ private struct WindowEntryProbe: UIViewRepresentable {
 }
 
 /// Where `StackStillWatcher` finds the stack from.
-private struct StackStillProbe: UIViewRepresentable {
+struct StackStillProbe: UIViewRepresentable {
     let watcher: StackStillWatcher
 
     func makeUIView(context: Context) -> UIView {

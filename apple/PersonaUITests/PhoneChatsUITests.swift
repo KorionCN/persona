@@ -199,6 +199,47 @@ import XCTest
         XCTAssertTrue(exact.waitForExistence(timeout: 20), "The exact Agent must open even without a pinned tab")
     }
 
+    func testAgentListHistorySearchAndReturn() throws {
+        try launch(["-openAssistant", main])
+        func enterAgents() {
+            if item("phone-tab-agents").exists { tap("phone-tab-agents") }
+            else { tap("phone-tab-more"); tap("more-card-agents") }
+        }
+        let exact = app.staticTexts.matching(identifier: "chat.scrollState")
+            .matching(NSPredicate(format: "label CONTAINS %@", "key=" + agent)).firstMatch
+        XCTAssertTrue(item("assistant-sidebar-button").waitForExistence(timeout: 15))
+        enterAgents()
+        if item("phone-agent-history").waitForExistence(timeout: 2) { tap("phone-agent-history") }
+        XCTAssertTrue(item("agents-new").waitForExistence(timeout: 10))
+        let search = app.searchFields.firstMatch
+        XCTAssertTrue(search.waitForExistence(timeout: 8))
+        search.tap()
+        app.typeText("小组件")
+        let row = app.descendants(matching: .any).matching(NSPredicate(format: "identifier == %@ AND label CONTAINS %@", "agents.row", "小组件")).firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
+        row.tap()
+        XCTAssertTrue(exact.waitForExistence(timeout: 15))
+        tap("phone-agent-history")
+        XCTAssertTrue(item("phone-agent-close").waitForExistence(timeout: 10))
+        XCTAssertFalse(item("chat.more").isHittable)
+        tap("phone-agent-close")
+        XCTAssertTrue(exact.waitForExistence(timeout: 10))
+        let edge = app.coordinate(withNormalizedOffset: .init(dx: 0.015, dy: 0.5))
+        edge.press(forDuration: 0.06, thenDragTo: app.coordinate(withNormalizedOffset: .init(dx: 0.85, dy: 0.5)))
+        XCTAssertTrue(item("phone-agent-close").waitForExistence(timeout: 8))
+        app.swipeLeft()
+        XCTAssertTrue(item("phone-agent-close").waitForNonExistence(timeout: 8))
+        tap("phone-tab-assistant")
+        XCTAssertTrue(item("assistant-sidebar-button").waitForExistence(timeout: 10))
+        enterAgents()
+        XCTAssertTrue(exact.waitForExistence(timeout: 10))
+        app.terminate()
+        try launch()
+        XCTAssertTrue(item("assistant-sidebar-button").waitForExistence(timeout: 15))
+        enterAgents()
+        XCTAssertTrue(exact.waitForExistence(timeout: 15))
+    }
+
     func testTitleAndMoreMenuInOrdinaryAndMainChats() throws {
         let ordinary = "server/b2e4d6f8-0000-4000-8000-000000000002"
         try launch(["-openAssistant", ordinary])

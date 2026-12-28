@@ -98,6 +98,9 @@ struct ChatView: View {
     #endif
     /// A hosted header's goal mark opened (`GoalSheet`); the open header's `GoalBar` keeps its own.
     @State private var showGoal = false
+    #if os(iOS)
+    @State private var showAgentDetails = false
+    #endif
     /// A permission-mode pick waiting for its confirmation (`SessionModes.confirmation`, #3719).
     @State private var modeConfirm: ModeConfirm?
     /// A mode change on its way to the node: the header's mode draws a spinner in place of its symbol.
@@ -317,12 +320,17 @@ struct ChatView: View {
     /// `sidePage`: the page is a side session's or subagent's own (`SideSessionPage`, `SubagentDetailPage`), which shows
     /// that session directly without redirecting to its parent. `initialSubagent`: an embedded `parent@agent` subagent to
     /// show immediately when hosted by `SubagentDetailPage`.
+    private let phoneAgentRoot: Bool
+    private var phoneAgent: Bool { phoneAgentRoot && style == .dev && shell?.phoneChats == true && host == nil }
+
     init(key: SessionKey, style: ChatStyle = .dev, itemManager: String? = nil, sidePage: Bool = false,
-         backgroundActivity: Bool = false, initialSubagent: Subagent? = nil, readingOwner: String? = nil) {
+         backgroundActivity: Bool = false, initialSubagent: Subagent? = nil, readingOwner: String? = nil,
+         phoneAgentRoot: Bool = false) {
+        self.phoneAgentRoot = phoneAgentRoot
         self.readingOwner = readingOwner
         // Built again for the same path (a tree swap): the agent its header switched to, not the one it opened with.
         #if os(iOS)
-        var start = style == .dev && !sidePage ? AppModel.shared.chatSwitched[key] ?? key : key
+        var start = style == .dev && !sidePage && !phoneAgentRoot ? AppModel.shared.chatSwitched[key] ?? key : key
         #else
         var start = key
         #endif
@@ -800,7 +808,7 @@ struct ChatView: View {
         // Left alone for a few seconds, the open chrome folds away by itself (the page goes back to being all chat).
         .stackSegment()
         .tabActiveTask(id: style == .dev && pane == .chat) {
-            guard style == .dev, pane == .chat, ChatChrome.folds else { return }
+            guard style == .dev, !phoneAgentRoot, pane == .chat, ChatChrome.folds else { return }
             scratch.lastActivity = .now
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(500))
@@ -3904,8 +3912,8 @@ struct ChatView: View {
 
     /// How the chat draws (#1666): the new conversation layout in Persona's conversations on iPhone and iPad.
     private var layout: ChatLayout {
-        var layout = ChatLayoutSettings.shared.layout(assistant: style == .assistant)
-        layout.reading = layout.on && !backgroundActivity && shell?.phoneChats == true
+        var layout = ChatLayoutSettings.shared.layout(assistant: style == .assistant, phoneAgent: phoneAgent)
+        if layout.on { layout.reading = !backgroundActivity && shell?.phoneChats == true }
         return layout
     }
 
@@ -4977,7 +4985,7 @@ struct ChatView: View {
             // The shell's expanding field stays in the page's layout graph; so does BeautifulUI's prompt bar,
             // whose menus hang above it: an island's hosting view takes no touches outside its bounds.
             .layoutIsland(enabled: !usesShellComposer && !AppStyle.current.usesBeautifulUI)
-            .environment(\.phoneChatComposer, layout.reading && shellChat && viewing == nil && session?.inSpace != true)
+            .environment(\.phoneChatComposer, layout.reading && (shellChat || phoneAgent) && viewing == nil && session?.inSpace != true)
             // The page's height for the @ list, which takes at most 40% of it (the object, read only by the open list).
             .environment(\.mentionRoom, footerRoom)
             .onPreferenceChange(MentionMenuOpen.self) { open in
@@ -5936,6 +5944,7 @@ struct ChatView: View {
     }
 
     private func scrolled(by delta: CGFloat) {
+        if phoneAgentRoot { return }
         guard style == .dev, pane == .chat, scratch.userDragging, delta != 0 else { return }
         scratch.lastActivity = .now
         let folded = min(max(chrome.collapse - delta, 0), chrome.maxCollapse)
@@ -5947,7 +5956,7 @@ struct ChatView: View {
     /// The finger lifted: never stay half folded. At the newest the chrome folds (the page is all chat); elsewhere
     /// it goes to whichever end is nearer.
     private func settleChrome() {
-        guard style == .dev, pane == .chat else { return }
+        guard !phoneAgentRoot, style == .dev, pane == .chat else { return }
         let full = chrome.maxCollapse
         if chrome.offset < 40 {
             hideChrome()
@@ -5957,7 +5966,7 @@ struct ChatView: View {
     }
 
     private func hideChrome() {
-        guard style == .dev, pane == .chat, chrome.collapse < chrome.maxCollapse else { return }
+        guard style == .dev, !phoneAgentRoot, pane == .chat, chrome.collapse < chrome.maxCollapse else { return }
         chrome.fold(to: chrome.maxCollapse, animation: .smooth(duration: 0.35))
         overviewUI.showOverview = false
     }
@@ -6159,6 +6168,14 @@ struct ChatView: View {
                     Label("Session overview [Session Overview]", systemImage: Theme.Icon.info)
                 }
                 .accessibilityIdentifier("chat-overview-action")
+            }
+            if phoneAgent, headerModeSession != nil || session.spaceKey != nil || session.loop != nil ||
+                !(session.background ?? []).isEmpty || session.goal != nil || hasWorkflows || shownCloseout != nil ||
+                !(session.ports ?? []).isEmpty || !sides.isEmpty || !subagents.isEmpty {
+                Button { showAgentDetails = true } label: {
+                    Label("Agent controls [Phone Agents]", systemImage: Theme.Icon.agents)
+                }
+                .accessibilityIdentifier("phone-agent-controls")
             }
             // Not the header's to observe: the facts read the machines, links and pins (#10231).
             AnyView(AgentActionMenuReader(session: session, currentPane: pane, hosted: host != nil, showsSpace: openSpace != nil,
@@ -6775,6 +6792,9 @@ struct ChatView: View {
             ZStack(alignment: .leading) {
                 if link != .online {
                     ConnectionLabel(phase: link, compact: true).transition(.opacity)
+                } else if phoneAgent, let session {
+                    Text(session.stateLabel(muted: model.isMuted(session)))
+                        .font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(1)
                 } else if style == .dev, let s = session {
                     devCapsuleSubtitle(s).transition(.opacity)
                 } else if !subtitle.isEmpty {
@@ -7018,7 +7038,71 @@ struct ChatView: View {
 
     /// The Agents header: back, title (with the state), the terminal and ⋯; under them, when there are any, the other
     /// agents of the space (a menu) and a /loop or background work. It folds into a slim bar as the list scrolls (not on the Mac: `ChatChrome.folds`).
-    private var devChrome: some View {
+    @ViewBuilder private var devChrome: some View {
+        #if os(iOS)
+        if phoneAgent { phoneAgentChrome() } else { foldingAgentChrome }
+        #else
+        foldingAgentChrome
+        #endif
+    }
+
+    #if os(iOS)
+    /// One stable row, even while scrolling. The existing title and overflow still own their
+    /// actions. Secondary workspace controls are available together from the overflow.
+    @inline(never) private func phoneAgentChrome() -> AnyView {
+        HStack(spacing: Theme.Space.s) {
+            if pane == .chat, let shell {
+                PhoneAgentHistoryButton(shell: shell)
+            } else {
+                headerBackButton
+            }
+            agentCapsuleCenter()
+            moreMenu { ShellCircleLabel(symbol: Theme.Icon.more) }
+        }
+        .padding(.horizontal, Theme.Space.l)
+        .padding(.top, AssistantTopBar.topInset)
+        .padding(.bottom, Theme.Space.xs)
+        .shellTopBarScaled()
+        .background(alignment: .top) { BarFog(solid: AssistantTopBar.fogSolid, fade: AssistantTopBar.fade) }
+        .onGeometryChange(for: CGFloat.self) { $0.size.height.rounded(.up) } action: { height in
+            chrome.fixed = true
+            if chrome.height != height { chrome.height = height }
+        }
+        .modifier(PhoneHeaderVisibility())
+        .phoneScreenshotStatusBarMark(visible: true) { Theme.pageBackground }
+        .sheet(item: $reviewRequest, onDismiss: handleReviewDismiss) { r in reviewPage(r) }
+        .sheet(isPresented: $showAgentDetails) { phoneAgentDetails() }
+        .modifier(SideSessionsPresentation(parent: key, on: true, ui: sideUI))
+        .stackSegment()
+    }
+
+    @inline(never) private func phoneAgentDetails() -> AnyView {
+        let tabs = session?.spaceKey != nil
+        let activity = session?.loop != nil || !(session?.background ?? []).isEmpty
+        let mode = headerModeSession
+        return NavigationStack {
+            ScrollView {
+                VStack(spacing: Theme.Space.m) {
+                    headerContextRow(tabs: tabs, activity: activity, mode: mode, sides: sides)
+                    if let goal = session?.goal { headerGoal(goal) }
+                    if hasWorkflows { headerWorkflows() }
+                    if shownCloseout != nil { headerCloseout() }
+                    if let ports = session?.ports, !ports.isEmpty { headerPorts(ports) }
+                    if pane == .chat { headerStatus() }
+                }
+                .padding(.vertical, Theme.Space.l)
+            }
+            .navigationTitle(shownTitle)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { SheetClose { showAgentDetails = false } }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        .stackSegment()
+    }
+    #endif
+
+    private var foldingAgentChrome: some View {
         let header = ChromeHeader(chrome: chrome, allowPhoneStatusBarMark: host == nil, touched: { scratch.lastActivity = .now }) {
             VStack(spacing: 0) {
                 // The bar: its two rows. In a screenshot the banner stands there instead (`ChromeBar`, #9508); the rows
@@ -7737,7 +7821,7 @@ struct ChatView: View {
                 if style == .assistant, Self.debugEdgeScrub > 0 { Task { await showEdgeScrub(Self.debugEdgeScrub) } }
                 #endif
             }
-            if style == .dev { model.rememberAgentVisit(key) }
+            if style == .dev && !phoneAgentRoot { model.rememberAgentVisit(key) }
             #if DEBUG
             if UserDefaults.standard.bool(forKey: "openTerminalPane") { openTerminal() }
             if UserDefaults.standard.bool(forKey: "openSpaceFromChat") { // chat → its space page
@@ -8474,6 +8558,12 @@ struct ChatView: View {
 
     private func closedAgent(_ closed: SessionKey, order: [SessionKey]) {
         guard closed == key else { return }
+        #if os(iOS)
+        if phoneAgentRoot {
+            model.phoneChats.agents.forget(closed)
+            return
+        }
+        #endif
         // Hosted, it was this one agent's page: it goes, rather than turning into a tab mate's.
         if host != nil { pane = .chat; return back() }
         if let next = AgentCloseRules.next(after: closed, in: order, available: model.siblings(of: key).map(\.key)) {
@@ -8486,6 +8576,13 @@ struct ChatView: View {
 
     private func switchTo(_ next: SessionKey) {
         guard next != key else { return }
+        #if os(iOS)
+        if phoneAgentRoot {
+            showAgentDetails = false
+            model.open(next)
+            return
+        }
+        #endif
         Haptics.tap()
         rememberReadPosition()
         invalidateScrollWork()
@@ -12556,13 +12653,15 @@ final class ChatChrome {
     var slimHeight: CGFloat { max(Self.compactHeight - lift, 0) }
     /// The list's offset (0 = newest), kept for deciding where to settle.
     @ObservationIgnored var offset: CGFloat = 0
-    var maxCollapse: CGFloat { Self.folds ? max(0, height - slimHeight) : 0 }
+    /// The trial keeps its single-row header at its measured height, including larger text sizes.
+    var fixed = false
+    var maxCollapse: CGFloat { Self.folds && !fixed ? max(0, height - slimHeight) : 0 }
     /// How tall the header is drawn as it is folded now (`ChromeHeaderStack`); 0 until it is measured.
     var shownHeight: CGFloat {
         height > 0 ? max(height - min(max(collapse, 0), maxCollapse), slimHeight) : 0
     }
     /// The header's height once a landing has settled: the slim bar, or all of it where it does not fold.
-    var settledHeight: CGFloat { Self.folds ? slimHeight : height }
+    var settledHeight: CGFloat { Self.folds && !fixed ? slimHeight : height }
 
     /// Folds the header to `value`: as the finger goes (no animation), or animated there. Already there, nothing
     /// changes: a move under way ends as it would have.

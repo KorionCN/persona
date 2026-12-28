@@ -20,6 +20,9 @@ enum AgentListSettings {
     struct Live: Equatable {
         /// The native Agent console (#17129): by machine, its terminal agents.
         var console = false
+        /// A trial-local grouping never rewrites the normal directory's preference.
+        var grouping: DevGrouping?
+        var phoneSections = false
         var quick = AgentFilter.all
         var query = ""
         var scope = AgentSearchScope.all
@@ -67,7 +70,7 @@ enum AgentListSettings {
         let links = model.links.filter { hub == nil || $0.group == hub }
         let pins = links.contains { !$0.pins.pins.sessions.isEmpty || !$0.pins.pins.spaces.isEmpty }
         let mutes = links.contains { !$0.pins.mutes.sessions.isEmpty || !$0.pins.mutes.spaces.isEmpty }
-        q.legacy = AgentListLoadingPolicy.runtime(grouping: grouping(console: live.console), filter: live.quick, query: live.query,
+        q.legacy = AgentListLoadingPolicy.runtime(grouping: live.grouping ?? grouping(console: live.console), filter: live.quick, query: live.query,
                                                   hasPins: pins, hasMutes: mutes)
         return q
     }
@@ -81,8 +84,8 @@ enum AgentListSettings {
     static func projection(_ model: AppModel, live: Live = .init()) -> AgentListProjection.Settings {
         var preferences: [String: AgentListProjection.Preferences] = [:]
         for link in model.links { preferences[link.group] = .init(pins: link.pins.pins, mutes: link.pins.mutes) }
-        return .init(grouping: grouping(console: live.console).rawValue, sort: sort(model).rawValue, filter: live.quick,
-                     runningTerminalOnly: live.console, query: live.query,
+        return .init(grouping: (live.grouping ?? grouping(console: live.console)).rawValue, sort: sort(model).rawValue, filter: live.quick,
+                     runningTerminalOnly: live.console, phoneSections: live.phoneSections, query: live.query,
                      searchScope: live.scope,
                      searchAsCode: stored(searchAsCodeKey),
                      machine: stored(machineKey), harness: stored(harnessKey), project: stored(projectKey), model: stored(modelKey),

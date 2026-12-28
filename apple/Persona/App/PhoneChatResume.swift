@@ -8,6 +8,7 @@ import UIKit
 @MainActor @Observable final class PhoneChatResume {
     static let setting = "labs.phoneChats"
     private let defaults: UserDefaults
+    let agents: PhoneAgentVisit
     private(set) var enabled: Bool
 
     nonisolated struct Scope: Equatable, Sendable {
@@ -55,6 +56,7 @@ import UIKit
 
     init(defaults: UserDefaults, phone: Bool) {
         self.defaults = defaults
+        agents = PhoneAgentVisit(defaults: defaults)
         enabled = phone && defaults.bool(forKey: Self.setting)
     }
 
@@ -146,6 +148,7 @@ import UIKit
         guard enabled != value else { return }
         defaults.set(value, forKey: Self.setting)
         enabled = value
+        agents.bind(nil)
         scope = nil
         bar = nil
         restoring = nil
@@ -172,6 +175,7 @@ import UIKit
     /// Bind before applying a navigation intent. A replacement pairing may keep the same group and
     /// receive a notification before the first snapshot for the new account arrives.
     private func bind(_ next: Scope) {
+        agents.bind(next)
         scope = next
         bar = defaults.stringArray(forKey: "phoneChats.bar." + next.suffix)
         choice = Choice(saved: defaults.string(forKey: next.choiceKey), group: next.group)

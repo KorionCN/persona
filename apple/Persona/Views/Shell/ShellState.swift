@@ -37,6 +37,11 @@ import SwiftUI
     /// The Tab Bar layout (#24480, `NavigationLayout.tabs`): the places lie along the foot, a tap switches them and the
     /// strip pages between them in the bar's order (`slot(for:)`). Off, the shell is the Separate layout's strip as it was.
     var phoneChats = false
+    /// Non-chat destinations picked from the full-width Agents drawer go on the page's existing stack.
+    var phoneAgentPath = NavigationPath()
+    #if os(iOS)
+    let phoneDirectory = PhoneAgentDirectory()
+    #endif
     var phoneEditorOpen = false
     var editingBar = false
     var tabBar = false {
@@ -311,6 +316,19 @@ import SwiftUI
     /// Keep a direct route out of a covered tab separate from a person's tap on an existing destination.
     func pick(_ choice: ShellTabChoice) {
         Keyboard.dismiss()
+        #if os(iOS)
+        if phoneChats, choice != .page(1) { model?.phoneChats.agents.cancelRestore() }
+        if phoneChats, choice == .page(1), !phoneAgentPath.isEmpty {
+            phoneAgentPath = NavigationPath()
+        }
+        if phoneChats, case .page(1) = choice, page == 1, !isCoveringTab, let model {
+            // Reselecting the visible destination explicitly asks for the list. Coming back from
+            // More is an entry, even though More leaves selectedTab unchanged underneath it.
+            model.phoneChats.agents.cancelRestore()
+            if model.phoneChats.agents.selected != nil { drawer.open() }
+            return
+        }
+        #endif
         if case .page(1) = choice { model?.selectHomeTab(.chats) }
         if case .page(0) = choice, !chatAtRoot { model?.assistantReveal += 1 }
         choice.apply(to: self)

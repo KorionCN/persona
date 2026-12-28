@@ -193,6 +193,96 @@ import Testing
         }
     }
 
+    @Test func agentVisitIsExplicitAndIndependentOfTheAssistantAndRegularLayout() throws {
+        try withPhone { model, defaults in
+            let scope = try #require(model.phoneChatScope)
+            let assistant = model.assistantCurrent
+            let original = AppModel.rememberedChat
+            var agent = try session("agent")
+            agent.assistant = false
+            agent.spaceID = "work"
+            model.adopt(agent)
+            let visit = model.phoneChats.agents
+            model.selectHomeTab(.chats)
+            #expect(visit.selected == nil)
+            visit.open(agent.key, in: model)
+            #expect(defaults.stringArray(forKey: scope.agentKey)?.first == agent.key.path)
+            #expect(model.assistantCurrent == assistant && defaults.object(forKey: scope.choiceKey) == nil)
+            model.setPhoneChats(false)
+            #expect(visit.selected == nil && AppModel.rememberedChat == original)
+            model.setPhoneChats(true)
+            #expect(model.selectedTab == .assistant && visit.selected == nil)
+            model.selectHomeTab(.chats)
+            #expect(visit.selected == agent.key)
+            let other = try session("ordinary").key
+            model.openChat = other
+            model.selectHomeTab(.chats)
+            #expect(model.openChat == other)
+            visit.open(other, in: model)
+            #expect(visit.saved?.key == agent.key)
+            model.openChat = nil
+            model.selectHomeTab(.chats)
+            agent.spaceID = "moved"
+            model.applySessions([agent.machineRef: [agent]])
+            #expect(visit.selected == nil && defaults.object(forKey: scope.agentKey) == nil)
+        }
+    }
+
+    @Test func agentChoiceNeverCrossesOwnersOrReopensAnArchivedSession() throws {
+        try withPhone { model, _ in
+            let scope = try #require(model.phoneChatScope)
+            let visit = model.phoneChats.agents
+            var agent = try session("agent")
+            agent.assistant = false
+            model.adopt(agent)
+            visit.open(agent.key, in: model)
+            for next in [PhoneChatResume.Scope(group: "other", account: scope.account, assistant: scope.assistant),
+                         .init(group: scope.group, account: "replacement", assistant: scope.assistant),
+                         .init(group: scope.group, account: scope.account, assistant: "second")] {
+                visit.bind(next)
+                #expect(visit.selected == nil && visit.saved == nil)
+            }
+            model.selectHomeTab(.chats)
+            #expect(visit.selected == agent.key)
+            agent.archived = true
+            model.applySessions([agent.machineRef: [agent]])
+            #expect(visit.selected == nil && visit.saved == nil)
+        }
+    }
+
+    @Test func coalescedLookupRestoresOnPublicationButCannotStealANewerChoice() throws {
+        try withPhone { model, _ in
+            let visit = model.phoneChats.agents
+            var a = try session("agent-a"), b = try session("agent-b")
+            a.assistant = false
+            b.assistant = false
+            model.selectedTab = .chats
+            model.applySessions([a.machineRef: [a, b]])
+            visit.open(a.key, in: model)
+            visit.showList()
+            model.applySessions([a.machineRef: [b]])
+            var joined: [SessionKey] = []
+            visit.enter(in: model) { joined.append($0) }
+            model.selectedTab = .assistant
+            model.selectedTab = .chats
+            visit.enter(in: model) { joined.append($0) }
+            #expect(joined == [a.key, a.key] && visit.selected == nil)
+            model.applySessions([a.machineRef: [a, b]])
+            #expect(visit.selected == a.key && visit.pending == nil)
+            visit.showList()
+            model.applySessions([a.machineRef: [b]])
+            visit.enter(in: model) { _ in }
+            visit.cancelRestore() // search, create or explicit list
+            model.applySessions([a.machineRef: [a, b]])
+            #expect(visit.selected == nil)
+            model.applySessions([a.machineRef: [b]])
+            visit.enter(in: model) { _ in }
+            visit.open(b.key, in: model)
+            model.applySessions([a.machineRef: [a, b]])
+            #expect(visit.selected == b.key && visit.saved?.key == b.key)
+        }
+    }
+
     @Test func replacingAPairingInTheSameGroupCannotInheritDraftsOrOverrideADirectOpen() async throws {
         let suite = "test-chat-owner-" + UUID().uuidString
         let defaults = try #require(UserDefaults(suiteName: suite))

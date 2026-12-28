@@ -91,8 +91,14 @@ struct AgentsListMenu: View {
     private var hubFilter: String { HubFilter.shown(storedHubFilter, current: model.hub?.group) }
     @StoredValue("dev.grouping") private var grouping: DevGrouping = .standard
     /// The grouping the list shows: a stored By To-do is By Project on a hub without todos (`DevGrouping.resolved`).
-    private var shownGrouping: DevGrouping { DevGrouping.resolvedNow(grouping) }
-    private var groupingChoice: Binding<DevGrouping> { Binding(get: { shownGrouping }, set: { grouping = $0 }) }
+    @Environment(\.phoneAgentDirectory) private var phoneDirectory
+    private var shownGrouping: DevGrouping { DevGrouping.resolvedNow(phoneDirectory?.grouping ?? grouping) }
+    private var groupingChoice: Binding<DevGrouping> {
+        Binding(get: { shownGrouping }, set: { choice in
+            if let phoneDirectory { phoneDirectory.grouping = choice; phoneDirectory.highlights = false }
+            else { grouping = choice }
+        })
+    }
     @StoredValue("dev.sort") private var storedSort: AgentSort = .state
     /// The hub's order where it keeps one, which a choice saves there for every device (#21953); else this device's.
     private var sortStore: AgentsDisplayStore? { model.isDemo ? nil : model.hub?.agentsDisplay }
@@ -556,13 +562,17 @@ struct AgentsGroupingMenu: View, Equatable {
     nonisolated static func == (a: Self, b: Self) -> Bool { a.iconOnly == b.iconOnly }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StoredValue("dev.grouping") private var grouping: DevGrouping = .standard
-    private var shown: DevGrouping { DevGrouping.resolvedNow(grouping) }
+    @Environment(\.phoneAgentDirectory) private var phoneDirectory
+    private var shown: DevGrouping { DevGrouping.resolvedNow(phoneDirectory?.grouping ?? grouping) }
 
     var body: some View {
         Menu {
             Picker("Group By [Agents Menus 399ee6]", selection: Binding(get: { shown }, set: { g in
                 Haptics.tap()
-                withAnimation(reduceMotion ? nil : Theme.Motion.layout) { grouping = g }
+                withAnimation(reduceMotion ? nil : Theme.Motion.layout) {
+                    if let phoneDirectory { phoneDirectory.grouping = g; phoneDirectory.highlights = false }
+                    else { grouping = g }
+                }
             })) {
                 ForEach(DevGrouping.offeredNow) { g in
                     Label(g.title, systemImage: g.symbol).tag(g)

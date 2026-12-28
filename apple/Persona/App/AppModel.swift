@@ -669,7 +669,15 @@ final class AppModel {
             // person's action (a side session of the chat already open is no switch, #40918)
             let before = switchingFrom ?? oldValue
             if !redirected, let k = openChat, k != before { SDKOperations.chatSwitchBegan(k, kind: "agent") }
-            if openChat != nil { agentsNavigationRevision += 1 }
+            if openChat != nil {
+                agentsNavigationRevision += 1
+                #if os(iOS)
+                if usesPhoneChats {
+                    phoneChats.agents.cancelRestore()
+                    if openPersonalAgent != nil { openPersonalAgent = nil }
+                }
+                #endif
+            }
         }
     }
     /// The side session to show over its parent's chat once that chat is on screen (`openChat`); taken by the chat.
@@ -684,8 +692,15 @@ final class AppModel {
     /// also while its page stays up: the section bar opens on Needs You on every entry (#9053, `InboxPage`).
     var inboxEntries = 0
 
-    /// User navigation, unlike `open` (notifications / links): choosing Agents discards its retained detail.
+    /// A home tap is distinct from an open request. Only the opt-in phone root resumes an Agent.
     func selectHomeTab(_ tab: AppTab) {
+        #if os(iOS)
+        if tab == .chats, usesPhoneChats, (tabRouter as? ShellState)?.phoneChats != false {
+            if selectedTab != tab { selectedTab = tab }
+            phoneChats.agents.enter(in: self)
+            return
+        }
+        #endif
         if tab == .chats {
             openChat = nil
             openPersonalAgent = nil
@@ -698,7 +713,17 @@ final class AppModel {
     /// A personal agent's conversation to open on the Agents page, over its list (a Spotlight result, #4519): ChatsView
     /// takes it as it takes `openChat`.
     var openPersonalAgent: PersonalAgentSession? {
-        didSet { if openPersonalAgent != nil { agentsNavigationRevision += 1 } }
+        didSet {
+            if openPersonalAgent != nil {
+                agentsNavigationRevision += 1
+                #if os(iOS)
+                if usesPhoneChats {
+                    phoneChats.agents.cancelRestore()
+                    if openChat != nil { openChat = nil }
+                }
+                #endif
+            }
+        }
     }
     /// A chat to open at its latest answer, like a finished one from the list (ChatView takes it): a tap on a
     /// "Done" notification. From the background the session list is stale (the agent still reads as working until the
@@ -767,6 +792,9 @@ final class AppModel {
             // Forward same-tab assignments while the router covers the tab with More or a pinned place (#39284).
             if selectedTab != oldValue || tabRouter?.isCoveringTab == true { tabRouter?.route(selectedTab, in: self) }
             // A to-dos push held while the Persona tab was not in front is read as it comes back.
+            #if os(iOS)
+            if selectedTab != .chats { phoneChats.agents.cancelRestore() }
+            #endif
             if selectedTab != oldValue { TodoStore.frontChanged() }
             #if os(visionOS)
             // The Inbox's own tab, which the TabView keeps up: picked, or routed to again while in front (a widget).
@@ -786,8 +814,8 @@ final class AppModel {
     /// The iPhone's shell while it is on screen (`ShellState`): it takes every new tab as it is set.
     @ObservationIgnored weak var tabRouter: (any TabRouter)?
 
-    /// An explicit tap in the trial opens the Agents list. It must not clear or replace the regular layout's
-    /// last Agent. Targeted opens still go through openChat, independently of this launch preference.
+    /// Only the regular stack consumes this marker. The trial restores its own root on an Agents tap,
+    /// not from a chat's onAppear (a task sheet and a notification can also draw a dev chat).
     var agentVisit: String? { usesPhoneChats ? nil : Self.rememberedChat }
 
     func rememberAgentVisit(_ key: SessionKey?) {
@@ -3642,6 +3670,9 @@ final class AppModel {
         sessionIndex[key] = row
         if let cell = sessionCells[key], !Session.sameForItsPage(cell.value, row) { cell.value = row }
         if let cell = sessionLineCells[key], !Session.sameApartFromTicks(cell.value, row) { cell.value = row }
+        #if os(iOS)
+        if row != nil { phoneChats.agents.reconcile(in: self) }
+        #endif
     }
 
     private func releaseUnheldDetail(_ key: SessionKey) {
@@ -3908,10 +3939,16 @@ final class AppModel {
                 }
                 noteMissingSessionDetail(key)
                 #if os(iOS)
-                if answer.hidden || answer.confirmedMissing { phoneChats.fallBack(from: key, in: self) }
+                if answer.hidden || answer.confirmedMissing {
+                    phoneChats.fallBack(from: key, in: self)
+                    phoneChats.agents.forget(key)
+                }
                 #endif
                 return
             }
+            #if os(iOS)
+            if full.unlisted || full.isArchivedAgent { phoneChats.agents.invalidateRestoration(of: key) }
+            #endif
             if full.unlisted {
                 if retainedSessionKeys.contains(key) { dropRetainedSessionRow(key) }
                 if isSubscribed(key) || openChat == key || visibleSession == key || currentStore == key { holdHistory(full) }
@@ -5644,6 +5681,9 @@ final class AppModel {
         }
         if openChat == key { openChat = nil }
         if Self.rememberedChat == key.path { Self.rememberChat(nil) }
+        #if os(iOS)
+        phoneChats.agents.forget(key)
+        #endif
         if composerFocus == key { composerFocus = nil }
         if drafts[key] != nil { drafts[key] = nil }
         if composerContexts[key] != nil { composerContexts[key] = nil }
@@ -5775,6 +5815,7 @@ final class AppModel {
             redirectFoldedOpenChat()
             #if os(iOS)
             phoneChats.reconcile(in: self)
+            phoneChats.agents.reconcile(in: self)
             #endif
         }
     }
@@ -8254,6 +8295,9 @@ final class AppModel {
             try await api.deleteSession(key)
             if let list = sessionsByMachine[key.machineRef] { sessionsByMachine[key.machineRef] = list.filter { $0.key != key } }
             if let list = pendingSessions[key.machineRef] { pendingSessions[key.machineRef] = list.filter { $0.key != key } }
+            #if os(iOS)
+            phoneChats.agents.forget(key)
+            #endif
             deletedSession = key
             toast = Toast(String(localized: "Chat deleted"), style: .success)
             Haptics.success()
