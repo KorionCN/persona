@@ -112,6 +112,7 @@ export async function landChatHit(hit: ChatSearchHit, fold: Item | undefined, vi
   const items = () => view.transcript().items;
   const loaded = () => items().some((i) => i.id === id);
   if (seq !== undefined && !fold && !loaded()) {
+    if (!current()) return; // the reader went elsewhere while this module loaded
     if (closeWindow()) {
       await nextFrame();
       await nextFrame();

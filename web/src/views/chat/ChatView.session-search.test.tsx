@@ -219,6 +219,9 @@ describe("Cmd/Ctrl+F", () => {
     row.focus();
     expect(await press({ ctrlKey: true }, row)).toBe(false);
     files.remove();
+    host.style.visibility = "hidden"; // the terminal view over the chat
+    expect(await press({ ctrlKey: true })).toBe(false);
+    host.style.visibility = "";
     commitShortcutPrefs({ ...EMPTY_PREFS, off: true }, false);
     expect(await press({ ctrlKey: true })).toBe(false);
     commitShortcutPrefs(EMPTY_PREFS, false);

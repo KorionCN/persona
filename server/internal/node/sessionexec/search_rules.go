@@ -216,6 +216,7 @@ func Scan(ctx context.Context, src SearchSource, words []string, p devicewire.Se
 		reply.Partial = true // discovery ran out of budget before any candidate was searched
 	}
 	usedBytes := 0
+	read := false
 	for i := range candidates {
 		c := candidates[i]
 		if err := ctx.Err(); err != nil {
@@ -236,6 +237,7 @@ func Scan(ctx context.Context, src SearchSource, words []string, p devicewire.Se
 			}
 			c.Path = path
 		}
+		read = true
 		sess, hitBytes, sessionPartial, ok := src.Hits(ctx, c, words, p.IncludeTools)
 		reply.Partial = reply.Partial || sessionPartial
 		reply.SearchedBackTo = c.Mtime
@@ -261,6 +263,10 @@ func Scan(ctx context.Context, src SearchSource, words []string, p devicewire.Se
 			}
 			break
 		}
+	}
+	if reply.Scoped && !read && !reply.Partial && len(reply.Uncovered) == 0 {
+		// Listed, but left to a rollout pass that did not list it either: nothing was read.
+		reply.Uncovered = addUncovered(reply.Uncovered, "session")
 	}
 	return reply
 }

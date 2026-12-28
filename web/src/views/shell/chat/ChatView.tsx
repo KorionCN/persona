@@ -6940,7 +6940,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         onQuery={(query) => setSearch((x) => ({ ...x, query }))}
         items={earlier.liveItems}
         foldSession={searchFoldSession}
-        whole={!assistant} // its computer searches the rest; it has no Assistant conversations
+        whole={!assistant && (earlier.liveHasMore || hasLater)} // its computer searches the rest; it has no Assistant conversations
         manager={session?.manager}
         rounds={rounds}
         hasMore={earlier.liveHasMore}

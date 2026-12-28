@@ -108,6 +108,15 @@ describe("comment jumps through transcript history", () => {
     expect(land).toHaveBeenCalledOnce();
   });
 
+  it("leaves the reading window alone once the reader has gone elsewhere", async () => {
+    const h = harness([]);
+    const closeWindow = vi.fn(() => true);
+    const load = vi.fn(async () => {});
+    await landChatHit({ itemId: "old#0", seq: 3, category: "text", snippet: "", ranges: [] }, undefined, h.options.view, () => false, load, closeWindow);
+    expect(closeWindow).not.toHaveBeenCalled();
+    expect(load).not.toHaveBeenCalled();
+  });
+
   it("routes detached search hits to openDetached instead of falling back to a nearby timeline row (R17)", async () => {
     const detachedItem = reply("detached#0", 25, "Detached patrol output");
     const h = harness([detachedItem]);

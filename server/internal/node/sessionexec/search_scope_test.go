@@ -68,15 +68,13 @@ func scopedLine(n int, text string) string {
 }
 
 func scopedReader(scoped bool) HitReader {
-	return HitReader{
-		MayMatch: func(ctx context.Context, _ string) bool { return ctx.Err() == nil },
-		Open: func(_, path string) (*transcript.File, []proto.Item, error) {
+	return NewHitReader(
+		func(ctx context.Context, _ string) bool { return ctx.Err() == nil },
+		func(_, path string) (*transcript.File, []proto.Item, error) {
 			f := transcript.NewFile(path)
 			items, err := f.Refresh()
 			return f, items, err
-		},
-		Scoped: scoped,
-	}
+		}, scoped)
 }
 
 func writeLines(t *testing.T, lines []string) string {
@@ -107,13 +105,47 @@ func TestScopedSearchReadsALargeFileToItsStart(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	stopped := scopedReader(true)
-	open := stopped.Open
-	stopped.Open = func(id, path string) (*transcript.File, []proto.Item, error) {
+	open := stopped.open
+	stopped.open = func(id, path string) (*transcript.File, []proto.Item, error) {
 		defer cancel()
 		return open(id, path)
 	}
 	if _, _, partial, ok := stopped.Search(ctx, c, words, true); ok || !partial {
 		t.Fatalf("a search stopped before the start: ok=%v partial=%v, want no hit and partial", ok, partial)
+	}
+}
+
+// A branch abandoned at a fork in an older page was read first, as if it were the conversation: it gives no hit.
+func TestScopedSearchLeavesOutAnAbandonedBranch(t *testing.T) {
+	line := func(n, parent int, text string) string {
+		return fmt.Sprintf(`{"type":"user","uuid":"u%d","parentUuid":"u%d","timestamp":"2026-12-25T00:00:00Z","message":{"role":"user","content":%q}}`, n, parent, text)
+	}
+	padding := strings.Repeat("padding ", 8<<10)
+	lines := []string{scopedLine(1, "start")}
+	for n := 2; n < 300; n++ {
+		lines = append(lines, line(n, n-1, padding))
+	}
+	lines = append(lines, line(300, 299, "HarborNote on the abandoned branch"), line(301, 2, "HarborNote on the branch kept"))
+	c := SearchCandidate{ID: "s", Harness: "claude", Path: writeLines(t, lines)}
+	sess, _, partial, ok := scopedReader(true).Search(context.Background(), c, []string{"harbornote"}, true)
+	if !ok || partial || len(sess.Hits) != 1 || !strings.Contains(sess.Hits[0].Snippet, "kept") {
+		t.Fatalf("ok=%v partial=%v hits=%+v, want only the kept branch", ok, partial, sess.Hits)
+	}
+}
+
+// skippedAppSource lists a Codex App chat whose rollout the rollout pass did not list.
+type skippedAppSource struct{ rapidSearchSource }
+
+func (s *skippedAppSource) CodexAppFile(context.Context, string) (string, bool, bool) {
+	return "", true, false
+}
+
+// A session no pass read is uncovered, never searched with no hits.
+func TestScanScopedSaysWhenNoPassReadTheSession(t *testing.T) {
+	src := &skippedAppSource{rapidSearchSource{cands: []SearchCandidate{{ID: "wanted", Harness: "codex_app"}}}}
+	p := devicewire.SessionsSearchParams{Query: "w", SessionID: "wanted"}
+	if reply := Scan(context.Background(), src, []string{"w"}, p, 1); reply.Uncovered["session"] != 1 {
+		t.Fatalf("a session no pass read answered %+v", reply)
 	}
 }
 

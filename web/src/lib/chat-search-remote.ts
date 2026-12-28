@@ -50,11 +50,12 @@ export async function searchWholeSession(mid: string, sid: string, query: string
   return remoteHits(reply, mid, sid);
 }
 
-/** The loaded turns' hits first (they carry the finer categories), then the hub's hits on items not among them. */
-export function mergeRemoteHits(local: ChatSearchResults, remote: RemoteChatSearch | undefined, loaded: ReadonlySet<string>, limit: number): ChatSearchResults {
+/** The loaded turns' hits first (they carry the finer categories), then the hub's on other items: one may be loaded, but
+ *  cut here where the computer read its full text. */
+export function mergeRemoteHits(local: ChatSearchResults, remote: RemoteChatSearch | undefined, limit: number): ChatSearchResults {
   if (!remote) return local;
   const seen = new Set(local.hits.map((h) => h.itemId));
-  const extra = remote.hits.filter((h) => !seen.has(h.itemId) && !loaded.has(h.itemId));
+  const extra = remote.hits.filter((h) => !seen.has(h.itemId));
   const hits = [...local.hits, ...extra];
   return { hits: hits.slice(0, limit), truncated: local.truncated || remote.truncated || hits.length > limit };
 }

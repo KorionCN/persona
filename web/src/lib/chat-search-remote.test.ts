@@ -23,14 +23,13 @@ describe("search in chat over the whole session", () => {
     expect(remoteHits({ ...reply, computers: [{ machine_id: "m1", status: "partial" }] }, "m1", "s1").whole).toBe(false);
   });
 
-  it("adds the hub's hits only for items that are not loaded", () => {
+  it("adds the hub's hits on items the loaded pass did not find", () => {
     const local = { hits: [{ itemId: "line9#0", category: "tool_input" as const, snippet: "parser", ranges: [] }], truncated: false };
     const remote = remoteHits(reply, "m1", "s1");
-    const merged = mergeRemoteHits(local, remote, new Set(["line9#0", "line8#0"]), 100);
+    const merged = mergeRemoteHits(local, remote, 100);
     expect(merged.hits.map((h) => h.itemId)).toEqual(["line9#0", "line3#0"]);
     expect(merged.hits[0]!.category).toBe("tool_input");
-    expect(mergeRemoteHits(local, remote, new Set(["line3#0", "line9#0"]), 100).hits).toHaveLength(1);
-    expect(mergeRemoteHits(local, remote, new Set(), 1)).toEqual({ hits: local.hits, truncated: true });
-    expect(mergeRemoteHits(local, undefined, new Set(), 100)).toBe(local);
+    expect(mergeRemoteHits(local, remote, 1)).toEqual({ hits: local.hits, truncated: true });
+    expect(mergeRemoteHits(local, undefined, 100)).toBe(local);
   });
 });

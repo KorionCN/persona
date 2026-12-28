@@ -128,12 +128,12 @@ export function ChatSearch({
     if (hasControlledResults) return controlledResultsStale ? NO_RESULTS : controlledResults;
     return (searchItems ?? searchChat)(searchableItems, effectiveApplied);
   }, [open, searchableItems, effectiveApplied, hasControlledResults, controlledResults, controlledResultsStale, searchItems]);
-  // The turns that are not loaded: asked of the hub once the query settles, while there is history above. The loaded
+  // The turns that are not loaded: asked of the hub once the query settles, while `whole` says some are not. The loaded
   // turns' hits show at once; the hub's join them, and a hub or computer that cannot answer leaves today's search.
   // A rewritten transcript (another history) asks again: its old hits may be gone.
   const remoteMid = whole ? foldSession?.mid : undefined;
   const remoteSid = foldSession?.sid;
-  const remoteQuery = open && hasMore && remoteMid && remoteSid && !hasControlledResults ? effectiveApplied.trim() : "";
+  const remoteQuery = open && remoteMid && remoteSid && !hasControlledResults ? effectiveApplied.trim() : "";
   const [remote, setRemote] = useState<{ key: string; found?: RemoteChatSearch }>();
   const remoteKey = remoteQuery ? JSON.stringify([remoteMid, remoteSid, foldSession?.history, manager, remoteQuery]) : "";
   useEffect(() => {
@@ -148,8 +148,7 @@ export function ChatSearch({
   const remoteSettled = remote?.key === remoteKey;
   const remoteFound = remoteKey && remoteSettled ? remote?.found : undefined;
   const remoteSearching = Boolean(remoteKey) && !remoteSettled;
-  const loadedIds = useMemo(() => new Set(searchableItems.map((i) => i.id)), [searchableItems]);
-  const results = useMemo(() => mergeRemoteHits(localResults, remoteFound, loadedIds, SEARCH_LIMIT), [localResults, remoteFound, loadedIds]);
+  const results = useMemo(() => mergeRemoteHits(localResults, remoteFound, SEARCH_LIMIT), [localResults, remoteFound]);
   const groups = useMemo(() => groupHits(results.hits), [results.hits]);
 
   const [internalLoading, setInternalLoading] = useState(false);

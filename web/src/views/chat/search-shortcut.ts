@@ -9,7 +9,8 @@ export function listenForSearch(scroller: () => HTMLElement | null, open: () => 
     if (e.defaultPrevented || e.key.toLowerCase() !== "f" || e.shiftKey || e.altKey || e.metaKey === e.ctrlKey) return;
     if (e.metaKey !== /Mac|iPhone|iPad/.test(navigator.platform)) return;
     const chat = scroller();
-    if (!chat?.offsetParent || getShortcutPrefs().off) return;
+    // the terminal view keeps the chat laid out under it, hidden (session/ViewLayer.tsx)
+    if (!chat?.offsetParent || getComputedStyle(chat).visibility === "hidden" || getShortcutPrefs().off) return;
     const beside = document.activeElement?.closest("aside");
     if (beside && !beside.contains(chat)) return;
     if (document.querySelector('[role="dialog"][aria-modal="true"]') || (e.target instanceof Element && e.target.closest(".xterm"))) return;

@@ -168,7 +168,7 @@ func (s sessionSearchSource) Hits(ctx context.Context, c sessionexec.SearchCandi
 func (n *Node) sessionsSearchScan(ctx context.Context, words []string, p devicewire.SessionsSearchParams, limit int) devicewire.SessionsSearchReply {
 	pf := sessionsearch.NewPrefilter(words)
 	mayMatch := func(ctx context.Context, path string) bool { return sessionsearch.FileMayMatch(ctx, path, pf) }
-	hits := sessionexec.HitReader{MayMatch: mayMatch, Open: n.searchTranscript, Scoped: p.SessionID != ""}
+	hits := sessionexec.NewHitReader(mayMatch, n.searchTranscript, p.SessionID != "")
 	return sessionexec.Scan(ctx, sessionSearchSource{n: n, hits: hits}, words, p, limit)
 }
 
