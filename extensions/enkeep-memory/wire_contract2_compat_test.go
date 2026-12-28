@@ -376,8 +376,7 @@ func TestVerifyZeroLossGateNegativeCasesMustFail(t *testing.T) {
 		t.Fatalf("migrated entry with rank < 760 must FAIL, got %+v", repLowRank)
 	}
 
-	// Case 4: Standing containing where.mode=="limited", domain=="life", facet=="tools",
-	// or body bytes > 3800 must FAIL.
+	// Case 4: Standing containing where.mode=="limited", domain=="life", or facet=="tools" must FAIL.
 	repLimited := memsrc.VerifyZeroLossPool([]string{"e-lim"}, []memsrc.Entry{
 		{
 			ID:       "e-lim",
@@ -409,8 +408,8 @@ func TestVerifyZeroLossGateNegativeCasesMustFail(t *testing.T) {
 	repOver3800 := memsrc.VerifyZeroLossPool([]string{"e-big"}, []memsrc.Entry{
 		{ID: "e-big", Text: strings.Repeat("a", memsrc.Nucleus4KContentBudgetBytes+10), Status: "active", Standing: true, Domain: memsrc.WireDomainGeneral},
 	}, nil)
-	if repOver3800.Pass {
-		t.Fatalf("standing body exceeding 3800 B content budget (even if <=4096 B) must FAIL, got %+v", repOver3800)
+	if !repOver3800.Pass {
+		t.Fatalf("standing bytes above the old 3800 B selection cap must not fail coverage by themselves, got %+v", repOver3800)
 	}
 }
 
