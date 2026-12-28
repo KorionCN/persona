@@ -83,6 +83,40 @@ func (a *runtimeApp) rescanRooms() {
 	a.looks.mu.Unlock()
 }
 
+// claim marks id in flight when it is due at now and not already being looked at.
+func (l *roomLooks) claim(id string, now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	at, ok := l.due[id]
+	if !ok || now.Before(at) || l.looking[id] {
+		return false
+	}
+	if l.looking == nil {
+		l.looking = map[string]bool{}
+	}
+	l.looking[id] = true
+	delete(l.due, id)
+	return true
+}
+
+// finish clears id's in-flight mark, schedules next if non-zero (keeping any earlier due time),
+// and reports whether id is already due at now and needs an immediate maintenance re-kick.
+func (l *roomLooks) finish(id string, next, now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !next.IsZero() {
+		if have, ok := l.due[id]; !ok || next.Before(have) {
+			if l.due == nil {
+				l.due = map[string]time.Time{}
+			}
+			l.due[id] = next
+		}
+	}
+	delete(l.looking, id)
+	due, ok := l.due[id]
+	return ok && !now.Before(due)
+}
+
 // runRoomLooks starts the looks that are due. A look can wait minutes for a computer, so none holds the round up.
 func (a *runtimeApp) runRoomLooks(ctx context.Context) {
 	if a == nil || a.docs == nil || a.sessions == nil {
@@ -104,23 +138,20 @@ func (a *runtimeApp) runRoomLooks(ctx context.Context) {
 		if err != nil {
 			return // draining: resume, or the next start, takes them up
 		}
-		l.mu.Lock()
-		if l.looking == nil {
-			l.looking = map[string]bool{}
+		if !l.claim(id, now) {
+			release()
+			continue
 		}
-		l.looking[id] = true
-		delete(l.due, id)
-		l.mu.Unlock()
-		go func() {
-			defer release()
-			next := a.lookAtRoom(ctx, id)
-			if !next.IsZero() {
-				a.lookAtRoomBy(id, next)
-			}
-			l.mu.Lock()
-			delete(l.looking, id)
-			l.mu.Unlock()
-		}()
+		go func(id string) {
+			var next time.Time
+			defer func() {
+				if l.finish(id, next, a.roomClock()) {
+					a.maintenance.kick()
+				}
+				release()
+			}()
+			next = a.lookAtRoom(ctx, id)
+		}(id)
 	}
 }
 
