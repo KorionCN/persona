@@ -584,6 +584,14 @@ export class CoreContinuityDriver {
     }
   }
 
+  private recordFallbackRejection(reason: string): void {
+    this._rejectionCount++;
+    this._lastRejectionReason = reason;
+    if (this.callbacks.onRejected) {
+      this.callbacks.onRejected(reason);
+    }
+  }
+
   private handleEffect(gen: number, effect: Effect): void {
     if (this._closed || gen !== this._generation) return;
     if (effect.kind === 'rejected') {
@@ -629,27 +637,29 @@ export class CoreContinuityDriver {
       this._acked = ackedSeq;
     }
 
-    if (opsChanged || metadataChanged) {
-      this.initializedPatch = true;
-      this._version = patch.version;
-      if (opsChanged) {
-        this._items = Object.freeze(applyChatPatchOps(this._items, patch.ops));
-        this._contentVersion++;
+    try {
+      if (opsChanged || metadataChanged) {
+        this.initializedPatch = true;
+        this._version = patch.version;
+        if (opsChanged) {
+          this._items = Object.freeze(applyChatPatchOps(this._items, patch.ops));
+          this._contentVersion++;
+        }
+        this._covered = covered;
+        this._history = patch.history;
+        this._hasMore = patch.has_more;
+        this._loadedOnce = patch.loaded_once;
+        this._verified = patch.verified;
+        if (this.callbacks.onStateChanged) {
+          this.callbacks.onStateChanged(this.state(), opsCount);
+        }
+      } else if (patch.version > this._version) {
+        this._version = patch.version;
       }
-      this._covered = covered;
-      this._history = patch.history;
-      this._hasMore = patch.has_more;
-      this._loadedOnce = patch.loaded_once;
-      this._verified = patch.verified;
-      if (this.callbacks.onStateChanged) {
-        this.callbacks.onStateChanged(this.state(), opsCount);
+    } finally {
+      if (ackedSeq !== null && ackedSeq !== undefined && !this._closed && gen === this._generation && this.activeChatId === targetChat) {
+        this.resolveAckWaitersUpTo(ackedSeq);
       }
-    } else if (patch.version > this._version) {
-      this._version = patch.version;
-    }
-
-    if (ackedSeq !== null && ackedSeq !== undefined && !this._closed && gen === this._generation && this.activeChatId === targetChat) {
-      this.resolveAckWaitersUpTo(ackedSeq);
     }
   }
 
@@ -897,7 +907,18 @@ export class CoreContinuityDriver {
       await this.submitRustAction(payloadActionFromKind(chat, kind, body, foldId));
       return;
     }
-    const parsed = JSON.parse(body) as Record<string, Object>;
+    let raw: Object | null;
+    try {
+      raw = JSON.parse(body) as Object | null;
+    } catch (_) {
+      this.recordFallbackRejection('invalid_wire_payload');
+      return;
+    }
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      this.recordFallbackRejection('invalid_wire_payload');
+      return;
+    }
+    const parsed = raw as Record<string, Object>;
     const items = (Array.isArray(parsed['items']) ? parsed['items'] : []) as TranscriptItem[];
     const history = typeof parsed['history'] === 'string' ? (parsed['history'] as string) : null;
     const fromSeq = typeof parsed['from_seq'] === 'number' ? (parsed['from_seq'] as number) : null;
