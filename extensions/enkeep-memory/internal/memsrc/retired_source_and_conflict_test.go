@@ -112,7 +112,6 @@ func TestArbitrateConflictingStandingKeepsHigherAuthorityAndNewer(t *testing.T) 
 			ConfirmedBy:        "user",
 			HardReason:         "user_confirmed",
 			UserOwned:          true,
-			FromLedger:         true,
 			PermissionPolarity: entry.PermissionGrantOrRelax,
 			Subjects:           []string{"greenhouse", "irrigation"},
 			Score:              80,
