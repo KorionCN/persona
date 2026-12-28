@@ -16,43 +16,72 @@ import (
 type Cache struct {
 	mu      sync.Mutex
 	entries map[[2]string]cached
-	busy    map[[2]string]bool
+	busy    map[[2]string]inFlight
+	nextGen uint64
 }
 type cached struct {
 	data  prompts.CompactRecovery
 	at    time.Time
 	epoch int64
 }
+type inFlight struct {
+	epoch int64
+	gen   uint64
+}
 
 func (c *Cache) Prepare(ctx context.Context, key [2]string, epoch int64, read func(context.Context) prompts.CompactRecovery) {
 	c.mu.Lock()
-	if c.busy[key] {
+	if cur, busy := c.busy[key]; busy && cur.epoch >= epoch {
+		c.mu.Unlock()
+		return
+	}
+	if entry, ok := c.entries[key]; ok && entry.epoch > epoch {
 		c.mu.Unlock()
 		return
 	}
 	if c.busy == nil {
-		c.busy = map[[2]string]bool{}
+		c.busy = map[[2]string]inFlight{}
 	}
-	c.busy[key] = true
+	c.nextGen++
+	gen := c.nextGen
+	c.busy[key] = inFlight{epoch: epoch, gen: gen}
 	c.mu.Unlock()
 	go func() {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		defer cancel()
-		data := read(ctx)
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		delete(c.busy, key)
-		// A scoped wait lookup has a shorter deadline than the enclosing prewarm.
-		if ctx.Err() != nil || data.TimedOut {
-			if c.entries[key].epoch == epoch {
-				delete(c.entries, key)
+		var data prompts.CompactRecovery
+		completed := false
+		defer func() {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			cur, busy := c.busy[key]
+			superseded := busy && cur.gen != gen
+			if busy && cur.gen == gen {
+				delete(c.busy, key)
 			}
-			return
-		}
-		c.save(key, epoch, data)
+			if !completed || superseded {
+				return
+			}
+			if entry, ok := c.entries[key]; ok && entry.epoch > epoch {
+				return
+			}
+			// A scoped wait lookup has a shorter deadline than the enclosing prewarm.
+			if ctx.Err() != nil || data.TimedOut {
+				if entry, ok := c.entries[key]; ok && entry.epoch == epoch {
+					delete(c.entries, key)
+				}
+				return
+			}
+			c.save(key, epoch, data)
+		}()
+		data = read(ctx)
+		completed = true
 	}()
 }
 func (c *Cache) save(key [2]string, epoch int64, data prompts.CompactRecovery) {
+	if existing, ok := c.entries[key]; ok && existing.epoch > epoch {
+		return
+	}
 	if c.entries == nil || len(c.entries) >= 512 {
 		c.entries = map[[2]string]cached{}
 	}
@@ -70,7 +99,8 @@ func (c *Cache) Load(key [2]string, epoch int64) (prompts.CompactRecovery, bool)
 func (c *Cache) Preparing(key [2]string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.busy[key]
+	_, ok := c.busy[key]
+	return ok
 }
 
 // AppendLegacy reads only the project path resolved by the knowledge store.
