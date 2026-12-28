@@ -683,3 +683,215 @@ func TestRapidRunBacklogCursorProgression(t *testing.T) {
 		}
 	})
 }
+
+func TestBacklogReconcileRetryTicketFencing(t *testing.T) {
+	t.Run("retry_after_invalidation_warms_cache_with_fresh_attempt_ticket", func(t *testing.T) {
+		var c Cache
+		k := NewKey("node-alpha", "conv-retry-ticket-1")
+		sess := NewSession(true, false, false, 12)
+
+		attempts := 0
+		policy := BacklogRetryPolicy{
+			delays: []time.Duration{time.Millisecond},
+			wait: func(_ context.Context, _ time.Duration) error {
+				// Simulate a session.clear / transcript rewrite invalidating the key before attempt 1 starts.
+				c.Invalidate("node-alpha", "conv-retry-ticket-1")
+				return nil
+			},
+		}
+
+		page, err := c.BacklogReconcile(
+			context.Background(), k, sess, "conv-retry-ticket-1",
+			10, 10, 0, true, false, false, policy,
+			func(_ context.Context, _ map[string]any, out *Page) error {
+				attempts++
+				if attempts == 1 {
+					return errors.New("rpc: connection closed")
+				}
+				*out = reconcileAfterPage("hist-post-clear", 10, 12, false,
+					assistantItem(11, "fresh step"),
+					assistantItem(12, "fresh post-clear reply"),
+				)
+				return nil
+			},
+		)
+		if err != nil || attempts != 2 || len(page.Items()) != 2 {
+			t.Fatalf("unexpected retry outcome: attempts=%d err=%v items=%d", attempts, err, len(page.Items()))
+		}
+
+		// The fresh post-clear page fetched on attempt 1 must have warmed the hot cache.
+		secondCalls := 0
+		cached, err := c.BacklogFetch(k, sess, "conv-retry-ticket-1", 10, 10, 0, true, false, func(_ map[string]any, _ *Page) error {
+			secondCalls++
+			return errors.New("node should not be called after retry warmed cache")
+		})
+		if err != nil || secondCalls != 0 || len(cached.Items()) != 2 || cached.Items()[1].Text != "fresh post-clear reply" {
+			t.Fatalf("cache was not warmed by post-invalidation retry: calls=%d err=%v items=%+v", secondCalls, err, cached.Items())
+		}
+	})
+
+	t.Run("invalidation_during_final_retry_still_blocks_store_read", func(t *testing.T) {
+		var c Cache
+		k := NewKey("node-alpha", "conv-retry-ticket-2")
+		sess := NewSession(true, false, false, 14)
+
+		attempts := 0
+		policy := BacklogRetryPolicy{
+			delays: []time.Duration{time.Millisecond},
+			wait:   instantWait,
+		}
+		_, err := c.BacklogReconcile(
+			context.Background(), k, sess, "conv-retry-ticket-2",
+			10, 10, 0, true, false, false, policy,
+			func(_ context.Context, _ map[string]any, out *Page) error {
+				attempts++
+				if attempts == 1 {
+					return errors.New("rpc: connection closed")
+				}
+				// Invalidation arrives while attempt 1's RPC is in flight.
+				c.Invalidate("node-alpha", "conv-retry-ticket-2")
+				*out = reconcileAfterPage("hist-stale", 10, 11, false, assistantItem(11, "stale pre-clear"))
+				return nil
+			},
+		)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if _, hit := c.Lookup(k, sess, BacklogQuery(10, 10, true, false)); hit {
+			t.Fatal("stale response invalidated during attempt 1 must not be stored in cache")
+		}
+	})
+
+	t.Run("invalidation_during_attempt_0_still_blocks_stale_fallback_when_all_retries_fail", func(t *testing.T) {
+		var c Cache
+		k := NewKey("node-alpha", "conv-retry-ticket-3")
+		oldSess := NewSession(true, false, false, 2)
+		newerSess := NewSession(true, false, false, 3)
+		c.ApplyPush(k, oldSess, NewSpan("hist-old", ptr(5), ptr(8), nil), false, []proto.Item{
+			assistantItem(6, "old history"),
+		})
+
+		attempts := 0
+		policy := BacklogRetryPolicy{
+			delays: []time.Duration{time.Millisecond},
+			wait:   instantWait,
+		}
+		_, err := c.BacklogReconcile(
+			context.Background(), k, newerSess, "conv-retry-ticket-3",
+			5, 5, 0, true, false, false, policy,
+			func(_ context.Context, _ map[string]any, _ *Page) error {
+				attempts++
+				if attempts == 1 {
+					c.Invalidate("node-alpha", "conv-retry-ticket-3")
+					c.ApplyPush(k, oldSess, NewSpan("hist-new", ptr(5), ptr(8), nil), false, []proto.Item{
+						assistantItem(6, "post-clear history"),
+					})
+				}
+				return context.DeadlineExceeded
+			},
+		)
+		if !errors.Is(err, context.DeadlineExceeded) || attempts != 2 {
+			t.Fatalf("invalidation during attempt 0 must still block StaleRead after attempt 1 fails: attempts=%d err=%v", attempts, err)
+		}
+	})
+}
+
+func TestRapidBacklogReconcileRetryTicketFencing(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		var c Cache
+		k := NewKey("node-rapid", "conv-ticket")
+		oldSess := NewSession(true, false, false, 4)
+		sess := NewSession(true, false, false, 5)
+		q := BacklogQuery(10, 10, true, false)
+
+		seedStale := rapid.Bool().Draw(rt, "seedStale")
+		if seedStale {
+			c.ApplyPush(k, oldSess, NewSpan("hist-seed", ptr(10), ptr(12), nil), false, []proto.Item{
+				assistantItem(11, "seed"),
+			})
+		}
+
+		numRetries := rapid.IntRange(1, 3).Draw(rt, "numRetries")
+		delays := make([]time.Duration, numRetries)
+		for i := range delays {
+			delays[i] = time.Millisecond
+		}
+		// succeedOn == numRetries+1 means all attempts fail.
+		succeedOn := rapid.IntRange(0, numRetries+1).Draw(rt, "succeedOn")
+		invDuringAttempt := rapid.IntRange(-1, numRetries).Draw(rt, "invDuringAttempt")
+		invDuringWait := rapid.IntRange(-1, numRetries-1).Draw(rt, "invDuringWait")
+		reseedAfterInv := rapid.Bool().Draw(rt, "reseedAfterInv")
+
+		anyInv := false
+		invDuringWinner := false
+		attempt := -1
+
+		policy := BacklogRetryPolicy{
+			delays: delays,
+			wait: func(_ context.Context, _ time.Duration) error {
+				if attempt == invDuringWait {
+					anyInv = true
+					c.Invalidate("node-rapid", "conv-ticket")
+					if reseedAfterInv {
+						c.ApplyPush(k, oldSess, NewSpan("hist-post-wait", ptr(10), ptr(12), nil), false, []proto.Item{
+							assistantItem(11, "post-wait"),
+						})
+					}
+				}
+				return nil
+			},
+		}
+
+		page, err := c.BacklogReconcile(
+			context.Background(), k, sess, "conv-ticket",
+			10, 10, 0, true, false, false, policy,
+			func(_ context.Context, _ map[string]any, out *Page) error {
+				attempt++
+				if attempt == invDuringAttempt {
+					anyInv = true
+					c.Invalidate("node-rapid", "conv-ticket")
+					if attempt == succeedOn {
+						invDuringWinner = true
+					} else if reseedAfterInv {
+						c.ApplyPush(k, oldSess, NewSpan("hist-post-rpc", ptr(10), ptr(12), nil), false, []proto.Item{
+							assistantItem(11, "post-rpc"),
+						})
+					}
+				}
+				if attempt == succeedOn {
+					*out = reconcileAfterPage("hist-ok", 10, 12, false,
+						assistantItem(11, "ok-1"),
+						assistantItem(12, "ok-2"),
+					)
+					return nil
+				}
+				return context.DeadlineExceeded
+			},
+		)
+
+		if succeedOn <= numRetries {
+			if err != nil {
+				rt.Fatalf("succeedOn=%d failed unexpectedly: %v", succeedOn, err)
+			}
+			_, hit := c.Lookup(k, sess, q)
+			if !invDuringWinner && !hit {
+				rt.Fatalf("successful retry attempt %d (anyInv=%v) failed to warm cache", succeedOn, anyInv)
+			}
+			if invDuringWinner && hit {
+				rt.Fatalf("attempt %d invalidated mid-RPC must not warm cache", succeedOn)
+			}
+			return
+		}
+
+		// All attempts failed.
+		if anyInv {
+			if err == nil || page.Stale() {
+				rt.Fatalf("invalidation during retry sequence leaked stale fallback: err=%v stale=%v", err, page.Stale())
+			}
+		} else if seedStale {
+			if err != nil || !page.Stale() {
+				rt.Fatalf("uninvalidated seeded tail should serve stale fallback: err=%v stale=%v", err, page.Stale())
+			}
+		}
+	})
+}

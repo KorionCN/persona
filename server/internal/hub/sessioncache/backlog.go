@@ -234,7 +234,7 @@ func (c *Cache) BacklogReconcile(
 		}
 	}
 	params := BacklogParams(sid, since, after, lazy, fold)
-	ticket := c.BeginRead(key)
+	staleTicket := c.BeginRead(key)
 	wait := policy.wait
 	if wait == nil {
 		wait = waitContext
@@ -246,6 +246,13 @@ func (c *Cache) BacklogReconcile(
 	var res Page
 	var err error
 	for attempt := 0; ; attempt++ {
+		// Mint a fresh per-attempt read ticket on retries so a successful RPC that started after an
+		// earlier clear/rewrite invalidation warms the hot cache, while keeping staleTicket pinned
+		// to the start of BacklogReconcile to fence StaleRead if all attempts fail.
+		attemptTicket := staleTicket
+		if attempt > 0 {
+			attemptTicket = c.BeginRead(key)
+		}
 		res = Page{}
 		callCtx := ctx
 		var cancelAttempt context.CancelFunc
@@ -257,7 +264,7 @@ func (c *Cache) BacklogReconcile(
 			cancelAttempt()
 		}
 		if err == nil {
-			c.StoreRead(key, ticket, session, q, res)
+			c.StoreRead(key, attemptTicket, session, q, res)
 			return res, nil
 		}
 		if ctx.Err() != nil || attempt >= len(policy.delays) || !NodeUnavailable(err) || !retryable(err) {
@@ -274,7 +281,7 @@ func (c *Cache) BacklogReconcile(
 		}
 	}
 	if NodeUnavailable(err) {
-		if p, ok := c.StaleRead(key, session, q, ticket); ok {
+		if p, ok := c.StaleRead(key, session, q, staleTicket); ok {
 			return p, nil
 		}
 	}
