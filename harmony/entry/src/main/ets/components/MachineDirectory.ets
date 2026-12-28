@@ -198,29 +198,45 @@ export struct MachineDirectory {
   @Local private codexDirsSheetOpen: boolean = false;
   @Local private codexDirsMachineId: string = '';
   @Local private codexDirsMachineName: string = '';
+  private unmounted: boolean = false;
   private revision: number = 0;
   private timer: number = -1;
   private bound: string = '';
 
-  aboutToAppear(): void { this.sync(true); }
-  aboutToDisappear(): void { this.stop(); this.subscriptionUsage.cancel(); }
-  @Monitor('active','settingsScope','model.profile','model.connected')
-  contextChanged(): void { this.sync(true); }
+  private contextIdentity(): string {
+    return JSON.stringify([this.model.scope(), this.model.demo, this.selected?.key()]);
+  }
+
+  aboutToAppear(): void { this.unmounted = false; this.sync(true); }
+  aboutToDisappear(): void { this.unmounted = true; this.stop(); this.subscriptionUsage.cancel(); }
+  @Monitor('active','settingsScope','model','model.profile','model.connected','model.demo')
+  contextChanged(): void {
+    if (this.unmounted) return;
+    this.sync(true);
+  }
   @Monitor('selected') selectedChanged(): void {
-    if (this.bound!==JSON.stringify([this.model.scope(),this.selected?.key()])) this.sync(true);
+    if (this.unmounted) return;
+    if (this.bound !== this.contextIdentity()) this.sync(true);
   }
 
   private stop(): void {
     this.revision++;
     if (this.timer !== -1) clearTimeout(this.timer);
     this.timer = -1; this.loading = false; this.refreshing = false;
+    this.limitSheetOpen = false;
+    this.limitSheetMachineKey = '';
+    this.limitSheetMachineName = '';
+    this.limitSheetFallback = undefined;
     this.codexDirsSheetOpen = false;
+    this.codexDirsMachineId = '';
+    this.codexDirsMachineName = '';
   }
   private sync(roster:boolean):void {
     this.stop();
+    if (this.unmounted) return;
     this.subscriptionUsage.retainOwners(this.model);
     if (!this.active || this.selected) this.subscriptionUsage.cancel();
-    const identity = JSON.stringify([this.model.scope(),this.selected?.key()]);
+    const identity = this.contextIdentity();
     if (this.bound !== identity) {
       this.bound = identity; this.readings = new Map(); this.detailSample = undefined; this.expanded = false;
       this.inspected = 0; this.range = 0; this.shownRange = 0; this.failed = false;
@@ -237,7 +253,7 @@ export struct MachineDirectory {
   }
   private async load(revision:number, roster:boolean):Promise<void> {
     const root = this.model, epoch = root.connectionGeneration(), scope = root.scope();
-    const live = ():boolean => this.revision === revision && this.active && root.owns(epoch,scope);
+    const live = ():boolean => !this.unmounted && this.revision === revision && this.model === root && this.active && root.owns(epoch,scope);
     this.loading = true;
     try {
       if (roster) {
@@ -246,11 +262,12 @@ export struct MachineDirectory {
       if (!live()) return;
       if (!this.selected) this.subscriptionUsage.refresh(root,roster).catch(()=>{});
       if (this.selected) {
-        const target = this.selected, owner = root.directoryOwnerFor(target), range = this.range;
+        const target = this.selected, targetKey = target.key(), owner = root.directoryOwnerFor(target), range = this.range;
         if (!owner?.connected) { this.failed = true; return; }
         const ownerEpoch = owner.connectionGeneration(), ownerScope = owner.scope();
-        const answer = await owner.repo().call('/api/v1/machines/'+encodeURIComponent(target.id)+'/metrics?range='+RANGES[range]);
-        if (!live() || !owner.owns(ownerEpoch,ownerScope) || range !== this.range) return;
+        const detailAdmit = (): boolean => live() && owner.owns(ownerEpoch, ownerScope) && range === this.range && this.selected?.key() === targetKey;
+        const answer = await owner.repo().call('/api/v1/machines/'+encodeURIComponent(target.id)+'/metrics?range='+RANGES[range], 'GET', {}, '', detailAdmit);
+        if (!detailAdmit()) return;
         const value = Wire.object(answer,'metrics');
         if (Wire.text(value,'machine_id') !== target.id) { this.failed = true; return; }
         this.detailSample = new MachineReading(value); this.shownRange = range; this.failed = false;
@@ -267,9 +284,10 @@ export struct MachineDirectory {
           this.visibleRows.some((r:ResourceRow) => r.group === o.profile.id && r.manager === o.profile.manager));
         await Promise.all(owners.map(async (owner:ClientModel):Promise<void> => {
           const ownerEpoch = owner.connectionGeneration(), ownerScope = owner.scope();
+          const ownerAdmit = (): boolean => live() && owner.owns(ownerEpoch, ownerScope) && !this.selected;
           try {
-            const response = await owner.repo().call('/api/v1/metrics');
-            if (!live() || !owner.owns(ownerEpoch,ownerScope) || !Array.isArray(response['machines'])) return;
+            const response = await owner.repo().call('/api/v1/metrics', 'GET', {}, '', ownerAdmit);
+            if (!ownerAdmit() || !Array.isArray(response['machines'])) return;
             for (const row of this.visibleRows) {
               if (row.group === owner.profile.id && row.manager === owner.profile.manager)
                 next.delete(machineKey(row.group,row.manager,row.id));
@@ -290,12 +308,26 @@ export struct MachineDirectory {
     finally {
       if (live()) {
         this.loading = false; this.refreshing = false;
-        this.timer = setTimeout(() => this.load(revision,false),this.selected && this.range > 0 ? 60000 : 10000);
+        this.timer = setTimeout(() => {
+          if (!this.unmounted && this.revision === revision) this.load(revision,false);
+        }, this.selected && this.range > 0 ? 60000 : 10000);
+      } else if (this.revision === revision) {
+        this.loading = false; this.refreshing = false;
+        if (
+          !this.unmounted &&
+          this.model === root &&
+          this.active &&
+          root.connected &&
+          !root.owns(epoch, scope) &&
+          (root.connectionGeneration() !== epoch || root.scope() !== scope)
+        ) {
+          this.sync(root.scope() !== scope);
+        }
       }
     }
   }
   private chooseRange(index:number):void {
-    if (index === this.range || !RANGES[index]) return;
+    if (this.unmounted || index === this.range || !RANGES[index]) return;
     this.range = index; this.failed = false; this.inspected = 0; this.sync(false);
   }
   @Computed get visibleRows(): ResourceRow[] {
@@ -1231,7 +1263,8 @@ export struct MachineDirectory {
       }.width('100%').height('100%').padding({left:this.machineSidePadding(),right:this.machineSidePadding(),
         top:this.selected ? Tokens.inset : PhoneStyle.formSize(20,16,nativeEnvironment.fontScale),bottom:24}).id('machines.list')
     }.onRefreshing(() => {
-      this.sync(true); this.refreshing=this.active && this.model.connected;
+      if (this.unmounted) { this.refreshing = false; return; }
+      this.sync(true); this.refreshing=!this.unmounted && this.active && this.model.connected;
     }).width('100%').height('100%').backgroundColor(Colors.listGroup(this.selected !== undefined))
       .onAreaChange((_:Area,area:Area)=>{ const w=Number(area.width); if (Number.isFinite(w) && w>0 && Math.abs(w-this.paneWidth)>0.5) this.paneWidth=w; })
     Column() {}.width(0).height(0)
