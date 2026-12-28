@@ -1,6 +1,7 @@
 package keptwatch
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
@@ -70,19 +71,34 @@ func ParseWakeBy(raw string, now time.Time, loc *time.Location) (time.Time, erro
 // parseWakeByRelative accepts a whole-day suffix ("1d", "2D") and otherwise the standard Go duration syntax.
 func parseWakeByRelative(raw string) (time.Duration, bool) {
 	if day, ok := strings.CutSuffix(raw, "d"); ok {
-		if n, err := strconv.Atoi(strings.TrimSpace(day)); err == nil && n > 0 {
-			return time.Duration(n) * 24 * time.Hour, true
-		}
+		return parseWakeByDays(day)
 	}
 	if day, ok := strings.CutSuffix(raw, "D"); ok {
-		if n, err := strconv.Atoi(strings.TrimSpace(day)); err == nil && n > 0 {
-			return time.Duration(n) * 24 * time.Hour, true
-		}
+		return parseWakeByDays(day)
 	}
 	if d, err := time.ParseDuration(raw); err == nil && d > 0 {
 		return d, true
 	}
 	return 0, false
+}
+
+func parseWakeByDays(day string) (time.Duration, bool) {
+	const maxDurationDays = int64(math.MaxInt64 / (24 * time.Hour))
+	s := strings.TrimSpace(day)
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(s, "-") {
+			return time.Duration(math.MaxInt64), true
+		}
+		return 0, false
+	}
+	if n <= 0 {
+		return 0, false
+	}
+	if n > maxDurationDays {
+		return time.Duration(math.MaxInt64), true
+	}
+	return time.Duration(n) * 24 * time.Hour, true
 }
 
 func checkWakeByRange(deadline, now time.Time, raw string) (time.Time, error) {

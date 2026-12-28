@@ -1,9 +1,12 @@
 package keptwatch
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
+
+	"pgregory.net/rapid"
 )
 
 func boolPtr(v bool) *bool { return &v }
@@ -242,4 +245,53 @@ func TestNextSlotRearmedFarDeadlineDoesNotBlockBurst(t *testing.T) {
 	if buggy.Before(now.Add(90 * time.Minute)) {
 		t.Fatalf("stale NotBefore should reproduce the block (slot ~13:00), got %v", buggy)
 	}
+}
+
+func TestParseWakeByRejectsOverflowingDays(t *testing.T) {
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	for _, raw := range []string{"106752d", "213504d", "213504D", "427008d"} {
+		got, err := ParseWakeBy(raw, now, time.UTC)
+		if err == nil {
+			t.Fatalf("ParseWakeBy(%q) unexpectedly succeeded with %v (int64 duration overflow)", raw, got)
+		}
+		if !strings.Contains(err.Error(), "too far") {
+			t.Fatalf("ParseWakeBy(%q) err = %q, want 'too far'", raw, err.Error())
+		}
+	}
+}
+
+func TestParseWakeByDayBoundsProperty(t *testing.T) {
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	rapid.Check(t, func(rt *rapid.T) {
+		var days int
+		switch rapid.IntRange(0, 2).Draw(rt, "bucket") {
+		case 0:
+			days = rapid.IntRange(1, 20).Draw(rt, "smallDays")
+		case 1:
+			days = rapid.IntRange(106750, 213510).Draw(rt, "wrapDays")
+		default:
+			days = rapid.IntRange(213511, 10_000_000).Draw(rt, "hugeDays")
+		}
+		suffix := rapid.SampledFrom([]string{"d", "D"}).Draw(rt, "suffix")
+		raw := fmt.Sprintf("%d%s", days, suffix)
+
+		got, err := ParseWakeBy(raw, now, time.UTC)
+		maxDays := int(MaxWakeBy / (24 * time.Hour))
+		if days <= maxDays {
+			if err != nil {
+				rt.Fatalf("ParseWakeBy(%q) unexpected err: %v", raw, err)
+			}
+			want := now.Add(time.Duration(days) * 24 * time.Hour)
+			if !got.Equal(want) {
+				rt.Fatalf("ParseWakeBy(%q) = %v, want %v", raw, got, want)
+			}
+			return
+		}
+		if err == nil {
+			rt.Fatalf("ParseWakeBy(%q) accepted out-of-range day count as %v", raw, got)
+		}
+		if !strings.Contains(err.Error(), "too far") {
+			rt.Fatalf("ParseWakeBy(%q) err = %q, want 'too far'", raw, err.Error())
+		}
+	})
 }
