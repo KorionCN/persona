@@ -12,7 +12,7 @@ import { hubHas, useStore } from "../../lib/store";
 import type { Session } from "../../lib/types";
 import { Button, toast } from "../../ui/atoms";
 
-/** While a switch waits, and while the chat works: another device may queue, change or cancel one. */
+/** While a switch waits, and while the chat works or nothing was read yet: another device may queue, change or cancel one. */
 const WAITING_READ_MS = 4_000;
 const WORKING_READ_MS = 15_000;
 
@@ -50,6 +50,7 @@ function Notice({ session, history }: { session: Session; history?: string }) {
   const waiting = state?.queued_switch;
   const name = useTargetName(session, waiting);
   const working = session.status === "working";
+  const unread = !state;
   const held = session.undelivered?.filter((m) => m.reason === "switch_pending").length ?? 0;
   const phase = waiting?.phase ?? "";
   // Which state an answer belongs to: a slower, earlier read never replaces a later one.
@@ -73,7 +74,7 @@ function Notice({ session, history }: { session: Session; history?: string }) {
   }, [session.status, session.state, session.launcher, held]);
   useEffect(() => () => { reads.current++; }, []);
   useEffect(() => {
-    const every = phase === "queued" || phase === "switching" ? WAITING_READ_MS : working ? WORKING_READ_MS : 0;
+    const every = phase === "queued" || phase === "switching" ? WAITING_READ_MS : working || unread ? WORKING_READ_MS : 0;
     const visible = () => { if (document.visibilityState === "visible") void read.current(); };
     const changed = (e: Event) => { if ((e as CustomEvent<string>).detail === `${mid}/${sid}`) void read.current(); };
     const timer = every ? setInterval(visible, every) : undefined;
@@ -84,7 +85,7 @@ function Notice({ session, history }: { session: Session; history?: string }) {
       document.removeEventListener("visibilitychange", visible);
       window.removeEventListener(QUEUED_SWITCH_EVENT, changed);
     };
-  }, [mid, sid, phase, working]);
+  }, [mid, sid, phase, working, unread]);
   // It left because the chat moved on, not because it was cancelled or replaced.
   const last = useRef<{ epoch: number; name: string; operation: string }>(undefined);
   useEffect(() => {

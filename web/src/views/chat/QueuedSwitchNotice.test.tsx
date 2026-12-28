@@ -114,6 +114,20 @@ describe("QueuedSwitchNotice", () => {
     expect(toast).not.toHaveBeenCalled();
   });
 
+  it("asks again when an idle chat could not be read on opening, and stops once it could", async () => {
+    queued = waiting({ phase: "failed", error: "The chosen computer is offline." });
+    const answer = globalThis.fetch;
+    vi.stubGlobal("fetch", vi.fn(async () => json({ error: "slow" }, 500)));
+    await show(chat({ status: "idle", state: "idle" }));
+    expect(notice()).toBeNull();
+    vi.stubGlobal("fetch", answer);
+    await later(15_000);
+    expect(notice()?.textContent).toContain("The chosen computer is offline.");
+    const read = calls.length;
+    await later(60_000);
+    expect(calls).toHaveLength(read);
+  });
+
   it("follows what another device queued, changed or cancelled", async () => {
     queued = undefined;
     await show();
