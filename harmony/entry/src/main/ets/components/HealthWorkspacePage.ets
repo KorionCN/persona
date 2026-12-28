@@ -62,24 +62,43 @@ export struct HealthWorkspacePage {
   private active: boolean = false;
   private routedKey: string = '';
   private pickerRevision: number = 0;
+  private openRevision: number = 0;
+  private sendRevision: number = 0;
+  private memorySaveRevision: number = 0;
+  private refreshRevision: number = 0;
+
+  private openWorkspace(): void {
+    if (!this.active) return;
+    const owner = this.model;
+    const generation = owner.connectionGeneration();
+    const scope = owner.scope();
+    const revision = ++this.openRevision;
+    this.workspace.open(owner).then(() => {
+      if (!this.active || revision !== this.openRevision || this.model !== owner || !owner.owns(generation, scope)) return;
+      this.routeRow();
+    }).catch(() => undefined);
+  }
 
   aboutToAppear(): void {
     this.active = true; this.routedKey = ''; this.pickerRevision++;
+    this.openRevision++; this.sendRevision++; this.memorySaveRevision++; this.refreshRevision++;
     this.syncRowBindings();
-    this.workspace.open(this.model).then(() => this.routeRow()).catch(() => undefined);
+    this.openWorkspace();
   }
   aboutToDisappear(): void {
-    this.active = false; this.pickerRevision++; this.pickerBusy = false; this.pickerError = ''; this.workspace.hide();
+    this.active = false;
+    this.pickerRevision++; this.openRevision++; this.sendRevision++; this.memorySaveRevision++; this.refreshRevision++;
+    this.pickerBusy = false; this.pickerError = ''; this.editingMemory = false; this.refreshing = false;
+    this.workspace.hide();
   }
 
-  @Monitor('row') rowChanged(): void { if (this.active) this.workspace.open(this.model).then(() => this.routeRow()).catch(() => undefined); }
-  @Monitor('list') listChanged(): void { if (this.active) this.workspace.open(this.model).then(() => this.routeRow()).catch(() => undefined); }
-  @Monitor('model.profile') profileChanged(): void {
-    this.pickerRevision++; this.pickerBusy = false; this.pickerError = '';
+  @Monitor('row') rowChanged(): void { if (this.active) this.openWorkspace(); }
+  @Monitor('list') listChanged(): void { if (this.active) this.openWorkspace(); }
+  @Monitor('model', 'model.profile', 'model.demo') profileChanged(): void {
+    this.pickerRevision++; this.openRevision++; this.sendRevision++; this.memorySaveRevision++; this.refreshRevision++;
+    this.pickerBusy = false; this.pickerError = ''; this.editingMemory = false; this.refreshing = false; this.routedKey = '';
     this.syncRowBindings();
-    if (this.active) {
-      this.workspace.open(this.model).then(() => this.routeRow()).catch(() => undefined);
-    }
+    if (this.active) this.openWorkspace();
   }
   @Monitor('model.connected', 'model.features') connectionChanged(): void {
     if (!this.active) return;
@@ -101,10 +120,45 @@ export struct HealthWorkspacePage {
 
   private send(text: string): void {
     if (!text.trim() || !this.active || this.workspace.busy || this.pickerBusy) return;
+    const owner = this.model;
+    const generation = owner.connectionGeneration();
+    const scope = owner.scope();
+    const revision = ++this.sendRevision;
     Haptics.tap();
     this.workspace.startConversation(text).then((row: ResourceRow | undefined) => {
-      if (row && this.active && this.workspace.isHealthConversation(row)) this.onChat(row);
+      if (!row || !this.active || revision !== this.sendRevision || this.model !== owner || !owner.owns(generation, scope)) return;
+      if (this.workspace.isHealthConversation(row)) this.onChat(row);
     }).catch(() => undefined);
+  }
+
+  private saveSelectedMemory(): void {
+    if (!this.active || !this.editingMemory || !this.workspace.selectedMemory) return;
+    const owner = this.model;
+    const generation = owner.connectionGeneration();
+    const scope = owner.scope();
+    const targetName = this.workspace.selectedMemory.name;
+    const revision = ++this.memorySaveRevision;
+    this.workspace.saveMemory().then((saved: boolean) => {
+      if (!saved || !this.active || revision !== this.memorySaveRevision || this.model !== owner ||
+        !owner.owns(generation, scope) || this.workspace.selectedMemory?.name !== targetName) {
+        return;
+      }
+      Haptics.success();
+      this.editingMemory = false;
+    }).catch(() => false);
+  }
+
+  private triggerRefresh(): void {
+    if (!this.active) {
+      this.refreshing = false;
+      return;
+    }
+    const revision = ++this.refreshRevision;
+    this.refreshing = true;
+    (this.model.connected ? this.workspace.refresh().catch(() => undefined) : Promise.resolve())
+      .finally(() => {
+        if (revision === this.refreshRevision) this.refreshing = false;
+      });
   }
 
   private routeRow(): void {
@@ -127,12 +181,12 @@ export struct HealthWorkspacePage {
     }
   }
 
-  private pickerOwner(scope: string, manager: string): boolean {
-    return this.active && this.model.scope() === scope && this.model.profile.manager === manager;
+  private pickerOwner(owner: ClientModel, generation: number, scope: string, manager: string): boolean {
+    return this.active && this.model === owner && owner.owns(generation, scope) && owner.profile.manager === manager;
   }
 
-  private pickerCurrent(scope: string, manager: string, revision: number): boolean {
-    return revision === this.pickerRevision && this.pickerOwner(scope, manager);
+  private pickerCurrent(owner: ClientModel, generation: number, scope: string, manager: string, revision: number): boolean {
+    return revision === this.pickerRevision && this.pickerOwner(owner, generation, scope, manager);
   }
 
   private reportName(uri: string): string {
@@ -175,7 +229,8 @@ export struct HealthWorkspacePage {
   }
 
   private async pickReportDocuments(): Promise<void> {
-    const scope = this.model.scope(), manager = this.model.profile.manager;
+    if (!this.active || this.pickerBusy) return;
+    const owner = this.model, generation = owner.connectionGeneration(), scope = owner.scope(), manager = owner.profile.manager;
     const revision = ++this.pickerRevision;
     this.pickerBusy = true; this.pickerError = '';
     try {
@@ -183,23 +238,24 @@ export struct HealthWorkspacePage {
       options.maxSelectNumber = HEALTH_REPORT_SELECTION_LIMIT;
       options.fileSuffixFilters = ['PDF (.pdf)|.pdf'];
       const uris = await new picker.DocumentViewPicker(this.getUIContext().getHostContext() as common.UIAbilityContext).select(options);
-      if (!this.pickerCurrent(scope, manager, revision)) return;
+      if (!this.pickerCurrent(owner, generation, scope, manager, revision)) return;
       for (const uri of uris) {
-        if (!this.pickerCurrent(scope, manager, revision)) return;
+        if (!this.pickerCurrent(owner, generation, scope, manager, revision)) return;
         const report = await this.readReport(uri);
-        if (!this.pickerCurrent(scope, manager, revision)) return;
+        if (!this.pickerCurrent(owner, generation, scope, manager, revision)) return;
         const path = await this.workspace.uploadReport(report.name, report.bytes);
-        if (!this.pickerCurrent(scope, manager, revision)) return;
+        if (!this.pickerCurrent(owner, generation, scope, manager, revision)) return;
         if (!path) return;
         this.appendReportPath(path);
       }
     } catch (failure) {
-      if (this.pickerCurrent(scope, manager, revision)) this.pickerError = this.reportPickerError(failure as Error);
-    } finally { if (this.pickerCurrent(scope, manager, revision)) this.pickerBusy = false; }
+      if (this.pickerCurrent(owner, generation, scope, manager, revision)) this.pickerError = this.reportPickerError(failure as Error);
+    } finally { if (revision === this.pickerRevision) this.pickerBusy = false; }
   }
 
   private async pickReportPhotos(): Promise<void> {
-    const scope = this.model.scope(), manager = this.model.profile.manager;
+    if (!this.active || this.pickerBusy) return;
+    const owner = this.model, generation = owner.connectionGeneration(), scope = owner.scope(), manager = owner.profile.manager;
     const revision = ++this.pickerRevision;
     const host = this.getUIContext().getHostContext();
     if (!host) { this.pickerError = 'health_report_file_read_failed'; return; }
@@ -210,52 +266,52 @@ export struct HealthWorkspacePage {
       options.MIMEType = photoAccessHelper.PhotoViewMIMETypes.IMAGE_TYPE;
       options.maxSelectNumber = HEALTH_REPORT_SELECTION_LIMIT;
       const selected = await new photoAccessHelper.PhotoViewPicker().select(options);
-      if (!this.pickerCurrent(scope, manager, revision)) return;
+      if (!this.pickerCurrent(owner, generation, scope, manager, revision)) return;
       helper = photoAccessHelper.getPhotoAccessHelper(host as common.UIAbilityContext);
       for (const uri of selected.photoUris) {
-        if (!this.pickerCurrent(scope, manager, revision)) return;
+        if (!this.pickerCurrent(owner, generation, scope, manager, revision)) return;
         const predicates = new dataSharePredicates.DataSharePredicates().equalTo('uri', uri);
         const result = await helper.getAssets({ fetchColumns: ['uri', 'display_name', 'media_type'], predicates: predicates });
         let asset: photoAccessHelper.PhotoAsset | undefined;
         try {
-          if (!this.pickerCurrent(scope, manager, revision)) return;
+          if (!this.pickerCurrent(owner, generation, scope, manager, revision)) return;
           if (result.getCount() !== 1) throw new Error('health_report_file_read_failed');
           asset = await result.getFirstObject();
         } finally { result.close(); }
-        if (!this.pickerCurrent(scope, manager, revision)) return;
+        if (!this.pickerCurrent(owner, generation, scope, manager, revision)) return;
         if (!asset || asset.photoType !== photoAccessHelper.PhotoType.IMAGE || asset.uri !== uri) throw new Error('health_report_file_read_failed');
         const report = await this.readReport(asset.uri, asset.displayName || this.reportName(asset.uri));
-        if (!this.pickerCurrent(scope, manager, revision)) return;
+        if (!this.pickerCurrent(owner, generation, scope, manager, revision)) return;
         const path = await this.workspace.uploadReport(report.name, report.bytes);
-        if (!this.pickerCurrent(scope, manager, revision)) return;
+        if (!this.pickerCurrent(owner, generation, scope, manager, revision)) return;
         if (!path) return;
         this.appendReportPath(path);
       }
     } catch (failure) {
-      if (this.pickerCurrent(scope, manager, revision)) this.pickerError = this.reportPickerError(failure as Error);
+      if (this.pickerCurrent(owner, generation, scope, manager, revision)) this.pickerError = this.reportPickerError(failure as Error);
     } finally {
       try { await helper?.release(); } catch (_) {}
-      if (this.pickerCurrent(scope, manager, revision)) this.pickerBusy = false;
+      if (revision === this.pickerRevision) this.pickerBusy = false;
     }
   }
 
   private confirmDeleteMemory(file: HealthMemoryFile): void {
     if (!this.workspace.canEditMemory() || this.workspace.selectedMemory?.name !== file.name) return;
-    const generation = this.model.connectionGeneration(), scope = this.model.scope(), target = file.name;
+    const owner = this.model, generation = owner.connectionGeneration(), scope = owner.scope(), target = file.name;
     this.getUIContext().showAlertDialog({ title: tr('health_memory_delete_title'), message: file.name,
       primaryButton: { value: tr('cancel'), action: () => {} },
       secondaryButton: { value: tr('delete'), action: () => {
-        if (!this.active || !this.model.owns(generation, scope) || this.workspace.selectedMemory?.name !== target) return;
+        if (!this.active || this.model !== owner || !owner.owns(generation, scope) || this.workspace.selectedMemory?.name !== target) return;
         this.workspace.deleteMemory().catch(() => false);
       } } });
   }
 
   private confirmDeleteReport(report: HealthReport): void {
-    const generation = this.model.connectionGeneration(), scope = this.model.scope(), target = report.row.key();
+    const owner = this.model, generation = owner.connectionGeneration(), scope = owner.scope(), target = report.row.key();
     this.getUIContext().showAlertDialog({ title: tr('health_report_delete_title'), message: tr('health_report_delete_message'),
       primaryButton: { value: tr('cancel'), action: () => {} },
       secondaryButton: { value: tr('delete'), action: () => {
-        if (!this.active || !this.model.owns(generation, scope) || !this.workspace.reports.some((item: HealthReport) => item.row.key() === target)) return;
+        if (!this.active || this.model !== owner || !owner.owns(generation, scope) || !this.workspace.reports.some((item: HealthReport) => item.row.key() === target)) return;
         this.workspace.deleteReport(report).catch(() => false);
       } } });
   }
@@ -309,7 +365,7 @@ export struct HealthWorkspacePage {
             this.editingMemory = false; this.workspace.openMemory(binding.value);
           })
           Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('save')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('save', true)]) }.attributeModifier(ButtonStyles.iconPrimary).accessibilityText(tr('save')).bindTips(tr('save')).enabled(this.workspace.canSaveMemory())
-            .onClick(() => this.workspace.saveMemory().then((saved: boolean) => { if (saved) { Haptics.success(); this.editingMemory = false; } }).catch(() => false))
+            .onClick(() => this.saveSelectedMemory())
             .id('health.memory.save')
           this.memoryDeleteButton(binding)
         }.width('100%')
@@ -523,9 +579,7 @@ export struct HealthWorkspacePage {
         .width('100%').alignItems(HorizontalAlign.Start)
     }.scrollable(ScrollDirection.Vertical).scrollBar(BarState.Off).height('100%').width('100%')
     }.layoutWeight(1).width('100%').onRefreshing(() => {
-      this.refreshing = true;
-      (this.model.connected ? this.workspace.refresh().catch(() => undefined) : Promise.resolve())
-        .finally(() => { this.refreshing = false; });
+      this.triggerRefresh();
     }).overlay(this.healthBottomScrim(), { align: Alignment.Bottom })
   }
 
