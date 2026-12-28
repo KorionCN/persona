@@ -6,8 +6,6 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
-	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/exitline"
-	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
 
 func TestApplicabilityAutoHardHotOverflowDoesNotCrowdSeedsOrPrinciples(t *testing.T) {
