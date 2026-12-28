@@ -568,6 +568,7 @@ export class QuotaTileExpiry {
   private active: boolean = false;
   private timer: number = -1;
   private deadline: number = 0;
+  private generation: number = 0;
   private refresh: (() => void) | null = null;
 
   watch(accounts: ResourcesQuotaAccountInput[], now: number, changed: (tile: ResourcesQuotaTileSummary | null) => void): void {
@@ -584,12 +585,16 @@ export class QuotaTileExpiry {
     this.clear();
     let next = Number.POSITIVE_INFINITY;
     for (const deadline of deadlines) {
-      if (deadline > now) next = Math.min(next, deadline);
+      if (Number.isFinite(deadline) && deadline > now) next = Math.min(next, deadline);
     }
     if (!Number.isFinite(next)) return;
     this.deadline = next;
     this.refresh = (): void => {
       const at = Date.now();
+      if (at < this.deadline) {
+        this.schedule();
+        return;
+      }
       this.watchDeadlines(deadlines, at, changed);
       changed(at);
     };
@@ -603,16 +608,28 @@ export class QuotaTileExpiry {
   }
 
   clear(): void {
+    this.generation++;
     this.refresh = null;
     this.schedule();
   }
 
   private schedule(): void {
+    this.generation++;
     if (this.timer !== -1) clearTimeout(this.timer);
     this.timer = -1;
     if (!this.active || !this.refresh) return;
+    const gen = this.generation;
     const delay = Math.max(0, Math.min(2147483647, this.deadline - Date.now()));
-    this.timer = setTimeout(() => { this.refresh?.(); }, delay);
+    this.timer = setTimeout(() => {
+      if (gen !== this.generation) return;
+      this.timer = -1;
+      if (!this.active || !this.refresh) return;
+      if (Date.now() < this.deadline) {
+        this.schedule();
+        return;
+      }
+      this.refresh();
+    }, delay);
   }
 }
 
