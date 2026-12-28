@@ -50,6 +50,7 @@ export type StreamEvent =
 
 export const SILENCE_MS = 3000;
 export const OPENING_MS = 15_000;
+const MAX_BEGAN_ENTRIES = 256;
 
 /** WebCodecs' decoder, with each output handed on as a picture (its `decode` takes an EncodedVideoChunk). */
 export const webCodecsDecoder: DecoderMaker = (output, error) => {
@@ -77,7 +78,7 @@ export class ScreenVideoStream {
   private heardAny = false;
   private quiet = false;
   private over = false;
-  private watch: ReturnType<typeof setInterval>;
+  private watch: ReturnType<typeof setInterval> | null = null;
   /** When each frame went into the decoder, by its number (the chunk's timestamp). */
   private began = new Map<number, number>();
   private newest: { picture: Picture; decodeMs: number } | null = null;
@@ -102,11 +103,18 @@ export class ScreenVideoStream {
     this.heardAt = this.now();
     transport.onBytes = (b) => this.bytes(b);
     transport.onClosed = (refused) => this.finish(refused === "busy" ? "busy" : "closed");
-    transport.send(encode(start));
+    try {
+      transport.send(encode(start));
+    } catch {
+      this.finish("closed");
+      return;
+    }
+    if (this.over) return;
     this.watch = setInterval(() => {
+      if (this.over) return;
       const limit = this.heardAny ? (this.opts.silenceMs ?? SILENCE_MS) : (this.opts.openingMs ?? OPENING_MS);
       if (!this.quiet && this.now() - this.heardAt > limit) return this.finish("silent");
-      if (!this.quiet && this.tiers) this.apply(this.tiers.tick(this.nowMicros())); // the tier's 250 ms decision
+      if (this.heardAny && !this.quiet && this.tiers) this.apply(this.tiers.tick(this.nowMicros())); // the tier's 250 ms decision
     }, 250);
   }
 
@@ -129,7 +137,12 @@ export class ScreenVideoStream {
 
   /** `update` to the helper: pause, a new cap or frame rate. */
   send(update: Omit<Update, "type">): void {
-    if (!this.over) this.transport.send(encode({ type: "update", ...update }));
+    if (this.over) return;
+    try {
+      this.transport.send(encode({ type: "update", ...update }));
+    } catch {
+      this.finish("closed");
+    }
   }
 
   /** A tier the policy chose: to the helper, then to the link; before the first frame after `hello`, the newest waits
@@ -158,7 +171,10 @@ export class ScreenVideoStream {
   }
 
   private stop() {
-    clearInterval(this.watch);
+    if (this.watch !== null) {
+      clearInterval(this.watch);
+      this.watch = null;
+    }
     this.newest?.picture.close();
     this.newest = null;
     this.began.clear();
@@ -216,7 +232,7 @@ export class ScreenVideoStream {
           this.codec = m.codec;
           this.framed = false; // a new capture: its first frame says it runs
           this.held = null;
-          this.newDecoder();
+          if (!this.newDecoder()) return;
           this.onEvent({ type: "hello", hello: m });
           if (this.over) return;
           if (this.tiers) this.apply(this.tiers.hello(m, this.nowMicros() / 1_000_000));
@@ -234,7 +250,13 @@ export class ScreenVideoStream {
         }
         case "frame": {
           this.heard();
-          this.transport.send(encode({ type: "report", last_frame: m.number, capture_micros: m.capture_micros, arrival_micros: this.nowMicros(), bytes_since_last: this.sinceReport, flags: 0 }));
+          if (!this.decoder || !this.configured) return this.finish("undecodable");
+          try {
+            this.transport.send(encode({ type: "report", last_frame: m.number, capture_micros: m.capture_micros, arrival_micros: this.nowMicros(), bytes_since_last: this.sinceReport, flags: 0 }));
+          } catch {
+            return this.finish("closed");
+          }
+          if (this.over) return;
           this.sinceReport = 0;
           if (!this.framed) {
             this.framed = true;
@@ -245,8 +267,12 @@ export class ScreenVideoStream {
           }
           // Only the read's first message can have begun in an earlier read.
           this.tiers?.frame(m.capture_micros, arrived, first ? waiting : null, raw.body.length + 5, (m.flags & FRAME_REFINEMENT) !== 0, (m.flags & FRAME_KEYFRAME) !== 0);
-          if (!this.decoder || !this.configured) return this.finish("undecodable");
           this.began.set(m.number, this.now());
+          while (this.began.size > MAX_BEGAN_ENTRIES) {
+            const oldest = this.began.keys().next().value;
+            if (oldest === undefined) break;
+            this.began.delete(oldest);
+          }
           try {
             this.decoder.decode({ type: m.flags & 1 ? "key" : "delta", timestamp: m.number, data: m.sample });
           } catch {
@@ -281,24 +307,32 @@ export class ScreenVideoStream {
     }
   }
 
-  private newDecoder() {
+  private newDecoder(): boolean {
     this.newest?.picture.close();
     this.newest = null;
+    const prev = this.decoder;
+    this.decoder = null;
     try {
-      this.decoder?.close();
+      prev?.close();
     } catch {
       // closed already
     }
     this.configured = false;
     this.began.clear();
     const make = this.opts.makeDecoder ?? webCodecsDecoder;
-    const decoder: Decoder = make(
-      (picture) => this.decoded(decoder, picture),
-      () => {
-        if (decoder === this.decoder) this.finish("undecodable");
-      },
-    );
-    this.decoder = decoder;
+    try {
+      const decoder: Decoder = make(
+        (picture) => this.decoded(decoder, picture),
+        () => {
+          if (decoder === this.decoder) this.finish("undecodable");
+        },
+      );
+      this.decoder = decoder;
+      return true;
+    } catch {
+      this.finish("undecodable");
+      return false;
+    }
   }
 
   /** A picture came out: the newest of a burst is handed on once the decoder has nothing more queued. */
@@ -314,7 +348,7 @@ export class ScreenVideoStream {
     queueMicrotask(() => {
       this.flushQueued = false;
       const n = this.newest;
-      if (!n || this.over) return;
+      if (!n || this.over || from !== this.decoder) return;
       if (this.decoder && this.decoder.decodeQueueSize > 0) return; // more on the way: the newest of them shows
       this.newest = null;
       this.onEvent({ type: "picture", picture: n.picture, decodeMs: n.decodeMs });
@@ -346,8 +380,21 @@ export function relayTransport(url: string, opts?: { token?: string }): VideoTra
   const t: VideoTransport = {
     send: (b) => {
       if (closed || (ws && ws.readyState >= WebSocket.CLOSING)) return;
-      if (ws && ws.readyState === WebSocket.OPEN) ws.send(b);
-      else queue.push(b);
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(b);
+        } catch {
+          const sock = ws;
+          failAsync();
+          try {
+            sock.close();
+          } catch {
+            // already closed
+          }
+        }
+      } else {
+        queue.push(b);
+      }
     },
     close: () => {
       closedByCaller = true;
@@ -390,7 +437,16 @@ export function relayTransport(url: string, opts?: { token?: string }): VideoTra
         queue.length = 0;
         return;
       }
-      for (const b of queue.splice(0)) sock.send(b);
+      try {
+        for (const b of queue.splice(0)) sock.send(b);
+      } catch {
+        failAsync();
+        try {
+          sock.close();
+        } catch {
+          // already closed
+        }
+      }
     };
     sock.onmessage = (e) => {
       if (!closed && e.data instanceof ArrayBuffer) t.onBytes(new Uint8Array(e.data));
@@ -416,7 +472,7 @@ export function relayTransport(url: string, opts?: { token?: string }): VideoTra
     void signSocketURL(url, { signal: ac.signal, token: opts?.token })
       .then(attach)
       .catch(() => {
-        if (!closed) {
+        if (!closed && !closedByCaller) {
           closed = true;
           queue.length = 0;
           t.onClosed();
