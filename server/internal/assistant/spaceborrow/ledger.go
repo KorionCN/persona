@@ -76,12 +76,13 @@ func (l *ledger) open(session string) (record, bool) {
 	return rs[len(rs)-1], true
 }
 
-// closeAt notes an owner's message at seq in session: it ends every open borrow turn that started before it.
+// closeAt notes an owner's message at seq in session: it bounds every borrow turn that started before seq to the
+// earliest owner message after its start, even when a newer turn (such as KBWrite's lastTurn) was observed first.
 func (l *ledger) closeAt(session string, seq int) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	for i, r := range l.m[session] {
-		if r.end == 0 && r.start < seq {
+		if r.start < seq && (r.end == 0 || seq < r.end) {
 			l.m[session][i].end = seq
 		}
 	}
