@@ -89,7 +89,7 @@ func (t *tencent) get(ctx context.Context, u string, fresh time.Duration) ([]byt
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if len(t.cache) >= cacheKeep {
+	if _, exists := t.cache[u]; !exists && len(t.cache) >= cacheKeep {
 		var oldest string
 		for k, v := range t.cache {
 			if oldest == "" || v.at.Before(t.cache[oldest].at) {
@@ -123,6 +123,9 @@ func (t *tencent) fetch(ctx context.Context, u string) ([]byte, error) {
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, tencentMaxBody+1))
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, fmt.Errorf("读腾讯行情的回答出错：%w", err)
 	}
 	if len(body) > tencentMaxBody {
@@ -364,7 +367,7 @@ func (s *txMarket) parseQuote(sym string, f []string) (Quote, bool) {
 		layout, kind, q.Currency, q.Turnover = "2006-01-02 15:04:05", at(56), at(35), num(37)
 		if c := at(2); c != "" {
 			s.t.mu.Lock()
-			if len(s.t.usCode) >= usCodeKeep {
+			if _, exists := s.t.usCode[sym]; !exists && len(s.t.usCode) >= usCodeKeep {
 				clear(s.t.usCode)
 			}
 			s.t.usCode[sym] = c
@@ -569,6 +572,9 @@ func (s *txMarket) Candles(ctx context.Context, sym, bar string, n int, fresh ti
 	if !contains(s.Bars(), bar) {
 		return nil, fmt.Errorf("%s没有 %s 的 K 线", s.Name(), barTitle(bar))
 	}
+	if n <= 0 && bar != "T" {
+		return nil, nil
+	}
 	if s.m == mUS {
 		// the bars need the exchange suffix, which a quote tells
 		s.t.mu.Lock()
@@ -738,6 +744,7 @@ func (s *txMarket) minutes(ctx context.Context, code string, fresh time.Duration
 		price, err3 := strconv.ParseFloat(f[1], 64)
 		cum, err4 := strconv.ParseFloat(f[2], 64)
 		if err1 != nil || err2 != nil || err3 != nil || err4 != nil ||
+			hh < 0 || hh > 23 || mm < 0 || mm > 59 ||
 			math.IsNaN(price) || math.IsInf(price, 0) || math.IsNaN(cum) || math.IsInf(cum, 0) || price == 0 {
 			continue
 		}
