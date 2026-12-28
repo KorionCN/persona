@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/nwverse/persona/sdk/go/wire"
@@ -194,20 +195,16 @@ func resolvePlaceholders(text string, mentions []mention) string {
 	return strings.TrimSpace(text)
 }
 
-// extractPostText walks a post body: title first, then every paragraph's text and at runs in order.
+// extractPostText walks a post body: title first, then every paragraph's text, link, and at runs in order.
+// It handles both Feishu's flat inbound im.message.receive_v1 post shape ({"title":..., "content":[...]})
+// and locale-wrapped post shapes ({"zh_cn": {...}}, {"en_us": {...}}, or any other locale key).
 func extractPostText(content string, mentions []mention) (string, error) {
-	var raw struct {
-		ZhCN    *postBody `json:"zh_cn"`
-		EnUS    *postBody `json:"en_us"`
-		JaJP    *postBody `json:"ja_jp"`
-		Default *postBody `json:"default"`
-	}
-	if err := json.Unmarshal([]byte(content), &raw); err != nil {
+	body, err := unwrapPostBody(content)
+	if err != nil {
 		return "", err
 	}
-	body := firstNonNil(raw.ZhCN, raw.EnUS, raw.JaJP, raw.Default)
 	if body == nil {
-		// Unknown locale shape: keep every text node in document order.
+		// Unknown non-post shape: keep every text node deterministically.
 		return extractAnyText(content, mentions), nil
 	}
 	var parts []string
@@ -218,10 +215,29 @@ func extractPostText(content string, mentions []mention) (string, error) {
 		var line strings.Builder
 		for _, node := range para {
 			switch node.Tag {
-			case "text":
+			case "text", "md", "code_block":
 				line.WriteString(node.Text)
+			case "a":
+				if node.Text != "" {
+					line.WriteString(node.Text)
+				} else if node.Href != "" {
+					line.WriteString(node.Href)
+				}
 			case "at":
-				line.WriteString("@" + node.UserName)
+				name := strings.TrimSpace(node.UserName)
+				if name == "" && node.UserID != "" {
+					for _, m := range mentions {
+						if m.Key == node.UserID || m.ID.OpenID == node.UserID {
+							name = strings.TrimSpace(m.Name)
+							break
+						}
+					}
+				}
+				if name != "" {
+					line.WriteString("@" + name)
+				} else if strings.HasPrefix(node.UserID, "@_") {
+					line.WriteString(node.UserID)
+				}
 			}
 		}
 		if t := strings.TrimSpace(line.String()); t != "" {
@@ -229,6 +245,64 @@ func extractPostText(content string, mentions []mention) (string, error) {
 		}
 	}
 	return resolvePlaceholders(strings.Join(parts, "\n"), mentions), nil
+}
+
+func unwrapPostBody(content string) (*postBody, error) {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(content), &top); err != nil {
+		return nil, err
+	}
+	if len(top) == 0 {
+		return nil, nil
+	}
+	if isFlatPost(top) {
+		var flat postBody
+		if err := json.Unmarshal([]byte(content), &flat); err == nil {
+			return &flat, nil
+		}
+	}
+	for _, locale := range []string{"zh_cn", "en_us", "ja_jp", "default"} {
+		raw, ok := top[locale]
+		if !ok {
+			continue
+		}
+		var b *postBody
+		if err := json.Unmarshal(raw, &b); err == nil && b != nil {
+			return b, nil
+		}
+	}
+	keys := make([]string, 0, len(top))
+	for k := range top {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		var inner map[string]json.RawMessage
+		if json.Unmarshal(top[k], &inner) != nil || !isFlatPost(inner) {
+			continue
+		}
+		var b *postBody
+		if err := json.Unmarshal(top[k], &b); err == nil && b != nil {
+			return b, nil
+		}
+	}
+	return nil, nil
+}
+
+func isFlatPost(obj map[string]json.RawMessage) bool {
+	if raw, ok := obj["content"]; ok {
+		var paras [][]postNode
+		if json.Unmarshal(raw, &paras) == nil && paras != nil {
+			return true
+		}
+	}
+	if raw, ok := obj["title"]; ok {
+		var title string
+		if json.Unmarshal(raw, &title) == nil {
+			return true
+		}
+	}
+	return false
 }
 
 type postBody struct {
@@ -239,20 +313,12 @@ type postBody struct {
 type postNode struct {
 	Tag      string `json:"tag"`
 	Text     string `json:"text"`
+	Href     string `json:"href"`
 	UserName string `json:"user_name"`
 	UserID   string `json:"user_id"`
 }
 
-func firstNonNil(bodies ...*postBody) *postBody {
-	for _, b := range bodies {
-		if b != nil {
-			return b
-		}
-	}
-	return nil
-}
-
-// extractAnyText is the fallback for a post locale the decoder does not know: collect text fields in order.
+// extractAnyText is the fallback for an unrecognized post payload: collect text fields deterministically.
 func extractAnyText(content string, mentions []mention) string {
 	var doc any
 	if err := json.Unmarshal([]byte(content), &doc); err != nil {
@@ -268,8 +334,13 @@ func extractAnyText(content string, mentions []mention) string {
 					texts = append(texts, t)
 				}
 			}
-			for _, vv := range x {
-				walk(vv)
+			keys := make([]string, 0, len(x))
+			for k := range x {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				walk(x[k])
 			}
 		case []any:
 			for _, vv := range x {
