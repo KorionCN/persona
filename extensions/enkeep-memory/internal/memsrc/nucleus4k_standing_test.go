@@ -524,3 +524,32 @@ func TestNucleus4KHardEntryKeepsItsFullCarrier(t *testing.T) {
 		t.Fatalf("full hard carrier was replaced or dropped: %+v", chosen)
 	}
 }
+
+func TestVerifyZeroLossPoolReportsBothSizeEstimates(t *testing.T) {
+	mainText := strings.Repeat("m", 3600)
+	otherText := strings.Repeat("o", 5000)
+	pool := []Entry{
+		{
+			ID: "lr-main-leader", Text: mainText, Status: "active", Standing: true,
+			Who: &settle.WireWho{Mode: settle.WireModeLimited, Executors: []string{"main", "leader"}},
+		},
+		{
+			ID: "lr-other", Text: otherText, Status: "active", Standing: true,
+		},
+	}
+	rep := VerifyZeroLossPool([]string{"lr-main-leader", "lr-other"}, pool, nil)
+	wantTotal := len(mainText) + len("lr-main-leader") + 8 + len(otherText) + len("lr-other") + 8
+	wantOther := len(otherText) + len("lr-other") + 8
+	if rep.Nucleus4KStandingCount != 2 || rep.Nucleus4KStandingBytes != wantTotal {
+		t.Fatalf("total count/bytes = %d/%d, want 2/%d", rep.Nucleus4KStandingCount, rep.Nucleus4KStandingBytes, wantTotal)
+	}
+	if rep.Nucleus4KOtherCount != 1 || rep.Nucleus4KOtherBytes != wantOther {
+		t.Fatalf("other count/bytes = %d/%d, want 1/%d", rep.Nucleus4KOtherCount, rep.Nucleus4KOtherBytes, wantOther)
+	}
+	if !rep.OverMainWatermark || !rep.OverOtherWatermark {
+		t.Fatalf("watermark flags = main:%v other:%v, want both true", rep.OverMainWatermark, rep.OverOtherWatermark)
+	}
+	if !rep.Pass || rep.CoverageRate != 1 {
+		t.Fatalf("size warnings must not fail coverage: %+v", rep)
+	}
+}
