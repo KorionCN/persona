@@ -336,6 +336,7 @@ struct AssistantTopBar: View {
     /// No `BarFog` and no full-width container so trailing empty space passes touches straight to the transcript.
     @inline(never) private func compactFloatingTopBar() -> AnyView {
         let link = model.connection.shown
+        let phone = usesPhoneChatHeader
         let capsule = CompactFloatingTopCapsule {
             Button {
                 Haptics.tap()
@@ -367,17 +368,26 @@ struct AssistantTopBar: View {
                 }
             }
 
-            Menu { AssistantTopBarMenuView(bar: self, link: link) } label: {
+            Menu {
+                if phone { AssistantTopBarMenuView(bar: self, link: link, presentation: .phone) }
+                else { AssistantTopBarMenuView(bar: self, link: link) }
+            } label: {
                 CompactFloatingTopIconLabel(symbol: Theme.Icon.more)
             }
             .labelOnlyMenu()
-            .accessibilityLabel("More")
-            .accessibilityHint("Knowledge, details, copy directory and chat info")
-            .accessibilityIdentifier("assistant-top-more")
+            .accessibilityLabel(phone ? String(localized: "More Actions") : String(localized: "More"))
+            .accessibilityHint(phone ? "" : String(localized: "Knowledge, details, copy directory and chat info"))
+            .accessibilityIdentifier(phone ? "assistant-chat-more" : "assistant-top-more")
             .connectionDetails($showLink)
         }
         .padding(.leading, max(Theme.Space.m, statusRow.leading))
         .padding(.top, Self.topInset)
+        .renameSessionAlert($renaming)
+        .newConversationGroupAlert($creatingGroupFor)
+        .onChange(of: key) {
+            renaming = nil
+            creatingGroupFor = nil
+        }
         .task(id: hint) { await clearHint() }
         return capsule.stackSegment()
     }

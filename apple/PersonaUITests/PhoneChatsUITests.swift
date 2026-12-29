@@ -321,26 +321,82 @@ import XCTest
             app.buttons.matching(NSPredicate(format: "identifier == 'sidebar-conversation' AND label CONTAINS %@", title))
         }
 
+        func historyList() -> XCUIElement {
+            let collection = app.collectionViews.firstMatch
+            if collection.exists { return collection }
+            return app.tables.firstMatch
+        }
+
+        func scrollHistoryToTop() {
+            let list = historyList()
+            let topHeading = item("sidebar-history-pinned")
+            for _ in 0..<4 {
+                if topHeading.exists && topHeading.isHittable { break }
+                list.swipeDown()
+            }
+        }
+
+        func nudge(_ list: XCUIElement, towardUp: Bool) {
+            let start = list.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: towardUp ? 0.65 : 0.35))
+            let end = list.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: towardUp ? 0.35 : 0.65))
+            start.press(forDuration: 0.05, thenDragTo: end)
+        }
+
+        func ensureVisible(_ element: XCUIElement, maxSwipes: Int = 5) -> Bool {
+            if element.exists && element.isHittable { return true }
+            let list = historyList()
+            for _ in 0..<maxSwipes {
+                nudge(list, towardUp: true)
+                if element.exists && element.isHittable { return true }
+            }
+            for _ in 0..<maxSwipes {
+                nudge(list, towardUp: false)
+                if element.exists && element.isHittable { return true }
+            }
+            return element.exists && element.isHittable
+        }
+
         func assertRowBetween(
             _ title: String,
             after upper: XCUIElement,
             before lower: XCUIElement?,
+            scroll: Bool = false,
             timeout: TimeInterval = 10,
             file: StaticString = #filePath,
             line: UInt = #line
         ) async throws {
             let matches = conversationRows(titled: title)
             let row = matches.firstMatch
+            if scroll {
+                _ = ensureVisible(row)
+            }
+            let list = historyList()
+            var scrollSteps = 0
             let deadline = ContinuousClock.now + .seconds(timeout)
             while ContinuousClock.now < deadline {
-                if matches.count == 1, row.exists, upper.exists {
+                let rowExists = row.exists
+                let upperExists = upper.exists
+                let lowerExists = lower?.exists ?? true
+                if matches.count == 1, rowExists, upperExists, lowerExists {
                     let y = row.frame.midY
                     if y > upper.frame.maxY {
                         if let lower {
-                            if lower.exists && y < lower.frame.minY { return }
+                            if y < lower.frame.minY { return }
                         } else {
                             return
                         }
+                    }
+                }
+                if scroll, scrollSteps < 8 {
+                    scrollSteps += 1
+                    if !upperExists {
+                        nudge(list, towardUp: false)
+                    } else if !rowExists || !lowerExists {
+                        nudge(list, towardUp: true)
+                    } else if row.frame.midY <= upper.frame.maxY {
+                        nudge(list, towardUp: false)
+                    } else if let lower, row.frame.midY >= lower.frame.minY {
+                        nudge(list, towardUp: true)
                     }
                 }
                 try await Task.sleep(for: .milliseconds(100))
@@ -373,11 +429,13 @@ import XCTest
 
         try await assertRowBetween("每周健身计划", after: pinnedHeading, before: travelHeader)
         try await assertRowBetween("京都五天行程", after: travelHeader, before: decorHeader)
-        try await assertRowBetween("阳台种什么好养", after: chatsHeading, before: nil)
+        try await assertRowBetween("阳台种什么好养", after: chatsHeading, before: nil, scroll: true)
+        scrollHistoryToTop()
 
         let tripRow = conversationRows(titled: "京都五天行程").firstMatch
 
         // Collapse "旅行": its row hides, header stays.
+        XCTAssertTrue(ensureVisible(travelHeader))
         travelHeader.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.5)).tap()
         XCTAssertTrue(tripRow.waitForNonExistence(timeout: 5))
 
@@ -411,19 +469,22 @@ import XCTest
         // Verify the new group appears before Chats with the active chat strictly inside "周末" (not in Chats).
         tap("assistant-sidebar-button")
         let weekendHeader = item("sidebar-tag-group-周末")
-        XCTAssertTrue(weekendHeader.waitForExistence(timeout: 10))
-        XCTAssertTrue(chatsHeading.waitForExistence(timeout: 8))
+        XCTAssertTrue(ensureVisible(weekendHeader))
+        XCTAssertTrue(ensureVisible(chatsHeading))
         XCTAssertLessThan(bookHeader.frame.minY, weekendHeader.frame.minY)
         XCTAssertLessThan(weekendHeader.frame.minY, chatsHeading.frame.minY)
-        try await assertRowBetween("阳台种什么好养", after: weekendHeader, before: chatsHeading)
+        try await assertRowBetween("阳台种什么好养", after: weekendHeader, before: chatsHeading, scroll: true)
 
         // 3. Long-press the grouped chat in history -> Pin (Group -> Pinned atomic switch).
         let gardenRow = conversationRows(titled: "阳台种什么好养").firstMatch
+        XCTAssertTrue(ensureVisible(gardenRow))
         gardenRow.press(forDuration: 0.8)
         tap("conversation-menu-pin")
+        scrollHistoryToTop()
         try await assertRowBetween("阳台种什么好养", after: pinnedHeading, before: travelHeader)
 
         // 4. Long-press the pinned chat -> Move to Group -> 装修 (Pinned -> Group atomic switch).
+        XCTAssertTrue(ensureVisible(gardenRow))
         gardenRow.press(forDuration: 0.8)
         tap("conversation-menu-move-to-group")
         let moveDecorByID = app.buttons["conversation-menu-move-group-装修"].firstMatch
@@ -433,11 +494,11 @@ import XCTest
         let moveDecor = moveDecorByID.waitForExistence(timeout: 3) ? moveDecorByID : moveDecorFallback
         XCTAssertTrue(moveDecor.waitForExistence(timeout: 8), "Missing move-to-group menu item for 装修")
         moveDecor.tap()
-        try await assertRowBetween("阳台种什么好养", after: decorHeader, before: bookHeader)
+        try await assertRowBetween("阳台种什么好养", after: decorHeader, before: bookHeader, scroll: true)
 
         // 5. Long-press an ungrouped chat in history -> New Group… ("灵感"), verifying history long-press create entry.
         let notesRow = conversationRows(titled: "整理这个季度的读书笔记").firstMatch
-        XCTAssertTrue(notesRow.waitForExistence(timeout: 8))
+        XCTAssertTrue(ensureVisible(notesRow))
         notesRow.press(forDuration: 0.8)
         tap("conversation-menu-new-group")
         XCTAssertTrue(alert.waitForExistence(timeout: 8))
@@ -448,10 +509,11 @@ import XCTest
         alert.buttons["创建"].tap()
         XCTAssertTrue(alert.waitForNonExistence(timeout: 5))
         let ideaHeader = item("sidebar-tag-group-灵感")
-        XCTAssertTrue(ideaHeader.waitForExistence(timeout: 10))
+        XCTAssertTrue(ensureVisible(ideaHeader))
+        XCTAssertTrue(ensureVisible(chatsHeading))
         XCTAssertLessThan(weekendHeader.frame.minY, ideaHeader.frame.minY)
         XCTAssertLessThan(ideaHeader.frame.minY, chatsHeading.frame.minY)
-        try await assertRowBetween("整理这个季度的读书笔记", after: ideaHeader, before: chatsHeading)
+        try await assertRowBetween("整理这个季度的读书笔记", after: ideaHeader, before: chatsHeading, scroll: true)
 
         // 6. Relaunch to confirm groups, moves, and both entries persist after refresh.
         app.terminate()
@@ -459,26 +521,41 @@ import XCTest
         app.launchArguments = launchArgs(["-openAssistant", trip])
         app.launchPinned(navigation: false)
         tap("assistant-sidebar-button")
-        XCTAssertTrue(weekendHeader.waitForExistence(timeout: 12))
-        XCTAssertTrue(ideaHeader.waitForExistence(timeout: 8))
-        XCTAssertTrue(decorHeader.waitForExistence(timeout: 8))
-        XCTAssertTrue(chatsHeading.waitForExistence(timeout: 8))
-        try await assertRowBetween("阳台种什么好养", after: decorHeader, before: bookHeader)
-        try await assertRowBetween("整理这个季度的读书笔记", after: ideaHeader, before: chatsHeading)
+        XCTAssertTrue(ensureVisible(decorHeader))
+        try await assertRowBetween("阳台种什么好养", after: decorHeader, before: bookHeader, scroll: true)
+        XCTAssertTrue(ensureVisible(weekendHeader))
+        XCTAssertTrue(ensureVisible(ideaHeader))
+        XCTAssertTrue(ensureVisible(chatsHeading))
+        try await assertRowBetween("整理这个季度的读书笔记", after: ideaHeader, before: chatsHeading, scroll: true)
 
-        // 7. Remove from group via top-bar More menu on trip (which is in 旅行) -> lands strictly under Chats.
+        // 7. Move to existing group ("装修") via top-bar More menu on trip (currently in 旅行), then remove from group.
+        tap("assistant-drawer-close")
+        tap("assistant-chat-more")
+        tap("conversation-menu-move-to-group")
+        let topBarMoveDecorByID = app.buttons["conversation-menu-move-group-装修"].firstMatch
+        let topBarMoveDecorFallback = app.buttons.matching(
+            NSPredicate(format: "identifier == '' AND label == '装修'")
+        ).firstMatch
+        let topBarMoveDecor = topBarMoveDecorByID.waitForExistence(timeout: 3) ? topBarMoveDecorByID : topBarMoveDecorFallback
+        XCTAssertTrue(topBarMoveDecor.waitForExistence(timeout: 8), "Missing top-bar move-to-group menu item for 装修")
+        topBarMoveDecor.tap()
+        tap("assistant-sidebar-button")
+        XCTAssertTrue(ensureVisible(decorHeader))
+        try await assertRowBetween("京都五天行程", after: decorHeader, before: bookHeader, scroll: true)
+
+        // 8. Remove from group via top-bar More menu on trip (now in 装修) -> lands strictly under Chats.
         tap("assistant-drawer-close")
         tap("assistant-chat-more")
         tap("conversation-menu-remove-from-group")
         tap("assistant-sidebar-button")
-        XCTAssertTrue(chatsHeading.waitForExistence(timeout: 8))
-        try await assertRowBetween("京都五天行程", after: chatsHeading, before: nil)
+        XCTAssertTrue(ensureVisible(chatsHeading))
+        try await assertRowBetween("京都五天行程", after: chatsHeading, before: nil, scroll: true)
 
-        // 8. Remove from group via history long-press on notes (which is in 灵感) -> lands strictly under Chats.
+        // 9. Remove from group via history long-press on notes (which is in 灵感) -> lands strictly under Chats.
         let reloadedNotesRow = conversationRows(titled: "整理这个季度的读书笔记").firstMatch
-        XCTAssertTrue(reloadedNotesRow.waitForExistence(timeout: 8))
+        XCTAssertTrue(ensureVisible(reloadedNotesRow))
         reloadedNotesRow.press(forDuration: 0.8)
         tap("conversation-menu-remove-from-group")
-        try await assertRowBetween("整理这个季度的读书笔记", after: chatsHeading, before: nil)
+        try await assertRowBetween("整理这个季度的读书笔记", after: chatsHeading, before: nil, scroll: true)
     }
 }
