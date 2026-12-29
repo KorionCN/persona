@@ -40,6 +40,16 @@ extension View {
     func phoneScreenshotStatusBarMark<Cover: View>(visible: Bool = true, @ViewBuilder cover: () -> Cover) -> some View {
         PhoneScreenshotStatusBarOverlay(content: self, visible: visible, cover: cover())
     }
+
+    /// Standalone non-interactive iPhone status-bar screenshot mark overlay for layouts whose visible top chrome is a
+    /// narrow corner capsule (such as Compact Floating Capsules) rather than a full-width top bar.
+    /// Attached to a full-width ancestor without altering its layout, safe area, touch pass-through, or view identity
+    /// when `visible` toggles.
+    func phoneScreenshotStatusBarMarkOverlay<Cover: View>(visible: Bool, @ViewBuilder cover: () -> Cover) -> some View {
+        overlay(alignment: .top) {
+            PhoneScreenshotStatusBarOverlayStrip(visible: visible, cover: cover())
+        }
+    }
 }
 
 #if os(iOS)
@@ -145,6 +155,28 @@ private struct PhoneScreenshotStatusBarOverlay<Content: View, Cover: View>: View
         }
         #else
         content
+        #endif
+    }
+}
+
+/// Full-width 1 pt top-edge host for `phoneScreenshotStatusBarMarkOverlay(visible:cover:)`.
+/// Isolates `@StoredValue(ScreenshotBannerPrefs.enabledKey)` inside the overlay so toggling the setting or `visible`
+/// never rebuilds the underlying conversation view, and leaves the status-bar safe area untouched when inactive.
+/// A non-zero 1 pt height guarantees UIKit invokes `layoutSubviews()` on `PhoneCaptureMarkRootView` reliably while
+/// `.allowsHitTesting(false)` keeps touch and scroll pass-through intact.
+private struct PhoneScreenshotStatusBarOverlayStrip<Cover: View>: View {
+    let visible: Bool
+    let cover: Cover
+    @StoredValue(ScreenshotBannerPrefs.enabledKey) private var enabled = ScreenshotBannerPrefs.enabledByDefault
+
+    var body: some View {
+        #if os(iOS)
+        if visible, ScreenshotBanner.wrapsPhoneStatusBar(enabled) {
+            PhoneCaptureMarkHost(cover: cover, visible: true)
+                .frame(maxWidth: .infinity, minHeight: Theme.Size.line, maxHeight: Theme.Size.line, alignment: .top)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
         #endif
     }
 }

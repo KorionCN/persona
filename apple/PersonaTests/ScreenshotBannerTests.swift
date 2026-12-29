@@ -286,6 +286,19 @@ import UIKit
         let notchInWindow = notch.rect.offsetBy(dx: 0, dy: 47)
         #expect(abs(notchInWindow.midX - 195) <= 1)
         #expect(notchInWindow.minY >= 4 && notchInWindow.maxY <= 47)
+
+        // Full-width 1 pt top-edge host (Compact Floating Capsules overlay on conversation host)
+        // resolves to the exact same window-space slot as a full-width top bar at `safe.top`.
+        let compactOverlay = try #require(PhoneScreenshotStatusBarLayout.slot(
+            hostFrameInWindow: CGRect(x: 0, y: 62, width: 402, height: Theme.Size.line),
+            windowBounds: CGRect(x: 0, y: 0, width: 402, height: 874),
+            safeAreaInsets: UIEdgeInsets(top: 62, left: 0, bottom: 34, right: 0),
+            contentWidth: PhoneScreenshotStatusBarLayout.minimumCenterWidth
+        ))
+        let compactInWindow = compactOverlay.rect.offsetBy(dx: 0, dy: 62)
+        #expect(abs(compactInWindow.midX - 201) <= 1)
+        #expect(compactInWindow.minY >= 4 && compactInWindow.maxY <= 62)
+        #expect(compactInWindow.width >= PhoneScreenshotStatusBarLayout.minimumCenterWidth)
     }
 
     @Test func phoneStatusBarSlotSkipsWhenUnsafeOrTight() {
@@ -337,6 +350,13 @@ import UIKit
             windowBounds: CGRect(x: 0, y: 0, width: 320, height: 693),
             safeAreaInsets: UIEdgeInsets(top: 50, left: 0, bottom: 34, right: 0),
             contentWidth: 132
+        ) == nil)
+
+        // Narrow top-left floating capsule itself (does not span window width) -> skip.
+        #expect(PhoneScreenshotStatusBarLayout.slot(
+            hostFrameInWindow: CGRect(x: 12, y: 62, width: 152, height: 44),
+            windowBounds: portraitBounds,
+            safeAreaInsets: portraitSafe
         ) == nil)
 
         // Sheet or split column not spanning window top edge -> skip.
