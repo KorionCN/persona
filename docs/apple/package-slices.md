@@ -44,7 +44,7 @@ Files mentioning each type after stripping comments and string text with `script
 
 These are independent landing points, not a stack to merge together. Arrows mean *imports*. Start each row from
 current main, verify its consumers and merge before building on its API. Rows 3, 5, 6 and 8 can start without waiting
-for `AppModel` to move. Names after the first row are proposed package or target names.
+for `AppModel` to move. Package and target names are proposals until their slice lands.
 
 | Slice | Boundary and dependency direction | Evidence specific to this cut |
 | --- | --- | --- |
@@ -52,7 +52,7 @@ for `AppModel` to move. Names after the first row are proposed package or target
 | 2. App scheduling | Host → `PersonaAppCore`: move `CoalescedRefresh` and `HintWindow`, retaining explicit `@MainActor`, injected time and cancellation. Owners still fence publication by hub and mutation revision. | Move `CoalescedRefreshTests`; keep `SessionRefreshTests` and `SessionHintsInSightTests` exercising the host. |
 | 3. Settings values | Settings host → `PersonaSettings` (logic target): start with `ExtensionFieldValues`. Pass the zone and day; keep picker bindings and translation in the host. | Move `ExtensionFieldValuesTests`: date and time round trips, bounds and ordered choices. |
 | 4. Settings geometry | `PersonaSettings` → `PersonaWire` for `ExtensionChartGeometry`; keep rendering and selection in the app. | `ExtensionChartGeometryTests` in the package; `DataChartSelectionTests` still in the host. |
-| 5. Chat composer | Chat host → `PersonaChat` (logic target): `ComposerBannerCoordinator` and its input values, not `ChatView` or the stores they came from. | Move `ComposerBannerCoordinatorTests`, including critical prompts and priority. |
+| 5. Chat composer | iOS and visionOS hosts → `PersonaChat` → Swift standard library (#49348). `ComposerBannerCoordinator` takes value inputs; `ChatView`, stores and rendering stay in the host. | `ComposerBannerCoordinatorTests` in SwiftPM cover each protected prompt, single-slot priority and which advisories yield. |
 | 6. Assistant start | Assistant host → `PersonaAssistant` (logic target): move `AssistantStartDecision`. Feed generation, operation and outcome in; perform navigation and haptics in the caller. | Split stale completion cases from `DictationControlRequestTests`; leave routing and real pending-state tests there. |
 | 7. Conversation order | `PersonaAssistant` takes generic rows and IDs. Keep `ConversationOrder.sorted`'s `Session` overload, persistence and optimistic writes in a host adapter. | Split `ConversationOrderTests` at the `Session` boundary; retain `ConversationArrangeTests` for concurrent writes and rollback. |
 | 8. Identity | Extract `MachineRef` and `SessionKey` from `Models.swift` together into `PersonaWire` after separating host lookups. No new wire format or duplicate ID. | Pin grouped and default paths, decoding and older cache keys. Keep app navigation and restoration tests. |

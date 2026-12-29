@@ -1,20 +1,29 @@
 #!/usr/bin/env python3
-"""Code that moved out of apple/Shared into a Swift package does not flow back (#7891, stage 1; #7895).
+"""Code moved out of the app or apple/Shared into a Swift package does not flow back (#7891, #7895, #49348).
 
 Each group of files that moves adds its names here: the file may not reappear in apple/Shared, and no Swift file
-outside the package may define the moved types again. There is no count of the folder's files or lines.
+in the hosts may define the moved types again. There is no count of the folder's files or lines.
 
   python3 scripts/test/test_apple_shared_loose.py
 """
 from pathlib import Path
 import re
+import sys
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_apple_module_refs import blank, swift_files as production_sources  # noqa: E402
+
 APPLE = ROOT / "apple"
 
-# package -> (files that left apple/Shared, directories that left it, types the package now owns)
+# package -> (moved files, directories that left Shared, types the package now owns)
 MOVED = {
+    "PersonaChat": (
+        ["ComposerBannerCoordinator.swift"],
+        [],
+        ["ComposerBannerCoordinator", "ComposerAdvisoryBanner"],
+    ),
     "PersonaClientInfo": (
         ["AppVersion.swift", "RequestClientMetadata.swift"],
         [],
@@ -41,6 +50,32 @@ class MovedCodeStaysMoved(unittest.TestCase):
             sources = APPLE / 'Packages' / package / 'Sources' / package
             for name in files:
                 self.assertTrue((sources / name).is_file(), f"{package} is missing {name}")
+
+    def test_chat_logic_stays_independent_of_the_host_and_ui(self):
+        package = APPLE / 'Packages/PersonaChat'
+        manifest = blank((package / 'Package.swift').read_text())
+        self.assertNotRegex(manifest, r'\.\s*(?:package|binaryTarget|systemLibrary|plugin)\s*\(')
+        self.assertNotRegex(manifest, r'\.\s*target\s*\([^)]*\bdependencies\s*:')
+        for source in (package / 'Sources').rglob('*.swift'):
+            code = blank(source.read_text())
+            imports = set(re.findall(r'\bimport\s+`?(\w+)', code))
+            self.assertFalse(imports - {'Swift', 'Foundation'}, f'{source}: unexpected imports {imports}')
+            self.assertNotRegex(code, r'\b(?:SwiftUI|UIKit|AppKit|AppModel|ChatView)\b|@_exported\b', source)
+
+    def test_chat_composer_and_its_tests_use_the_package_directly(self):
+        chat = APPLE / 'Persona/Views/Chat'
+        tests = 'ComposerBannerCoordinatorTests.swift'
+        self.assertFalse((chat / 'ComposerBannerCoordinator.swift').exists())
+        self.assertFalse((APPLE / 'PersonaTests' / tests).exists())
+        suite = APPLE / 'Packages/PersonaChat/Tests/PersonaChatTests' / tests
+        self.assertRegex(blank(suite.read_text()), r'(?m)^\s*(?:@testable\s+)?import\s+PersonaChat\s*$')
+        host = blank((chat / 'ChatComposerHost.swift').read_text())
+        self.assertRegex(host, r'(?m)^\s*import\s+PersonaChat\s*$')
+        self.assertIn('ComposerBannerCoordinator.advisory', host)
+        for source in production_sources():
+            text = (ROOT / source).read_text()
+            if 'PersonaChat' in text:
+                self.assertNotRegex(blank(text), r'@_exported\s+import\s+`?PersonaChat\b', source)
 
     def test_files_do_not_reappear_in_shared(self):
         for package, (files, dirs, _) in MOVED.items():

@@ -61,6 +61,9 @@ packages:
   # Vision apps, not the watch or widgets.
   PersonaKit:
     path: Packages/PersonaKit
+  # Only the iOS and Vision apps compile the chat composer host (#49348).
+  PersonaChat:
+    path: Packages/PersonaChat
   # JSONValue, the JSON date codec and the generated extension wire types (#7895): every app target, the watch and the extensions too.
   PersonaWire:
     path: Packages/PersonaWire
@@ -161,6 +164,7 @@ targets:
       - package: BeautifulUI
       - package: PersonaSSH
       - package: PersonaKit
+      - package: PersonaChat
       - package: PersonaCore
       - package: PersonaTerminalVT
       - package: MarqueeGlow
@@ -358,6 +362,7 @@ targets:
       - package: BeautifulUI
       - package: PersonaSSH
       - package: PersonaKit
+      - package: PersonaChat
       - package: PersonaModuleAPI
     entitlements:
       path: Vision/Resources/PersonaVision.entitlements

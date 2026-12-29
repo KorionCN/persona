@@ -30,6 +30,7 @@ PACKAGES = {
     "BeautifulUI": {"path": "Packages/BeautifulUI"},
     "PersonaSSH": {"path": "Packages/PersonaSSH"},
     "PersonaKit": {"path": "Packages/PersonaKit"},
+    "PersonaChat": {"path": "Packages/PersonaChat"},
     "PersonaWire": {"path": "Packages/PersonaWire"},
     "PersonaClientInfo": {"path": "Packages/PersonaClientInfo"},
     "PersonaCore": {"path": "Packages/PersonaCore"},
@@ -93,7 +94,8 @@ DEPENDENCIES = {
         {"target": "PersonaWidgets"},
         {"target": "PersonaNotify"},
         *({"package": name} for name in (
-            "MarkdownUI", "BeautifulUI", "PersonaSSH", "PersonaKit", "PersonaCore", "PersonaTerminalVT", "MarqueeGlow",
+            "MarkdownUI", "BeautifulUI", "PersonaSSH", "PersonaKit", "PersonaChat", "PersonaCore", "PersonaTerminalVT",
+            "MarqueeGlow",
         )),
         {"package": "SentrySDK", "product": "Sentry"},
         *({"package": name} for name in (

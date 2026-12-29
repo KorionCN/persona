@@ -1622,6 +1622,11 @@ it isn't in `PersonaTests`; the Apple CI script runs its SwiftPM tests separatel
 - Package code must build with Foundation only: no SwiftUI / UIKit imports, App `Theme` or `AppModel`. Design-system source checks (`TokenRatchetTests`, etc.) don't scan it.
 - The package declares macOS 15, so its test bundle also loads on a macOS 15 host without a target override. To check that deployment target from a newer Apple-silicon Mac, use a separate build folder: `swift test --scratch-path /tmp/personakit-macos15 -Xswiftc -target -Xswiftc arm64-apple-macosx15.0` (use `x86_64-apple-macosx15.0` on Intel). `scripts/test/test_apple_ci.py` guards the macOS floors of all tracked local Swift packages.
 
+**PersonaChat** (`apple/Packages/PersonaChat`, #49348): the iOS and visionOS composer hosts pass values to the banner
+coordinator. The package has no dependencies. Run `swift test --package-path apple/Packages/PersonaChat -Xswiftc
+-warnings-as-errors` on Linux or Mac for the priority and critical prompt tests. They no longer run in `PersonaTests`.
+The lean build still compiles the package; Watch, widgets and share extensions do not link it.
+
 **PersonaWire** (`apple/Packages/PersonaWire`, #7895): the Foundation-only wire layer every app target links, the watch,
 widgets and extensions included. Its tests run with `xcrun swift test --package-path apple/Packages/PersonaWire -Xswiftc
 -warnings-as-errors`, as the `packages` lane of `scripts/ci/apple.sh` runs them (#12734). The flag on the command line also

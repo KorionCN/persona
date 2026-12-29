@@ -44,6 +44,7 @@ class AppleLinuxCITests(unittest.TestCase):
             "scripts/mock/mock_hub.py",
             'PERSONA_E2E_HUB_REQUIRED="1"',
             "run_swift_package PersonaWire",
+            "run_swift_package PersonaChat 300",
             "run_swift_package PersonaAgentSwitch",
             "run_swift_package PersonaIntegrations",
             "run_swift_package TasksKernel",
