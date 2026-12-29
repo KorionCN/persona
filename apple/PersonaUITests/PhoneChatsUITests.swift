@@ -293,7 +293,7 @@ import XCTest
     /// Covers Pinned -> collapsible colored custom groups -> Chats, creating a group from the top-bar
     /// More menu and history long-press, moving between groups, Pin <-> Group round-trips, collapse/search,
     /// single-slot uniqueness, and persistence across a relaunch.
-    func testConversationGroupsCreateMovePinCollapseSearchAndReload() throws {
+    func testConversationGroupsCreateMovePinCollapseSearchAndReload() async throws {
         guard let hub = ProcessInfo.processInfo.environment["PERSONA_GROUPS_HUB"] else {
             throw XCTSkip("needs scripts/mock/mock_hub.py with MOCK_CONVERSATION_GROUPS=1 (PERSONA_GROUPS_HUB)")
         }
@@ -309,23 +309,12 @@ import XCTest
              "-app.navigation", "sidebar", "-showScrollState", "YES", "-dev.openChat", ""] + extra
         }
 
-        func resetGroupsMockHub() throws {
+        func resetGroupsMockHub() async throws {
             let resetURL = try XCTUnwrap(URL(string: hub + "/mock/reset"))
-            let sem = DispatchSemaphore(value: 0)
-            var resetStatus: Int?
-            var resetError: Error?
-            var req = URLRequest(url: resetURL)
-            req.timeoutInterval = 5
-            URLSession.shared.dataTask(with: req) { _, response, error in
-                resetStatus = (response as? HTTPURLResponse)?.statusCode
-                resetError = error
-                sem.signal()
-            }.resume()
-            XCTAssertEqual(sem.wait(timeout: .now() + 6), .success, "Timed out resetting mock hub at \(resetURL)")
-            if let resetError {
-                XCTFail("Failed to reset mock hub at \(resetURL): \(resetError)")
-            }
-            XCTAssertEqual(resetStatus, 200, "Mock hub /mock/reset returned unexpected status")
+            var request = URLRequest(url: resetURL)
+            request.timeoutInterval = 5
+            let (_, response) = try await URLSession.shared.data(for: request)
+            XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200, "Mock hub /mock/reset returned unexpected status")
         }
 
         func conversationRows(titled title: String) -> XCUIElementQuery {
@@ -339,25 +328,28 @@ import XCTest
             timeout: TimeInterval = 10,
             file: StaticString = #filePath,
             line: UInt = #line
-        ) {
+        ) async throws {
             let matches = conversationRows(titled: title)
             let row = matches.firstMatch
-            let pred = NSPredicate { _, _ in
-                guard matches.count == 1, row.exists, upper.exists else { return false }
-                let y = row.frame.midY
-                guard y > upper.frame.maxY else { return false }
-                if let lower {
-                    return lower.exists && y < lower.frame.minY
+            let deadline = ContinuousClock.now + .seconds(timeout)
+            while ContinuousClock.now < deadline {
+                if matches.count == 1, row.exists, upper.exists {
+                    let y = row.frame.midY
+                    if y > upper.frame.maxY {
+                        if let lower {
+                            if lower.exists && y < lower.frame.minY { return }
+                        } else {
+                            return
+                        }
+                    }
                 }
-                return true
+                try await Task.sleep(for: .milliseconds(100))
             }
-            let result = XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: pred, object: nil)], timeout: timeout)
-            XCTAssertEqual(result, .completed,
-                           "Expected '\(title)' exactly once between \(upper.identifier) and \(lower?.identifier ?? "end")",
-                           file: file, line: line)
+            XCTFail("Expected '\(title)' exactly once between \(upper.identifier) and \(lower?.identifier ?? "end")",
+                    file: file, line: line)
         }
 
-        try resetGroupsMockHub()
+        try await resetGroupsMockHub()
 
         app.launchArguments = launchArgs(["-openAssistant", garden])
         app.launchPinned(navigation: false)
@@ -379,9 +371,9 @@ import XCTest
         XCTAssertLessThan(decorHeader.frame.minY, bookHeader.frame.minY)
         XCTAssertLessThan(bookHeader.frame.minY, chatsHeading.frame.minY)
 
-        assertRowBetween("每周健身计划", after: pinnedHeading, before: travelHeader)
-        assertRowBetween("京都五天行程", after: travelHeader, before: decorHeader)
-        assertRowBetween("阳台种什么好养", after: chatsHeading, before: nil)
+        try await assertRowBetween("每周健身计划", after: pinnedHeading, before: travelHeader)
+        try await assertRowBetween("京都五天行程", after: travelHeader, before: decorHeader)
+        try await assertRowBetween("阳台种什么好养", after: chatsHeading, before: nil)
 
         let tripRow = conversationRows(titled: "京都五天行程").firstMatch
 
@@ -400,7 +392,7 @@ import XCTest
         app.typeText(XCUIKeyboardKey.delete.rawValue)
         XCTAssertTrue(travelHeader.waitForExistence(timeout: 8))
         travelHeader.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.5)).tap()
-        assertRowBetween("京都五天行程", after: travelHeader, before: decorHeader)
+        try await assertRowBetween("京都五天行程", after: travelHeader, before: decorHeader)
 
         // 2. Close history and create a new group ("周末") from the active chat's top-right More menu.
         tap("assistant-drawer-close")
@@ -423,21 +415,25 @@ import XCTest
         XCTAssertTrue(chatsHeading.waitForExistence(timeout: 8))
         XCTAssertLessThan(bookHeader.frame.minY, weekendHeader.frame.minY)
         XCTAssertLessThan(weekendHeader.frame.minY, chatsHeading.frame.minY)
-        assertRowBetween("阳台种什么好养", after: weekendHeader, before: chatsHeading)
+        try await assertRowBetween("阳台种什么好养", after: weekendHeader, before: chatsHeading)
 
         // 3. Long-press the grouped chat in history -> Pin (Group -> Pinned atomic switch).
         let gardenRow = conversationRows(titled: "阳台种什么好养").firstMatch
         gardenRow.press(forDuration: 0.8)
         tap("conversation-menu-pin")
-        assertRowBetween("阳台种什么好养", after: pinnedHeading, before: travelHeader)
+        try await assertRowBetween("阳台种什么好养", after: pinnedHeading, before: travelHeader)
 
         // 4. Long-press the pinned chat -> Move to Group -> 装修 (Pinned -> Group atomic switch).
         gardenRow.press(forDuration: 0.8)
         tap("conversation-menu-move-to-group")
-        let moveDecor = app.buttons.matching(NSPredicate(format: "identifier == 'conversation-menu-move-group-装修' OR label == '装修'")).firstMatch
-        XCTAssertTrue(moveDecor.waitForExistence(timeout: 8))
+        let moveDecorByID = app.buttons["conversation-menu-move-group-装修"].firstMatch
+        let moveDecorFallback = app.buttons.matching(
+            NSPredicate(format: "identifier == '' AND label == '装修'")
+        ).firstMatch
+        let moveDecor = moveDecorByID.waitForExistence(timeout: 3) ? moveDecorByID : moveDecorFallback
+        XCTAssertTrue(moveDecor.waitForExistence(timeout: 8), "Missing move-to-group menu item for 装修")
         moveDecor.tap()
-        assertRowBetween("阳台种什么好养", after: decorHeader, before: bookHeader)
+        try await assertRowBetween("阳台种什么好养", after: decorHeader, before: bookHeader)
 
         // 5. Long-press an ungrouped chat in history -> New Group… ("灵感"), verifying history long-press create entry.
         let notesRow = conversationRows(titled: "整理这个季度的读书笔记").firstMatch
@@ -455,7 +451,7 @@ import XCTest
         XCTAssertTrue(ideaHeader.waitForExistence(timeout: 10))
         XCTAssertLessThan(weekendHeader.frame.minY, ideaHeader.frame.minY)
         XCTAssertLessThan(ideaHeader.frame.minY, chatsHeading.frame.minY)
-        assertRowBetween("整理这个季度的读书笔记", after: ideaHeader, before: chatsHeading)
+        try await assertRowBetween("整理这个季度的读书笔记", after: ideaHeader, before: chatsHeading)
 
         // 6. Relaunch to confirm groups, moves, and both entries persist after refresh.
         app.terminate()
@@ -467,8 +463,8 @@ import XCTest
         XCTAssertTrue(ideaHeader.waitForExistence(timeout: 8))
         XCTAssertTrue(decorHeader.waitForExistence(timeout: 8))
         XCTAssertTrue(chatsHeading.waitForExistence(timeout: 8))
-        assertRowBetween("阳台种什么好养", after: decorHeader, before: bookHeader)
-        assertRowBetween("整理这个季度的读书笔记", after: ideaHeader, before: chatsHeading)
+        try await assertRowBetween("阳台种什么好养", after: decorHeader, before: bookHeader)
+        try await assertRowBetween("整理这个季度的读书笔记", after: ideaHeader, before: chatsHeading)
 
         // 7. Remove from group via top-bar More menu on trip (which is in 旅行) -> lands strictly under Chats.
         tap("assistant-drawer-close")
@@ -476,13 +472,13 @@ import XCTest
         tap("conversation-menu-remove-from-group")
         tap("assistant-sidebar-button")
         XCTAssertTrue(chatsHeading.waitForExistence(timeout: 8))
-        assertRowBetween("京都五天行程", after: chatsHeading, before: nil)
+        try await assertRowBetween("京都五天行程", after: chatsHeading, before: nil)
 
         // 8. Remove from group via history long-press on notes (which is in 灵感) -> lands strictly under Chats.
         let reloadedNotesRow = conversationRows(titled: "整理这个季度的读书笔记").firstMatch
         XCTAssertTrue(reloadedNotesRow.waitForExistence(timeout: 8))
         reloadedNotesRow.press(forDuration: 0.8)
         tap("conversation-menu-remove-from-group")
-        assertRowBetween("整理这个季度的读书笔记", after: chatsHeading, before: nil)
+        try await assertRowBetween("整理这个季度的读书笔记", after: chatsHeading, before: nil)
     }
 }
