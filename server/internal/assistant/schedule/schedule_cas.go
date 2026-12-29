@@ -46,7 +46,7 @@ func (c *Component) admitDueLocked(ctx context.Context, sc *Schedule, batch dueB
 		pending[index].Dispatch.RunManual = item.manual
 	}
 	if cas, ok := store.(admissionStore); ok {
-		writeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		writeCtx, cancel := context.WithTimeout(ctx, admissionTimeout)
 		defer cancel()
 		c.delayedMu.Lock()
 		err := sc.commitDue(writeCtx, cas, batch, pending)
