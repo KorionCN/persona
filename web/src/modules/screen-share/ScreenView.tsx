@@ -22,6 +22,7 @@ import { DEFAULT_VNC_PORT, desktopEntry, desktopVNCPort, type MachineDesktop } f
 import { accountOf, keepLabel, keysymsOf, screenSocket, toApp, type ScreenTarget } from "./screen";
 import { newPair } from "./pair";
 import { browserClipboard, clipboardSync, pasteCatcher, type ClipboardSync } from "./clipboard";
+import { nodeClipboard } from "./clipboard-node";
 import { screenTabTitle } from "./title";
 import { pictureChoice, qualityChoice, setPictureChoice, setQualityChoice, setStatsShown, statsShown, videoOffered, webTiers, type ScreenPicture, type ScreenQuality } from "./video";
 import type { Want } from "./video-link";
@@ -293,11 +294,15 @@ export function ScreenView({ target }: { target: ScreenTarget }) {
       };
       window.addEventListener("blur", onWindowBlur);
       document.addEventListener("visibilitychange", onVisibilityChange);
+      let signedIn = false; // no clipboard either way before this connection is in, whatever the mode switch says
       const sync = clipboardSync({
         rfb: r,
         local: browserClipboard(),
-        inControl: () => controlRef.current,
+        inControl: () => signedIn && controlRef.current,
         catchPaste: pasteCatcher(document, () => r.focus()),
+        // a Mac's text goes through its node (RFB carries Latin-1 alone there); Linux and Windows keep RFB
+        node: desktopRef.current ? undefined : nodeClipboard(target.mid, target.token, ac.signal),
+        remoteMac: !desktopRef.current,
       });
       clipSync.current = sync;
       // Ctrl/Cmd+V on the screen: kept from noVNC (which would cancel the browser's paste), so the local clipboard is
@@ -311,10 +316,18 @@ export function ScreenView({ target }: { target: ScreenTarget }) {
         e.stopPropagation();
       };
       holder.addEventListener("keydown", onKey, true);
-      const onPointer = () => sync.gesture();
+      const onPointer = () => {
+        sync.gesture();
+        sync.pointer();
+      };
       holder.addEventListener("pointerdown", onPointer, true);
       const onWindowFocus = () => void sync.pull();
       window.addEventListener("focus", onWindowFocus);
+      // released anywhere: the hidden paste box, outside the screen, has the focus for a moment
+      const onKeyUp = (e: KeyboardEvent) => sync.keyUp(e);
+      window.addEventListener("keyup", onKeyUp, true);
+      const onKeysLost = () => sync.blur();
+      window.addEventListener("blur", onKeysLost);
       const sized = new MutationObserver(() => {
         if (!isActive()) return;
         const w = canvas?.width ?? 0, h = canvas?.height ?? 0;
@@ -345,6 +358,7 @@ export function ScreenView({ target }: { target: ScreenTarget }) {
       r.addEventListener("connect", () => {
         if (!isActive()) return;
         clearTimeout(stalled);
+        signedIn = true;
         setPhase({ kind: "live" });
         if (pair) setLivePair(pair);
         // One-tap unlock (#1507 a-2): in, so the app hands over the kept password for the lock screen (personaScreen.unlock).
@@ -389,6 +403,7 @@ export function ScreenView({ target }: { target: ScreenTarget }) {
         if (!isActive()) return;
         releaseNoVNCCapture();
         clearUnlockTimer();
+        sync.stop(); // no clipboard work for a connection that is gone, though the node may still answer
         // noVNC calls a connected socket that closes under it clean too, so where a drop is tried again every close of
         // this live connection is one (the page's own teardown is not heard: isActive)
         const clean = !target.retry && (e as CustomEvent<{ clean: boolean }>).detail?.clean;
@@ -407,6 +422,8 @@ export function ScreenView({ target }: { target: ScreenTarget }) {
         window.removeEventListener("blur", onWindowBlur);
         document.removeEventListener("visibilitychange", onVisibilityChange);
         window.removeEventListener("focus", onWindowFocus);
+        window.removeEventListener("keyup", onKeyUp, true);
+        window.removeEventListener("blur", onKeysLost);
         holder.removeEventListener("keydown", onKey, true);
         holder.removeEventListener("pointerdown", onPointer, true);
         sync.stop();
@@ -432,6 +449,7 @@ export function ScreenView({ target }: { target: ScreenTarget }) {
   }, [go, attempt, target, canKeep, clearUnlockTimer]);
 
   useEffect(() => {
+    if (!control) clipSync.current?.release(); // while keys still go: view only drops them
     if (rfb.current) rfb.current.viewOnly = !control;
     if (!control) releaseNoVNCCapture();
     else if (phase.kind === "live") void clipSync.current?.pull(); // taking control brings this clipboard along, where reading needs no prompt
