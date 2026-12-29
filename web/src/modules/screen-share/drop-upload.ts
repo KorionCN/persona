@@ -61,8 +61,10 @@ async function failure(e: unknown, mid: string, name: string, token: string, all
 
 export type DropQueue = {
   add(files: File[]): void;
-  /** Stops a waiting or sending file and takes its row away; takes a finished one's row away. */
-  remove(id: number): void;
+  /** Stops a waiting or sending file and takes its row away. */
+  cancel(id: number): void;
+  /** Takes the finished rows away. */
+  clear(): void;
   /** Stops everything: the page is left. */
   stop(): void;
 };
@@ -133,11 +135,15 @@ export function createDropQueue(opts: { mid: string; token: string; name: () => 
       publish();
       pump();
     },
-    remove(id) {
+    cancel(id) {
       const queued = waiting.findIndex((w) => w.id === id);
       if (queued >= 0) waiting.splice(queued, 1);
       sending.get(id)?.abort();
       rows = rows.filter((row) => row.id !== id);
+      publish();
+    },
+    clear() {
+      rows = rows.filter((row) => row.state === "queued" || row.state === "sending");
       publish();
     },
     stop() {

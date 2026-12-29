@@ -102,6 +102,11 @@ export function FileDrop({ target, children }: { target: ScreenTarget; children:
     return () => window.removeEventListener("beforeunload", warn);
   }, [busy]);
 
+  const dismiss = () => {
+    setFolders(0);
+    queue.clear();
+  };
+
   const status = (row: DropRow) => {
     if (row.state === "failed") return row.error;
     if (row.state === "queued") return t("screen-share-drop.waiting");
@@ -129,10 +134,7 @@ export function FileDrop({ target, children }: { target: ScreenTarget; children:
               <button
                 type="button"
                 className="rounded-control px-2 py-1 text-xs text-ink-2 hover:bg-hover hover:text-ink"
-                onClick={() => {
-                  setFolders(0);
-                  rows.forEach((row) => queue.remove(row.id));
-                }}
+                onClick={dismiss}
               >
                 {t("screen-share-drop.close")}
               </button>
@@ -150,7 +152,7 @@ export function FileDrop({ target, children }: { target: ScreenTarget; children:
                     {row.state === "sending" && <progress className="mt-1 block h-1 w-full accent-accent" max={row.size || 1} value={row.sent} aria-label={row.name} />}
                   </div>
                   {unfinished(row) && (
-                    <button type="button" className="shrink-0 rounded-control px-2 py-1 text-xs text-ink-2 hover:bg-hover hover:text-ink" onClick={() => queue.remove(row.id)}>
+                    <button type="button" className="shrink-0 rounded-control px-2 py-1 text-xs text-ink-2 hover:bg-hover hover:text-ink" onClick={() => queue.cancel(row.id)}>
                       {t("screen-share-drop.cancel")}
                     </button>
                   )}
