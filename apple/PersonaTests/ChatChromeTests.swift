@@ -83,4 +83,47 @@ import Testing
         one.lift = 58 // one row only: nothing is left to fold
         #expect(one.maxCollapse == 0 && one.shownHeight == 0)
     }
+
+    @Test func maxCollapseAndSettledHeightAlwaysTargetSlimBar() {
+        let unmeasured = ChatChrome()
+        #expect(unmeasured.maxCollapse == 0)
+        #expect(unmeasured.settledHeight == ChatChrome.compactHeight)
+
+        let short = ChatChrome()
+        short.height = ChatChrome.compactHeight - 4
+        #expect(short.maxCollapse == 0)
+        #expect(short.settledHeight == ChatChrome.compactHeight)
+
+        let tall = ChatChrome()
+        tall.height = ChatChrome.compactHeight + 64
+        #expect(tall.maxCollapse == 64)
+        #expect(tall.settledHeight == ChatChrome.compactHeight)
+        tall.fold(to: tall.maxCollapse)
+        #expect(tall.shownHeight == ChatChrome.compactHeight)
+
+        let lifted = ChatChrome()
+        lifted.lift = ChatChrome.compactHeight + 10
+        lifted.height = 52
+        #expect(lifted.slimHeight == 0)
+        #expect(lifted.maxCollapse == 52)
+        #expect(lifted.settledHeight == 0)
+    }
+
+    @Test func fixedPhoneAgentKeepsItsMeasuredHeightThroughTextSizeChanges() {
+        let header = ChatChrome(fixed: true)
+        let slim = ChatChrome.compactHeight
+        #expect(header.maxCollapse == 0 && header.shownHeight == 0 && header.settledHeight == 0)
+
+        // A landing can start before measurement. Resizing the same row must update its clearance in both directions.
+        for height in [slim + 12, slim + 64, slim - 4, slim + 12] {
+            header.height = height
+            header.fold(to: slim, animation: .smooth)
+            #expect(header.collapse == 0 && !header.moving)
+            #expect(header.maxCollapse == 0 && header.shownHeight == height)
+            #expect(header.settledHeight == height)
+        }
+        header.lift = slim + 10
+        #expect(header.slimHeight == 0 && header.maxCollapse == 0)
+        #expect(header.shownHeight == header.height && header.settledHeight == header.height)
+    }
 }

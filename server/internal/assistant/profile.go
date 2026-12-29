@@ -149,7 +149,7 @@ type Settings struct {
 	TimezonePicked *bool `json:"timezone_picked,omitempty"`
 	// Notes, once edited in the app, replace manager.json's assistant.notes.
 	Notes *string `json:"notes,omitempty"`
-	// OwnerAliases are the names the user explicitly adds for kb.owner; an empty list clears them.
+	// OwnerAliases are the names the user adds for kb.owner and the Inbox's triage (settings.OwnerAliasesKey).
 	OwnerAliases []string `json:"owner_aliases,omitempty"`
 	// Main is the main conversation (the Persona tab opens it): one long-running conversation, the others are side ones.
 	Main          string `json:"main,omitempty"`
@@ -1852,7 +1852,7 @@ func (s *Service) viewConversations(ctx context.Context, v Settings, withArchive
 func (s *Service) publishSidebar(ctx context.Context) {
 	s.prefs.profileFlight.Invalidate()
 	var devices []Device
-	for _, m := range s.fleetMachines() {
+	for _, m := range s.listFleetMachines(true) {
 		devices = append(devices, Device{ID: m.ID, Home: m.Home, DataDir: m.DataDir})
 	}
 	ctx = withRequestDevices(ctx, devices...)

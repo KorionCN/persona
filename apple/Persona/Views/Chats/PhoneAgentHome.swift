@@ -131,6 +131,18 @@ private struct PhoneAgentFront: ViewModifier {
     }
 }
 
+/// The drawer host saves its content while closed and flushes it on the first drag frame.
+/// Read visibility inside that content so the host never saves an already-evaluated empty branch.
+struct PhoneAgentHistory: View {
+    let shell: ShellState
+
+    var body: some View {
+        if shell.drawer.isOut || shell.drawer.closingHistory {
+            PhoneAgentList(shell: shell, drawer: true)
+        }
+    }
+}
+
 /// Both first entry and history use the real AgentsList, including its feed, menus, confirmations,
 /// child rows, machine filters, search plan and paging. Never run two copies of the feed.
 struct PhoneAgentList: View {

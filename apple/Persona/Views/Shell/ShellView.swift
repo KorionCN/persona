@@ -192,10 +192,8 @@ struct ShellView: View {
     @ViewBuilder private var sidebar: some View {
         #if os(iOS)
         if agentDrawer {
-            if shell.drawer.isOut || shell.drawer.closingHistory {
-                PhoneAgentList(shell: shell, drawer: true)
-                    .id(model.phoneChats.scope?.suffix)
-            }
+            PhoneAgentHistory(shell: shell)
+                .id(model.phoneChats.scope?.suffix)
         } else {
             assistantSidebar
         }
