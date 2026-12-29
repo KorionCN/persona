@@ -197,6 +197,22 @@ const (
 	// Preview: preview.servers / preview.start / preview.open, dev server previews in a headless browser on the
 	// computer (docs/web/preview.md).
 	Preview = "preview"
+	// OpenURL: node.browsers.list discovers installed browsers/profiles and node.open_url opens a URL in one of them
+	// natively on this computer (cross-machine link routing PR1). An older node omits it and the hub answers node_outdated.
+	OpenURL = "open_url_v1"
+	// MethodBrowsersList lists the node's browsers and profiles (metadata only).
+	MethodBrowsersList = "node.browsers.list"
+	// MethodOpenURL opens a validated URL natively on the node.
+	MethodOpenURL = "node.open_url"
+
+	// Link routing refusal codes, returned by node.open_url and mapped by the hub to HTTP statuses.
+	CodeLinkRequestInvalid   = "link_request_invalid"
+	CodeLinkURLInvalid       = "link_url_invalid"
+	CodeLinkMetadataBlocked  = "link_metadata_blocked"
+	CodeLinkPrivateNetwork   = "link_private_network_blocked"
+	CodeBrowserUnknown       = "browser_unknown"
+	CodeBrowserUnavailable   = "browser_unavailable"
+	CodeBrowserLaunchFailed  = "browser_failed"
 	// SecretRun: secret.run, commands the user approved on the password card run with the password they typed on
 	// their stdin (docs/assistant/assistant.md "Password card"). A node on Windows announces it and refuses the run.
 	SecretRun = "secret_run"
@@ -533,7 +549,7 @@ const MarkdownCloseout = "closeout.markdown.v1"
 const BoundaryConstraints = "boundary_constraints_v1"
 
 // Announced is what a node built from this code announces.
-var Announced = []string{MarkdownCloseout, BoundaryConstraints, TaskWorkspace, ScratchWorkspace, SpaceWorkspace, TaskInstructions, SourcePermissions, OwnerControls, SessionSkills, ShareProjection, ShareProjectionAgy, CreationReceipt, TodoCreationID, PersonaContracts, ManagerUpdateInventory, MCPWait, InTurnHook, Sessions, SessionExists, SessionsSearch, SessionEchoStatus, SessionImagePreview, ModelConfiguration, AssistantConfigDir, AssistantSupervisionInstructions, AssistantStyleInstructions, AssistantSegmentClear, AssistantServiceTier, SessionStartSpeed, SessionStartServiceTier, SessionStartModelAliases, TaskExecution, TaskInput, NodeUpdate, Engines, MachineUID, HerdrServer, PluginNodeCall, Ultracode, ModelQueue, HealthSpaces, Preview, SecretRun, SecretRunEnv, Clipboard, SecretEnv, LauncherSwitch, ModelHTTP, EngineSwitch, ModelRun, LauncherSwitchNow, LauncherSwitchIdle, SessionClear, PaneCwd, NodeUpdateIdle, NodeUpdateDrain, NodeUpdateGzip, NativeIdle, PaneNewSpace, MachineDiagnose, MachineStorageUsage, StartGoal, StartContinue, LauncherCheckAssistantTurn, StartAnswer, AssistantToolSearchFallback, AgentDirsBlocked, HerdrSessionsBlocked, PersonaStartedSessionsOnly, NodeLanes, GoalSync, ResumeOutsideHealth, DenyDirs, StartOpID, StartIdempotency, StartSessionID, VisitorIsolation, VisitorCodex, VisitorPiStart, VisitorBinding, VisitorGivenID, VisitorOpencode, OrcaBots, NodeInstance, BrowserSiteAllowlist, NetTunnel, BrowserSecretFill, SecretEnvLaunchers, LocalLaunchers, ComputerSecretFill, ComputerInspect, OwnerLines, DeliveryEvidence, MachinesExec, TelemetryRelay, TelemetryRelayOnDemand, StopLossSync, StopLossFallbackSeq}
+var Announced = []string{MarkdownCloseout, BoundaryConstraints, TaskWorkspace, ScratchWorkspace, SpaceWorkspace, TaskInstructions, SourcePermissions, OwnerControls, SessionSkills, ShareProjection, ShareProjectionAgy, CreationReceipt, TodoCreationID, PersonaContracts, ManagerUpdateInventory, MCPWait, InTurnHook, Sessions, SessionExists, SessionsSearch, SessionEchoStatus, SessionImagePreview, ModelConfiguration, AssistantConfigDir, AssistantSupervisionInstructions, AssistantStyleInstructions, AssistantSegmentClear, AssistantServiceTier, SessionStartSpeed, SessionStartServiceTier, SessionStartModelAliases, TaskExecution, TaskInput, NodeUpdate, Engines, MachineUID, HerdrServer, PluginNodeCall, Ultracode, ModelQueue, HealthSpaces, Preview, OpenURL, SecretRun, SecretRunEnv, Clipboard, SecretEnv, LauncherSwitch, ModelHTTP, EngineSwitch, ModelRun, LauncherSwitchNow, LauncherSwitchIdle, SessionClear, PaneCwd, NodeUpdateIdle, NodeUpdateDrain, NodeUpdateGzip, NativeIdle, PaneNewSpace, MachineDiagnose, MachineStorageUsage, StartGoal, StartContinue, LauncherCheckAssistantTurn, StartAnswer, AssistantToolSearchFallback, AgentDirsBlocked, HerdrSessionsBlocked, PersonaStartedSessionsOnly, NodeLanes, GoalSync, ResumeOutsideHealth, DenyDirs, StartOpID, StartIdempotency, StartSessionID, VisitorIsolation, VisitorCodex, VisitorPiStart, VisitorBinding, VisitorGivenID, VisitorOpencode, OrcaBots, NodeInstance, BrowserSiteAllowlist, NetTunnel, BrowserSecretFill, SecretEnvLaunchers, LocalLaunchers, ComputerSecretFill, ComputerInspect, OwnerLines, DeliveryEvidence, MachinesExec, TelemetryRelay, TelemetryRelayOnDemand, StopLossSync, StopLossFallbackSeq}
 
 // TelemetryRelay: the node answers telemetry.spans (proto.MethodTelemetrySpans) with the spans it kept for its manager,
 // and a call keeps it keeping them for a minute (docs/protocol/protocol.md "Spans a node relays"). A manager that

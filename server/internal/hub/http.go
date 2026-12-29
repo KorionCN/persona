@@ -175,7 +175,7 @@ func (h *Hub) registerAPIRoutes(api *http.ServeMux) {
 	lookupload.RegisterRoutes(api, h.lookUploadDeps())
 	register(h.usageRoutesRelayed, h.transferRoutesRelayed, h.inboxRoutesRelayed, h.extensionRoutesRelayed, h.contentSearchRouteRelayed)
 	api.HandleFunc("GET /api/v1/ws", h.serveWS)
-	register(h.tokenRoutes, h.readOnlySessionRoutes, h.portRoutes, h.pairRoutes)
+	register(h.tokenRoutes, h.readOnlySessionRoutes, h.portRoutes, h.pairRoutes, h.linkRoutingRoutes)
 	previeworigin.RegisterRoutes(api, h.previewDeps())
 	register(h.managerRoutes, h.linkRoutes, h.publicRoutes, h.androidAppRoutes, h.peerRoutes, h.runtimeCLIRoutes)
 	register(h.componentRoutes)

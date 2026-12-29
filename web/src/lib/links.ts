@@ -33,6 +33,7 @@ import { removeStoredValue, storedValue, storeValue } from "./compatibility";
 import { registerSignInPreserver } from "./sign-in-preservation";
 import { onCredentialChange } from "./api";
 import { credentialChangeTracker } from "./credential-change";
+import type { LinkRoutingContext } from "./link-routing-engine";
 
 /** An Agent's or a task's link opens in the side panel: Agents open there (lib/agent-open.ts) and there is room. */
 const beside = () => agentOpenMode() === "panel" && !mediaMatches(NARROW);
@@ -385,13 +386,25 @@ export function machineHostnames(mid: string): string[] {
 
 /** Opens a link where it belongs (see the top of this file). `title` names it in the panel until the page says;
  *  `manager`: the one whose chat it is in (useLinkManager), which reads the document or post it opens in the panel. */
-export function openLink(url: string, title?: string, manager?: string) {
+export function openLink(url: string, title?: string, manager?: string, routingContext?: LinkRoutingContext) {
   const preview = previewTarget(url);
   if (preview) {
     openPanel({ kind: "preview", ...preview });
     return;
   }
   const r = linkRoute(url);
+  if (r.kind === "web" && routingContext) {
+    // The routing engine/config load only when a conversation link carries its source context; keep it out of first screen.
+    void import("./link-routing-interaction").then((interaction) => {
+      const claimed = interaction.handleLinkRoutingClick({
+        url,
+        context: routingContext,
+        openLocal: () => openLink(url, title, manager),
+      });
+      if (!claimed) openLink(url, title, manager);
+    });
+    return;
+  }
   switch (r.kind) {
     case "session":
       navigate({ name: "session", mid: r.mid, sid: r.sid });
@@ -433,7 +446,18 @@ export function openLink(url: string, title?: string, manager?: string) {
     }
     case "web": {
       const safe = safeWebURL(url);
-      if (safe) window.open(safe, "_blank", "noopener,noreferrer");
+      if (!safe) return;
+      // The Electron shell opens external links with the system browser through the validated IPC bridge; the
+      // browser build and a missing bridge keep the ordinary new tab. The bridge helper stays off the first screen.
+      if (typeof window !== "undefined" && window.personaDesktop?.openExternalURL) {
+        void import("./desktop-external").then(({ openInLocalBrowser }) =>
+          openInLocalBrowser(safe).then((result) => {
+            if (!result.ok) window.open(safe, "_blank", "noopener,noreferrer");
+          }),
+        );
+        return;
+      }
+      window.open(safe, "_blank", "noopener,noreferrer");
       return;
     }
     case "system": {

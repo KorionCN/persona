@@ -48,6 +48,7 @@ internal/larkcommentwire
 internal/larkmeetingwire
 internal/larksyncwire
 internal/linkwire
+internal/linkroutingwire
 internal/mailwire
 internal/meetingsessionwire
 internal/meetingwire
