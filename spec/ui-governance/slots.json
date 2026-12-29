@@ -574,6 +574,7 @@
       "surface": "conversation-header",
       "adapter": "swiftui",
       "binding": {
+        "apple/Persona/Views/Shell/UnifiedSidebar.swift": {"bindings": ["SidebarWaitingBadge"]},
         "apple/Persona/Views/Assistant/AssistantTopBar.swift": {
           "containers": ["bar", "body", "classicBar", "phoneChatRow", "shellBar", "shellRow"],
           "builders": ["menuItems", "sessionActions", "phoneChatActions", "availableSessionActions"],

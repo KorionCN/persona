@@ -1,5 +1,36 @@
 # Lessons: Claude Code, Codex, and herdr
 
+## A meeting update can finish silently (#48850)
+
+Antigravity can return a successful `end_turn` with only whitespace when a room update asks for silence.
+Replaying the input can turn that success into a model error. Check the attested guest kind, the first
+message source and the delivery ID together. A question heard in the room also has a meeting source,
+and an ordinary photo still requires a tool call. Count prompt sends in the regression test.
+
+## A Codex startup review can precede the first user message (#48770)
+
+In isolated Codex 0.177.4 terminals, both eight and thirteen sample hooks stopped the CLI before it wrote a turn.
+After the owner chose to continue without trust, the CLI submitted its original argument once. Pasting it again
+would duplicate the task. A prepared thread follows a different path and still needs its first turn after review.
+Test both paths with the owner acting in the terminal while an app answer is in flight.
+
+## A history refresh cannot update a saved address (#48658)
+
+Test a changed item ID against both the browser's reading anchors and the manager's saved snapshots.
+Open the original by its old position and verify the block and timestamp before rebinding. An unavailable
+original keeps its saved text. Replaying an answer or saving another with the same words cannot prove identity.
+An exact numeric ID can belong to Cursor or a light transcript. A reparse can change the fallback time on
+the same record (#48734). Save the input generation before a rewrite. A changed time and identical words
+cannot distinguish another prompt from an append. The 4,000-code-point snapshot and omitted count check
+the displayed content only. Keep an unverified snapshot and never use a missing time as the epoch (#48781).
+
+## A submitted Orca row can move after handover (#48621)
+
+A single quoted answer had one accepted send and one delivered prompt, yet its journal row changed position twice.
+A fresh page showed only the last position. The live chat kept both visible positions as separate turns and marked
+the first one unanswered. Test a read between handovers and replay the catch-up over it. Keep the row identity
+and block index stable across moves so independent answers with identical words stay distinct.
+
 ## A waiting Orca chat can have no blocking requests (#48553)
 
 Check the main agent's state alongside the journal. A Codex asynchronous question leaves the turn running and

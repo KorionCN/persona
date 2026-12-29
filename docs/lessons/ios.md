@@ -511,6 +511,10 @@ A fixed Agent header must still pass drags to the floating composer. Keep the dr
 while it is collapsed. Tests of the full Assistant title or resting field need the full bars; test the default
 corner controls separately, with `MOCK_LONG_HISTORY=1` for scrolling the Agent away from the latest reply.
 
+The two-stroke mark does not tell the button which history it opens. Choose the Agent role before reading
+assistant or Inbox state. Give the button and its visual badge the same waiting count, and hide the badge
+from VoiceOver so it does not announce that number again.
+
 ## Tab selection and targeted opens are different navigation intents (#5641)
 
 - An Agent pushed on Assistant's stack still uses the dev chat view, which writes the shared last-opened Agent marker.

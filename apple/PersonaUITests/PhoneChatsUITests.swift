@@ -315,8 +315,7 @@ import XCTest
         verifyFront()
     }
 
-    /// With one assistant, two different Agent sessions wait, one with several cards. A waiting
-    /// session has one home even if it would otherwise be pinned, running or recently updated.
+    /// With one assistant, two different Agent sessions wait. The same badge must not be a second VoiceOver stop.
     func testAgentGroupsAndAnotherAgentsRequest() throws {
         try launch(["-openSession", agent, "-probes", "YES", "-dev.compact", "YES"])
         let history = item("phone-agent-history")
@@ -324,8 +323,10 @@ import XCTest
         XCTAssertTrue(app.waitAgentsDrawn(true), app.shellTrace)
         eventually("the shell reports other Agents waiting", within: 12) {
             guard history.isHittable, let value = history.value as? String, !value.isEmpty else { return ["No waiting badge"] }
+            guard history.label == "Agents", value == "2 个需要你" else { return ["Unexpected Agent history announcement"] }
             return []
         }
+        XCTAssertFalse(item("sidebar-button-needs").exists, "The visible badge must not repeat the button's value")
         tap("phone-agent-history")
         let target = "macbook/a1f3c2d4-0000-4000-8000-000000000002"
         let photos = "studio/a1f3c2d4-0000-4000-8000-000000000005"
