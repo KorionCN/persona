@@ -18,7 +18,8 @@ const sizeText = (bytes: number) => {
 const unfinished = (row: DropRow) => row.state === "queued" || row.state === "sending";
 
 export function FileDrop({ target, children }: { target: ScreenTarget; children: ReactNode }) {
-  const [name, setName] = useState(target.name);
+  // the hub's name for the computer: until it is known nothing can be dropped, so no file goes to an unnamed one
+  const [name, setName] = useState("");
   const nameRef = useRef(name);
   const [over, setOver] = useState(false);
   const [rows, setRows] = useState<DropRow[]>([]);
@@ -41,7 +42,7 @@ export function FileDrop({ target, children }: { target: ScreenTarget; children:
           nameRef.current = machine.name;
           setName(machine.name);
         })
-        .catch(() => {}) // the address's name stays
+        .catch(() => {}) // asked again at the next drag
         .finally(() => {
           asking = false;
         });
@@ -57,7 +58,7 @@ export function FileDrop({ target, children }: { target: ScreenTarget; children:
     const move = (e: DragEvent) => {
       if (!hasFiles(e)) return;
       e.preventDefault(); // without it the browser opens the file
-      e.dataTransfer!.dropEffect = "copy";
+      e.dataTransfer!.dropEffect = nameRef.current ? "copy" : "none";
       setOver(true);
     };
     const leave = (e: DragEvent) => {
@@ -67,6 +68,7 @@ export function FileDrop({ target, children }: { target: ScreenTarget; children:
       if (!hasFiles(e)) return;
       e.preventDefault();
       setOver(false);
+      if (!nameRef.current) return;
       const dropped = droppedFiles(e.dataTransfer!);
       setFolders(dropped.folders);
       queue.add(dropped.files);
@@ -114,8 +116,8 @@ export function FileDrop({ target, children }: { target: ScreenTarget; children:
       {over && (
         <div data-testid="drop-overlay" className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-canvas/80 p-6">
           <div className="w-full max-w-[420px] rounded-card border-2 border-dashed border-accent bg-surface p-6 text-center shadow-card">
-            <p className="break-words text-base font-medium text-ink">{t("screen-share-drop.drop_title", { name })}</p>
-            <p className="mt-1 text-sm text-ink-2">{t("screen-share-drop.drop_hint")}</p>
+            <p className="break-words text-base font-medium text-ink">{name ? t("screen-share-drop.drop_title", { name }) : t("screen-share-drop.checking")}</p>
+            {name && <p className="mt-1 text-sm text-ink-2">{t("screen-share-drop.drop_hint")}</p>}
           </div>
         </div>
       )}
@@ -136,6 +138,7 @@ export function FileDrop({ target, children }: { target: ScreenTarget; children:
               </button>
             )}
           </header>
+          {busy && <p className="px-3 pt-2 text-xs text-ink-3">{t("screen-share-drop.keep_open")}</p>}
           <div className="min-h-0 overflow-y-auto" aria-live="polite">
             {folders > 0 && <p className="px-3 py-2 text-xs text-red">{t("screen-share-drop.no_folders")}</p>}
             <ul>

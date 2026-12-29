@@ -1,7 +1,7 @@
 // Files dropped on the live screen's page, sent to that computer's receive folder (#49407;
 // docs/protocol/file-transfer.md: `POST /machines/{mid}/files?dest=inbox`). The page names no folder and opens nothing;
 // whether the computer takes the file is the hub's to say (its file transfer switch).
-import { api, ApiError, errorText } from "../../lib/api";
+import { api, ApiError, credentialOwner, errorText, getToken } from "../../lib/api";
 import { t } from "../../i18n";
 
 /** The receive folder's limit (proto.MaxInboxUploadBytes): a bigger file is refused before a byte of it goes. */
@@ -47,7 +47,9 @@ export function droppedFiles(data: DataTransfer): { files: File[]; folders: numb
 
 /** Why an upload failed. The computer is asked again first: a refusal that came while the body was still going can reach
  *  the page as a lost connection. */
-async function failure(e: unknown, mid: string, name: string, token: string): Promise<string> {
+async function failure(e: unknown, mid: string, name: string, token: string, allSent: boolean): Promise<string> {
+  // the whole file went and no refusal came back: the computer may have kept it, so don't say it didn't
+  if (allSent && (!(e instanceof ApiError) || e.status >= 500)) return t("screen-share-drop.unconfirmed", { name });
   const off = () => t("screen-share-drop.disabled", { name });
   if (e instanceof ApiError && e.code === "file_transfer_disabled") return off();
   if (e instanceof ApiError && e.code === "too_large") return t("screen-share-drop.too_large");
@@ -71,6 +73,10 @@ export function createDropQueue(opts: { mid: string; token: string; name: () => 
   const waiting: { id: number; file: File }[] = [];
   const sending = new Map<number, AbortController>();
 
+  // the sign-in the files were dropped under: a file still waiting never goes out under another one
+  const owner = credentialOwner();
+  const signedIn = () => getToken() === opts.token && credentialOwner() === owner;
+
   const publish = () => opts.onChange(rows);
   const update = (id: number, change: Partial<DropRow>) => {
     rows = rows.map((row) => (row.id === id ? { ...row, ...change } : row));
@@ -78,14 +84,19 @@ export function createDropQueue(opts: { mid: string; token: string; name: () => 
   };
 
   async function send(id: number, file: File, signal: AbortSignal) {
+    let sentBytes = 0;
     try {
       // loaded at the first drop: the page's first load reads none of the file panel's strings
       const { uploadAttachment } = await import("../../lib/file-ops");
       if (signal.aborted) return;
+      if (!signedIn()) return update(id, { state: "failed", error: t("screen-share-drop.stopped") });
       const saved = await uploadAttachment(opts.mid, file, {
         dest: "inbox",
         signal,
-        onProgress: (sent) => update(id, { sent }),
+        onProgress: (sent) => {
+          sentBytes = sent;
+          update(id, { sent });
+        },
       });
       update(id, { state: "done", sent: file.size, savedAs: saved.name, path: saved.path });
     } catch (e) {
@@ -93,7 +104,7 @@ export function createDropQueue(opts: { mid: string; token: string; name: () => 
       // an abort this queue did not ask for: the page's sign-in changed under the upload
       const error = e instanceof DOMException && e.name === "AbortError"
         ? t("screen-share-drop.stopped")
-        : await failure(e, opts.mid, opts.name(), opts.token);
+        : await failure(e, opts.mid, opts.name(), opts.token, sentBytes >= file.size);
       update(id, { state: "failed", error });
     } finally {
       sending.delete(id);

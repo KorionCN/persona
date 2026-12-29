@@ -15,7 +15,8 @@ export function screenStandalone(address: string): ReactElement | null {
   window.history.replaceState(window.history.state, "", rest); // the app's token leaves the address bar
   const view = createElement(ScreenView, { target });
   // Dropping files (#49407) is the browser's own page only, never an embedded one (an app's web view, the chat's side
-  // panel frame), and only as the signed-in browser: the upload goes with its token.
-  if (target.embedded || target.panel || !target.token || target.token !== getToken()) return view;
+  // panel or any other frame, also reloaded after its #panel=1 left the address), and only as the signed-in browser:
+  // the upload goes with its token.
+  if (target.embedded || target.panel || window.self !== window.top || !target.token || target.token !== getToken()) return view;
   return createElement(FileDrop, { target, children: view });
 }

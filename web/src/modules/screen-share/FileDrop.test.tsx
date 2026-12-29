@@ -7,10 +7,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
 
 const hub = vi.hoisted(() => ({ machine: { id: "mac", name: "Studio", online: true, file_transfer: { enabled: true } } }));
+const auth = vi.hoisted(() => ({ token: "tok" }));
 vi.mock("../../lib/api", async (actual) => ({
   ...(await actual<typeof import("../../lib/api")>()),
   api: async () => ({ machines: [hub.machine] }),
-  getToken: () => "tok",
+  getToken: () => auth.token,
 }));
 vi.mock("./ScreenView", () => ({ ScreenView: () => null }));
 
@@ -71,6 +72,7 @@ const mount = async () => {
 
 beforeEach(() => {
   FakeXHR.sent = [];
+  auth.token = "tok";
   hub.machine = { id: "mac", name: "Studio", online: true, file_transfer: { enabled: true } };
   vi.stubGlobal("XMLHttpRequest", FakeXHR);
   host = document.createElement("div");
@@ -169,6 +171,37 @@ describe("files dropped on the live screen", () => {
     expect(rows()).toHaveLength(2);
   });
 
+  it("takes no drop until the computer's name is known", async () => {
+    await act(async () => root.render(<FileDrop target={target}>screen</FileDrop>));
+    drag("dragover");
+    expect(host.textContent).toContain(t("screen-share-drop.checking"));
+    drag("drop", [file("a.txt")]);
+    await flush();
+    expect(FakeXHR.sent).toHaveLength(0);
+  });
+
+  it("never sends a waiting file under another sign-in", async () => {
+    await mount();
+    drag("drop", [file("a.txt"), file("b.txt"), file("c.txt")]);
+    await flush();
+    auth.token = "other";
+    await act(async () => FakeXHR.sent[0].answer(200, { name: "a.txt", path: "/a.txt", size: 3 }));
+    await flush();
+    expect(FakeXHR.sent).toHaveLength(2);
+    expect(rows()[2]).toEqual(["failed", expect.stringContaining(t("screen-share-drop.stopped"))]);
+  });
+
+  it("does not say nothing was saved when the answer is lost after the whole file went", async () => {
+    await mount();
+    drag("drop", [file("a.txt")]);
+    await flush();
+    act(() => FakeXHR.sent[0].upload.onprogress?.({ loaded: 3, total: 3, lengthComputable: true }));
+    hub.machine = { ...hub.machine, online: false };
+    await act(async () => FakeXHR.sent[0].onerror?.());
+    await flush();
+    expect(rows()[0]).toEqual(["failed", expect.stringContaining(t("screen-share-drop.unconfirmed", { name: "Studio" }))]);
+  });
+
   it("is not on in an app's web view or the side panel's frame", () => {
     const wraps = (hash: string) => {
       const page = screenStandalone(`http://localhost/screen/mac${hash}`);
@@ -178,5 +211,7 @@ describe("files dropped on the live screen", () => {
     expect(wraps("#embed=1&token=tok")).toBe(false);
     expect(wraps("#panel=1")).toBe(false);
     expect(wraps("#token=someone-else")).toBe(false);
+    vi.stubGlobal("top", {}); // a frame: the side panel's, reloaded after #panel=1 left its address
+    expect(wraps("")).toBe(false);
   });
 });
