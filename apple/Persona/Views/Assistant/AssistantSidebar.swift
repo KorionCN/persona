@@ -1724,8 +1724,11 @@ extension AssistantSidebar {
         // Both entry points use the same captured target. A request that has gone stale never
         // falls back to the session the row happened to represent when the gesture began.
         let target = kept && historySection != nil ? nil : commandTarget(s, in: historySection)
+        let menuLayout = ConversationMenuLayout(model.hub)
+        let archiveVisible = menuLayout.shows(.archive)
+        let hasTrailingSwipe = historySection == .pinned ? target != nil : archiveVisible && !isGroupedHistoryRow(historySection)
         let archive = Group {
-            if !kept, let target {
+            if !kept, let target, archiveVisible {
                 Self.row(for: .archive(model, current: target))
             }
         }
@@ -1748,7 +1751,6 @@ extension AssistantSidebar {
             ? AgentState.working.label : nil
         // What opened it when Persona did (#5195): the rule All Chats' filters use, so its mark and its filter agree. One
         // an extension opened is marked with that extension's own icon when it can be (#10358).
-        let menuLayout = ConversationMenuLayout(model.hub)
         let source = isMain ? nil : AutoConversations.source(of: s, tasks: taskChats.known(on: model.api))
         let opener = ConversationOpener.of(s)
         return Button {
@@ -1819,19 +1821,18 @@ extension AssistantSidebar {
         .accessibilityIdentifier(isMain ? "sidebar-main" : "sidebar-conversation")
         .swipeActions(edge: .trailing, allowsFullSwipe: true) {
             // The section owns the swipe. Pinned and grouped rows must never expose accidental Archive.
-            switch historySection {
-            case .pinned:
+            if historySection == .pinned {
                 if let target {
                     let request = ConversationRoleMenuItems.PinRequest(wasPinned: true, unpinID: "sidebar-history-unpin", current: target)
                     ConversationRoleMenuItems(session: s, request: request).tint(Theme.accent)
                 }
-            case .grouped:
-                EmptyView()
-            case .chats, nil:
-                archive.tint(Theme.accent)
+            } else if archiveVisible {
+                if !isGroupedHistoryRow(historySection) {
+                    archive.tint(Theme.accent)
+                }
             }
         }
-        .background { if !kept && !isGroupedHistoryRow(historySection) { SwipeRowMark() } } // the drawer leaves a drag to the left on it to the row
+        .background { if !kept && hasTrailingSwipe { SwipeRowMark() } } // the drawer leaves a drag to the left on it to the row
         .moveDisabled(kept) // the main conversation and the background supervisor keep their places (#23285)
         .modifier(SidebarRowMenu(arranges: among != nil || leaderOrder != nil, menu: {
             if menuLayout.shows(.markRead,
@@ -1864,7 +1865,7 @@ extension AssistantSidebar {
                         return current
                     }))
                 }
-                if menuLayout.shows(.archive) {
+                if archiveVisible {
                     archive
                 }
             }
