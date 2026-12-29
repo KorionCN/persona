@@ -36,13 +36,16 @@ type StatsKit = typeof import("./StatsOverlay");
 type VideoKit = typeof import("./VideoPicture");
 type VideoState = import("./VideoPicture").VideoState;
 
+/** How long signing the socket's URL may take before it counts as a drop, so a stalled request does not end the retries. */
+const SIGN_TIMEOUT_MS = 15_000;
+
 type Phase =
   | { kind: "checking" }
   | { kind: "blocked"; why: string }
   | { kind: "connecting" }
   | { kind: "signin"; failed?: string }
   | { kind: "live" }
-  /** `lost`: the connection dropped (not closed on purpose, not refused): the side panel's workspace tries it again. */
+  /** `lost`: the connection dropped (not refused): a `target.retry` page tries it again. */
   | { kind: "closed"; why: string; lost?: boolean };
 
 type Computer = { enabled?: boolean; screen_sharing?: boolean; displays?: unknown; screen_video?: { permission?: string; asked?: boolean } | unknown };
@@ -128,6 +131,7 @@ export function ScreenView({ target }: { target: ScreenTarget }) {
   const asked = useRef(0);
   const lastFb = useRef<Size | null>(null);
   const drops = useRef(0);
+  const automatic = useRef(false); // the next attempt is a retry of its own, not the person's
 
   // What the hub says first: why there would be nothing to connect to.
   useEffect(() => {
@@ -217,6 +221,11 @@ export function ScreenView({ target }: { target: ScreenTarget }) {
     const ac = new AbortController();
     let gone = false;
     let teardown: (() => void) | undefined;
+    // What was typed for this attempt, and no later one: an automatic retry stops at the form.
+    let typed = queued.current;
+    queued.current = null;
+    const retrying = automatic.current;
+    automatic.current = false;
     // The page opens the RFB WebSocket and hands it to noVNC (its constructor takes a channel), so the connection stats
     // can count what it carries; it is the socket noVNC would open itself, the same URL with no subprotocols. noVNC
     // closes it when it disconnects.
@@ -228,15 +237,30 @@ export function ScreenView({ target }: { target: ScreenTarget }) {
     const rawURL = screenSocket(window.location, target.mid, port.current, pair);
     void (async () => {
       let signedURL = "";
+      let late: ReturnType<typeof setTimeout> | undefined;
       try {
-        signedURL = await signSocketURL(rawURL, { signal: ac.signal, token: target.token });
+        signedURL = await Promise.race([
+          signSocketURL(rawURL, { signal: ac.signal, token: target.token }),
+          new Promise<never>((_, reject) => {
+            late = setTimeout(() => reject(new Error(t("screen-share-screenview.connection_lost"))), SIGN_TIMEOUT_MS);
+          }),
+        ]);
       } catch (e) {
         if (!gone && !ac.signal.aborted) {
-          setPhase({ kind: "closed", why: errorText(e) });
+          // the hub out of reach is a drop like any other; a refusal (401, 403, 404) is not tried again
+          const refused = e instanceof ApiError && e.status >= 400 && e.status < 500 && e.status !== 408 && e.status !== 429;
+          setPhase({ kind: "closed", lost: !refused, why: errorText(e) });
         }
         return;
+      } finally {
+        clearTimeout(late);
       }
       if (gone || !screen.current) return;
+      // an automatic retry whose page was hidden while the URL was signed: no socket until it is shown again
+      if (retrying && document.visibilityState === "hidden") {
+        setPhase({ kind: "closed", lost: true, why: desktopRef.current ? t("screen-share-screenview.desktop_connection_lost") : t("screen-share-screenview.connection_lost") });
+        return;
+      }
       if (!signedURL) {
         setPhase({ kind: "closed", lost: true, why: desktopRef.current ? t("screen-share-screenview.desktop_connection_lost") : t("screen-share-screenview.connection_lost") });
         return;
@@ -331,8 +355,8 @@ export function ScreenView({ target }: { target: ScreenTarget }) {
         waiting.current = true;
         const types = (e as CustomEvent<{ types?: string[] }>).detail?.types;
         setAsksAccount(!types || types.includes("username"));
-        const q = queued.current;
-        queued.current = null;
+        const q = typed;
+        typed = null;
         if (q) return send(q);
         if (keep && !askedApp) {
           // The app answers with what it kept (personaScreen.signIn), or null for the form; the form if it says nothing.
@@ -357,8 +381,16 @@ export function ScreenView({ target }: { target: ScreenTarget }) {
         if (!isActive()) return;
         releaseNoVNCCapture();
         clearUnlockTimer();
-        const clean = (e as CustomEvent<{ clean: boolean }>).detail?.clean;
-        setPhase((p) => (p.kind === "signin" && p.failed ? p : { kind: "closed", lost: !clean, why: clean ? t("screen-share-screenview.disconnected") : desktopRef.current ? t("screen-share-screenview.desktop_connection_lost") : t("screen-share-screenview.connection_lost") }));
+        // noVNC calls a connected socket that closes under it clean too, so where a drop is tried again every close of
+        // this live connection is one (the page's own teardown is not heard: isActive)
+        const clean = !target.retry && (e as CustomEvent<{ clean: boolean }>).detail?.clean;
+        if (target.retry) {
+          // what comes back is view only, and no password waits for it; a sign-in form on screen stays
+          setControl(false);
+          waiting.current = false;
+          sent.current = null;
+        }
+        setPhase((p) => (p.kind === "signin" && (p.failed || target.retry) ? p : { kind: "closed", lost: !clean, why: clean ? t("screen-share-screenview.disconnected") : desktopRef.current ? t("screen-share-screenview.desktop_connection_lost") : t("screen-share-screenview.connection_lost") }));
       });
       rfb.current = r;
       setLink({ rfb: r, socket });
@@ -655,27 +687,47 @@ export function ScreenView({ target }: { target: ScreenTarget }) {
     setPhase({ kind: "connecting" });
   };
 
-  // Under the side panel's workspace tabs (#30419, target.retry): a dropped connection is tried again by itself after 1,
-  // 2, 4, 8, then every 15 seconds (the terminal's back-off, lib/terminal.ts backoff), counted down where it says so; the
-  // count starts over once the screen is live. Reconnect still tries at once.
+  // A dropped connection (target.retry: a tab of its own, or the side panel's workspace tabs, #30419) is tried again by
+  // itself after 1, 2, 4, 8, then every 15 seconds (the terminal's back-off, lib/terminal.ts backoff), counted down where
+  // it says so; the count starts over once the screen is live. A hidden page waits; coming back to it, or the network
+  // returning, tries at once. Reconnect still tries at once.
   const [retryIn, setRetryIn] = useState(0);
   useEffect(() => {
     if (phase.kind === "live") drops.current = 0;
     if (!target.retry || phase.kind !== "closed" || !phase.lost) return;
     drops.current += 1;
     let left = Math.min(15, 2 ** (drops.current - 1));
-    setRetryIn(left);
-    const tick = setInterval(() => {
-      left -= 1;
-      if (left > 0) return setRetryIn(left);
+    let tick: ReturnType<typeof setInterval> | undefined;
+    let done = false;
+    const pause = () => {
       clearInterval(tick);
+      tick = undefined;
       setRetryIn(0);
+    };
+    const retry = () => {
+      if (done || document.visibilityState === "hidden") return;
+      done = true;
+      pause();
+      automatic.current = true;
       setAttempt((n) => n + 1);
       setPhase({ kind: "connecting" });
-    }, 1000);
+    };
+    const onVisibility = () => (document.visibilityState === "hidden" ? pause() : retry());
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("online", retry);
+    if (document.visibilityState !== "hidden") {
+      setRetryIn(left);
+      tick = setInterval(() => {
+        left -= 1;
+        if (left > 0) return setRetryIn(left);
+        retry();
+      }, 1000);
+    }
     return () => {
-      clearInterval(tick);
-      setRetryIn(0);
+      done = true;
+      pause();
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("online", retry);
     };
   }, [phase, target.retry]);
 
