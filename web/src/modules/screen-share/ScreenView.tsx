@@ -9,7 +9,7 @@
 import { BASE } from "../../lib/base";
 import RFB from "@novnc/novnc";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { api, ApiError, errorText, pastHub } from "../../lib/api";
+import { api, ApiError, errorText, getToken, pastHub } from "../../lib/api";
 import { signSocketURL } from "../../lib/url-sign";
 import { cx, Spinner } from "../../ui/atoms";
 import { NARROW, useMedia } from "../../ui/media-query";
@@ -38,6 +38,8 @@ type VideoState = import("./VideoPicture").VideoState;
 
 /** How long signing the socket's URL may take before it counts as a drop, so a stalled request does not end the retries. */
 const SIGN_TIMEOUT_MS = 15_000;
+/** How long an automatic retry's socket may say nothing before it is closed and tried again. */
+const HANDSHAKE_TIMEOUT_MS = 30_000;
 
 type Phase =
   | { kind: "checking" }
@@ -132,6 +134,8 @@ export function ScreenView({ target }: { target: ScreenTarget }) {
   const lastFb = useRef<Size | null>(null);
   const drops = useRef(0);
   const automatic = useRef(false); // the next attempt is a retry of its own, not the person's
+  // who this browser was signed in as when the page took its target: signed out or in since, nothing retries by itself
+  const signedInAs = useMemo(() => ({ target, token: getToken() }), [target]);
 
   // What the hub says first: why there would be nothing to connect to.
   useEffect(() => {
@@ -319,6 +323,8 @@ export function ScreenView({ target }: { target: ScreenTarget }) {
       if (canvas) sized.observe(canvas, { attributes: true, attributeFilter: ["width", "height"] });
       waiting.current = false;
       sent.current = null;
+      // no connect, sign-in request or close: closing it makes the drop that the back-off takes up
+      const stalled = retrying ? setTimeout(() => r.disconnect(), HANDSHAKE_TIMEOUT_MS) : undefined;
       let askedApp = false;
       let appSilent: ReturnType<typeof setTimeout> | undefined;
       const send = (c: Credentials) => {
@@ -338,6 +344,7 @@ export function ScreenView({ target }: { target: ScreenTarget }) {
       };
       r.addEventListener("connect", () => {
         if (!isActive()) return;
+        clearTimeout(stalled);
         setPhase({ kind: "live" });
         if (pair) setLivePair(pair);
         // One-tap unlock (#1507 a-2): in, so the app hands over the kept password for the lock screen (personaScreen.unlock).
@@ -352,6 +359,7 @@ export function ScreenView({ target }: { target: ScreenTarget }) {
       });
       r.addEventListener("credentialsrequired", (e) => {
         if (!isActive()) return;
+        clearTimeout(stalled);
         waiting.current = true;
         const types = (e as CustomEvent<{ types?: string[] }>).detail?.types;
         setAsksAccount(!types || types.includes("username"));
@@ -407,6 +415,7 @@ export function ScreenView({ target }: { target: ScreenTarget }) {
         releaseNoVNCCapture();
         sized.disconnect();
         clearTimeout(appSilent);
+        clearTimeout(stalled);
         clearUnlockTimer();
         answer.current = null;
         if (rfb.current === r) rfb.current = null;
@@ -708,6 +717,7 @@ export function ScreenView({ target }: { target: ScreenTarget }) {
       if (done || document.visibilityState === "hidden") return;
       done = true;
       pause();
+      if (getToken() !== signedInAs.token) return setPhase({ kind: "blocked", why: t("screen-share-screenview.sign_in_first") });
       automatic.current = true;
       setAttempt((n) => n + 1);
       setPhase({ kind: "connecting" });
@@ -729,7 +739,7 @@ export function ScreenView({ target }: { target: ScreenTarget }) {
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("online", retry);
     };
-  }, [phase, target.retry]);
+  }, [phase, target.retry, signedInAs]);
 
   const live = phase.kind === "live";
   return (
