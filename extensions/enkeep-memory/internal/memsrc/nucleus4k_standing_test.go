@@ -453,8 +453,8 @@ func TestNucleus4KNonHardDoesNotFillAndDisqualifiedHotDoesNotEnter(t *testing.T)
 		},
 		{
 			ID: "pt-claim", Text: "[画] A portrait claim must not enter through the profile lane.",
-			Bucket: BucketProfile, TraceKind: TraceKindPortraitClaim, BasicIdentity: true,
-			Facet: string(entry.Persona), Domain: WireDomainGeneral, Score: 92,
+			Bucket: BucketProfile, TraceKind: TraceKindPortraitClaim, BasicIdentity: true, UserOwned: true,
+			Facet: string(entry.Persona), Domain: WireDomainGeneral, Score: 1000,
 		},
 		{
 			ID: "l0-basic", Text: "[画] An L0 identity entry must not enter through the profile lane.",

@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -352,6 +353,25 @@ func TestReviewBundleNucleus4KDoesNotFallbackToLegacy(t *testing.T) {
 		t.Fatalf("nucleus4k summary = limit %d, nucleus=%+v, lines=%d; want warning summary and no old byte cap",
 			sum.ResidentBytesLimit, sum.Nucleus4K, sum.ResidentLines)
 	}
+	if sum.Nucleus4K.Bytes == sum.ResidentBytesActual {
+		t.Fatalf("review-bundle summary reused rendered-line bytes %d instead of wire bytes %d", sum.ResidentBytesActual, sum.Nucleus4K.Bytes)
+	}
+	for _, name := range []string{"resident-v04.md", "v05-acceptance.md"} {
+		raw, err := os.ReadFile(filepath.Join(out, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := string(raw)
+		if strings.Contains(text, "3800 B") || strings.Contains(text, "超限") {
+			t.Fatalf("%s still prints the old 3800 B cap or over-limit wording:\n%s", name, text)
+		}
+		want := fmt.Sprintf("全部 %d 条 / %d B（告警线 %d B；超线=%t）；其他对话 %d 条 / %d B",
+			sum.Nucleus4K.Count, sum.Nucleus4K.Bytes, sum.Nucleus4K.MainWarnBytes, sum.Nucleus4K.OverMain,
+			sum.Nucleus4K.OtherCount, sum.Nucleus4K.OtherBytes)
+		if !strings.Contains(text, want) {
+			t.Fatalf("%s missing shared Nucleus summary %q:\n%s", name, want, text)
+		}
+	}
 
 	f, err := os.Open(filepath.Join(out, exitTraceIDsFile))
 	if err != nil {
@@ -632,5 +652,12 @@ func TestNucleus4KExitTracesMatchesServeStandingIDs(t *testing.T) {
 	}
 	if !slices.Equal(traceIDs, pageIDs) {
 		t.Fatalf("nucleus4k exitTraces standing IDs %v != serve memoryPage standing IDs %v", traceIDs, pageIDs)
+	}
+	if status := a.overviewStatus(); !strings.Contains(status, "Nucleus standing: count=") {
+		t.Fatalf("overview status missing Nucleus standing summary:\n%s", status)
+	}
+	health, ok := a.healthV05Section(a.c.Live.Snapshot().State)
+	if !ok || !strings.Contains(fmt.Sprint(health), "Nucleus 常驻") {
+		t.Fatalf("health section missing Nucleus standing summary: ok=%v %+v", ok, health)
 	}
 }

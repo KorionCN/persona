@@ -709,7 +709,7 @@ func reviewBundleCmd(args []string) error {
 	stateDir := fs.String("state", "", "state directory containing state.json, overview-state.json, profile-summary.json")
 	outDir := fs.String("out", "", "output directory for the 6 v0.4.0 review artifacts")
 	lang := fs.String("lang", "zh-Hans", "language for rendering")
-	residentBytes := fs.Int("resident-bytes", 4096, "resident budget in bytes (800-16384 for legacy; up to 32768 with -list applicability; clamped to 3800 with -list nucleus4k)")
+	residentBytes := fs.Int("resident-bytes", 4096, "resident budget in bytes (800-16384 for legacy; up to 32768 with -list applicability; nucleus4k reports warning-only size totals)")
 	listFlag := fs.String("list", memsrc.StandingProfileLegacy, "per-turn standing profile: legacy (default), applicability, nucleus4k, or core15 (deprecated)")
 	today := fs.String("today", "", "reference date YYYY-MM-DD (default: latest active day)")
 	auditOpsTerms := fs.String("audit-ops-terms", "", "optional comma-separated ops terms for the resident audit, merged with "+opsterms.EnvTerms+", "+opsterms.EnvTermsFile+" and <state>/"+opsterms.LocalFileName+" (none by default)")
@@ -896,11 +896,6 @@ func generateReviewBundleWithProfileOptions(stateDir, outDir, lang string, resid
 	if err != nil {
 		return nil, fmt.Errorf("render resident-v04.md: %w", err)
 	}
-	if standingProfile == memsrc.StandingProfileNucleus4K {
-		ns := memsrc.NewNucleus4KStandingSummaryForCounts(sum.ResidentLines, sum.ResidentBytesActual)
-		sum.Nucleus4K = &ns
-		sum.ResidentBytesLimit = 0
-	}
 	// 2. principles-v04.md
 	principlesMD := renderPrinciplesV04(ov, sum)
 	// 3. profile-v04.md
@@ -1028,8 +1023,17 @@ func renderResidentV04WithProfile(st *store.State, ov *overview.State, prof *pro
 	if err != nil {
 		return "", err
 	}
+	if standingProfile == memsrc.StandingProfileNucleus4K {
+		ns := memsrc.SummarizeNucleus4KEntries(standing)
+		sum.Nucleus4K = &ns
+		sum.ResidentBytesLimit = 0
+	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "# 新版 %s 常驻全文（resident-v04）\n\n", residentRoomLabel(residentBytes))
+	roomLabel := residentRoomLabel(residentBytes)
+	if sum.Nucleus4K != nil {
+		roomLabel = memsrc.StandingProfileNucleus4K
+	}
+	fmt.Fprintf(&b, "# 新版 %s 常驻全文（resident-v04）\n\n", roomLabel)
 	b.WriteString("> 以下编号、条目 ID 与字节标注仅用于审阅，不占用实际注入的常驻字节；每条实际注入的就是正文本身（hub 另加行首「- 」与换行）。\n\n")
 
 	totalBytes := 0
@@ -1073,9 +1077,17 @@ func renderResidentV04WithProfile(st *store.State, ov *overview.State, prof *pro
 
 	fmt.Fprintf(&b, "- 总条数：%d（热槽 %d | 画像与防误读 %d | 核心认知原则 %d | 通用协作契约 %d）\n",
 		len(standing), sum.ResidentHotLines, sum.ResidentProfileLines, sum.ResidentPrincipleLines, sum.ResidentContractLines)
-	fmt.Fprintf(&b, "- 总字节数：%d / %d B（超限：%t；热槽 %dB | 画像 %dB | 原则 %dB | 契约 %dB）\n",
-		totalBytes, residentBytes, totalBytes > residentBytes,
-		secBytes[memsrc.BucketHot], secBytes[memsrc.BucketProfile], secBytes[memsrc.BucketPrinciple], secBytes[memsrc.BucketContract])
+	if n := sum.Nucleus4K; n != nil {
+		fmt.Fprintf(&b, "- Nucleus 告警：全部 %d 条 / %d B（告警线 %d B；超线=%t）；其他对话 %d 条 / %d B（告警线 %d B；超线=%t）\n",
+			n.Count, n.Bytes, n.MainWarnBytes, n.OverMain,
+			n.OtherCount, n.OtherBytes, n.OtherWarnBytes, n.OverOther)
+		fmt.Fprintf(&b, "- 分段审阅字节：热槽 %dB | 画像 %dB | 原则 %dB | 契约 %dB\n",
+			secBytes[memsrc.BucketHot], secBytes[memsrc.BucketProfile], secBytes[memsrc.BucketPrinciple], secBytes[memsrc.BucketContract])
+	} else {
+		fmt.Fprintf(&b, "- 总字节数：%d / %d B（超限：%t；热槽 %dB | 画像 %dB | 原则 %dB | 契约 %dB）\n",
+			totalBytes, residentBytes, totalBytes > residentBytes,
+			secBytes[memsrc.BucketHot], secBytes[memsrc.BucketProfile], secBytes[memsrc.BucketPrinciple], secBytes[memsrc.BucketContract])
+	}
 	fmt.Fprintf(&b, "- 红线审计：ops_runbook=%d | S6直通=%d | 单次事件外壳=%d | 敏感条目=%d | 重复=%d | 截断=%d\n\n",
 		sum.ResidentOpsHits, sum.ResidentS6Hits, sum.ResidentIncidentHits, sum.ResidentSensitiveHits, sum.ResidentDuplicates, sum.ResidentTruncatedLines)
 
@@ -1618,7 +1630,16 @@ func renderColdstartV04(st *store.State, residentBytes int, lang, today string, 
 
 func renderV05AcceptanceWithClaims(st *store.State, ov *overview.State, ls *ledger.State, ptExisting *portrait.Portrait, ppExports []entry.PersonPortraitExport, residentBytes int, standingProfile, lang, today string, pol ledger.Policy, sum *ReviewBundleSummary, claimsIn sharedClaimsInput) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "# v0.5 全链路验收报告（v05-acceptance · %s）\n\n", residentRoomLabel(residentBytes))
+	roomLabel := residentRoomLabel(residentBytes)
+	if n := sum.Nucleus4K; n != nil {
+		roomLabel = memsrc.StandingProfileNucleus4K
+	}
+	fmt.Fprintf(&b, "# v0.5 全链路验收报告（v05-acceptance · %s）\n\n", roomLabel)
+	if n := sum.Nucleus4K; n != nil {
+		fmt.Fprintf(&b, "- Nucleus 常驻：全部 %d 条 / %d B（告警线 %d B；超线=%t）；其他对话 %d 条 / %d B（告警线 %d B；超线=%t）\n\n",
+			n.Count, n.Bytes, n.MainWarnBytes, n.OverMain,
+			n.OtherCount, n.OtherBytes, n.OtherWarnBytes, n.OverOther)
+	}
 
 	if ls == nil {
 		ls = ledger.NewState()

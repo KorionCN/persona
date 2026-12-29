@@ -833,16 +833,20 @@ func addDay(day string, n int) string {
 	return t.AddDate(0, 0, n).Format("2006-01-02")
 }
 
-func (a *app) nucleus4KStandingSummary() memsrc.Nucleus4KStandingSummary {
+func (a *app) nucleus4KStandingSummary() (memsrc.Nucleus4KStandingSummary, bool) {
 	res, _, err := a.memoryPage(memsrc.Params{Contribution: memorySourceID, Limit: memsrc.MaxLimit})
 	if err != nil {
-		return memsrc.Nucleus4KStandingSummary{}
+		return memsrc.Nucleus4KStandingSummary{}, false
 	}
-	return memsrc.SummarizeNucleus4KEntries(res.Entries)
+	return memsrc.SummarizeNucleus4KEntries(res.Entries), true
 }
 
 func (a *app) writeNucleus4KStatus(b *strings.Builder) {
-	s := a.nucleus4KStandingSummary()
+	s, ok := a.nucleus4KStandingSummary()
+	if !ok {
+		b.WriteString("\nNucleus standing: unavailable (memory page read failed).")
+		return
+	}
 	fmt.Fprintf(b, "\nNucleus standing: count=%d, bytes=%d/%d (over=%t); other_count=%d, other_bytes=%d/%d (over_other=%t).",
 		s.Count, s.Bytes, s.MainWarnBytes, s.OverMain,
 		s.OtherCount, s.OtherBytes, s.OtherWarnBytes, s.OverOther)

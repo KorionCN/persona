@@ -95,19 +95,9 @@ func SummarizeNucleus4KCandidates(cands []Candidate) Nucleus4KStandingSummary {
 	return s
 }
 
-// NewNucleus4KStandingSummaryForCounts builds the CLI summary after rendering,
-// when only aggregate line count and exact wire bytes are available.
-func NewNucleus4KStandingSummaryForCounts(count, bytes int) Nucleus4KStandingSummary {
-	s := newNucleus4KStandingSummary()
-	s.Count, s.Bytes = count, bytes
-	s.OtherCount, s.OtherBytes = count, bytes
-	s.finish()
-	return s
-}
-
 func nucleus4KRecallReason(profile string) string {
 	if NormalizeStandingProfile(profile) == StandingProfileNucleus4K {
-		return "nucleus4k_non_nucleus_recall_only"
+		return entry.ExitReasonNucleus4KNonNucleusRecallOnly
 	}
 	return entry.ExitReasonBudgetFull
 }
@@ -148,16 +138,6 @@ func VerifyZeroLossPool(baselineActiveIDs []string, pool []Entry, activeSources 
 	for _, e := range pool {
 		if e.Standing {
 			standingByID[e.ID] = e
-			rep.Nucleus4KStandingCount++
-			wireBytes := len(e.Text) + residentOverhead
-			if e.ID != "" {
-				wireBytes = len(e.Text) + len(e.ID) + 8
-			}
-			rep.Nucleus4KStandingBytes += wireBytes
-			if !nucleus4KMainLeaderOnly(e.Who) {
-				rep.Nucleus4KOtherCount++
-				rep.Nucleus4KOtherBytes += wireBytes
-			}
 			dom := strings.ToLower(strings.TrimSpace(e.Domain))
 			if dom == "" {
 				dom = deriveWireDomain(nil, e)
@@ -278,6 +258,9 @@ func nucleus4KResident(cands []Candidate, _ int, asOfDay string, wantTrace bool,
 		}
 	}
 
+	wireGate := newStandingWireGate(opts, asOfDay)
+	wireNoSend := make(map[string]bool)
+
 	// Phase 0: generic safety, scope, privacy and retirement admission.
 	eligible := make([]Candidate, 0, len(cands))
 	for _, c := range cands {
@@ -287,6 +270,14 @@ func nucleus4KResident(cands []Candidate, _ int, asOfDay string, wantTrace bool,
 		c.Bucket = c.bucket()
 		if wantTrace {
 			allInput = append(allInput, c)
+		}
+		alreadyBlocked := c.ID != "" && wireNoSend[c.ID]
+		if noSend, _ := wireGate.evaluate(c, false, settle.WireApplicability{}, opts, alreadyBlocked); noSend {
+			if c.ID != "" {
+				wireNoSend[c.ID] = true
+			}
+			recordExcl(c, entry.ExitDispExcluded, entry.ExitReasonApplicabilityNoSend, "")
+			continue
 		}
 		if disp, reason, covBy, ok := nucleus4KCheckPhase0Admission(c, asOfDay, opts, retiredIdx); !ok {
 			recordExcl(c, disp, reason, covBy)
@@ -312,13 +303,13 @@ func nucleus4KResident(cands []Candidate, _ int, asOfDay string, wantTrace bool,
 			profilePool = append(profilePool, c)
 			continue
 		}
-		recordExcl(c, entry.ExitDispRecallOnly, "nucleus4k_non_nucleus_recall_only", "")
+		recordExcl(c, entry.ExitDispRecallOnly, entry.ExitReasonNucleus4KNonNucleusRecallOnly, "")
 	}
 
 	arbitratedHard, superseded := arbitrateConflictingStanding(hardPool)
 	for _, c := range hardPool {
 		if winID, lost := superseded[c.ID]; lost {
-			recordExcl(c, entry.ExitDispExcluded, "superseded_conflict", winID)
+			recordExcl(c, entry.ExitDispExcluded, entry.ExitReasonSupersededConflict, winID)
 		}
 	}
 	hardPool = arbitratedHard
@@ -363,7 +354,7 @@ func nucleus4KResident(cands []Candidate, _ int, asOfDay string, wantTrace bool,
 	sortPool(hardPool, true)
 	if len(profilePool) > 1 {
 		for _, c := range profilePool[1:] {
-			recordExcl(c, entry.ExitDispRecallOnly, "nucleus4k_non_nucleus_recall_only", "")
+			recordExcl(c, entry.ExitDispRecallOnly, entry.ExitReasonNucleus4KNonNucleusRecallOnly, "")
 		}
 	}
 
@@ -423,7 +414,7 @@ func nucleus4KResident(cands []Candidate, _ int, asOfDay string, wantTrace bool,
 			tr.CoveredBy = excludedCoveredBy[c.ID]
 		} else {
 			tr.Disposition = entry.ExitDispRecallOnly
-			tr.ExcludeReason = "nucleus4k_non_nucleus_recall_only"
+			tr.ExcludeReason = entry.ExitReasonNucleus4KNonNucleusRecallOnly
 		}
 		traces = append(traces, tr)
 	}
@@ -446,27 +437,27 @@ func nucleus4KCheckPhase0Admission(c Candidate, asOfDay string, opts ResidentOpt
 	// Retired source reference guard (explicit-retired-only against opts.ActiveSources).
 	if retiredIdx != nil {
 		if _, retired := retiredIdx.Match(c.Text); retired {
-			return entry.ExitDispExcluded, "retired_source_ref", "", false
+			return entry.ExitDispExcluded, entry.ExitReasonRetiredSourceRef, "", false
 		}
 	}
 	// Personal detail items stay in on-demand entity recall rather than the 4 KB nucleus.
 	if c.PersonalDetail {
-		return entry.ExitDispRecallOnly, "nucleus4k_personal_detail_recall_only", "", false
+		return entry.ExitDispRecallOnly, entry.ExitReasonNucleus4KPersonalDetailRecallOnly, "", false
 	}
 	// Rule 1: tools / env_procedure -> dynamic recall only.
 	if strings.EqualFold(strings.TrimSpace(c.Facet), string(entry.Tools)) ||
 		c.MemoryClassV06 == string(entry.ClassEnvProcedure) {
-		return entry.ExitDispRecallOnly, "nucleus4k_tools_recall_only", "", false
+		return entry.ExitDispRecallOnly, entry.ExitReasonNucleus4KToolsRecallOnly, "", false
 	}
 	// Rule 2: non-universal where (limited/scoped) -> dynamic recall only.
 	if !nucleus4KWhereUniversal(c, asOfDay, opts) {
-		return entry.ExitDispRecallOnly, "nucleus4k_scoped_recall_only", "", false
+		return entry.ExitDispRecallOnly, entry.ExitReasonNucleus4KScopedRecallOnly, "", false
 	}
 	// Rule 3: non-general domain (work / life / health) or sensitive life/health/portrait
 	// subject tags -> dynamic recall only (aligned with Hub standing privacy policy).
 	dom := deriveCandidateDomain(c)
 	if (dom != "" && dom != WireDomainGeneral) || hasNucleus4KSensitiveSubject(c.Subjects) {
-		return entry.ExitDispRecallOnly, "nucleus4k_domain_recall_only", "", false
+		return entry.ExitDispRecallOnly, entry.ExitReasonNucleus4KDomainRecallOnly, "", false
 	}
 	return "", "", "", true
 }
