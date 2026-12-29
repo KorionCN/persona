@@ -504,32 +504,140 @@ import Testing
             }
         }
 
-        // While in-flight: history projection shows c1 only in the new group, not Pinned or Chats.
-        let inFlight = AssistantSidebarGroups.history(
+        // While in-flight: cached feed history projection invalidates and shows c1 only in the new group.
+        let feed = SidebarFeed()
+        let beforeMove = feed.history(
+            [main, c1], main: model.assistantMain, pins: ["c1"],
+            background: model.assistantConfig?.backgroundSupervisor, order: model.conversationOrder,
+            tasks: .none, includeTasks: false, groups: [ConversationGroup(tag: "travel", color: "blue")]
+        )
+        #expect(beforeMove.pinned.map(\.sessionID) == ["c1"])
+        #expect(feed.historyComputeCount == 1)
+
+        let inFlight = feed.history(
             model.assistantConversations, main: model.assistantMain, pins: model.pinnedConversationIDs,
             background: model.assistantConfig?.backgroundSupervisor, order: model.conversationOrder,
             tasks: .none, includeTasks: false, groups: model.sidebarConversationGroups
         )
+        #expect(feed.historyComputeCount == 2)
         #expect(inFlight.pinned.isEmpty)
         #expect(inFlight.groups.map(\.group.tag) == ["travel", "reading"])
         let readingSection = try #require(inFlight.groups.first(where: { $0.group.tag == "reading" }))
         #expect(readingSection.sessions.map(\.sessionID) == ["c1"])
         #expect(inFlight.recent.isEmpty)
 
-        // Simulate hub failure -> rolls back cleanly to Pinned, and drops optimistic group.
-        resumedMove = true
-        pendingMove.resume(throwing: APIError(status: 500, message: "failed"))
-        let ok = await moveTask.value
-        #expect(!ok)
-        let rolledBack = AssistantSidebarGroups.history(
+        // Repeated read with unchanged in-flight inputs hits cache.
+        let inFlightRepeat = feed.history(
             model.assistantConversations, main: model.assistantMain, pins: model.pinnedConversationIDs,
             background: model.assistantConfig?.backgroundSupervisor, order: model.conversationOrder,
             tasks: .none, includeTasks: false, groups: model.sidebarConversationGroups
         )
+        #expect(feed.historyComputeCount == 2)
+        #expect(inFlightRepeat.groups == inFlight.groups)
+
+        // Simulate hub failure -> rolls back cleanly to Pinned, drops optimistic group, and invalidates cache.
+        resumedMove = true
+        pendingMove.resume(throwing: APIError(status: 500, message: "failed"))
+        let ok = await moveTask.value
+        #expect(!ok)
+        let rolledBack = feed.history(
+            model.assistantConversations, main: model.assistantMain, pins: model.pinnedConversationIDs,
+            background: model.assistantConfig?.backgroundSupervisor, order: model.conversationOrder,
+            tasks: .none, includeTasks: false, groups: model.sidebarConversationGroups
+        )
+        #expect(feed.historyComputeCount == 3)
         #expect(rolledBack.pinned.map(\.sessionID) == ["c1"])
         #expect(rolledBack.groups.map(\.group.tag) == ["travel"])
         let travelSection = try #require(rolledBack.groups.first(where: { $0.group.tag == "travel" }))
         #expect(travelSection.sessions.isEmpty)
         #expect(rolledBack.recent.isEmpty)
+    }
+
+    @Test func sidebarFeedHistoryCachesGroupsAndInvalidatesOnByteTagOrderAndColorChanges() throws {
+        let feed = SidebarFeed()
+        let main = try session("main")
+        let composed = "\u{00E9}"      // NFC "é"
+        let decomposed = "e\u{0301}"   // NFD "e" + combining acute (Swift == true, ExactText !=)
+        let cComposed = try session("c1", tags: [composed])
+        let cDecomposed = try session("c1", tags: [decomposed])
+        let cOther = try session("c2", tags: ["work"])
+
+        let initialGroups = [
+            ConversationGroup(tag: composed, color: "blue"),
+            ConversationGroup(tag: "work", color: "amber"),
+        ]
+
+        // First call computes; identical redraw hits cache without recomputing.
+        let first = feed.history(
+            [main, cComposed, cOther], main: main.key, pins: [], background: nil,
+            order: [], tasks: .none, includeTasks: false, groups: initialGroups
+        )
+        #expect(feed.historyComputeCount == 1)
+        #expect(first.groups.map(\.group) == initialGroups)
+        #expect(first.groups[0].sessions.map(\.sessionID) == ["c1"])
+        #expect(first.groups[1].sessions.map(\.sessionID) == ["c2"])
+        #expect(first.recent.isEmpty)
+
+        let cached = feed.history(
+            [main, cComposed, cOther], main: main.key, pins: [], background: nil,
+            order: [], tasks: .none, includeTasks: false, groups: initialGroups
+        )
+        #expect(feed.historyComputeCount == 1)
+        #expect(cached.groups == first.groups)
+        #expect(cached.recent == first.recent)
+
+        // Byte-level tag change on a session (NFC vs NFD) must invalidate cache because ConversationGroups uses ExactText.
+        let sessionTagByteChanged = feed.history(
+            [main, cDecomposed, cOther], main: main.key, pins: [], background: nil,
+            order: [], tasks: .none, includeTasks: false, groups: initialGroups
+        )
+        #expect(feed.historyComputeCount == 2)
+        #expect(sessionTagByteChanged.groups[0].sessions.isEmpty)
+        #expect(sessionTagByteChanged.recent.map(\.sessionID) == ["c1"])
+
+        // Byte-level tag change on a group definition (NFC vs NFD) must also invalidate cache.
+        let nfdGroups = [
+            ConversationGroup(tag: decomposed, color: "blue"),
+            ConversationGroup(tag: "work", color: "amber"),
+        ]
+        let groupTagByteChanged = feed.history(
+            [main, cDecomposed, cOther], main: main.key, pins: [], background: nil,
+            order: [], tasks: .none, includeTasks: false, groups: nfdGroups
+        )
+        #expect(feed.historyComputeCount == 3)
+        #expect(groupTagByteChanged.groups[0].sessions.map(\.sessionID) == ["c1"])
+        #expect(groupTagByteChanged.recent.isEmpty)
+
+        // Group order change must invalidate cache and reorder sections.
+        let reorderedGroups = [
+            ConversationGroup(tag: "work", color: "amber"),
+            ConversationGroup(tag: decomposed, color: "blue"),
+        ]
+        let reordered = feed.history(
+            [main, cDecomposed, cOther], main: main.key, pins: [], background: nil,
+            order: [], tasks: .none, includeTasks: false, groups: reorderedGroups
+        )
+        #expect(feed.historyComputeCount == 4)
+        #expect(reordered.groups.map(\.group.tag) == ["work", decomposed])
+
+        // Group color change must invalidate cache and update section color.
+        let recoloredGroups = [
+            ConversationGroup(tag: "work", color: "green"),
+            ConversationGroup(tag: decomposed, color: "blue"),
+        ]
+        let recolored = feed.history(
+            [main, cDecomposed, cOther], main: main.key, pins: [], background: nil,
+            order: [], tasks: .none, includeTasks: false, groups: recoloredGroups
+        )
+        #expect(feed.historyComputeCount == 5)
+        #expect(recolored.groups[0].group.color == "green")
+
+        // Identical recolored call hits cache again.
+        let recoloredCached = feed.history(
+            [main, cDecomposed, cOther], main: main.key, pins: [], background: nil,
+            order: [], tasks: .none, includeTasks: false, groups: recoloredGroups
+        )
+        #expect(feed.historyComputeCount == 5)
+        #expect(recoloredCached.groups == recolored.groups)
     }
 }

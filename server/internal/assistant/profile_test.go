@@ -15,6 +15,7 @@ import (
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/kbtools/kbtoolstest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -39,7 +40,7 @@ func probeProfileWrite(t *testing.T, store Store) func() Settings {
 		t.Helper()
 		after := map[string]json.RawMessage{}
 		var saved Settings
-		if _, err := store.Setting(t.Context(), settingsKey, &after); err != nil || string(after["future_policy"]) != future || string(after["retired_choice"]) != retired {
+		if _, err := store.Setting(t.Context(), settingsKey, &after); err != nil || !kbtoolstest.JSONEqual(future, after["future_policy"]) || !kbtoolstest.JSONEqual(retired, after["retired_choice"]) {
 			t.Fatalf("profile write changed unknown fields: future=%s retired=%s err=%v", after["future_policy"], after["retired_choice"], err)
 		}
 		if _, err := store.Setting(t.Context(), settingsKey, &saved); err != nil {
@@ -485,7 +486,7 @@ func TestBoolSettingsSet(t *testing.T) {
 	for _, c := range []struct {
 		name string
 		def  bool
-	}{{"main_tasks_quiet", true}, {"promise_check", true}, {"approval_mirror_main", true}, {"approval_plain_explain", false}, {"start_requested_tasks", true}, {"interject_background", false}, {"agent_tasks", false}, {"task_lessons", false}, {"memory_dreaming", false}, {"close_ended_terminals", false}, {"main_background_folded", true}, {"fold_routine_relay_replies", false}, {"recent_task_chats", false}, {"inbox_signals", false}, {"main_supervises_own_tasks", true}, {"memory_entity_non_main", false}, {"memory_applicability", false}, {"memory_handoff_standing", false}} {
+	}{{"main_tasks_quiet", true}, {"promise_check", true}, {"approval_mirror_main", true}, {"approval_plain_explain", false}, {"start_requested_tasks", true}, {"interject_background", false}, {"agent_tasks", false}, {"task_lessons", true}, {"memory_dreaming", true}, {"close_ended_terminals", false}, {"main_background_folded", true}, {"fold_routine_relay_replies", false}, {"recent_task_chats", false}, {"inbox_signals", false}, {"main_supervises_own_tasks", true}, {"memory_entity_non_main", false}, {"memory_applicability", false}, {"memory_handoff_standing", false}} {
 		key := "assistant." + c.name
 		get := func() string { out, _ := tool(`{"action":"get","key":"` + key + `"}`); return out }
 		set := func(value string) (string, bool) {

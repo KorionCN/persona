@@ -134,6 +134,22 @@ the owner configured there. The setting is per assistant, independent of the mod
 retries (including waiting or older saved plans). It does not restart or change running Agents. Ordinary explicit plan
 starts and helpers preserving their caller's permissions are unchanged.
 
+The setting never loosens an Agent that takes over after a message to a stopped task, or a timed-out one that resumes in
+its own session (#46122). Either works on instructions alone only if the launch record says that the Agent before it did,
+the setting is still `prompt` (`FollowReadonlyMode`) and nobody approved the task on a card (below); one that takes over
+then gets the first-message constraint too. A session resumed with protection is recorded as protected, so switching back
+to `prompt` later does not loosen the next Agent. Without a launch record a new Agent is enforced when the stopped one
+reported `plan`, as every protected session does, and a resumed session keeps what its node remembers.
+
+An owner's card is a limit (#46122). It names one permission, `plan` for read-only work, and an Agent on instructions alone
+may run in a wider one. Once the owner started a task from its card, handed it over or granted its launch, every Agent that
+goes on with it is therefore enforced under either setting: one that takes over, a session that resumes and a read-only
+pipeline stage (`permconfirm.FollowupReadonlyMode`). The task's own first Agent still follows the setting and starts in the `plan`
+its card named. A plan that cannot be read counts as approved.
+
+A task dispatched again with `continues` is a start of its own and follows the setting of the moment, and so does a child
+from `task_spawn`. Read-only pipeline stages follow it as each one starts ([collaboration roles](collaboration-roles.md)).
+
 `persona_settings` list/get/set exposes the effective value. `GET /api/v1/assistant` returns `readonly_mode` as `sandbox`
 or `prompt`, including the default when unset; `PUT /api/v1/assistant` accepts the same values. Writes require a full-role
 caller and an explicit matching manager header or query parameter, as for `default_permission_mode`; other values and
@@ -163,9 +179,17 @@ promise that the runtime writes no session metadata or plan files, and it does n
 change by the user.
 
 Health-space plans and mixed plans still wait for Start. Clients show the Read-only requested label on a waiting plan and
-collapse a started plan to "Started N tasks". The saved task's `permission` is the actual launch mode:
+collapse a started plan to "Started N tasks". The saved task's `permission` is the launch mode the task asks for:
 `bypassPermissions` for Claude and an Auto Accept provider, and, by default, `plan` for Codex read-only tasks
 (`default` in `prompt` mode).
+
+What runs can differ: in `sandbox` mode a node starts a read-only Claude Code task in `default` mode behind its
+read-only hook. Antigravity runs in `default` in its own sandbox. Any other runtime that guards itself, such as Pi's RPC
+companion, runs in `plan` when its launcher lists that mode and in `default` otherwise. The `task_plan` receipt
+therefore names both facts for a read-only task (#46122): `readonly_mode`, which is `sandbox` when writes are blocked
+and `prompt` when only the instruction asks not to write, and the `permission_mode` the Agent runs in. A task that also
+names `capability: "full"` or `permission: "bypassPermissions"` is still read-only; the receipt says so and points to
+`readonly: false` (`server/internal/assistant/dispatchcap/readonly_receipt.go`).
 
 ## Data model
 
@@ -340,6 +364,36 @@ Core reads report saved execution gates even when `todos_v2` is disabled.
 | `GET /api/v1/tasks/{id}/timeline` | Retained lifecycle facts in chronological order. An event can carry a `cause_ref` when its source is recorded. |
 | `GET /api/v1/tasks/{id}/rounds` | The task's conversation grouped into rounds, paged exactly like `GET /api/v1/todos/{id}/timeline`: `?before=<round id>&limit=<n>` (20 by default, at most 100) returns `{rounds,more}` oldest-first; an unknown cursor is `409 round_not_found` and an unknown task is `404 task_not_found`. Managers that serve it name `tasks_rounds_v1` (#34745). This is the round history the Web reads; `/timeline` stays the lifecycle event stream. |
 | `GET /api/v1/tasks/{id}/images/{image}` | Private image bytes for full and answer devices. |
+
+**Planning fields (#34278).** Extensions with `todos.read` can request
+`GET /api/v1/tasks?include=owner_rows,planning&limit=200`. The two options are independent. `owner_rows` adds standalone
+concerns and questions and sets `X-Persona-Tasks-Owner-Rows: 1`. `planning` adds a `planning` object to every returned
+summary, including closed history, without changing which rows qualify. Ordinary lists omit that object.
+Unknown include values return `400 invalid_task_include`. Keep the same includes on every cursor read.
+
+| Fields inside `planning` | Meaning |
+| --- | --- |
+| `notes`, `agents` | Required text and array. Empty values are `""` and `[]`. |
+| `after` | Required array of prerequisites that PATCH replaces, in stable order. It includes satisfied prerequisites so they can block again if reopened. Cancelled dependencies and separate explicit waits are excluded. An empty list is `[]`. |
+| `prerequisite_blockers` | Required array of unmet prerequisites of a piece whose parent has `require_accepted_after`. Every other task has `[]`, even with unfinished tasks in `after`, so read those tasks' own state. |
+| `require_accepted_after`, `dependencies_complete` | Required booleans, including explicit `false`. A reader with incomplete dependencies must refrain from starting dependent work or replacing the prerequisite list. |
+| `start_error`, `stage`, `stage_kind`, `pr_url`, `due_date` | Present when recorded. Only a previously stored date without a time supplies `due_date`. |
+| `thread`, `lineage` | A bound thread contains only `channel` and `chat_id`. Each continuation step carries `todo_id` and the applicable `continues` and `superseded_by` links. |
+
+Each agent contains `machine_id`, `session_id`, `title`, `cwd`, `linked_at` and, when present, `released_at`, `dismissed_at`
+and `start_error`. The same history and session permissions as the to-do list apply. Unresolved visibility returns
+`503`. The manager checks an extension's references against every row it may see before filtering or paging. Without
+`owner_rows` those rows leave out standalone concerns and questions, which then count as hidden. Request both options
+before editing dependencies. A hidden prerequisite leaves `after` even if already satisfied. A hidden blocker stays as
+`""`. Either case or a failed dependency read makes `dependencies_complete` false. A prerequisite on another page
+remains visible. Keep using the summary's `part_of`, `done_by`, `done_reason` and `state_revision`.
+
+Planning pages stop at the requested limit (maximum 200) or 3 MiB of encoded rows, whichever comes first. A single
+oversized row fails the read with `413 too_large`. The hub applies the same budget after merging and stops at the
+earliest last row of any manager with more results. Continue from the last returned row using `next_cursor`.
+A summary and its planning data come from one projection. Extension reads rebuild it on each page. Before replacing
+dependencies, reread the task and send its revision as `expected_version`. A separate personal checklist read has
+its own consistency boundary.
 
 **Waiting tasks' cards (#39368).** A summary says too little to draw a "Needs you" or "To verify" card. A full device
 that asks with `cards=waiting` gets, beside `tasks`, `cards: [{id, manager, version, task}]`: one for each task of the
@@ -2151,10 +2205,10 @@ mistakes came back, what background the owner had to add, which steps wasted tim
 go better. The answers become lessons that new tasks of the same project get by themselves, so nobody has to remember
 them.
 
-- **Switch**: "Learn from finished tasks" (Settings › Persona; `task_lessons` in `GET/PUT /api/v1/assistant`;
-  `persona_settings` key `assistant.task_lessons`, approved on the phone), **off by default**. Off, nothing here runs: no
-  model call, no lesson written, and every first prompt is byte for byte what it was. Lessons learned before stay on
-  their projects' pages, where they can still be edited or deleted.
+- **Switch**: "Learn from finished tasks" (Settings › Memory; `task_lessons` in `GET/PUT /api/v1/assistant`;
+  `persona_settings` key `assistant.task_lessons`, approved on the phone), **on by default**. Turning it off stops future
+  retrospectives and prompt injection: no model call, no lesson written, and every first prompt omits learned lessons.
+  Lessons learned before stay on their projects' pages, where they can still be edited or deleted.
 - **When**: a supervised task (one with a supervision ledger) is accepted (`task_review` `accepted`, in `reviewDoneTodo`
   beside the outcome and the learned estimate). It runs in the background, so the acceptance answer never waits for it.
   A rework round triggers nothing by itself: its review is read when the task is accepted. Cancelled tasks, failed
