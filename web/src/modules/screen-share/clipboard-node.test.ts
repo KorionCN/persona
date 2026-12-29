@@ -169,6 +169,16 @@ describe("a Mac's clipboard through its node", () => {
     expect(local.write).not.toHaveBeenCalled();
   });
 
+  it("pastes the Mac's own newer copy, not this clipboard's older text, while that copy is still being read", async () => {
+    const node = { read: vi.fn(() => new Promise<string>(() => {})), write: vi.fn(async () => {}) };
+    const { rfb, sync } = setup({ mac: true, node });
+    rfb.copy("newer");
+    sync.key(key("KeyV", { metaKey: true }));
+    await flush();
+    expect(node.write).not.toHaveBeenCalled();
+    expect(rfb.keys.some(([k]) => k === V)).toBe(true);
+  });
+
   it("presses nothing when stopped while the node takes the text", async () => {
     let done!: () => void;
     const node = { read: vi.fn(async () => TEXT), write: vi.fn(() => new Promise<void>((r) => (done = r))) };

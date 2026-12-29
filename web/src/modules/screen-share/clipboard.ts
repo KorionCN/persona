@@ -156,6 +156,7 @@ export function clipboardSync({
   let remoteHas: string | null = null; // what the remote clipboard holds as far as this page knows: copied there, or sent
   let pending: { text: string; at: number } | null = null; // a remote text the browser refused to write, for the next gesture
   let sentToNode: string | null = null; // written through the node: the Mac announces it back, maybe as Latin-1
+  let reading = 0; // the copyGen of a Mac copy announced and still being read through the node
   const held = new Map<string, number>(); // modifiers down on this keyboard: code → the keysym noVNC sent
   const released = new Set<string>(); // of those, the ones a paste let go on the remote
   const restored = new Map<string, number>(); // put down again here: noVNC may never release these itself
@@ -229,6 +230,10 @@ export function clipboardSync({
     pending = null;
     if (!node) return take(text, gen);
     if (!inControl()) return;
+    if (sentToNode === null) reading = gen;
+    const done = () => {
+      if (reading === gen) reading = 0;
+    };
     const late = () => stopped || !inControl() || gen !== copyGen;
     const cutText = () => {
       // our own write announced back as Latin-1, once
@@ -238,6 +243,7 @@ export function clipboardSync({
     };
     void node.read().then(
       (real) => {
+        done();
         if (late()) return;
         if (real === "") return cutText();
         if (real !== sentToNode) return take(real, gen);
@@ -247,6 +253,7 @@ export function clipboardSync({
         set({ remote: real, copied: true });
       },
       () => {
+        done();
         if (!late()) cutText();
       },
     );
@@ -357,6 +364,8 @@ export function clipboardSync({
       const keysym = shift ? XK_V : XK_v;
       const before = [...held];
       const input = inputSeq;
+      // the Mac copied something this clipboard does not have yet: the shortcut alone pastes it, never the older text
+      const newerThere = reading !== 0 && reading === copyGen;
       const seq = ++pasteSeq;
       syncEpoch++;
       const caught = catchPaste?.(); // now, while the key is down: the browser pastes after this handler
@@ -366,7 +375,7 @@ export function clipboardSync({
         if (text === null) text = await read();
         if (stopped || !inControl() || seq !== pasteSeq) return;
         // nothing to send (refused, empty or not text): the shortcut alone pastes what the remote holds
-        if (text !== null && fresh(text)) {
+        if (!newerThere && text !== null && fresh(text)) {
           const way = await send(text, () => stopped || !inControl() || seq !== pasteSeq);
           // the node answers once the Mac has the text; RFB's clipboard says nothing
           if (way === "rfb") await wait(PASTE_DELAY_MS);

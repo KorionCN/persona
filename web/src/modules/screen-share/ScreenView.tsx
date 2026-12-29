@@ -266,10 +266,11 @@ export function ScreenView({ target }: { target: ScreenTarget }) {
       };
       window.addEventListener("blur", onWindowBlur);
       document.addEventListener("visibilitychange", onVisibilityChange);
+      let signedIn = false; // no clipboard either way before this connection is in, whatever the mode switch says
       const sync = clipboardSync({
         rfb: r,
         local: browserClipboard(),
-        inControl: () => controlRef.current,
+        inControl: () => signedIn && controlRef.current,
         catchPaste: pasteCatcher(document, () => r.focus()),
         // a Mac's text goes through its node (RFB carries Latin-1 alone there); Linux and Windows keep RFB
         node: desktopRef.current ? undefined : nodeClipboard(target.mid, target.token, ac.signal),
@@ -326,6 +327,7 @@ export function ScreenView({ target }: { target: ScreenTarget }) {
       };
       r.addEventListener("connect", () => {
         if (!isActive()) return;
+        signedIn = true;
         setPhase({ kind: "live" });
         if (pair) setLivePair(pair);
         // One-tap unlock (#1507 a-2): in, so the app hands over the kept password for the lock screen (personaScreen.unlock).
