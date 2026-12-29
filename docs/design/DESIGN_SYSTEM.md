@@ -1739,8 +1739,10 @@ Android's `JMenu` takes a choice list in groups: an action can open a group with
   list must not erase the saved choice. Trial filter changes leave the regular layout's computer and hub picks
   alone. A message link or Done notification returns from Files or Git to its target in Chat, even on the
   same Agent. New Session opens the usual creation sheet; computer, project and model choices stay there.
-  Use a static Agent name and state. Connection details, visible session information and the collapsed controls
-  move to the overflow. Keep the same permission prompts and destructive confirmations. Share the reading
+  Keep the history button, static Agent name and state, and More in a fixed row while scrolling. On compact
+  screens the floating capsules preference still controls the composer and Jump to Latest. Only this Agent root
+  keeps its full header with the preference on. Connection details, visible session information and the collapsed
+  controls move to More. Keep the same permission prompts and destructive confirmations. Share the reading
   margins, row rhythm and expanding phone field, not the assistant's message processing or model controls.
   This is part of the same device-only opt-in, not a new default or another primary destination.
 - **Phone tab bar (web, opt-in, #16761)**: Settings › Appearance › **Phone navigation** › **Tab bar** puts four

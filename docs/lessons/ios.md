@@ -506,6 +506,11 @@ request: a card for the same Agent can belong to a different stack. Likewise, re
 the menu's current assistant before paging, including when the drawer is closed. A manager change can reissue a
 page before a view observes it. Test the shared list with `MOCK_MANAGERS=1` and the switch with multiple assistants.
 
+On compact screens, use the same header choice for the overlay, its alignment and the transcript's top margin.
+A fixed Agent header must still pass drags to the floating composer. Keep the draft and card observers mounted
+while it is collapsed. Tests of the full Assistant title or resting field need the full bars; test the default
+corner controls separately, with `MOCK_LONG_HISTORY=1` for scrolling the Agent away from the latest reply.
+
 ## Tab selection and targeted opens are different navigation intents (#5641)
 
 - An Agent pushed on Assistant's stack still uses the dev chat view, which writes the shared last-opened Agent marker.

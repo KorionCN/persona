@@ -8,12 +8,15 @@ import XCTest
     private let main = "server/b2e4d6f8-0000-4000-8000-000000000001"
     private let agent = "macbook/a1f3c2d4-0000-4000-8000-000000000001"
 
-    private func launch(_ extra: [String] = []) throws {
+    // Only cases that measure the resting field or check the full Assistant title and menu request this appearance.
+    private let fullBars = ["-chat.compactFloatingChrome", "NO"]
+
+    private func launch(_ extra: [String] = [], phoneChats: Bool = true) throws {
         continueAfterFailure = false
         let hub = try XCTUnwrap(ProcessInfo.processInfo.environment["PERSONA_MOCK_HUB"])
         guard let url = URL(string: hub), ["localhost", "127.0.0.1"].contains(url.host) else { throw XCTSkip("Use the loopback fixture") }
         let pair = "persona://pair?url=" + hub.addingPercentEncoding(withAllowedCharacters: .alphanumerics)! + "&token=mock"
-        app.launchArguments = ["-pairURL", pair, "-AppleLanguages", "(zh-Hans)", "-labs.phoneChats", "YES",
+        app.launchArguments = ["-pairURL", pair, "-AppleLanguages", "(zh-Hans)", "-labs.phoneChats", phoneChats ? "YES" : "NO",
                                "-app.navigation", "sidebar", "-showScrollState", "YES", "-dev.openChat", ""] + extra
         app.launchPinned(navigation: false)
     }
@@ -23,6 +26,7 @@ import XCTest
         switch id {
         case "assistant-new": label = "新对话"
         case "assistant-session-copy-id": label = "拷贝会话 ID"
+        case "phone-agent-controls": label = "Agent 操作"
         default: return app.descendants(matching: .any)[id].firstMatch
         }
         let row = NSPredicate(format: "identifier == %@ OR (identifier == '' AND label == %@)", id, label)
@@ -47,7 +51,7 @@ import XCTest
     }
 
     func testDragEditCancelAndEmptyResults() throws {
-        try launch(["-openAssistant", main])
+        try launch(["-openAssistant", main] + fullBars)
         let key = NSPredicate(format: "label CONTAINS %@", "key=" + main)
         let state = item("chat.scrollState")
         XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: key, object: state)], timeout: 15), .completed)
@@ -88,7 +92,7 @@ import XCTest
     }
 
     func testSearchNewDraftAndAgentCard() throws {
-        try launch(["-openAssistant", main])
+        try launch(["-openAssistant", main] + fullBars)
         tap("assistant-sidebar-button")
         let rows = app.buttons.matching(identifier: "sidebar-conversation")
         XCTAssertTrue(rows.firstMatch.waitForExistence(timeout: 8))
@@ -109,7 +113,8 @@ import XCTest
         XCUIDevice.shared.press(.home)
         XCTAssertTrue(app.wait(for: .runningBackground, timeout: 5) || app.state == .runningBackgroundSuspended)
         app.terminate()
-        try launch()
+        // Restore the draft with the full Assistant menu used below, not the corner menu.
+        try launch(fullBars)
         XCTAssertTrue(welcome.waitForExistence(timeout: 15))
         let restored = NSPredicate(format: "value == %@", draft)
         XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: restored, object: field)], timeout: 8), .completed)
@@ -136,6 +141,7 @@ import XCTest
         let target = NSPredicate(format: "label CONTAINS %@", "key=" + longChat)
         XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: target, object: state)], timeout: 12), .completed)
         let field = item("shell-composer-field")
+        if item("compact-floating-compose").waitForExistence(timeout: 2) { tap("compact-floating-compose") }
         tap("shell-composer-field")
         field.typeText("draft")
         let top = app.coordinate(withNormalizedOffset: .init(dx: 0.4, dy: 0.2))
@@ -155,6 +161,7 @@ import XCTest
         let resumed = NSPredicate(format: "label CONTAINS %@ AND label CONTAINS 'restoredVisible=1' AND label CONTAINS 'bottom=0'", "restored=" + anchor)
         XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: resumed, object: state)], timeout: 20), .completed)
         XCTAssertTrue(target.evaluate(with: state), "A checkpoint from another chat is not a restoration")
+        XCTAssertTrue(field.waitForExistence(timeout: 8))
         XCTAssertEqual(field.value as? String, draft)
         let jump = app.buttons["回到最新"].firstMatch
         XCTAssertTrue(jump.waitForExistence(timeout: 8))
@@ -171,7 +178,7 @@ import XCTest
     }
 
     func testSelectionSurvivesARelaunchAndTargetedOpensWin() throws {
-        try launch(["-openAssistant", main])
+        try launch(["-openAssistant", main] + fullBars)
         XCTAssertTrue(item("assistant-sidebar-button").waitForExistence(timeout: 15))
         let edge = app.coordinate(withNormalizedOffset: .init(dx: 0.015, dy: 0.49))
         edge.press(forDuration: 0.06, thenDragTo: app.coordinate(withNormalizedOffset: .init(dx: 0.83, dy: 0.5)))
@@ -191,13 +198,69 @@ import XCTest
         tap("phone-tab-assistant")
         XCTAssertTrue(title.label.contains(name))
         app.terminate()
-        try launch()
+        try launch(fullBars)
         XCTAssertTrue(title.waitForExistence(timeout: 15))
         XCTAssertTrue(title.label.contains(name))
         app.terminate()
         try launch(["-openAssistant", longChat, "-simulateTap", agent, "-probes", "YES"])
         let exact = app.staticTexts.matching(identifier: "chat.scrollState").matching(NSPredicate(format: "label CONTAINS %@", agent)).firstMatch
         XCTAssertTrue(exact.waitForExistence(timeout: 20), "The exact Agent must open even without a pinned tab")
+    }
+
+    func testCompactAgentBarsFollowAppearanceExceptForTheTrialHeader() throws {
+        for trial in [false, true] {
+            for floating in [true, false] {
+                let appearance = floating ? [] : fullBars
+                let regular = trial ? [] : ["-tab", "dev", "-holdChromeOpen", "YES"]
+                try launch(["-openSession", agent] + regular + appearance, phoneChats: trial)
+                let exact = app.staticTexts.matching(identifier: "chat.scrollState")
+                    .matching(NSPredicate(format: "label CONTAINS %@", "key=" + agent)).firstMatch
+                XCTAssertTrue(exact.waitForExistence(timeout: 20))
+                let header = floating && !trial ? "chat-top-context" : "chat.title"
+                XCTAssertTrue(item(header).waitForExistence(timeout: 8))
+                XCTAssertEqual(item("chat-top-context").exists, floating && !trial)
+                XCTAssertEqual(item("phone-agent-history").exists, trial)
+                let input = item(floating ? "compact-floating-compose" : "shell-composer-field")
+                XCTAssertTrue(input.waitForExistence(timeout: 8) && input.isHittable)
+                if trial {
+                    XCTAssertTrue(item("phone-agent-history").isHittable && item("chat.more").isHittable)
+                    XCTAssertFalse(app.buttons["chat.title"].exists)
+                }
+                app.terminate()
+            }
+        }
+    }
+
+    /// Use MOCK_LONG_HISTORY=1 so the Agent can scroll away from the newest reply, even on a tall phone.
+    func testAgentHistoryStaysPutWhenTheEmptyComposerFolds() throws {
+        try launch(["-openSession", agent, "-probes", "YES"])
+        let history = item("phone-agent-history"), title = item("chat.title")
+        XCTAssertTrue(history.waitForExistence(timeout: 20) && app.waitAgentsDrawn(true), app.shellTrace)
+        let state = item("chat.scrollState")
+        let latest = NSPredicate(format: "label CONTAINS %@ AND label CONTAINS 'bottom=1' AND label CONTAINS 'newestShown=1'", "key=" + agent)
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: latest, object: state)], timeout: 12), .completed)
+        let y = title.frame.midY
+        tap("compact-floating-compose")
+        let field = item("shell-composer-field")
+        XCTAssertTrue(field.waitForExistence(timeout: 8) && field.isHittable)
+        let keyboard = app.keyboards.firstMatch
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 8))
+        let start = app.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.27))
+        start.press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.5)))
+        XCTAssertTrue(keyboard.waitForNonExistence(timeout: 5))
+        // A change in keyboard height can consume a scroll delta. Drag again with the list at full height.
+        start.press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.75)))
+        XCTAssertTrue(item("compact-floating-compose").waitForExistence(timeout: 8))
+        let away = NSPredicate(format: "label CONTAINS 'bottom=0' AND label CONTAINS 'arrow=1'")
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: away, object: state)], timeout: 8), .completed)
+        XCTAssertTrue(item("compact-floating-scroll-bottom").waitForExistence(timeout: 8))
+        XCTAssertEqual(title.frame.midY, y, accuracy: 1)
+        XCTAssertTrue(history.isHittable && item("chat.more").isHittable)
+        tap("compact-floating-scroll-bottom")
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: latest, object: state)], timeout: 10), .completed)
+        tap("chat.more")
+        tap("phone-agent-controls")
+        XCTAssertTrue(app.sheets.firstMatch.waitForExistence(timeout: 8))
     }
 
     func testAgentListHistorySearchAndReturn() throws {
@@ -219,6 +282,7 @@ import XCTest
             XCTAssertEqual(app.shellShown?.drawerOpen, false)
         }
         XCTAssertTrue(item("assistant-sidebar-button").waitForExistence(timeout: 15))
+        XCTAssertTrue(item("assistant-top-context").waitForExistence(timeout: 8))
         enterAgents()
         if item("phone-agent-history").waitForExistence(timeout: 2) { tap("phone-agent-history") }
         XCTAssertTrue(item("agents-new").waitForExistence(timeout: 10))
@@ -283,6 +347,9 @@ import XCTest
         XCTAssertTrue(app.waitAgentsDrawn(true), app.shellTrace)
         XCTAssertTrue(history.isHittable && item("chat.more").isHittable)
         XCTAssertEqual(app.shellShown?.drawerOpen, false)
+        XCTAssertTrue(item("pending-cards").waitForExistence(timeout: 8))
+        XCTAssertTrue(item("shell-composer-field").exists)
+        XCTAssertFalse(item("compact-floating-compose").exists)
     }
 
     private func openCurrentAgentFiles() {
@@ -370,7 +437,7 @@ import XCTest
 
     func testTitleAndMoreMenuInOrdinaryAndMainChats() throws {
         let ordinary = "server/b2e4d6f8-0000-4000-8000-000000000002"
-        try launch(["-openAssistant", ordinary])
+        try launch(["-openAssistant", ordinary] + fullBars)
         checkNewChatFromMenu(ordinary, title: "早报 · 周三")
         tap("assistant-sidebar-button")
         tap("sidebar-main")

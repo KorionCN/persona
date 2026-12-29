@@ -178,6 +178,35 @@ import Testing
         }
     }
 
+    @Test(arguments: [CompactFloatingChromePrefs.enabledByDefault, false])
+    func phoneAgentPinsOnlyTheHeaderOnCompactScreens(floating: Bool) {
+        let ordinary = CompactFloatingChromeInputs(preferenceEnabled: floating, isCompactWidth: true)
+        var root = ordinary
+        root.isPhoneAgentRoot = true
+        #expect(ordinary.showsFloatingHeader == floating)
+        #expect(!root.showsFloatingHeader)
+        #expect(root.isEligible == ordinary.isEligible)
+
+        var state = CompactFloatingChromeState()
+        #expect(state.isCollapsed(for: root) == floating)
+        let start = Date(timeIntervalSinceReferenceDate: 0)
+        state.expandManually(now: start)
+        let afterGrace = start.addingTimeInterval(CompactFloatingChromeState.expandGraceInterval + 1)
+        for protection in [\CompactFloatingChromeInputs.hasDraft, \.hasAttachments, \.hasBlockingFooterContent] {
+            var protected = root
+            protected[keyPath: protection] = true
+            let folded = state.recordDrag(delta: 80, userDragging: true, inputs: protected, now: afterGrace)
+            #expect(!folded && !state.isCollapsed(for: protected))
+        }
+        let folded = state.recordDrag(delta: 80, userDragging: true, inputs: root, now: afterGrace)
+        #expect(folded == floating && state.isCollapsed(for: root) == floating)
+        root.isFocused = true
+        #expect(!state.isCollapsed(for: root))
+        root.isFocused = false
+        root.isChatPane = false
+        #expect(!root.showsFloatingHeader && !state.isCollapsed(for: root))
+    }
+
     @Test func visitingAgentsInTheTrialDoesNotConsumeOrReplaceTheRegularRestoreMarker() throws {
         try withPhone { model, _ in
             let original = AppModel.rememberedChat

@@ -1,4 +1,5 @@
 import Foundation
+import os
 import PersonaWire
 import Testing
 @testable import Persona
@@ -474,5 +475,344 @@ struct CacheAndForegroundPerfTests {
         store.replaceNative(with: freshItems, hasMore: false, span: ItemSpan(history: "h2", from: 0, to: 2))
         #expect(store.items.map(\.text) == ["fresh-1", "fresh-2"])
         #expect(!store.hasMore)
+    }
+
+    @Test func staleTailSliceRecoversNewerItemsAndCoveredFromFullCache() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("chat-stale-tail-newer-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let key = SessionKey(machineID: "m1", sessionID: "stale-tail-newer")
+        ChatPrewarmCache.shared.invalidate(key, in: dir)
+
+        let body = String(repeating: "abcdefghij", count: 400)
+        // 1) Write initial 1...80 cache and capture the older `.tail.json` (51...80, covered: 80).
+        let olderItems = (1...80).map { makeItem($0, text: "msg-\($0) \(body)") }
+        ChatCache.save(key, items: olderItems, hasMore: false, history: "h1", covered: 80, in: dir)
+        let tailURL = try #require(ChatCache.tailURL(key, in: dir))
+        let staleTailBytes = try Data(contentsOf: tailURL)
+
+        // 2) Write newer 1...95 full cache, then restore the stale `.tail.json` (simulating crash between writes).
+        let newerItems = (1...95).map { makeItem($0, text: "msg-\($0) \(body)") }
+        ChatCache.save(key, items: newerItems, hasMore: false, history: "h1", covered: 95, in: dir)
+        try staleTailBytes.write(to: tailURL, options: .atomic)
+        ChatPrewarmCache.shared.invalidate(key, in: dir)
+
+        // 3) Offline open: starts on stale tail 51...80, then reconciles to full 1...95 and repairs `.tail.json`.
+        let store = ChatStore(key: key, cacheFolder: dir)
+        #expect(store.loadingCachedHistory)
+        #expect(store.items.last?.seq == 80)
+
+        for _ in 0..<100 where store.loadingCachedHistory {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        store.flushCache()
+        await CacheWrites.drain()
+
+        #expect(store.items.count == 95)
+        #expect(store.items.first?.seq == 1)
+        #expect(store.items.last?.seq == 95)
+        #expect(store.covered == 95)
+        #expect(!store.hasMore)
+
+        let repairedTail = try #require(ChatCache.loadTail(key, in: dir))
+        #expect(repairedTail.items.last?.seq == 95)
+        #expect(repairedTail.covered == 95)
+    }
+
+    @Test func staleTailSliceReconcilesClearFloorAndHistoryChangeFromFullCache() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("chat-stale-tail-clear-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let body = String(repeating: "abcdefghij", count: 400)
+
+        // Part A: stale `.tail.json` has pre-clear items 51...80 while `.json` has `clearFloorSeq: 80` and `[81]`.
+        let keyClear = SessionKey(machineID: "m1", sessionID: "stale-tail-clear")
+        ChatPrewarmCache.shared.invalidate(keyClear, in: dir)
+        let preClear = (1...80).map { makeItem($0, text: "pre-\($0) \(body)") }
+        ChatCache.save(keyClear, items: preClear, hasMore: false, history: "h1", covered: 80, in: dir)
+        let clearTailURL = try #require(ChatCache.tailURL(keyClear, in: dir))
+        let staleClearTail = try Data(contentsOf: clearTailURL)
+
+        ChatCache.save(keyClear, items: [makeItem(81, text: "post-clear")], hasMore: false, history: "h1", covered: 81, clearFloorSeq: 80, in: dir)
+        try staleClearTail.write(to: clearTailURL, options: .atomic)
+        ChatPrewarmCache.shared.invalidate(keyClear, in: dir)
+
+        let clearStore = ChatStore(key: keyClear, cacheFolder: dir)
+        #expect(clearStore.loadingCachedHistory)
+        for _ in 0..<100 where clearStore.loadingCachedHistory {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        clearStore.flushCache()
+        await CacheWrites.drain()
+
+        #expect(clearStore.clearFloorSeq == 80)
+        #expect(clearStore.items.map(\.seq) == [81])
+        #expect(clearStore.covered == 81)
+        #expect(!clearStore.hasMore)
+        #expect(!FileManager.default.fileExists(atPath: clearTailURL.path))
+
+        // Part B: stale `.tail.json` has `history: "h1"` while `.json` has `history: "h2"` (`1...5`).
+        let keyHist = SessionKey(machineID: "m1", sessionID: "stale-tail-history")
+        ChatPrewarmCache.shared.invalidate(keyHist, in: dir)
+        ChatCache.save(keyHist, items: preClear, hasMore: false, history: "h1", covered: 80, in: dir)
+        let histTailURL = try #require(ChatCache.tailURL(keyHist, in: dir))
+        let staleHistTail = try Data(contentsOf: histTailURL)
+
+        let freshHistoryItems = (1...5).map { makeItem($0, text: "h2-\($0)") }
+        ChatCache.save(keyHist, items: freshHistoryItems, hasMore: false, history: "h2", covered: 5, in: dir)
+        try staleHistTail.write(to: histTailURL, options: .atomic)
+        ChatPrewarmCache.shared.invalidate(keyHist, in: dir)
+
+        let histStore = ChatStore(key: keyHist, cacheFolder: dir)
+        #expect(histStore.loadingCachedHistory)
+        for _ in 0..<100 where histStore.loadingCachedHistory {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        histStore.flushCache()
+        await CacheWrites.drain()
+
+        #expect(histStore.history == "h2")
+        #expect(histStore.items.map(\.seq) == [1, 2, 3, 4, 5])
+        #expect(histStore.covered == 5)
+        #expect(!histStore.hasMore)
+    }
+
+    @Test func earlyComposerEditFlushBeforeBootLoadCompletesPreservesDiskAndPersistsEdit() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("boot-draft-durable-flush-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let keyA = SessionKey(group: "g1", machineID: "m1", sessionID: "a")
+        let keyB = SessionKey(group: "g1", machineID: "m1", sessionID: "b")
+        let keyC = SessionKey(group: "g1", machineID: "m1", sessionID: "c")
+        let ctxA = ContextRef(kind: "context", title: "DocA", url: "https://example.com/a", text: "a")
+        let ctxC = ContextRef(kind: "context", title: "DocC", url: "https://example.com/c", text: "c")
+        let cmtB = MessageComment(quoted: "qb", note: "nb")
+        let cmtC = MessageComment(quoted: "qc", note: "nc")
+
+        let seeder = AppModel(stateFolder: dir)
+        seeder.setDraft("saved-a", for: keyA)
+        seeder.setDraft("saved-b", for: keyB)
+        seeder.setComposerContexts([ctxA], for: keyA)
+        seeder.setComposerComments([cmtB], for: keyB)
+        seeder.flushDraftCaches()
+        await CacheWrites.drain()
+
+        let model = AppModel(stateFolder: dir, deferBootDraftsLoad: true)
+        #expect(!model.bootDraftsLoaded)
+
+        // Flushing with NO early edits stays async (no unnecessary sync disk read).
+        model.flushDraftCaches()
+        #expect(!model.bootDraftsLoaded)
+
+        // Track every disk read triggered by `flushDraftCaches()` to prove zero synchronous MainActor disk I/O.
+        let diskReadThreads = OSAllocatedUnfairLock(initialState: [Bool]())
+        model.onBootDraftsDiskReadForTests = { isMain in
+            diskReadThreads.withLock { $0.append(isMain) }
+        }
+
+        // Early edit followed by `flushDraftCaches()` before async boot load completes MUST NOT read disk on MainActor,
+        // and MUST persist merged `{A, B, C}` on the serial `CacheWrites` queue once drained.
+        model.setDraft("early-c", for: keyC)
+        model.setComposerContexts([ctxC], for: keyC)
+        model.setComposerComments([cmtC], for: keyC)
+        model.flushDraftCaches()
+        // Synchronously on MainActor right after `flushDraftCaches()`, boot drafts have NOT been read inline.
+        #expect(!model.bootDraftsLoaded)
+
+        await CacheWrites.drain()
+        let recorded = diskReadThreads.withLock { $0 }
+        #expect(recorded.count == 1)
+        #expect(recorded == [false])
+
+        // Disk is already durable right after `CacheWrites.drain()` (even before MainActor hydration runs).
+        let savedDrafts = AppModel.savedDrafts(in: dir)
+        #expect(savedDrafts[keyA] == "saved-a")
+        #expect(savedDrafts[keyB] == "saved-b")
+        #expect(savedDrafts[keyC] == "early-c")
+        let savedContexts = AppModel.savedContexts(in: dir)
+        #expect(savedContexts[keyA] == [ctxA])
+        #expect(savedContexts[keyC] == [ctxC])
+        let savedComments = AppModel.savedComments(in: dir)
+        #expect(savedComments[keyB] == [cmtB])
+        #expect(savedComments[keyC] == [cmtC])
+
+        // Wait for the trailing MainActor hydration and verify late stale callbacks are harmless no-ops.
+        for _ in 0..<100 where !model.bootDraftsLoaded {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(model.bootDraftsLoaded)
+        #expect(model.drafts[keyA] == "saved-a")
+        #expect(model.drafts[keyB] == "saved-b")
+        #expect(model.drafts[keyC] == "early-c")
+        model.applyLoadedComposerDrafts(
+            drafts: [keyA: "stale-a", keyC: "stale-c"],
+            contexts: [:],
+            comments: [:]
+        )
+        #expect(model.drafts[keyC] == "early-c")
+    }
+
+    @Test func earlyComposerFlushOrderingWithConcurrentBootLoadAndLaterEditIsDeterministic() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("boot-draft-order-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let keyA = SessionKey(group: "g1", machineID: "m1", sessionID: "a")
+        let keyC = SessionKey(group: "g1", machineID: "m1", sessionID: "c")
+
+        let seeder = AppModel(stateFolder: dir)
+        seeder.setDraft("saved-a", for: keyA)
+        seeder.flushDraftCaches()
+        await CacheWrites.drain()
+
+        // Hold `CacheWrites` closed so boot load, early flush v1, and later edit v2 race deterministically.
+        let gate = DispatchSemaphore(value: 0)
+        CacheWrites.enqueue { _ = gate.wait(timeout: .now() + 5) }
+        defer { gate.signal() }
+
+        let model = AppModel(stateFolder: dir, deferBootDraftsLoad: true)
+        model.loadComposerDraftsAsync()
+        model.setDraft("v1", for: keyC)
+        model.flushDraftCaches()
+        // A newer edit arrives on MainActor before the queued early flush executes on `CacheWrites`.
+        model.setDraft("v2", for: keyC)
+        gate.signal()
+
+        await CacheWrites.drain()
+        for _ in 0..<100 where !model.bootDraftsLoaded {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        model.flushDraftCaches()
+        await CacheWrites.drain()
+
+        // Newer edit `v2` MUST win in memory and on disk, while untouched `saved-a` is preserved.
+        #expect(model.drafts[keyA] == "saved-a")
+        #expect(model.drafts[keyC] == "v2")
+        let persisted = AppModel.savedDrafts(in: dir)
+        #expect(persisted[keyA] == "saved-a")
+        #expect(persisted[keyC] == "v2")
+    }
+
+    @Test func tailSliceHydrationKeepsLiveFoldAuthoritativeWithoutReintroducingFoldedWork() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("chat-tail-live-fold-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let key = SessionKey(machineID: "m1", sessionID: "large-chat-live-fold")
+        ChatPrewarmCache.shared.invalidate(key, in: dir)
+
+        let body = String(repeating: "abcdefghij", count: 400)
+        // Build an 80-item cache where `70...78` are assistant work steps inside the tail slice (`51...80`).
+        let cachedItems: [Item] = (1...80).map { seq in
+            if (70...78).contains(seq) {
+                return Item(id: "\(seq)#0", seq: seq, ts: nil, role: "assistant", kind: .thinking,
+                            text: "work-\(seq) \(body)", toolUseID: nil, toolName: nil,
+                            toolInput: nil, isError: nil, image: nil)
+            }
+            return makeItem(seq, text: "msg-\(seq) \(body)", role: seq % 2 == 0 ? "assistant" : "user")
+        }
+        ChatCache.save(key, items: cachedItems, hasMore: false, history: "h1", covered: 80, in: dir)
+        ChatPrewarmCache.shared.invalidate(key, in: dir)
+
+        // Open ChatStore: synchronously restores tail `51...80` while full `1...80` decode runs asynchronously.
+        let store = ChatStore(key: key, cacheFolder: dir)
+        #expect(store.loadingCachedHistory)
+        #expect(store.items.first?.seq == 51)
+        #expect(store.items.contains(where: { $0.seq == 72 && $0.kind == .thinking }))
+
+        // While full-history decode is in flight, a live fold arrives replacing `70...78`: `dropFolded` removes
+        // `70...78` from `items` and `itemRevisions`, leaving their seqs absent from `existingSeqs`.
+        var liveFold = Item(id: "70#0", seq: 70, ts: nil, role: "assistant", kind: .fold, text: nil,
+                            toolUseID: nil, toolName: nil, toolInput: nil, isError: nil, image: nil)
+        liveFold.fold = Fold(items: 9, tools: 0, thoughts: 9, until: nil, throughSeq: 78, throughID: "78#0")
+        let liveReply = makeItem(81, text: "final-answer")
+        _ = store.apply([liveFold, liveReply], span: ItemSpan(history: "h1", from: 80, to: 81))
+        #expect(store.items.contains(where: { $0.kind == .fold && $0.seq == 70 }))
+        #expect(!store.items.contains(where: { (70...78).contains($0.seq) && $0.kind != .fold }))
+
+        // Wait for background full-history decode to complete and flush the deferred save to disk.
+        for _ in 0..<100 where store.loadingCachedHistory {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        store.flushCache()
+        await CacheWrites.drain()
+
+        // 1) In memory: pre-tail items `1...50` are restored, live fold `70..78` stays authoritative, and ZERO
+        //    folded-out cached work items (`70...78` non-fold) are reintroduced.
+        #expect(store.items.first?.seq == 1)
+        #expect(store.items.last?.seq == 81)
+        #expect(store.items.filter { $0.kind == .fold && $0.seq == 70 }.count == 1)
+        let leakedInMemory = store.items.filter { (70...78).contains($0.seq) && $0.kind != .fold }
+        #expect(leakedInMemory.isEmpty)
+        #expect(!store.hasMore)
+
+        // 2) On disk: the persisted snapshot does NOT contain duplicate folded-out work either.
+        let persisted = try #require(ChatCache.load(key, in: dir))
+        #expect(persisted.items.filter { $0.kind == .fold && $0.seq == 70 }.count == 1)
+        let leakedOnDisk = persisted.items.filter { (70...78).contains($0.seq) && $0.kind != .fold }
+        #expect(leakedOnDisk.isEmpty)
+    }
+
+    @Test func staleTailHistoryChangeReconcilesEvenAfterOpeningCachedFold() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("chat-stale-tail-opened-fold-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let key = SessionKey(machineID: "m1", sessionID: "stale-tail-opened-fold")
+        ChatPrewarmCache.shared.invalidate(key, in: dir)
+
+        let body = String(repeating: "abcdefghij", count: 400)
+        // 1) Seed an 80-item `h1` cache with a fold at `60#0` inside the tail slice (`51...80`) and capture `.tail.json`.
+        var foldInOldTail = Item(id: "60#0", seq: 60, ts: nil, role: "assistant", kind: .fold, text: nil,
+                                 toolUseID: nil, toolName: nil, toolInput: nil, isError: nil, image: nil)
+        foldInOldTail.fold = Fold(items: 3, tools: 0, thoughts: 3, until: nil, throughSeq: 62, throughID: "62#0")
+        let oldHistoryItems: [Item] = (1...80).compactMap { seq in
+            if seq == 60 { return foldInOldTail }
+            if seq == 61 || seq == 62 { return nil }
+            return makeItem(seq, text: "h1-\(seq) \(body)")
+        }
+        ChatCache.save(key, items: oldHistoryItems, hasMore: false, history: "h1", covered: 80, in: dir)
+        let tailURL = try #require(ChatCache.tailURL(key, in: dir))
+        let staleTailBytes = try Data(contentsOf: tailURL)
+
+        // 2) Full `.json` advances to a new history `h2` (`1...5`), then restore stale `h1` `.tail.json`.
+        let newHistoryItems = (1...5).map { makeItem($0, text: "h2-\($0)") }
+        ChatCache.save(key, items: newHistoryItems, hasMore: false, history: "h2", covered: 5, in: dir)
+        try staleTailBytes.write(to: tailURL, options: .atomic)
+        ChatPrewarmCache.shared.invalidate(key, in: dir)
+
+        // 3) Open ChatStore on stale `h1` tail and open the cached fold BEFORE full-history decode completes.
+        let store = ChatStore(key: key, cacheFolder: dir)
+        #expect(store.loadingCachedHistory)
+        #expect(store.history == "h1")
+        let unfoldedWork = (60...62).map { seq in
+            Item(id: "\(seq)#0", seq: seq, ts: nil, role: "assistant", kind: .thinking,
+                 text: "old-step-\(seq)", toolUseID: nil, toolName: nil, toolInput: nil, isError: nil, image: nil)
+        }
+        store.unfold(foldInOldTail, into: unfoldedWork)
+
+        // 4) Full decode completes: must still replace with `h2`, clear stale opened-fold state, and repair `.tail.json`.
+        for _ in 0..<100 where store.loadingCachedHistory {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        store.flushCache()
+        await CacheWrites.drain()
+
+        #expect(store.history == "h2")
+        #expect(store.items.map(\.seq) == [1, 2, 3, 4, 5])
+        #expect(store.items.map(\.text) == ["h2-1", "h2-2", "h2-3", "h2-4", "h2-5"])
+        #expect(store.covered == 5)
+        #expect(!store.hasMore)
+        #expect(!FileManager.default.fileExists(atPath: tailURL.path))
+
+        // Confirm stale `opened["60#0"]` from `h1` was cleared so a fold at `60#0` in `h2` is not suppressed.
+        var freshFold = Item(id: "60#0", seq: 60, ts: nil, role: "assistant", kind: .fold, text: nil,
+                             toolUseID: nil, toolName: nil, toolInput: nil, isError: nil, image: nil)
+        freshFold.fold = Fold(items: 2, tools: 0, thoughts: 2, until: nil, throughSeq: 61, throughID: "61#0")
+        _ = store.apply([freshFold], span: ItemSpan(history: "h2", from: 5, to: 61))
+        #expect(store.items.contains(where: { $0.id == "60#0" && $0.kind == .fold }))
     }
 }

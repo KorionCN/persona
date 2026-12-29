@@ -18,7 +18,7 @@ import { turnChangesFromWork } from '../core/WorkPresentation';
 import type { HarmonyManagerCapabilitiesEntry } from '../core/IntegrationsV2';
 import type { ShareHandoffClaim, ShareHandoffEnvelope } from '../core/ShareExtensionFlow';
 import { PendingContinuationDraft, matchesPendingContinuationDraft, matchesPendingShareDraft, PhoneListRead, defaultClientTodosV2Prefs, emptyColdStartMetrics, formatColdStartMetricsSummary, managerHeaderMap, parseAssistantLabsSeen, resolveClientTodosV2Prefs, bindClientHook, subscribeClientHook } from './ClientBootstrap';
-import { publishClientConnection } from './ClientConnectionObserver';
+import { publishClientConnection, publishClientDirectory } from './ClientConnectionObserver';
 import type { CachedComputerStatus, ClientTodosV2AttentionPrefs, ClientViewLease, ColdStartMetrics, DevicePreferenceChange, ExpandedAttachmentList, SidebarChatTotal, WidgetTodoToggleResult } from './ClientBootstrap';
 import type { BotmuxAttachmentMeta, BotmuxDisplayMode, BotmuxMessage } from '../core/BotmuxPresentation';
 import type { BackgroundRound } from '../core/BackgroundActivity';
@@ -87,8 +87,8 @@ import { SessionRelations } from './SessionRelations';
 import { SessionArchive } from './SessionArchive';
 import type { TraySyncSnapshot } from './AssistantTrays';
 import { HubRepository, segment } from './HubRepository';
-import { backgroundActivityFolded, backgroundActivityFoldPatch, backgroundActivityPlacementVisibility, composerModelVariantPatch, conversationHeaderPatch, conversationPlacementPatch, conversationPlacementReset, regionActionVisibility } from '../core/ConversationPlacements';
-import type { ComposerModelChoice, ConversationHeaderAction, ConversationPlacementSection } from '../core/ConversationPlacements';
+import { backgroundActivityFolded, beginBackgroundFoldEdit, matchesLegacyFoldReply, backgroundActivityPlacementVisibility, composerModelVariantPatch, conversationHeaderPatch, conversationPlacementPatch, conversationPlacementReset, regionActionVisibility } from '../core/ConversationPlacements';
+import type { BackgroundFoldEdit, ComposerModelChoice, ConversationHeaderAction, ConversationPlacementSection } from '../core/ConversationPlacements';
 import { savedPromptPlacementPatch, savedPromptPlacementReset } from '../core/SavedPromptPlacements';
 import type { UIPlacementChoice, UIPlacementFormFactor } from '../core/UIPlacementProjection';
 import { UIPlacementReads } from '../core/UIPlacementReads';
@@ -787,6 +787,7 @@ export class ClientModel {
   @Trace mainMachineId: string = '';
   /** Legacy assistant profile fold switch; the server omits it for the default folded behavior. */
   @Trace mainBackgroundFolded: boolean = true;
+  private backgroundFoldEdit: BackgroundFoldEdit | undefined = undefined;
   @Trace legacySidebarDerivedNavServer: boolean = false;
   /** Device form factor used to resolve form-scoped placement layers; updated by the conversation shell. */
   private backgroundFoldFormFactor: UIPlacementFormFactor = 'compact';
@@ -1082,7 +1083,7 @@ export class ClientModel {
       if (this.context) view.ssh.initialize(this.context);
       view.ready = this.ready; view.foreground = this.foreground; view.appearance = this.appearance; view.style = this.style; view.alerts = false;
       view.networkOnline = this.networkOnline; view.networkBearer = this.networkBearer;
-      view.profiles = this.profiles.slice(); view.directoryParent = this; this.views.set(key, view);
+      view.profiles = this.profiles.slice(); view.directoryParent = this; this.views.set(key, view); publishClientDirectory(this);
     }
     const profile = source.clone(manager);
     await view.selectProfile(profile, true);
@@ -1101,7 +1102,7 @@ export class ClientModel {
     return this.connection.renameWorkspace(profile, name);
   }
   refreshDirectory(): Promise<void> { return this.sessionStore.refreshDirectory(); }
-  private publishDirectory(): void { this.sessionStore.publishDirectory(); }
+  private publishDirectory(): void { this.sessionStore.publishDirectory(); publishClientDirectory(this); }
   private clearOwnerExtras(): void {
     this.messageSideRequests.clear(); this.messageCardReplies.clear(); this.computerStatusCache.clear();
     this.activityOwner = ''; this.activityRounds = []; this.sideLanding = undefined;
@@ -1133,7 +1134,7 @@ export class ClientModel {
       const view = this.views.get(key); if (!view || id && view.profile.id !== id) continue;
       view.retired = true; view.generation++; view.selectionGeneration++;
       view.retireViews('', cleanup); cleanup.push(view.background().catch((): void => {}));
-      view.clearSessionProjection(); this.views.delete(key);
+      view.clearSessionProjection(); this.views.delete(key); publishClientDirectory(this);
     }
     if (!id) this.viewTasks.clear();
     else for (const task of this.viewTasks.keys()) {
@@ -1196,7 +1197,7 @@ export class ClientModel {
   }
   private generationValue: number = 0;
   private get generation(): number { return this.generationValue; }
-  private set generation(next: number) { if (next !== this.generationValue) { this.generationValue = next; publishClientConnection(this); } }
+  private set generation(next: number) { if (next !== this.generationValue) { this.generationValue = next; publishClientConnection(this); if (this.directoryParent) publishClientDirectory(this.directoryParent); } }
   private selectionGeneration: number = 0;
   private newConversationSelection: number = -1;
   private startLockLeases: Map<string, number> = new Map();
@@ -1707,12 +1708,9 @@ export class ClientModel {
     return this.sessionStore.persistAgentsDisplayCache(profileId);
   }
   dismissAgentIntroducedUnreadHint(): void { this.sessionStore.dismissAgentIntroducedUnreadHint(); }
-  /**
-   * Effective background-round fold default (#36137): the governed `core/message.background-activity` placement
-   * leaf wins (hidden folds, pinned expands); a Hub snapshot without the leaf falls back to
-   * `assistant.main_background_folded`, and both absent default to folded.
-   */
+  /** Effective background-round fold default (#36137): pending edit, governed leaf, legacy profile, or folded. */
   backgroundFoldEnabled(): boolean {
+    if (this.backgroundFoldEdit?.current()) return this.backgroundFoldEdit.folded;
     return backgroundActivityFolded(this.publicPlacementRead, this.backgroundFoldFormFactor, this.mainBackgroundFolded);
   }
 
@@ -1826,14 +1824,7 @@ export class ClientModel {
     void this.loadChat(this.selected).catch((error: Error): void => { if (this.owns(generation, scope)) this.failure(error); });
   }
 
-  /**
-   * A remote `main_background_folded` edit (another device or a settings tool) can leave the cached
-   * governed leaf stale. When the incoming canonical value disagrees with the leaf projected for the
-   * current form factor, re-fetch the authoritative placements projection so the leaf cannot mask the
-   * new setting. An older Hub without the leaf is already governed by the canonical value and needs no
-   * refresh; the caller only invokes this for a value that actually changed, so a local optimistic echo
-   * of the same value does not trigger a redundant GET.
-   */
+  /** Re-fetch placements if a remote `main_background_folded` change diverges from the cached governed leaf. */
   private refreshPlacementsForDivergentBackgroundFold(nextFolded: boolean): void {
     const visibility = backgroundActivityPlacementVisibility(this.publicPlacementRead, this.backgroundFoldFormFactor);
     if (visibility === undefined) return;
@@ -1842,12 +1833,7 @@ export class ClientModel {
     void this.retryPublicPlacements();
   }
 
-  /**
-   * User-facing Fold/Expand write (#36137). A Hub that manages the governed leaf takes the placement PATCH; the
-   * server bridge persists the canonical `main_background_folded`. An older Hub without the leaf receives the legacy
-   * assistant setting PUT directly. The transcript query switches immediately on the optimistic value. The settings
-   * sheet passes its own form factor because the chat shell is at its extraction line budget and does not push it.
-   */
+  /** Preview Fold/Expand immediately. Commit only the owning placement PATCH or legacy profile PUT. */
   async setBackgroundFolded(folded: boolean, formFactor?: UIPlacementFormFactor): Promise<boolean> {
     if (this.demo) {
       this.mainBackgroundFolded = folded;
@@ -1855,35 +1841,43 @@ export class ClientModel {
       this.syncTranscriptBackgroundFold();
       return true;
     }
-    if (!this.connected || !this.repository || this.viewerRole !== 'full') return false;
-    if (formFactor) this.backgroundFoldFormFactor = formFactor;
+    if (!this.repository || this.backgroundFoldEdit?.current()) return false;
     const generation = this.generation, scope = this.scope(), repo = this.repository;
-    const previous = this.mainBackgroundFolded;
-    const read = this.publicPlacementRead;
-    const patch = read ? backgroundActivityFoldPatch(read, this.backgroundFoldFormFactor, folded) : undefined;
-    this.mainBackgroundFolded = folded;
-    this.syncTranscriptBackgroundFold();
+    const factor = formFactor ?? this.backgroundFoldFormFactor;
+    const edit = beginBackgroundFoldEdit(this.placementReads, this.publicPlacementRead, factor, folded,
+      (): boolean => this.connected && !this.demo && this.viewerRole === 'full' && this.owns(generation, scope) && this.repository === repo);
+    if (!edit) return false;
+    this.backgroundFoldFormFactor = factor;
+    this.backgroundFoldEdit = edit;
     try {
-      if (patch) {
-        await this.placementReads.patch(patch);
+      this.syncTranscriptBackgroundFold();
+      if (edit.patch) {
+        if (!await this.placementReads.patch(edit.patch) || !edit.current()) return false;
+        this.mainBackgroundFolded = backgroundActivityFolded(this.publicPlacementRead, factor, folded);
       } else {
         const manager = this.profile.manager;
         const path = '/api/v1/assistant' + (manager ? '?manager=' + segment(manager) : '');
         const result = await repo.call(path, 'PUT', Wire.payload(['main_background_folded'], [folded]),
-          '', undefined, false, undefined, false, undefined, managerHeaderMap(manager));
-        if (!this.owns(generation, scope) || this.repository !== repo) return false;
+          '', edit.current, false, undefined, false, undefined, managerHeaderMap(manager));
+        if (!edit.current()) return false;
+        if (!matchesLegacyFoldReply(result, manager, folded)) throw new Error('request_updated');
+        this.mainBackgroundFolded = folded;
         this.acceptAssistantSettings(result, true);
       }
       this.assistantSettingsRevision++;
-      if (this.demo) this.refreshDemo();
       return true;
     } catch (error) {
-      if (this.owns(generation, scope) && this.repository === repo) {
-        this.mainBackgroundFolded = previous;
-        this.syncTranscriptBackgroundFold();
-        this.failure(error as Error);
-      }
+      if (edit.current()) this.failure(error as Error);
       return false;
+    } finally {
+      if (this.backgroundFoldEdit === edit) {
+        this.backgroundFoldEdit = undefined;
+        // Reconcile the active transcript even if the placement carrier became unavailable,
+        // disconnected, or reconnected mid-edit, so the open chat never retains an unconfirmed preview.
+        if (!this.demo && this.owns(generation, scope) && this.repository === repo) {
+          this.syncTranscriptBackgroundFold();
+        }
+      }
     }
   }
 
