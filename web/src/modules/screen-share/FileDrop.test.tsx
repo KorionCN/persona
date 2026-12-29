@@ -204,6 +204,18 @@ describe("files dropped on the live screen", () => {
     expect(rows()[0]).toEqual(["failed", expect.stringContaining(t("screen-share-drop.unconfirmed", { name: "Studio" }))]);
   });
 
+  it("offers no Cancel once every byte went, and says a refused one was not saved", async () => {
+    await mount();
+    drag("drop", [file("a.txt")]);
+    await flush();
+    act(() => FakeXHR.sent[0].upload.onprogress?.({ loaded: 3, total: 3, lengthComputable: true }));
+    expect(host.querySelector("li button")).toBeNull();
+    hub.machine = { ...hub.machine, online: false };
+    await act(async () => FakeXHR.sent[0].answer(503, { error: "offline", code: "node_unreachable", delivered: "none" }));
+    await flush();
+    expect(rows()[0]).toEqual(["failed", expect.stringContaining(t("screen-share-drop.offline", { name: "Studio" }))]);
+  });
+
   it("is not on in an app's web view or the side panel's frame", () => {
     const wraps = (hash: string) => {
       const page = screenStandalone(`http://localhost/screen/mac${hash}`);
@@ -213,6 +225,9 @@ describe("files dropped on the live screen", () => {
     expect(wraps("#embed=1&token=tok")).toBe(false);
     expect(wraps("#panel=1")).toBe(false);
     expect(wraps("#token=someone-else")).toBe(false);
+    vi.stubGlobal("personaScreenAndroid", {}); // an app's web view reloaded after #embed=1 left its address
+    expect(wraps("")).toBe(false);
+    vi.stubGlobal("personaScreenAndroid", undefined);
     vi.stubGlobal("top", {}); // a frame: the side panel's, reloaded after #panel=1 left its address
     expect(wraps("")).toBe(false);
   });

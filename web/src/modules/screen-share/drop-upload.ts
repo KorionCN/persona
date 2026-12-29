@@ -47,13 +47,14 @@ export function droppedFiles(data: DataTransfer): { files: File[]; folders: numb
 
 /** Why an upload failed. The computer is asked again first: a refusal that came while the body was still going can reach
  *  the page as a lost connection. */
-async function failure(e: unknown, mid: string, name: string, token: string, allSent: boolean): Promise<string> {
+async function failure(e: unknown, mid: string, name: string, token: string, allSent: boolean, signal: AbortSignal): Promise<string> {
   // the whole file went and no refusal came back: the computer may have kept it, so don't say it didn't
-  if (allSent && (!(e instanceof ApiError) || e.status >= 500)) return t("screen-share-drop.unconfirmed", { name });
+  const refused = e instanceof ApiError && (e.status < 500 || e.body.delivered === "none"); // "none": the computer got nothing
+  if (allSent && !refused) return t("screen-share-drop.unconfirmed", { name });
   const off = () => t("screen-share-drop.disabled", { name });
   if (e instanceof ApiError && e.code === "file_transfer_disabled") return off();
   if (e instanceof ApiError && e.code === "too_large") return t("screen-share-drop.too_large");
-  const machine = await dropMachine(mid, token).catch(() => undefined);
+  const machine = await dropMachine(mid, token, signal).catch(() => undefined);
   if (machine && !machine.online) return t("screen-share-drop.offline", { name });
   if (machine && !machine.file_transfer?.enabled) return off();
   return errorText(e);
@@ -106,7 +107,8 @@ export function createDropQueue(opts: { mid: string; token: string; name: () => 
       // an abort this queue did not ask for: the page's sign-in changed under the upload
       const error = e instanceof DOMException && e.name === "AbortError"
         ? t("screen-share-drop.stopped")
-        : await failure(e, opts.mid, opts.name(), opts.token, sentBytes >= file.size);
+        : await failure(e, opts.mid, opts.name(), opts.token, sentBytes >= file.size, signal);
+      if (signal.aborted) return; // cancelled while the computer was asked again
       update(id, { state: "failed", error });
     } finally {
       sending.delete(id);

@@ -151,7 +151,8 @@ export function FileDrop({ target, children }: { target: ScreenTarget; children:
                     <p className={row.state === "failed" ? "break-words text-xs text-red" : "break-words text-xs text-ink-3"} title={row.path}>{status(row)}</p>
                     {row.state === "sending" && <progress className="mt-1 block h-1 w-full accent-accent" max={row.size || 1} value={row.sent} aria-label={row.name} />}
                   </div>
-                  {unfinished(row) && (
+                  {/* not once every byte went: the computer may already have the file */}
+                  {unfinished(row) && (row.state === "queued" || row.sent < row.size) && (
                     <button type="button" className="shrink-0 rounded-control px-2 py-1 text-xs text-ink-2 hover:bg-hover hover:text-ink" onClick={() => queue.cancel(row.id)}>
                       {t("screen-share-drop.cancel")}
                     </button>

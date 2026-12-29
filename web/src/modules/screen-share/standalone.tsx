@@ -17,6 +17,8 @@ export function screenStandalone(address: string): ReactElement | null {
   // Dropping files (#49407) is the browser's own page only, never an embedded one (an app's web view, the chat's side
   // panel or any other frame, also reloaded after its #panel=1 left the address), and only as the signed-in browser:
   // the upload goes with its token.
-  if (target.embedded || target.panel || window.self !== window.top || !target.token || target.token !== getToken()) return view;
+  // An app's web view is also told by its bridge (screen.ts toApp): reloaded, its #embed=1 is gone.
+  const app = window as unknown as { webkit?: { messageHandlers?: { screen?: unknown } }; personaScreenAndroid?: unknown };
+  if (target.embedded || target.panel || window.self !== window.top || app.personaScreenAndroid || app.webkit?.messageHandlers?.screen || !target.token || target.token !== getToken()) return view;
   return createElement(FileDrop, { target, children: view });
 }
