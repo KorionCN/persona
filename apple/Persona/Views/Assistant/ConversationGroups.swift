@@ -152,6 +152,25 @@ nonisolated extension APIClient.AssistantState {
             _ = await model.moveConversationToGroup(session, group: group)
         }
     }
+
+    /// Captures the live group list and conversation membership so a stale menu or deferred name prompt
+    /// cannot recreate a removed destination or move a conversation whose slot changed meanwhile.
+    static func scoped(
+        for row: Session,
+        in model: AppModel,
+        tasks: AssistantTaskChatsStore = .shared,
+        current: @escaping @MainActor () -> Session?
+    ) -> ConversationGroupRequest {
+        let groups = model.sidebarConversationGroups
+        let membership = model.sidebarGroupTag(for: row).map(ExactText.init)
+        return ConversationGroupRequest { [weak model, tasks] in
+            guard let model, let latest = current(), !model.isConversationGroupWritePending,
+                  model.canEditConversationGroup(latest, tasks: tasks.known(on: model.api)),
+                  model.sidebarConversationGroups == groups,
+                  model.sidebarGroupTag(for: latest).map(ExactText.init) == membership else { return nil }
+            return latest
+        }
+    }
 }
 
 /// Sidebar conversation group context-menu actions (`New group…`, `Move to group ›`, `Remove from group`) (#45539).

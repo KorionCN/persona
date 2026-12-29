@@ -1103,19 +1103,24 @@ struct AssistantSidebar: View {
         let rows = AssistantSidebarGroups.history(all, main: model.assistantMain, pins: model.pinnedConversationIDs,
                                                    background: model.assistantConfig?.backgroundSupervisor,
                                                    order: model.conversationOrder, tasks: taskChats.known(on: model.api),
-                                                   includeTasks: model.recentTaskChats)
+                                                   includeTasks: model.recentTaskChats,
+                                                   groups: model.sidebarConversationGroups)
+        let hasAboveChats = !rows.pinned.isEmpty || !rows.groups.isEmpty
         if !rows.pinned.isEmpty {
-            historyHeading(Text("Pinned [Conversation Pins]"))
+            historyHeading(Text("Pinned [Conversation Pins]"), id: "sidebar-history-pinned")
             ForEach(rows.pinned) { row($0, historySection: .pinned) }
         }
+        if !rows.groups.isEmpty {
+            tagGroupsSection(rows.groups, tree: nil, inHistory: true, topGap: !rows.pinned.isEmpty).stackSegment()
+        }
         if !rows.recent.isEmpty {
-            historyHeading(Text("Chats [Phone Chat History]"))
-                .padding(.top, rows.pinned.isEmpty ? Theme.Space.flush : Theme.Space.section)
+            historyHeading(Text("Chats [Phone Chat History]"), id: "sidebar-history-chats")
+                .padding(.top, hasAboveChats ? Theme.Space.section : Theme.Space.flush)
             ForEach(rows.recent) { row($0, historySection: .chats) }
         }
     }
 
-    private func historyHeading(_ title: Text) -> some View {
+    private func historyHeading(_ title: Text, id: String) -> some View {
         title.font(Theme.Font.bodyStrong)
             .foregroundStyle(Color.primary)
             .padding(.horizontal, Theme.Space.m)
@@ -1123,11 +1128,27 @@ struct AssistantSidebar: View {
             .scaledFrame(maxWidth: .infinity, minHeight: Theme.Sidebar.row, alignment: .leading)
             .padding(.bottom, Theme.Space.xs)
             .accessibilityAddTraits(.isHeader)
+            .accessibilityIdentifier(id)
     }
 
-    /// A phone history result keeps the same pin semantics as its row, even when found by search.
+    /// A phone history result keeps the same slot semantics as its row, even when found by search.
     /// A row never changes the meaning of an already exposed swipe.
-    private enum HistorySection { case pinned, chats }
+    private enum HistorySection: Equatable {
+        case pinned
+        case grouped(ExactText)
+        case chats
+    }
+
+    private func historySection(for row: Session) -> HistorySection {
+        if model.isConversationPinned(row.sessionID) { return .pinned }
+        if let group = model.sidebarGroupTag(for: row) { return .grouped(ExactText(group)) }
+        return .chats
+    }
+
+    private func isGroupedHistoryRow(_ section: HistorySection?) -> Bool {
+        if case .grouped = section { return true }
+        return false
+    }
 
     private func commandTarget(_ row: Session, in section: HistorySection?) -> (@MainActor () -> Session?)? {
         guard let section else { return { row } } // Regular sidebar only.
@@ -1140,15 +1161,7 @@ struct AssistantSidebar: View {
 
     /// A stale menu must not recreate a removed destination or move a newly regrouped conversation.
     private func historyGroupRequest(_ row: Session, current: @escaping @MainActor () -> Session?) -> ConversationGroupRequest {
-        let groups = model.sidebarConversationGroups
-        let membership = model.sidebarGroupTag(for: row).map(ExactText.init)
-        return ConversationGroupRequest { [weak model, taskChats] in
-            guard let model, let latest = current(), !model.isConversationGroupWritePending,
-                  model.canEditConversationGroup(latest, tasks: taskChats.known(on: model.api)),
-                  model.sidebarConversationGroups == groups,
-                  model.sidebarGroupTag(for: latest).map(ExactText.init) == membership else { return nil }
-            return latest
-        }
+        ConversationGroupRequest.scoped(for: row, in: model, tasks: taskChats, current: current)
     }
 
     #if os(iOS)
@@ -1183,10 +1196,13 @@ struct AssistantSidebar: View {
         switch section {
         case .pinned:
             guard model.conversationPinsSupported, model.isConversationPinned(id) else { return false }
+        case .grouped(let group):
+            guard !model.isConversationPinned(id),
+                  model.sidebarGroupTag(for: row).map(ExactText.init) == group else { return false }
         case .chats:
-            // An optimistic unpin can move a row here before the server has accepted it. A hub without
+            // An optimistic unpin or ungroup can move a row here before the server has accepted it. A hub without
             // pin support still supports archiving an ordinary conversation.
-            guard !model.isConversationPinned(id) else { return false }
+            guard !model.isConversationPinned(id), model.sidebarGroupTag(for: row) == nil else { return false }
         }
         let openedFor = model.assistantItemManagers[row.key]
         guard let roster = model.managerRoster else {
@@ -2943,45 +2959,100 @@ extension AssistantSidebar {
     }
 
     /// Renders colored collapsible conversation tag groups (`ConversationGroups`, aligned with Web `SidebarTagGroups.tsx`).
-    @ViewBuilder private func tagGroupsSection(_ groups: [ConversationGroups.Section], tree: DirectionTree?) -> some View {
-        ForEach(groups) { section in
+    /// Keeps classic sidebar rendering unchanged; when `inHistory` is true (opt-in phone Chats-first history overlay),
+    /// aligns with `historyHeading` rhythm and surfaces folded waiting counts for discoverability and VoiceOver.
+    @ViewBuilder private func tagGroupsSection(
+        _ groups: [ConversationGroups.Section],
+        tree: DirectionTree?,
+        inHistory: Bool = false,
+        topGap: Bool = false
+    ) -> some View {
+        ForEach(Array(groups.enumerated()), id: \.element.id) { index, section in
+            let waiting = inHistory ? section.sessions.filter { AssistantSidebarGroups.attention(of: $0) == .waiting }.count : 0
             let folded = ui.foldedTagGroups.contains(section.id)
             let tint = Self.tagGroupColor(section.group.color)
-            Button {
+            let toggle = Button {
                 withAnimation(Theme.Motion.layout) {
                     if folded { ui.foldedTagGroups.remove(section.id) } else { ui.foldedTagGroups.insert(section.id) }
                 }
             } label: {
-                HStack(spacing: Theme.Space.s) {
-                    Circle()
-                        .fill(tint)
-                        .frame(width: Theme.Size.dot, height: Theme.Size.dot)
-                    Text(section.group.tag)
-                        .font(Theme.Font.captionStrong)
-                        .foregroundStyle(Color.primary)
-                        .lineLimit(1)
-                    Spacer(minLength: Theme.Space.xs)
-                    if !section.sessions.isEmpty {
-                        Text("\(section.sessions.count)")
-                            .font(Theme.Font.caption)
-                            .monospacedDigit()
-                            .foregroundStyle(.secondary)
+                tagGroupHeaderLabel(section, tint: tint, folded: folded, waiting: waiting, inHistory: inHistory)
+            }
+            .buttonStyle(.plain)
+            if inHistory {
+                toggle
+                    .padding(.top, index == 0 ? (topGap ? Theme.Space.section : Theme.Space.flush) : Theme.Space.s)
+                    .padding(.bottom, Theme.Space.xs)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(section.group.tag)
+                    .accessibilityValue(
+                        folded
+                            ? (waiting > 0
+                                ? "\(String(localized: "Collapsed [Assistant Sidebar e64447]")), \(StateName.count(.needsYou, waiting))"
+                                : String(localized: "Collapsed [Assistant Sidebar e64447]"))
+                            : String(localized: "Expanded")
+                    )
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityIdentifier("sidebar-tag-group-\(section.group.tag)")
+            } else {
+                toggle
+                    .accessibilityIdentifier("sidebar-tag-group-\(section.group.tag)")
+            }
+            if !folded {
+                ForEach(section.sessions) { session in
+                    if inHistory {
+                        row(session, historySection: .grouped(section.id))
+                    } else {
+                        conversationRow(session, tree: tree)
                     }
-                    ThemedIcon(folded ? Theme.Icon.disclosure : Theme.Icon.collapse)
-                        .font(Theme.Font.label)
-                        .foregroundStyle(.tertiary)
                 }
+            }
+        }
+    }
+
+    @ViewBuilder private func tagGroupHeaderLabel(
+        _ section: ConversationGroups.Section,
+        tint: Color,
+        folded: Bool,
+        waiting: Int,
+        inHistory: Bool
+    ) -> some View {
+        let content = HStack(spacing: Theme.Space.s) {
+            Circle()
+                .fill(tint)
+                .frame(width: Theme.Size.dot, height: Theme.Size.dot)
+            Text(section.group.tag)
+                .font(inHistory ? Theme.Font.bodyStrong : Theme.Font.captionStrong)
+                .foregroundStyle(Color.primary)
+                .lineLimit(1)
+            Spacer(minLength: Theme.Space.xs)
+            if inHistory, folded, waiting > 0 {
+                RowStateMark(state: .needsYou)
+                Text("\(waiting)")
+                    .font(Theme.Font.captionStrong)
+                    .monospacedDigit()
+                    .foregroundStyle(StatusPalette.needsYou.dot)
+            } else if !section.sessions.isEmpty {
+                Text("\(section.sessions.count)")
+                    .font(Theme.Font.caption)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+            ThemedIcon(folded ? Theme.Icon.disclosure : Theme.Icon.collapse)
+                .font(Theme.Font.label)
+                .foregroundStyle(.tertiary)
+        }
+        if inHistory {
+            content
+                .padding(.horizontal, Theme.Space.m)
+                .padding(.vertical, Theme.Sidebar.rowPadding)
+                .scaledFrame(maxWidth: .infinity, minHeight: Theme.Sidebar.row, alignment: .leading)
+                .contentShape(.rect)
+        } else {
+            content
                 .padding(.horizontal, Theme.Space.m)
                 .padding(.vertical, Theme.Space.xs)
                 .contentShape(.rect)
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("sidebar-tag-group-\(section.group.tag)")
-            if !folded {
-                ForEach(section.sessions) { session in
-                    conversationRow(session, tree: tree)
-                }
-            }
         }
     }
 
@@ -3120,7 +3191,7 @@ extension AssistantSidebar {
             }
             ForEach(hits) { r in
                 let id = r.session.sessionID
-                let section: HistorySection? = inHistory ? (model.isConversationPinned(id) ? .pinned : .chats) : nil
+                let section: HistorySection? = inHistory ? historySection(for: r.session) : nil
                 row(r.session, named: model.directionNames[id], said: r.hit, historySection: section)
             }
         }
@@ -3428,17 +3499,20 @@ extension AssistantSidebar {
         .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityIdentifier(isMain ? "sidebar-main" : "sidebar-conversation")
         .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-            // The section owns the swipe. A pin that cannot be changed must never expose Archive.
-            if historySection == .pinned {
+            // The section owns the swipe. Pinned and grouped rows must never expose accidental Archive.
+            switch historySection {
+            case .pinned:
                 if let target {
                     let request = ConversationRoleMenuItems.PinRequest(wasPinned: true, unpinID: "sidebar-history-unpin", current: target)
                     ConversationRoleMenuItems(session: s, request: request).tint(Theme.accent)
                 }
-            } else {
+            case .grouped:
+                EmptyView()
+            case .chats, nil:
                 archive.tint(Theme.accent)
             }
         }
-        .background { if !kept { SwipeRowMark() } } // the drawer leaves a drag to the left on it to the row
+        .background { if !kept && !isGroupedHistoryRow(historySection) { SwipeRowMark() } } // the drawer leaves a drag to the left on it to the row
         .moveDisabled(kept) // the main conversation and the background supervisor keep their places (#23285)
         .modifier(SidebarRowMenu(arranges: among != nil || leaderOrder != nil, menu: {
             if menuLayout.shows(.markRead,
@@ -4104,10 +4178,12 @@ nonisolated enum AssistantSidebarGroups {
                  order: order, recentLimit: recentLimit).recent
     }
 
-    /// No direction or task hierarchy in Chats. Keep the user's order and the existing scheduled-chat policy;
-    /// an unanswered request always stays reachable, whatever opened its conversation.
+    /// No direction or task hierarchy in Chats. Keep the user's order, custom conversation groups
+    /// (preserving order and colors), and the existing scheduled-chat policy; an unanswered request
+    /// always stays reachable, whatever opened its conversation.
     static func history(_ all: [Session], main: SessionKey?, pins: [String], background: String?, order: [String],
-                        tasks: AssistantTaskChats, includeTasks: Bool) -> (pinned: [Session], recent: [Session]) {
+                        tasks: AssistantTaskChats, includeTasks: Bool,
+                        groups: [ConversationGroup] = []) -> (pinned: [Session], groups: [ConversationGroups.Section], recent: [Session]) {
         let eligible = all.filter {
             $0.key != main && $0.sessionID != background && $0.archived != true && $0.deleted != true && !$0.unlisted
                 && ($0.listedInAgents != true || $0.state == .needsYou)
@@ -4117,7 +4193,11 @@ nonisolated enum AssistantSidebarGroups {
         let rest = eligible.filter {
             !used.contains($0.key) && (includeTasks || $0.state == .needsYou || AutoConversations.source(of: $0, tasks: tasks) != .task)
         }
-        return (fixed, ConversationOrder.sorted(rest, by: order))
+        let sorted = ConversationOrder.sorted(rest, by: order)
+        let groupSections = ConversationGroups.split(sorted.filter { $0.listedInAgents != true }, into: groups).sections
+        let groupedKeys = Set(groupSections.flatMap { $0.sessions.map(\.key) })
+        let recent = groupedKeys.isEmpty ? sorted : sorted.filter { !groupedKeys.contains($0.key) }
+        return (fixed, groupSections, recent)
     }
 
     /// Recent's list before any limit: the chats `recent` describes, in the user's order, then by time.
