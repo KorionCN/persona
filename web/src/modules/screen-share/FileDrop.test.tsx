@@ -6,11 +6,11 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
 
-const hub = vi.hoisted(() => ({ machine: { id: "mac", name: "Studio", online: true, file_transfer: { enabled: true } } }));
+const hub = vi.hoisted(() => ({ silent: false, machine: { id: "mac", name: "Studio", online: true, file_transfer: { enabled: true } } }));
 const auth = vi.hoisted(() => ({ token: "tok" }));
 vi.mock("../../lib/api", async (actual) => ({
   ...(await actual<typeof import("../../lib/api")>()),
-  api: async () => ({ machines: [hub.machine] }),
+  api: () => (hub.silent ? new Promise(() => {}) : Promise.resolve({ machines: [hub.machine] })),
   getToken: () => auth.token,
 }));
 vi.mock("./ScreenView", () => ({ ScreenView: () => null }));
@@ -73,6 +73,7 @@ const mount = async () => {
 beforeEach(() => {
   FakeXHR.sent = [];
   auth.token = "tok";
+  hub.silent = false;
   hub.machine = { id: "mac", name: "Studio", online: true, file_transfer: { enabled: true } };
   vi.stubGlobal("XMLHttpRequest", FakeXHR);
   host = document.createElement("div");
@@ -172,6 +173,7 @@ describe("files dropped on the live screen", () => {
   });
 
   it("takes no drop until the computer's name is known", async () => {
+    hub.silent = true;
     await act(async () => root.render(<FileDrop target={target}>screen</FileDrop>));
     drag("dragover");
     expect(host.textContent).toContain(t("screen-share-drop.checking"));
