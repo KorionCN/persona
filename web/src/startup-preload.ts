@@ -267,6 +267,8 @@ export function earlyCatalogBytes(dir: string, catalogs: [string, string][]): Pr
  * It normalizes hashes and, in JS, import aliases, export lists and local names so lazy chunks
  * and minifier renames do not skew the result (#5164, #5331, #5760). It counts normalized
  * bytes below the cutoff and the smaller of plain and Brotli sizes otherwise.
+ * Tailwind reads backdrop-filter in this note about desktop glass (#17322) as a utility.
+ * Compare the generated shared and first-screen CSS in both production builds.
  *
  * Each language must fit in production. Less than 3,000 B left triggers a warning. Changes
  * share that room (#5488, #5879). Reclaim bytes first (#7418, #18108). Raise the limit
