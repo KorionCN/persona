@@ -95,21 +95,6 @@ struct TaskRemoveMenuItem: View {
     }
 }
 
-/// "12 min", "1 h 5 min" since a date.
-enum TaskClock {
-    /// How often a running step's time is drawn again: it shows minutes.
-    static let tick: TimeInterval = 30
-
-    static func since(_ date: Date?, now: Date = .now) -> String? {
-        guard let date, date.isMeaningful else { return nil }
-        let m = max(0, Int(now.timeIntervalSince(date) / 60))
-        if m < 1 { return String(localized: "Just started") }
-        if m < 60 { return String(localized: "\(m) min [Task Views 135d12]") }
-        let h = m / 60
-        return m % 60 == 0 ? String(localized: "\(h) hr") : String(localized: "\(h) hr \(m % 60) min")
-    }
-}
-
 /// Where a task runs, as the user names it: the machine's name, the project, the agent.
 @MainActor
 enum TaskPlace {
@@ -898,6 +883,11 @@ struct PlanTaskRow: View {
         case .computerOffline?:
             return (String(localized: "\(machine) isn’t connected right now. [Agent Permissions]"),
                     String(localized: "Start it once the computer is back, or tap “\(edit)” to pick another one. [Agent Permissions]"))
+        case .launchFailed?:
+            let why = String(localized: "Couldn’t verify this task’s launch settings on \(machine). [Agent Permissions]")
+            let detail = (preview.unverifiedDetail ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return (detail.isEmpty ? why : "\(why) \(detail)",
+                    String(localized: "Tap “\(edit)” to adjust the computer, model, or launch settings, or tell Persona what to change. [Agent Permissions]"))
         case .targetUnresolved?:
             return (String(localized: "Persona couldn’t settle ahead of time the computer, folder or launcher this task needs. [Agent Permissions]"), pickComputer)
         case .unknown?, nil:
@@ -1049,7 +1039,8 @@ struct FeedLine: View {
         switch item.kind {
         case .plan, .task:
             if let tasks = DispatchedTasks.entries(for: item, plans: store.plans,
-                                                  titleOf: { store.todos[$0]?.title }, fallback: String(localized: "Tasks")) {
+                                                  titleOf: { store.todos[$0]?.title }, fallback: String(localized: "Tasks"),
+                                                  madeBy: { id in store.todos.values.filter { $0.planID == id }.map(\.id) }) {
                 let model = AppModel.shared
                 let rolesHere = model.collaborationRolesEnabled
                     && model.collaborationRolesEnabled(in: group, manager: model.feedManager(of: item.conversation, group: group))
@@ -1199,7 +1190,7 @@ struct AnsweredLine: View {
             }
         }
         .frame(maxWidth: open ? .infinity : nil, alignment: .leading)
-        .onGeometryChange(for: CGFloat.self, of: { $0.frame(in: .global).maxY }) { bottom = $0 }
+        .onGeometryChange(for: CGFloat.self, of: { $0.frame(in: .named(MessageMenu.area)).maxY.rounded() }) { bottom = $0 }
         .background(Theme.Fill.chip, in: open ? AnyShape(.rect(cornerRadius: Theme.Radius.card, style: .continuous)) : AnyShape(.capsule))
         .frame(maxWidth: .infinity, alignment: .leading)
         .chatPinned(pinKey)

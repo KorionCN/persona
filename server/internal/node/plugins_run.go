@@ -15,31 +15,31 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
+	"github.com/nwverse/persona/server/internal/node/localext/pluginlease"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
-	"github.com/nwverse/persona/server/internal/node/runtimerelay"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 func (ph *pluginHost) renewLease(r *pluginRun, seconds int, now time.Time) {
 	r.spec.LeaseSeconds = seconds
-	r.leaseUntil = r.runtimeRelay.RenewDeadline(nodekit.PluginLeaseDeadline(seconds, now))
+	r.leaseUntil = nodekit.PluginLeaseDeadline(seconds, now)
 }
 func (ph *pluginHost) expireLocked(r *pluginRun, now time.Time) bool {
 	return r != nil && nodekit.PluginLeaseExpire(&r.expired, r.spec.Keep == extension.KeepAlways, r.leaseUntil, now)
 }
 
-// stopProgram stops the child before its relay, once; replacement starts wait through stop.
+// stopProgram stops the child process once; replacement starts wait through stop.
 func (r *pluginRun) stopProgram() {
 	r.stopOnce.Do(func() {
 		if r.proc != nil {
 			r.proc.Stop()
 		}
-		_ = r.runtimeRelay.Close() // nil-safe: no relay unless agent_runtimes
 	})
 }
 
-// reapExpired starts first-owner process and relay shutdown off the caller's goroutine.
+// reapExpired starts first-owner process shutdown off the caller's goroutine; the notice is bound to r and
+// serialized with replacement by the lifecycle lock.
 func (ph *pluginHost) reapExpired(due []*pluginRun) {
 	for _, r := range due {
 		if ph.logf != nil {
@@ -47,7 +47,11 @@ func (ph *pluginHost) reapExpired(due []*pluginRun) {
 		}
 		go func(r *pluginRun) {
 			r.stopProgram()
-			ph.send("plugin.node.state", proto.PluginNodeState{ID: r.spec.ID, Version: r.spec.Version, Revision: r.spec.Revision, State: pluginLeaseExpired})
+			pluginlease.Notice(&ph.lifecycle, func() (func(string, any), bool) {
+				ph.mu.Lock()
+				defer ph.mu.Unlock()
+				return ph.notify, pluginlease.Current(ph.running[r.spec.ID.String()], r, r.expired)
+			}, "plugin.node.state", proto.PluginNodeState{ID: r.spec.ID, Version: r.spec.Version, Revision: r.spec.Revision, State: pluginLeaseExpired})
 		}(r)
 	}
 }
@@ -178,20 +182,8 @@ func (ph *pluginHost) run(s proto.PluginNodeStart, sum string) (*pluginRun, erro
 		spec.Socket = filepath.Join(ph.dir, s.StorageKey(), "run.sock")
 		spec.Env = append(spec.Env, "PERSONA_PLUGIN_SOCKET="+spec.Socket, "PERSONA_EXTENSION_SOCKET="+spec.Socket)
 	}
-	var rtRelay *runtimerelay.Relay
-	if s.AgentRuntimes {
-		if ph.runtimeRelayTarget == nil {
-			return nil, errors.New("plugin runtime relay target is unavailable")
-		}
-		relay, env, rerr := runtimerelay.StartForPlugin(id, s.StorageKey(), s.Revision, filepath.Join(ph.dir, s.StorageKey()), ph.runtimeRelayTarget(id))
-		if rerr != nil {
-			return nil, fmt.Errorf("plugin %s: runtime relay: %w", id, rerr)
-		}
-		rtRelay = relay
-		spec.Env = append(spec.Env, env...)
-	}
 	spec.Init = func(context.Context) (extension.InitializeParams, error) { return params, nil }
-	r := &pluginRun{spec: s, sum: sum, leaseUntil: rtRelay.RenewDeadline(nodekit.PluginLeaseDeadline(s.LeaseSeconds, nodekit.PluginNow(ph.now))), runtimeRelay: rtRelay}
+	r := &pluginRun{spec: s, sum: sum, leaseUntil: nodekit.PluginLeaseDeadline(s.LeaseSeconds, nodekit.PluginNow(ph.now))}
 	spec.Handle = ph.programCalls(r)
 	spec.OnEvent = func(event string, params json.RawMessage) {
 		ph.sendRun(r, "plugin.node.event", proto.PluginNodeEvent{ID: s.ID, Revision: s.Revision, Event: event, Params: proto.PluginNodeEventParams(params)})
@@ -246,15 +238,6 @@ func (ph *pluginHost) hubCall(ctx context.Context, r *pluginRun, p proto.PluginN
 		return nil, err
 	}
 	return out, nil
-}
-
-func (ph *pluginHost) send(event string, params any) {
-	ph.mu.Lock()
-	notify := ph.notify
-	ph.mu.Unlock()
-	if notify != nil {
-		notify(event, params)
-	}
 }
 
 func (ph *pluginHost) stop(id string) {

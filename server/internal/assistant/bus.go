@@ -309,7 +309,7 @@ func NewBusHub(o BusOptions) *BusHub {
 	capabilities = append(capabilities, assistantwire.CapabilityIntegrationsProjection, assistantwire.CapabilityCatalogV1, assistantwire.CapabilityFeedTail,
 		assistantwire.CapabilityNavigationTabs, assistantwire.CapabilityTodoListNotes,
 		assistantwire.CapabilityTodoRelatedConversation, assistantwire.CapabilityModelRoles, assistantwire.CapabilityModelOverrideWrites,
-		assistantwire.CapabilityModelSwitchAll, devicewire.CapabilityTerminalOutput, assistantwire.CapabilityFeatureChannels, assistantwire.CapabilityAgentForks, assistantwire.CapabilityAssistantAsideImages)
+		assistantwire.CapabilityModelSwitchAll, devicewire.CapabilityTerminalOutput, assistantwire.CapabilityFeatureChannels, assistantwire.CapabilityAgentForks, assistantwire.CapabilityAssistantAsideImages, assistantwire.CapabilityDecisionReplyImages)
 	b.status = bus.NewManagerStatusReporter(b.client, func() ([]string, []string) {
 		svc := b.service()
 		caps := withRecording(withPools(slices.Clone(capabilities), svc), svc)
@@ -1177,7 +1177,7 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 			if method == extwire.MethodAuthorize && err == nil {
 				if a, ok := out.(extwire.Authorized); ok && a.Extension != "" {
 					a.Owner = extwire.OwnerThirdParty
-					if s.extensionIsOwner(ctx, a.Extension) {
+					if s.infoAccess().ExtensionIsOwner(ctx, a.Extension) {
 						a.Owner = extwire.OwnerConfirmed
 					}
 					return a, nil

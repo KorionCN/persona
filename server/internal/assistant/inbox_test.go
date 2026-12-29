@@ -178,7 +178,7 @@ func TestInboxKeptAcrossRestarts(t *testing.T) {
 	h.Service.inbox.look().Items()[it.ID] = it
 	h.Service.inbox.Release()
 	h.Service.saveInbox(ctx, []*InboxItem{it})
-	if _, _, err := h.Service.addMute(ctx, InboxMute{Source: "example", Tag: "repo", Value: "x", Name: "x"}); err != nil {
+	if _, _, err := h.Service.inbox.AddMute(ctx, InboxMute{Source: "example", Tag: "repo", Value: "x", Name: "x"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -389,7 +389,7 @@ func handlingItem(h *inboxHub, id string) *InboxItem {
 	defer h.Service.inbox.Release()
 	h.Service.inbox.look().Items()[id] = it
 	it.Agent = &InboxAgent{State: AgentRunning, MachineID: "server", SessionID: "s1", Of: it.Last, StartedAt: &now}
-	h.Service.inbox.noteHandling(it, "server", "s1")
+	h.Service.inbox.NoteHandlingLocked(it, "server", "s1")
 	it.SetHandling(HandlingLooking, "", now)
 	return it
 }
@@ -692,8 +692,8 @@ func TestInboxWriteRestoreKeepsRecords(t *testing.T) {
 	agent, handling := it.Agent, it.Handling
 	h.Service.inbox.Hold()
 	w := ledger.BeginWrite(it)
-	h.Service.inbox.tell(it, inboxNote{Name: "new_messages", Context: "x"}, true, time.Now())
-	h.Service.inbox.failHandling(it, "timeout", time.Now())
+	it.Tell(inboxNote{Name: "new_messages", Context: "x"}, true, time.Now())
+	h.Service.inbox.FailHandlingLocked(it, "timeout", time.Now())
 	h.Service.inbox.Settle(w)
 	held := h.Service.inbox.Holds(w)
 	h.Service.inbox.Restore(w)

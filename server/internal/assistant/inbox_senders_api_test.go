@@ -136,7 +136,7 @@ func makeLarkDualConnectors(t *testing.T) (larkPlug, larkCLI *stubSenderConnecto
 				botHint = ""
 			}
 			return connector.OutboundPrepareResult{
-				Supported: true,
+				InlineTags: true, Supported: true,
 				Options: []connector.OutboundOption{
 					{OptionKey: "bot", Label: "Bot (lark-cli)", Identity: connector.OutboundIdentityBot, ChatScope: connector.OutboundChatScopeGroup, ResolvedTarget: req.Target, Disabled: botOff, UnavailableReason: "bot not in chat", Hint: botHint},
 					{OptionKey: "user", Label: "Me (lark-cli)", Identity: connector.OutboundIdentityUser, ChatScope: connector.OutboundChatScopeGroup, ResolvedTarget: req.Target, Hint: hint},
@@ -453,7 +453,7 @@ func TestInboxSuggestionSelectedSenderDispatchRetryAndGuards(t *testing.T) {
 		h.Service.inbox.Hold()
 		live := h.Service.inbox.look().Items()["lark:adv"]
 		listedItem := live.Listed()
-		sameIgnoringTelemetry := live.Suggestion != nil && samePendingReply(live, &InboxSuggestion{Version: 99, Kind: SuggestReply, Text: draft, SourceOf: live.Suggestion.SourceOf, MailTarget: live.Suggestion.MailTarget, Owner: live.Suggestion.Owner})
+		sameIgnoringTelemetry := live.Suggestion != nil && live.SamePendingReply(&InboxSuggestion{Version: 99, Kind: SuggestReply, Text: draft, SourceOf: live.Suggestion.SourceOf, MailTarget: live.Suggestion.MailTarget, Owner: live.Suggestion.Owner})
 		h.Service.inbox.Release()
 		wireJSON, _ := json.Marshal(listedItem)
 		if listedItem.Suggestion == nil || listedItem.Suggestion.LintReport == nil || len(listedItem.Suggestion.LintReport.HardBlocks) != 0 ||

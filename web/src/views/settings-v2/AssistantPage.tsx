@@ -7,6 +7,9 @@ import { AssistantTimezone, useAssistantTimezone } from "../settings/AssistantTi
 import { api, credentialOwner, isAbort, subscribeCredentialOwner } from "../../lib/api";
 import { mainRuntimeDetails, type MainExecution } from "../../lib/main-runtime";
 import { MANAGER_HEADER } from "../../lib/manager-choice";
+import { onDemand } from "../../lib/on-demand";
+import { usePublicUIPlacements } from "../../lib/ui-placements-client";
+import { useMedia, NARROW } from "../../lib/viewport";
 import { Button, Loading } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { PersonaAvatar, usePersona } from "../assistant/Persona";
@@ -17,6 +20,11 @@ import { AssistantMachineControl, useAssistantMachine, useAssistantMachines } fr
 import { Group, Pill, Row } from "../settings/SettingsParts";
 import { plainErrorText } from "./plain-error-text";
 import { QuickStartSetupSection } from "./QuickStartSetupSection";
+import { ASSISTANT_MIGRATION_ENTRY, projectAssistantMigration } from "./assistant-migration-placements";
+import type { CategoryNavigationOptions } from "./CategoryContent";
+import type { V2CategoryId } from "./registry";
+
+const migrationWizard = onDemand(() => import("./AssistantMigrationWizard"));
 
 interface AssistantOverviewState {
   manager?: string;
@@ -30,10 +38,12 @@ interface AssistantOverviewState {
 
 export interface AssistantPageProps {
   manager?: string;
+  phone?: boolean;
   onIntegrations: () => void;
+  onNavigate?: (cat: V2CategoryId, opts?: CategoryNavigationOptions) => void;
 }
 
-export function AssistantPage({ manager, onIntegrations }: AssistantPageProps) {
+export function AssistantPage({ manager, phone, onIntegrations, onNavigate }: AssistantPageProps) {
   const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner);
   return (
     <ConfigurationManager manager={manager}>
@@ -42,7 +52,9 @@ export function AssistantPage({ manager, onIntegrations }: AssistantPageProps) {
           key={JSON.stringify([target, owner])}
           manager={target}
           linkedManager={manager}
+          phone={phone}
           onIntegrations={onIntegrations}
+          onNavigate={onNavigate}
         />
       )}
     </ConfigurationManager>
@@ -52,18 +64,27 @@ export function AssistantPage({ manager, onIntegrations }: AssistantPageProps) {
 function AssistantPageInner({
   manager,
   linkedManager,
+  phone,
   onIntegrations,
+  onNavigate,
 }: {
   manager: string;
   linkedManager?: string;
+  phone?: boolean;
   onIntegrations: () => void;
+  onNavigate?: (cat: V2CategoryId, opts?: CategoryNavigationOptions) => void;
 }) {
   const [info, setInfo] = useState<AssistantOverviewState | null>(null);
   const [execution, setExecution] = useState<MainExecution | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
+  const [migrationOpen, setMigrationOpen] = useState(false);
+  const placements = usePublicUIPlacements();
+  const narrow = useMedia(NARROW);
+  const migrationShown = projectAssistantMigration(placements, narrow ? "compact" : "regular").shown;
   const persona = usePersona();
   const machines = useAssistantMachines(manager);
+  const migration = migrationWizard.useModule(migrationOpen);
   const readAbort = useRef<AbortController | null>(null);
 
   const scopedApi: typeof api = useCallback(
@@ -171,7 +192,10 @@ function AssistantPageInner({
       <QuickStartSetupSection
         manager={manager}
         linkedManager={linkedManager}
+        phone={phone}
+        mainChat={info?.main ? { sid: info.main, mid: info.main_machine_id || info.machine_id } : undefined}
         onIntegrations={onIntegrations}
+        onNavigate={onNavigate}
       />
 
       <Group anchor="avatar" title={t("settings.avatar")}>
@@ -199,6 +223,25 @@ function AssistantPageInner({
             onChange={(nextId) => void machineSave.save(nextId)}
           />
         </Row>
+        {migrationShown && (
+          <Row
+            anchor="runs-on-move"
+            data-ui-placement={ASSISTANT_MIGRATION_ENTRY}
+            label={t("settings-assistantsettings.migration_entry")}
+            hint={t("settings-assistantsettings.migration_entry_hint")}
+            wrapHint
+          >
+            <Button
+              className="touch-hit"
+              aria-expanded={migrationOpen}
+              aria-haspopup="dialog"
+              testId="assistant-migration-open"
+              onClick={() => setMigrationOpen(true)}
+            >
+              {t("settings-assistantsettings.migration_entry_action")}
+            </Button>
+          </Row>
+        )}
         {runtime.place && (
           <Row label={t("settings-assistantsettings.main_place")}>
             <span data-main-runtime-place className="max-w-56 truncate" title={runtime.place}>
@@ -220,6 +263,16 @@ function AssistantPageInner({
         </Row>
         {info && <AssistantTimezone profile={info} timezone={timezone} />}
       </Group>
+      {migrationOpen && migrationShown && migration && (
+        <migration.AssistantMigrationWizard
+          manager={manager}
+          scopedApi={scopedApi}
+          machines={machines}
+          sourceMachineId={info?.machine_id ?? ""}
+          onClose={() => setMigrationOpen(false)}
+          onDefaultMachineChanged={load}
+        />
+      )}
     </>
   );
 }

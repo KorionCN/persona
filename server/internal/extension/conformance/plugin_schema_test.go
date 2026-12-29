@@ -339,6 +339,7 @@ var goTypes = map[string]any{
 	"SpeechSpeakParams":      wire.SpeechSpeakParams{},
 	"MachinesExecParams":     wire.MachinesExecParams{},
 	"MachinesExecResult":     wire.MachinesExecResult{},
+	"NodesCallParams":        wire.NodesCallParams{},
 
 	// Interactive PTY terminal session calls and events (extmgr/extension_terminal.go, #16741).
 	"TerminalOpenParams":   wire.TerminalOpenParams{},

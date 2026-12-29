@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"maps"
 	"net/http"
@@ -19,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/sidebar"
 	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/task/workspace"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
@@ -196,11 +196,13 @@ func (s *Service) directionTreeRoutes() {
 }
 
 // directionTreeSoon schedules a settled rebuild after snapshot, to-do, or session changes.
-func (s *Service) directionTreeSoon() {
+func (s *Service) directionTreeSoon() { s.refreshDirectionTree(true) }
+
+func (s *Service) refreshDirectionTree(priority bool) {
 	b := &s.dtree
 	b.mu.Lock()
 	b.gen++
-	fleetinventory.PrepareDirectionTreeSoonLocked(&b.mu, directionTreeSettle, &b.timer, b.armed)
+	fleetinventory.PrepareDirectionTreeSoonLocked(&b.mu, directionTreeSettle, &b.timer, b.armed, priority)
 	s.directionTreeScheduleLocked()
 	b.mu.Unlock()
 	b.flight.Invalidate()
@@ -229,14 +231,11 @@ func (s *Service) directionTreeStop() {
 }
 
 func (s *Service) directionTreeSessions(d DeviceSessions) {
-	if !s.dtree.sessionFilter.Changed(s.canonical(d.MachineID), d.Sessions) {
-		return
-	}
-	if s.todoRunsOn(d.MachineID) || s.directionSessionsOn(context.Background(), d.MachineID, d.Sessions) {
-		if fleetinventory.TreeSessionsChanged(&s.dtree.mu, s.canonical(d.MachineID), d.Sessions) {
-			fleetinventory.NoteSessionTreeTrigger(&s.dtree.mu)
-			s.directionTreeSoon()
-		}
+	machine := s.canonical(d.MachineID)
+	if s.dtree.sessionFilter.Changed(machine, d.Sessions) &&
+		(s.todoRunsOn(d.MachineID) || s.directionSessionsOn(context.Background(), d.MachineID, d.Sessions)) &&
+		fleetinventory.TreeSessionsChanged(&s.dtree.mu, machine, d.Sessions) {
+		s.refreshDirectionTree(false)
 	}
 }
 
@@ -426,25 +425,25 @@ func (s *Service) directionTreeCurrent(ctx context.Context, result *directionTre
 
 func (s *Service) buildDirectionTreeResult(ctx context.Context, now time.Time, gen uint64) *directionTreeResult {
 	tree, result := s.directionTreeWake(ctx, now)
-	raw, err := json.Marshal(tree)
-	if err != nil {
+	body, legacy, digest, sessions, machines, complete, ok := sidebar.BuildDirectionTree(
+		tree, tree.legacyProjection(), slices.Concat(tree.Directions, tree.Conversations),
+		func(d treeDirection) (string, bool, []directionSession) { return d.ID, d.Secretary, d.Sessions },
+		func(s directionSession) string { return s.MachineID },
+		func(visit func(map[string]*direction)) bool {
+			return sidebar.WithLocked(&s.directions.mu, func() bool { return s.directionsLocked(ctx) }, func() map[string]*direction { return s.directions.m }, visit)
+		},
+		func(d *direction) *leaderProgress { return d.Progress },
+		tree.SpaceSupervisors,
+		func(sp wire.SpaceSupervisorProjection) string { return sp.SpaceSlug + "/" + string(sp.ID) },
+		func(visit func(map[string]leaderProgress)) bool {
+			return sidebar.WithLocked(&s.lreports.mu, func() bool { return s.leaderReportsLocked(ctx) }, func() map[string]leaderProgress { return s.lreports.told.Progress }, visit)
+		},
+	)
+	if !ok {
 		return nil
 	}
-	legacy, err := json.Marshal(tree.legacyProjection())
-	if err != nil {
-		return nil
-	}
-	result.gen, result.digest, result.body = gen, sidebar.DirectionTreeDigest(raw, legacy), append(raw, '\n')
-	result.legacy = append(legacy, '\n')
-	result.sessions, result.machines = map[string][]directionSession{}, map[string]bool{}
-	for _, direction := range slices.Concat(tree.Directions, tree.Conversations) {
-		if len(direction.Sessions) > 0 {
-			result.sessions[direction.ID] = direction.Sessions
-		}
-		for _, session := range direction.Sessions {
-			result.machines[session.MachineID] = true
-		}
-	}
+	result.gen, result.digest, result.body, result.legacy = gen, digest, body, legacy
+	result.sessions, result.machines, result.partial = sessions, machines, result.partial || !complete
 	return &result
 }
 
@@ -486,7 +485,7 @@ func (s *Service) currentLeaders(ctx context.Context, cfg Settings) ([]string, m
 }
 
 func (s *Service) currentLeadersNamed(ctx context.Context, cfg Settings, pnames map[string]string, pok bool) ([]string, map[string]string) {
-	titles, _ := s.conversationTitles()
+	titles, _ := s.titles.Snapshot()
 	ids := make([]string, 0, len(cfg.Leaders))
 	names := make(map[string]string, len(cfg.Leaders))
 	b := &s.directions
@@ -499,9 +498,9 @@ func (s *Service) currentLeadersNamed(ctx context.Context, cfg Settings, pnames 
 		if _, seen := names[id]; seen {
 			continue
 		}
-		name := directionName(nil, titles[id].title, "")
+		name := directionName(nil, titles[id].Title(), "")
 		if d := b.m[id]; loaded && d != nil {
-			name = nameOf(d, titles[id].title, pnames, pok)
+			name = nameOf(d, titles[id].Title(), pnames, pok)
 		}
 		ids = append(ids, id)
 		names[id] = name
@@ -805,6 +804,7 @@ func (s *Service) directionTreeParts(ctx context.Context, now time.Time) (*treeB
 			}
 		}
 	}
+	hydrateTodoFreshness(ctx, s.store(), all, map[string]bool{}, now)
 	lists, reached := s.agentSessionLists(ctx, undone)
 	cards := s.todoRunCards(wantCards)
 	heldOnly := s.heldOnlySessions()
@@ -831,6 +831,7 @@ func (tb *treeBuild) treeDeadlines() {
 			continue
 		}
 		tb.noteTreeDeadline(tb.views[id].NextChangeAt)
+		tb.noteTreeDeadline(tb.attention[id].FreshnessNext())
 		placed := tb.placed[id]
 		if todo.blockerReadFailed || todo.DoneAt == nil && !tb.reached[id] && !tb.s.fleetOn() {
 			tb.result.partial = true
@@ -854,12 +855,7 @@ func (tb *treeBuild) treeDeadlines() {
 		}
 	}
 	asks.Unlock()
-	tb.s.accept.mu.Lock()
-	tb.result.partial = tb.result.partial || !tb.s.accept.loaded
-	tb.s.accept.mu.Unlock()
-	tb.s.titles.mu.Lock()
-	tb.result.partial = tb.result.partial || !tb.s.titles.loaded
-	tb.s.titles.mu.Unlock()
+	tb.result.partial = tb.result.partial || !tb.s.accept.Loaded() || !tb.s.titles.Loaded()
 }
 
 func visitTreeAgents(agents []treeAgent, fn func(string) bool) bool {
@@ -1115,7 +1111,7 @@ func newTreeBuild(ctx context.Context, s *Service, main string, leads []string, 
 		v := tb.views[t.ID]
 		tb.index(t)
 		tb.placed[t.ID] = todoTriageFromProjectionView(t, v, look)
-		if workspace.ViewCountsAsOpen(v) && v.Reason != assistantwire.TodoReasonCanWait {
+		if workspace.ViewCountsAsOpen(v) && (v.Reason != assistantwire.TodoReasonCanWait || tb.attention[t.ID].NeedsAttention()) {
 			tb.open = append(tb.open, t.ID)
 		}
 	}
@@ -1274,15 +1270,13 @@ func (tb *treeBuild) state(t listedTodo) string {
 func (tb *treeBuild) stateWithRunning(t listedTodo, running bool) string {
 	tr := tb.placed[t.ID]
 	v, hasView := tb.views[t.ID]
+	att := tb.attention[t.ID]
 	needsYou := tr.Section == triageWaiting
 	if hasView {
-		needsYou = workspace.ViewNeedsYou(v, t.Quiet) && !tb.carried[t.ID]
-		if !needsYou && !t.Quiet && !tb.carried[t.ID] && tb.attention[t.ID].PipelineNeedsYou() {
-			needsYou = true
-		}
+		needsYou = (att.NeedsAttention() || !t.Quiet && att.PipelineNeedsYou()) && !tb.carried[t.ID]
 	}
 	ask := triageOpenAsk(t.Ask)
-	verifyAsk := ask != nil && (ask.Outcome == "" || ask.Outcome == outcomeDone)
+	verifyAsk := ask != nil && (ask.Outcome == "" || ask.Outcome == acceptance.OutcomeDone)
 	switch {
 	case needsYou:
 		return treeNeedsYou
@@ -1294,6 +1288,8 @@ func (tb *treeBuild) stateWithRunning(t listedTodo, running bool) string {
 	case tb.reviewing[t.ID] || (v.Section == assistantwire.TodoListSectionJustFinished || tr.Section != triageWorking) &&
 		(t.Supervision.state(t.Todo) == reviewPending || verifyAsk):
 		return treeReview
+	case hasView && att.RecheckHidden() && !tb.carried[t.ID]:
+		return cond(running, treeWorking, treeWaiting)
 	case notStarted(t.Todo) && !(hasView && v.Section == assistantwire.TodoListSectionWorking) && !tb.taskWaiting(t, v, hasView, running):
 		return treePlanned
 	case taskStuck(t.Todo, tr, tb.reached[t.ID], tb.now):
