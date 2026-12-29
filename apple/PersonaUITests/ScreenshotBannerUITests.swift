@@ -396,6 +396,98 @@ final class ScreenshotBannerUITests: XCTestCase {
         return crop
     }
 
+    /// Verifies that on a Dynamic Island iPhone, when another app (`PERSONA_ISLAND_PEER`, e.g. `dev.example.islandpeer`
+    /// from `apple/IslandPeer`) displays a real Live Activity while a Persona chat is in the foreground:
+    /// - Idle: switch ON draws `nwverse/persona` centered in the status-bar gap; switch OFF does not;
+    /// - Occupied by a peer Live Activity: the system Dynamic Island pill appears in the `XCUIScreen` capture and
+    ///   completely covers the centered mark with zero leaked pixels outside the pill (banner ON vs OFF are identical
+    ///   in the status-bar center band), while the app's own top bar stays intact.
+    @MainActor func testDynamicIslandOccupiedByPeerLiveActivity() throws {
+        guard Self.isPhone else { throw XCTSkip("iPhone Dynamic Island Live Activity check") }
+        let env = ProcessInfo.processInfo.environment
+        guard let peerID = env["PERSONA_ISLAND_PEER"], !peerID.isEmpty else {
+            throw XCTSkip("set PERSONA_ISLAND_PEER=dev.example.islandpeer")
+        }
+        let endPeer: () -> Void = {
+            let peer = XCUIApplication(bundleIdentifier: peerID)
+            peer.terminate()
+            peer.launchArguments = ["-end"]
+            peer.launch()
+            RunLoop.current.run(until: Date().addingTimeInterval(2.5))
+            peer.terminate()
+            XCUIDevice.shared.press(.home)
+            RunLoop.current.run(until: Date().addingTimeInterval(1.0))
+        }
+        let startPeer: () -> Void = {
+            let peer = XCUIApplication(bundleIdentifier: peerID)
+            peer.terminate()
+            peer.launchArguments = []
+            peer.launch()
+            RunLoop.current.run(until: Date().addingTimeInterval(2.5))
+            XCUIDevice.shared.press(.home)
+            RunLoop.current.run(until: Date().addingTimeInterval(2.0))
+        }
+
+        endPeer()
+        defer { endPeer() }
+
+        let pages: [(name: String, args: [String], control: String)] = [
+            ("assistant-tabs", ["-app.navigation", "tabs", "-openAssistant", Self.main], "assistant-new"),
+            ("assistant-sidebar", ["-app.navigation", "sidebar", "-openAssistant", Self.main], "assistant-new"),
+            ("agent", ["-openSession", Self.agent, "-holdChromeOpen", "YES"], "chat.more"),
+        ]
+
+        // 1) Idle island: verify mark shows when ON and stays absent when OFF.
+        for scheme in ["light", "dark"] {
+            for p in pages {
+                let off = try look(banner: false, scheme: scheme, page: p.name, p.args, control: p.control,
+                                   name: "island-idle-\(p.name)-off-\(scheme)", measure: true)
+                let on = try look(banner: true, scheme: scheme, page: p.name, p.args, control: p.control,
+                                  name: "island-idle-\(p.name)-on-\(scheme)", measure: true)
+                XCTAssertGreaterThan(off.spread, 40, "idle \(scheme) \(p.name): top bar control missing with switch off")
+                XCTAssertGreaterThan(on.spread, 40, "idle \(scheme) \(p.name): top bar control missing with switch on")
+                if let onShot = lastShot, let offShot = secondLastShot {
+                    try verifyPhoneStatusBarMark(onShot: onShot, offShot: offShot, topBarMinY: on.controlFrame.minY,
+                                                 scheme: scheme, page: "idle-\(p.name)")
+                }
+            }
+        }
+
+        // 2) Start third-party peer Live Activity and capture SpringBoard proof.
+        startPeer()
+        save(XCUIScreen.main.screenshot(), "island-peer-springboard-proof")
+
+        // 3) Occupied island: verify pill is present and banner ON vs OFF have zero leaked pixels in the status-bar center.
+        for scheme in ["light", "dark"] {
+            for p in pages {
+                let off = try look(banner: false, scheme: scheme, page: p.name, p.args, control: p.control,
+                                   name: "island-occupied-\(p.name)-off-\(scheme)", measure: true)
+                let on = try look(banner: true, scheme: scheme, page: p.name, p.args, control: p.control,
+                                  name: "island-occupied-\(p.name)-on-\(scheme)", measure: true)
+                XCTAssertGreaterThan(off.spread, 40, "occupied \(scheme) \(p.name): top bar control missing with switch off")
+                XCTAssertGreaterThan(on.spread, 40, "occupied \(scheme) \(p.name): top bar control missing with switch on")
+                guard let onShot = lastShot, let offShot = secondLastShot else { continue }
+                let size = onShot.image.size
+                guard size.height > size.width, on.controlFrame.minY >= PhoneScreenshotStatusBarLayoutTestConstants.minimumSafeTop else { continue }
+                let centerRect = CGRect(x: size.width * 0.27, y: 0, width: size.width * 0.46, height: min(on.controlFrame.minY, 62))
+                // Confirm the Dynamic Island black pill actually rendered in the system capture.
+                let pillCrop = try Self.crop(offShot, CGRect(x: size.width * 0.40, y: 20, width: size.width * 0.20, height: 24))
+                let darkPixels = pillCrop.luma.filter { $0 < 25 }.count
+                XCTAssertGreaterThan(Double(darkPixels) / Double(max(1, pillCrop.luma.count)), 0.80,
+                                     "occupied \(scheme) \(p.name): Dynamic Island pill did not appear in XCUIScreen capture")
+                // Confirm the system Dynamic Island layer completely covers the mark with zero residual leak.
+                let offCenter = try Self.crop(offShot, centerRect)
+                let onCenter = try Self.crop(onShot, centerRect)
+                let leakedRatio = onCenter.changed(from: offCenter)
+                XCTAssertEqual(leakedRatio, 0, accuracy: 0.0001,
+                               "occupied \(scheme) \(p.name): status-bar mark leaked outside Dynamic Island pill (ratio=\(leakedRatio))")
+                let onLines = try Self.text(in: onShot, centerRect).map(\.text)
+                XCTAssertFalse(onLines.contains { $0.localizedCaseInsensitiveContains("nwverse") || $0.localizedCaseInsensitiveContains("persona") },
+                               "occupied \(scheme) \(p.name): repository text leaked outside Dynamic Island pill: \(onLines)")
+            }
+        }
+    }
+
     private static func crop(_ shot: XCUIScreenshot, _ rect: CGRect) throws -> Crop {
         let image = shot.image
         let cg = try XCTUnwrap(image.cgImage)

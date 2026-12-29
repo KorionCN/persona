@@ -61,7 +61,9 @@ nonisolated struct PhoneScreenshotStatusBarLayout: Equatable, Sendable {
     /// signal/Wi-Fi/battery indicators (plus breathing room), so a centered lockup never overlaps them.
     static let minimumSideReserve: CGFloat = 114
     /// Minimum available width required for the single-line `GitHub mark + nwverse/persona` lockup.
-    static let minimumCenterWidth: CGFloat = 132
+    /// Sized to match the compact `PersonaScreenshotRepoLockup` (~116 pt) so it fits cleanly inside even
+    /// the narrowest active Dynamic Island pill on iPhone 18 Pro (~122 pt at mid-height) without leaking edges.
+    static let minimumCenterWidth: CGFloat = 116
 
     /// Computes the centered status-bar slot in the bar host's local coordinates, or `nil` when there is
     /// not enough safe room and the mark must be skipped to avoid overlapping system status-bar items or

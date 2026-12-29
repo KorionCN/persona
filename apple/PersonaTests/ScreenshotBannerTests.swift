@@ -354,13 +354,14 @@ import UIKit
 
     @Test func phoneStatusBarLockupRendersRepositoryText() throws {
         let renderer = ImageRenderer(content: PersonaScreenshotRepoLockup()
-            .padding(Theme.Space.xs)
             .background(Color.white)
             .environment(AppModel.shared))
         renderer.scale = 2
         let image = try #require(renderer.uiImage)
-        #expect(image.size.width > 80 && image.size.width < 170)
-        #expect(image.size.height > 12 && image.size.height < 30)
+        // Must stay readable while fitting strictly inside even the narrowest active Dynamic Island pill
+        // (~122 pt at mid-height on iPhone 18 Pro) so system compositing covers the whole mark without edge leak.
+        #expect(image.size.width > 80 && image.size.width <= 120)
+        #expect(image.size.height > 10 && image.size.height <= PhoneScreenshotStatusBarLayout.slotHeight)
     }
 
     private func allViews(_ v: UIView) -> [UIView] { [v] + v.subviews.flatMap(allViews) }
