@@ -145,7 +145,7 @@ func TestInboxChainSynthesizedForOldItems(t *testing.T) {
 	}
 	b := newInbox()
 	b.look().Items()[old.ID] = old
-	b.noteSent(old, at.Add(2*time.Hour))
+	b.NoteSentLocked(old, at.Add(2*time.Hour))
 	if k := chainKinds(old); len(k) != 3 || k[0] != ChainReceived || k[1] != ChainTriaged || k[2] != ChainSent || old.Chain[2].ID != "c3" {
 		t.Fatalf("kept: %v %+v", k, old.Chain)
 	}
@@ -164,7 +164,7 @@ func TestInboxChainMail(t *testing.T) {
 	var it *InboxItem
 	for _, x := range b.look().Items() {
 		it = x
-		b.noteTriaged(x)
+		b.NoteTierLocked(x)
 	}
 	b.applyMail(a, []assistantwire.InboxMailSummary{
 		{UID: 3, Subject: "周报", From: MailAddress{Name: "李四"}, Snippet: "第一封", Date: date(-2 * time.Hour)},
@@ -240,11 +240,11 @@ func TestInboxRelatedAcrossAtoms(t *testing.T) {
 	chat := &InboxItem{ID: "lark:1", Source: "lark", Title: "王五", Lark: &InboxLark{FeedID: "f"}}
 	same := &InboxItem{ID: "lark:2", Source: "lark", Title: "王五", Lark: &InboxLark{FeedID: "f"}}
 	b.look().Items()[mail.ID], b.look().Items()[chat.ID], b.look().Items()[same.ID] = mail, chat, same
-	b.offerParent(chat, &InboxParent{Kind: ParentInbox, ID: mail.ID, By: ParentByConnector})
+	b.OfferParent(chat, &InboxParent{Kind: ParentInbox, ID: mail.ID, By: ParentByConnector})
 	if len(chat.Related) != 1 || chat.Related[0] != (InboxRelated{ID: "mail:1", Title: "评审材料", Source: "mail"}) || len(mail.Related) != 1 {
 		t.Fatalf("related: %+v / %+v", chat.Related, mail.Related)
 	}
-	b.offerParent(same, &InboxParent{Kind: ParentInbox, ID: chat.ID, By: ParentByContinues})
+	b.OfferParent(same, &InboxParent{Kind: ParentInbox, ID: chat.ID, By: ParentByContinues})
 	if len(same.Related) != 0 {
 		t.Fatalf("the same atom is not related: %+v", same.Related)
 	}
@@ -256,7 +256,7 @@ func TestInboxChainKeepsTheNewest(t *testing.T) {
 	it := &InboxItem{ID: "x", Lark: &InboxLark{FeedID: "f"}, Last: "1"}
 	b.noteReceived(it, inboxSeen{}, nil)
 	for range chainMax + 5 {
-		b.noteSent(it, time.Now())
+		b.NoteSentLocked(it, time.Now())
 	}
 	if len(it.Chain) != chainMax || it.Chain[len(it.Chain)-1].ID != "c56" {
 		t.Fatalf("%d entries, last %s", len(it.Chain), it.Chain[len(it.Chain)-1].ID)

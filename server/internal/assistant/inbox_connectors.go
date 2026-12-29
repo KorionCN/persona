@@ -242,24 +242,24 @@ func (b *inboxBook) applyConnector(id, name string, things []connector.InboxThin
 				fillConnectorItem(open, t)
 				b.setConnectorExternalPath(open, t)
 				rc.index.Note(open.ID)
-				b.replaceContextKeepingMergedMembers(open, open.Context)
+				b.ReplaceContextKeepingMergedMembers(open, open.Context)
 				index.Note(open)
 				// Capture against this move's read state. The read pass below applies its receipt.
 				open.Read = t.Read
 				b.noteReceived(open, prev, nil)
 				if t.Tier != "" {
-					b.noteTriaged(open)
+					b.NoteTierLocked(open)
 				}
 				if open.DoneAt == nil {
 					open.Read = false
 				}
-				b.offerParent(open, thingParent(t))
+				b.OfferParent(open, thingParent(t))
 				changed = append(changed, open)
 			} else if t.Tier != "" && !open.KeepExternalDecision() && (open.Tier != string(t.Tier) || open.Reason != t.Why) {
 				// The rules decide this one now (an item tiered before, or under other options).
 				b.RoundWrite(open)
 				setRuleTier(open, t)
-				b.noteTriaged(open)
+				b.NoteTierLocked(open)
 				if !containsItem(changed, open) {
 					changed = append(changed, open)
 				}
@@ -319,12 +319,12 @@ func (b *inboxBook) applyConnector(id, name string, things []connector.InboxThin
 		initOwnerResponse(it, t.OwnerResponse) // judged once triage makes it Needs you
 		b.noteReceived(it, inboxSeen{}, nil)
 		if t.Tier != "" {
-			b.noteTriaged(it)
+			b.NoteTierLocked(it)
 		}
 		if filtered {
 			b.File(it, now, doneByManager)
 		}
-		b.offerParent(it, thingParent(t))
+		b.OfferParent(it, thingParent(t))
 		b.add(id, it)
 		rc.index.Note(it.ID)
 		b.RoundNew(it)
@@ -369,19 +369,19 @@ func (b *inboxBook) applyConnectorTerminalEntityLocked(rc entityReconCtx, id str
 	markID := entityMarkID(ref)
 	if open == nil && done != nil {
 		if done.Connector != nil && strings.EqualFold(done.Connector.ThreadState, string(state)) ||
-			done.Connector == nil && taskEventKey(done, string(markID)) == string(state) {
+			done.Connector == nil && done.TaskEventMark(markID).Key == string(state) {
 			return changed
 		}
 	}
 	if src != nil {
-		if rc.itemExcludedLocked(b, src) || b.mutedBy(src) != nil {
+		if rc.itemExcludedLocked(b, src) || b.MutedByLocked(src) != nil {
 			return changed
 		}
 	} else {
 		if ti == nil {
 			ti = inboxVisibilityThingItem(id, t)
 		}
-		if rc.providerAllowed == nil || !rc.providerAllowed(id) || inboxVisibilityExcluded(ti, rc.visCfg) || b.mutedBy(ti) != nil {
+		if rc.providerAllowed == nil || !rc.providerAllowed(id) || ti.IsVisibilityExcluded(rc.visCfg) || b.MutedByLocked(ti) != nil {
 			return changed
 		}
 	}
@@ -396,9 +396,9 @@ func (b *inboxBook) applyConnectorTerminalEntityLocked(rc entityReconCtx, id str
 				changed = append(changed, src)
 			}
 		}
-		if src.Connector == nil && taskEventKey(src, string(markID)) != string(state) {
+		if src.Connector == nil && src.TaskEventMark(markID).Key != string(state) {
 			b.RoundWrite(src)
-			setTaskEventKey(src, markID, string(state))
+			src.MarkTaskEvent(markID, string(state))
 			if !containsItem(changed, src) {
 				changed = append(changed, src)
 			}
@@ -432,7 +432,7 @@ func connectorInboxItemID(source, thread, last string) string {
 // A "replied" that is the reply Persona just sent for a confirmed suggestion is not the user's: the event stays open,
 // waiting for the other side (false: nothing changed).
 func (b *inboxBook) settleThing(open *InboxItem, t connector.InboxThing, now time.Time) bool {
-	if t.Done == connector.DoneRead && open.KeepExternalDecision() || t.Done == connector.DoneReplied && ownSend(open, t.Last) {
+	if t.Done == connector.DoneRead && open.KeepExternalDecision() || t.Done == connector.DoneReplied && open.OwnSend(t.Last) {
 		return false
 	}
 	b.RoundWrite(open)
@@ -448,11 +448,11 @@ func (b *inboxBook) settleThing(open *InboxItem, t connector.InboxThing, now tim
 		b.noteOwnerChatActive(open, replyAt, now)
 		b.noteSelfReplied(open, now)
 		open.Done(now, t.Done)
-		if replaceableReplyDraft(open, record.CurrentSuggestion(open)) {
+		if record.ReplaceableReplyDraft(open, record.CurrentSuggestion(open)) {
 			b.clearSupersededReplyDraft(open, "self_replied", true, now)
 		} else {
 			if open.Suggestion != nil && open.Suggestion.OnDemand && open.Agent != nil && open.Handling != nil {
-				rememberRejectedReplyDraft(open, open.Suggestion.Text)
+				open.RememberRejectedDraft(open.Suggestion.Text)
 			}
 			b.CloseHandling(open, "self_replied", now) // told on the AI twin's next pass (deliverPending)
 		}
@@ -503,15 +503,11 @@ func containsItem(list []*InboxItem, it *InboxItem) bool { return slices.Contain
 // the same text on an item already replied to went out already.
 func (s *Service) replyConnectorItem(ctx context.Context, r inboxReplyReq) (already bool, err error) {
 	c := r.item
-	b := &s.inbox
-	b.Hold()
-	sent := !suggestionSendOnly(ctx) && r.once.Repeated(r.text, r.live.DoneBy == "replied", r.live.Open())
-	b.Release()
-	if sent {
+	if s.repeatedReply(ctx, r, r.text) {
 		return true, nil
 	}
 	if !c.Connector.CanReply {
-		return false, errCannotReply
+		return false, record.ErrCannotReply
 	}
 	if kind := strings.TrimSpace(c.Kind); kind != "" {
 		inThread := strings.Contains(c.Connector.Thread, ":thread:") || strings.Contains(c.Connector.Thread, ":handoff:")
@@ -585,7 +581,7 @@ func (b *inboxBook) correlateReleases(changed []*InboxItem, now time.Time) []*In
 		for _, it := range items {
 			b.RoundWrite(it)
 		}
-		sv, took := b.mergeReleaseMembers(items, now, sv)
+		sv, took := b.MergeKeeping(items, now, sv)
 		if sv.DoneAt != nil {
 			sv.Read = read
 		}
@@ -650,24 +646,17 @@ var errNoDocRow = i18n.ErrEnglish("inbox-errors.no_doc_row")
 // setDocStatus moves one row's status of a document item (the user's tap): the item's connector does it
 // (inbox.reply's changes, through the hub) and reads the document again.
 func (s *Service) setDocStatus(ctx context.Context, id string, ch DocChange) (InboxItem, error) {
-	b := &s.inbox
-	b.Hold()
-	it, ok := b.Held().Items()[id]
-	var d InboxDoc
-	if ok && it.Doc != nil {
-		d = *it.Doc
-	}
-	b.Release()
-	if !ok || d.NoticeID == "" {
+	it, ok := s.inbox.ItemCopy(id)
+	if !ok || it.Doc == nil || it.Doc.NoticeID == "" {
 		return InboxItem{}, ledger.ErrNoItem
 	}
-	if it.Connector != nil || record.MigratedThread(it) == "" {
-		return InboxItem{}, errCannotReply
+	if it.Connector != nil || record.MigratedThread(&it) == "" {
+		return InboxItem{}, record.ErrCannotReply
 	}
-	if !docOffers(d, ch) {
+	if !docOffers(*it.Doc, ch) {
 		return InboxItem{}, errNoDocRow
 	}
-	return s.migratedDocStatus(ctx, it, ch)
+	return s.migratedDocStatus(ctx, &it, ch)
 }
 
 func inboxSourceFilter(q url.Values) (db.InboxSourceFilter, error) {
@@ -720,12 +709,10 @@ func (s *Service) inboxSourceOptions(ctx context.Context, lang i18n.Lang) ([]ass
 		add(source, "")
 	}
 	add(inboxPostSource, i18n.InboxScheduledSourceLabel)
-	s.inbox.Hold()
-	for _, it := range s.inbox.Held().Items() {
-		add(it.Source, "")
-		add(it.Source, it.SourceLabel)
+	for _, pair := range s.inbox.SourceLabels() {
+		add(pair[0], "")
+		add(pair[0], pair[1])
 	}
-	s.inbox.Release()
 	if st := s.inboxDB(); st != nil {
 		sources, err := st.StoredInboxSources(ctx)
 		if err != nil {
@@ -765,24 +752,15 @@ func (s *Service) inboxPresence(r *http.Request) *assistantwire.InboxStoredSourc
 // Memory covers changes not saved yet; the store also covers completed history memory no longer holds. A failed store
 // read makes the answer unknown, never an empty archive, so clients keep their previous source entries visible.
 func (s *Service) inboxStoredSources(ctx context.Context) (assistantwire.InboxStoredSources, bool) {
-	b := &s.inbox
-	b.Hold()
-	out, cached := b.Held().Memo().Sources(len(b.Held().Items()))
-	if !cached {
-		for _, it := range b.Held().Items() {
-			inboxview.IncludeSource(&out, it.Source)
-		}
-	}
-	b.Release()
+	out := s.inbox.SourcePresence()
 	if st := s.inboxDB(); st != nil {
-		sources, err := st.StoredInboxSources(ctx)
+		stored, err := ledger.StoredSourcesFromStore(ctx, st)
 		if err != nil {
 			s.logf("inbox: stored sources: %v", err)
 			return assistantwire.InboxStoredSources{}, false
 		}
-		for _, source := range sources {
-			inboxview.IncludeSource(&out, source)
-		}
+		out.Lark = out.Lark || stored.Lark
+		out.Mail = out.Mail || stored.Mail
 	}
 	return out, true
 }

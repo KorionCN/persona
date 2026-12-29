@@ -45,7 +45,7 @@ func (b *inboxBook) deferOwnerReply(open *InboxItem, t connector.InboxThing, now
 		!open.Open() {
 		return false, false
 	}
-	if ownSend(open, t.Last) || (t.Last != "" && t.Last == r.Position && ownSend(open, "")) {
+	if open.OwnSend(t.Last) || (t.Last != "" && t.Last == r.Position && open.OwnSend("")) {
 		// Persona's own confirmed send already answered open.Last: keep open without storing evidence or falling
 		// through to settleThing (including connectors whose t.Last is the reply position r.Position).
 		return true, false
@@ -71,7 +71,7 @@ func (b *inboxBook) deferOwnerReply(open *InboxItem, t connector.InboxThing, now
 		return true, canceledDebounce
 	}
 	if open.Tier == TierAction && !open.VisibilityExcluded && !open.ExternallyRouted() &&
-		!ownSend(open, "") && conversationHandles(open) {
+		!open.OwnSend("") && conversationHandles(open) {
 		// An active processing/retry turn owns this item: never file past it via settleThing. During savingRetry,
 		// avoid mutating open under inbox_retry's write; otherwise keep the new evidence so settleInbox judges it
 		// once handling settles back to HandlingDone/HandlingFailed.
@@ -138,16 +138,9 @@ func suggestionVersion(it *InboxItem) int {
 	return 0
 }
 
-func replaceableReplyDraft(it *InboxItem, g *InboxSuggestion) bool {
-	if g == nil {
-		return false
-	}
-	a := record.SuggestionAttempt(it, g.Version)
-	return inboxreconcile.ReplaceableReplyDraft(true, g.Kind, SuggestReply, g.Handback, g.ReplyPublicationPending, g.ReplyPublicationFailed, a != nil && a.Status != suggestionFailed)
-}
 func settleSuggestionAllowed(it *InboxItem) bool {
 	g := record.CurrentSuggestion(it)
-	return g == nil || replaceableReplyDraft(it, g)
+	return g == nil || record.ReplaceableReplyDraft(it, g)
 }
 func blocksOwnerReplyFiling(it *InboxItem) bool { return !settleSuggestionAllowed(it) }
 func settledAtOrAfter(settledOf, pos string) bool {
@@ -161,7 +154,7 @@ func settledAtOrAfter(settledOf, pos string) bool {
 // queued for delivery. Under b.mu.
 func (b *inboxBook) clearSupersededReplyDraft(it *InboxItem, closeWhy string, close bool, now time.Time) bool {
 	if it.Suggestion != nil && it.Suggestion.OnDemand {
-		rememberRejectedReplyDraft(it, it.Suggestion.Text)
+		it.RememberRejectedDraft(it.Suggestion.Text)
 	}
 	closed := false
 	if close {
@@ -169,7 +162,7 @@ func (b *inboxBook) clearSupersededReplyDraft(it *InboxItem, closeWhy string, cl
 	}
 	it.Suggestion = nil
 	it.ReplyInstruction = nil
-	clearDraft(it)
+	it.ClearDraft()
 	if !close && it.Agent != nil && it.Handling != nil {
 		it.SetHandling(HandlingDone, "", now)
 	}
@@ -181,7 +174,7 @@ func (b *inboxBook) clearSupersededReplyDraft(it *InboxItem, closeWhy string, cl
 // send, with no suggestion other than a replaceable reply draft. Under b.mu.
 func ownerResponseJudged(it *InboxItem) bool {
 	return it.Open() && !it.VisibilityExcluded && !it.ExternallyRouted() &&
-		it.Tier == TierAction && !conversationHandles(it) && !ownSend(it, "") && settleSuggestionAllowed(it)
+		it.Tier == TierAction && !conversationHandles(it) && !it.OwnSend("") && settleSuggestionAllowed(it)
 }
 
 func conversationHandles(it *InboxItem) bool {
@@ -365,7 +358,7 @@ func (s *Service) prepareOwnerPromises(ctx context.Context, src assistantwire.In
 			continue
 		}
 		if cfgErr != nil || st == nil || !todosReady || t.At.IsZero() || now.Before(t.At.Add(15*time.Minute)) ||
-			now.Sub(t.At) > 2*time.Hour || inboxVisibilityMatch(inboxVisibilityThingItem(src.ID, t), cfg.Visibility) {
+			now.Sub(t.At) > 2*time.Hour || inboxVisibilityThingItem(src.ID, t).VisibilityMatches(cfg.Visibility) {
 			continue
 		}
 

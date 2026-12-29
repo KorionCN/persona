@@ -15,7 +15,7 @@ import { needsAnswer } from "./format";
 import { sameManager } from "./manager-choice";
 import type { AnsweredCard } from "./store";
 import { decisionDismissed, reviewState } from "./supervision";
-import { hubNeedsYou, hubNeedsYouSection, openByView, ownerDeliveryApproval, ownerRequestElsewhere, quietOwnerRequestSupervisor, supersededFailedStarts, todoBucket } from "./todo-triage";
+import { hubNeedsYou, hubNeedsYouSection, openByView, ownerDeliveryApproval, ownerRequestElsewhere, quietOwnerRequestSupervisor, recheckDecision, supersededFailedStarts, todoBucket } from "./todo-triage";
 import { activeDecisionLater, activeSubtaskStatus, failedToStart, heldForBriefing, isCancelled, isClosedForHistory, isSupersededFailedStart, makeSessionLookup, todoStatus, withInteractionLookup, type SessionLookup, type Todo, type TodoStatus } from "./todos";
 import { rolePipelineDockOwnsCount, rolePipelineNeedsOwner } from "./role-pipeline-attention";
 import { CORE_TASK_PHASES } from "./task-core-wire";
@@ -117,13 +117,16 @@ export function isSupervisedClosedFailedStart(todo: Todo): boolean {
 
 /** Whether the request is decided or suppressed, so a stale direction-tree count may not keep it listed or counted:
  *  closed or superseded, dismissed or deferred, held for briefing or Can wait, parked, quiet, or a supervised closed
- *  failed start. An unsupervised failed start stays the owner's actionable request. */
+ *  failed start. An unsupervised failed start stays the owner's actionable request unless it was cancelled or closed. */
 export function isSuppressedOwnerRequest(todo: Todo): boolean {
-  if (isSupersededFailedStart(todo)) return true;
+  if (isSupersededFailedStart(todo) || isCancelled(todo) || isClosedForHistory(todo) ||
+    (todo.phase === "done" && todo.view?.reason !== "failed_start") || todo.phase === "cancelled" ||
+    todo.view?.section === "done" || todo.view?.phase === "done" || todo.view?.reason === "canceled") return true;
   if (failedToStart(todo) && !todo.supervision?.supervisor && !todo.quiet) return false;
-  if (isClosedTodo(todo) || isClosedForHistory(todo)) return true;
+  if (isClosedTodo(todo)) return true;
   if (decisionDismissed(todo) || activeDecisionLater(todo)) return true;
   if (heldForBriefing(todo)) return true;
+  if (recheckDecision(todo) && !ownerDeliveryApproval(todo)) return true;
   const view = todo.view;
   if (view && (view.section === "can_wait" || view.section === "waiting" || view.section === "done")) return true;
   if (todo.supervision?.state === "parked") return true;
@@ -531,15 +534,16 @@ function classifyTask(
       : WAITS_ON_YOU.has(status) && !supervisedInterrupted && !held;
     const decision = taskAwaitsDecision(todo);
     const deliveryApproval = !approvalElsewhere && ownerDeliveryApproval(todo);
-    const hiddenDecision = !deliveryApproval && status !== "needs_you" && (decision || userCheck) &&
-      (decisionDismissed(todo) || later);
+    const recheck = recheckDecision(todo);
+    const hiddenDecision = !deliveryApproval && (recheck ||
+      (status !== "needs_you" && (decision || userCheck) && (decisionDismissed(todo) || later)));
     const hubNeeds = hubNeedsYou(todo, ctx.openParentFor);
     const quietOwnerDecision = decision && quietOwnerRequestSupervisor(todo) === ctx.conversation && hubNeedsYouSection(todo) === true;
     const visibleRequest = ownerRequestHere && !ctx.suppressedRollup;
 
     // 1. Needs user attention (highest priority).
     const treeOnlyAgentRequest = ctx.treeAgentRequest === "recorded" && ownerRequestHere && isPlaceholderIdle(todo);
-    if (ctx.treeAgentRequest === "live" || treeOnlyAgentRequest || asks.some((ask) => ownerRequestHere || directUserInteraction(ask))) {
+    if (ctx.treeAgentRequest === "live" || treeOnlyAgentRequest || asks.some((ask) => (ownerRequestHere && !recheck) || directUserInteraction(ask))) {
       return taskResult("needs_you", false);
     }
     // A cardless role_pipeline owner action is one owner request on its scope surface (U8-CONSERVATION); a live card
@@ -773,7 +777,7 @@ export function computeConversationSubtaskStatuses(input: ConversationSubtaskInp
     // visibleWaitingParent does. An idle Core parent does not carry an ordinary sub-decision; that step stays a row.
     const candidateIds = new Set(candidates.map((cand) => cand.id));
     const trayCanCarry = (parent: Todo) => !ownerRequestElsewhere(parent, convId, convId === input.mainId) &&
-      (!heldForBriefing(parent) || ownerDeliveryApproval(parent));
+      ((!heldForBriefing(parent) && !recheckDecision(parent)) || ownerDeliveryApproval(parent));
     const parentCarries = (parentId: string): boolean => {
       const parent = todosById.get(parentId);
       return Boolean(parent && openOf(parent.id) && trayCanCarry(parent) &&
@@ -791,7 +795,8 @@ export function computeConversationSubtaskStatuses(input: ConversationSubtaskInp
     const nodeRunning = Boolean(node?.running && !allTreeTasksResolvedInTodos) || hasLiveNodeSessionWorking;
 
     const classified: ClassifiedTask[] = [];
-    const requestHidden = (todo: Todo) => ownerRequestElsewhere(todo, convId) || (heldForBriefing(todo) && !ownerDeliveryApproval(todo));
+    const requestHidden = (todo: Todo) => ownerRequestElsewhere(todo, convId) ||
+      ((heldForBriefing(todo) || recheckDecision(todo)) && !ownerDeliveryApproval(todo));
     let userCheckCount = 0;
     const suppressedTreeRows: string[] = [];
 
@@ -964,9 +969,12 @@ export function computeConversationSubtaskStatuses(input: ConversationSubtaskInp
       // so it cannot keep needs_you above zero (U8-P1-1, U8-SUPPRESSED-ZERO).
       const anonymousNeeds = Math.max(0, node.counts.needs_you - listedNeeds);
       const suppressedIds = new Set(suppressedTreeRows);
+      const activeNeedsIds = new Set(classified.filter((c) => c.phase === "needs_you").map((c) => c.id));
+      // Listed tree rows are already accounted for by listedNeeds and suppressedTreeNeeds; only unlisted candidates
+      // can represent the anonymous remainder, and an active live-ask row is not suppressed.
       const suppressedAnonymous = Math.min(anonymousNeeds, candidates.reduce((n, cand) => {
         const td = cand.todo;
-        return n + (td && !td.part_of && !suppressedIds.has(td.id) && isSuppressedOwnerRequest(td) ? 1 : 0);
+        return n + (td && !cand.treeTask && !td.part_of && !suppressedIds.has(td.id) && !activeNeedsIds.has(td.id) && isSuppressedOwnerRequest(td) ? 1 : 0);
       }, 0));
       const treeNeeds = Math.max(0, node.counts.needs_you - suppressedTreeNeeds - suppressedAnonymous);
       if (node.tasks?.length) {

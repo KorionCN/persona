@@ -29,3 +29,5 @@ schema/extension/cloud.schema.json rpc:hub.cloud.create extensions/cloud-codespa
 schema/extension/cloud.schema.json rpc:hub.cloud.deletion extensions/cloud-codespaces/main.go extensions/cloud-instabox/main.go
 schema/extension/cloud.schema.json rpc:hub.cloud.delete extensions/cloud-codespaces/main.go extensions/cloud-instabox/main.go
 schema/extension/protocol.schema.json HubCapability.cloud_lifecycle extensions/cloud-codespaces/main.go extensions/cloud-instabox/main.go
+schema/extension/machines.schema.json rpc:program.nodes.call extensions/onepassword/nodeapi.go extensions/persona-adb/hub.go
+sdk/go/ext/nodes.go sdk:ext.Hub.NodesCall extensions/onepassword/nodeapi.go extensions/persona-adb/hub.go

@@ -98,24 +98,49 @@ export function installDesktopIPC(window: BrowserWindow, deps: {
 }): () => void {
   const ipc = window.webContents.ipc;
   let disposed = false;
-  const webContentsAlive = (): boolean => !window.isDestroyed() && !window.webContents.isDestroyed();
+  const webContentsAlive = (): boolean => {
+    try {
+      return !window.isDestroyed() && !window.webContents.isDestroyed();
+    } catch {
+      return false;
+    }
+  };
   const authorized = (event: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent): boolean => {
-    if (disposed || !webContentsAlive() || event.sender !== window.webContents) return false;
-    if (!event.senderFrame || event.senderFrame.detached || event.senderFrame !== event.sender.mainFrame) return false;
-    const hub = deps.hub();
-    return !!hub && inHub(hub, event.senderFrame.url);
+    if (disposed || !webContentsAlive()) return false;
+    try {
+      if (event.sender !== window.webContents) return false;
+      if (!event.senderFrame || event.senderFrame.detached || event.senderFrame !== event.sender.mainFrame) return false;
+      const hub = deps.hub();
+      return !!hub && inHub(hub, event.senderFrame.url);
+    } catch {
+      return false;
+    }
   };
   const foregroundAuthorized = (event: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent): boolean =>
     authorized(event) && (deps.foreground?.() ?? true);
   const send = (channel: string, event: unknown): void => {
-    if (webContentsAlive()) window.webContents.send(channel, event);
+    if (!webContentsAlive()) return;
+    try {
+      window.webContents.send(channel, event);
+    } catch {
+      // Ignore teardown races if webContents is destroyed between the liveness check and send().
+    }
   };
   const dictation = new DesktopDictation(event => send("desktop:dictation-event", event), dictationHelperPath(app.getAppPath()));
   const meetingTranscription = new DesktopMeetingTranscription(event => send("desktop:meeting-transcribe-event", event), meetingTranscriptionHelperPath(app.getAppPath()));
   // A document that goes (navigated away, crashed, closed) takes its dictation, meeting transcription, calls, recordings and detached HTML views with it.
   const cleanupDictation = () => { dictation.cancel(); meetingTranscription.cancel(); deps.live.clear(); deps.ring.stopAll(); deps.htmlSandbox?.closeAll(); };
   const onBackground = () => dictation.cancel();
-  const onNavigation = (_event: Electron.Event, _url: string, isInPlace: boolean, isMainFrame: boolean) => { if (isMainFrame && !isInPlace) cleanupDictation(); };
+  const onNavigation = (
+    event: Electron.Event<Electron.WebContentsDidStartNavigationEventParams>,
+    _url?: string,
+    isInPlace?: boolean,
+    isMainFrame?: boolean,
+  ) => {
+    const mainFrame = typeof event?.isMainFrame === "boolean" ? event.isMainFrame : isMainFrame === true;
+    const sameDocument = typeof event?.isSameDocument === "boolean" ? event.isSameDocument : isInPlace === true;
+    if (mainFrame && !sameDocument) cleanupDictation();
+  };
   window.webContents.on("did-start-navigation", onNavigation);
   window.webContents.on("render-process-gone", cleanupDictation);
   window.on("closed", cleanupDictation);
@@ -263,14 +288,20 @@ export function installDesktopIPC(window: BrowserWindow, deps: {
     disposed = true;
     cleanupDictation();
     if (webContentsAlive()) {
-      window.webContents.removeListener("did-start-navigation", onNavigation);
-      window.webContents.removeListener("render-process-gone", cleanupDictation);
+      try { window.webContents.removeListener("did-start-navigation", onNavigation); } catch {}
+      try { window.webContents.removeListener("render-process-gone", cleanupDictation); } catch {}
     }
-    window.removeListener("closed", cleanupDictation);
-    (window as unknown as NodeJS.EventEmitter).removeListener("desktop-background", onBackground);
+    if (!window.isDestroyed()) {
+      try { window.removeListener("closed", cleanupDictation); } catch {}
+      try { (window as unknown as NodeJS.EventEmitter).removeListener("desktop-background", onBackground); } catch {}
+    }
     app.removeListener("before-quit", onQuit);
     deps.notifications.closeAll();
-    for (const [name, handler] of listeners) ipc.removeListener(name, handler);
-    for (const name of handlers) ipc.removeHandler(name);
+    for (const [name, handler] of listeners) {
+      try { ipc.removeListener(name, handler); } catch {}
+    }
+    for (const name of handlers) {
+      try { ipc.removeHandler(name); } catch {}
+    }
   };
 }

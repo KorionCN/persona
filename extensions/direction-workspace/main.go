@@ -44,8 +44,13 @@ func program() ext.Program {
 	return ext.Program{
 		ID: spec.ID, Version: spec.Version, Manifest: manifest,
 		Init: func(_ context.Context, i *ext.Init, _ *ext.Hub) (map[string]any, error) {
+			if i == nil {
+				return nil, &ext.Error{Code: "invalid", Message: "init parameters required"}
+			}
+			a.mu.Lock()
 			a.store = store(i.Info().DataDir)
 			a.locale = i.Hub.Locale
+			a.mu.Unlock()
 			return nil, nil
 		},
 		UI: map[string]ext.Page{"workspace": {Render: a.render}},
@@ -86,8 +91,18 @@ func (s store) run(args []string, in io.Reader) (any, error) {
 	if len(args) == 2 && args[0] == "import" {
 		return s.importPilot(args[1])
 	}
+	if len(args) == 2 && args[0] == "init" {
+		var req initRequest
+		if err := decodeOptional(in, &req); err != nil {
+			return nil, err
+		}
+		return s.initDir(args[1], req)
+	}
+	if len(args) == 2 && args[0] == "sync" {
+		return s.syncDir(args[1])
+	}
 	if len(args) != 2 {
-		return nil, errors.New("use import DIR, submit, or OPERATION WORKSPACE_ID with JSON on stdin")
+		return nil, errors.New("use init DIR, sync DIR, import DIR, submit, or OPERATION WORKSPACE_ID with JSON on stdin")
 	}
 	op, id := args[0], args[1]
 	if op == "show" {

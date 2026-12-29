@@ -28,6 +28,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
 	"github.com/nwverse/persona/server/internal/assistant/stallpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/gates"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/task/planproposal"
@@ -55,7 +57,7 @@ func (s *Service) queuedPlanReceipt(t PlanTask) string {
 type planTaskIn struct {
 	ReadScopes json.RawMessage `json:"read_scopes"`
 	PlanTask
-	taskContractInput
+	briefs.TaskContractInput
 	TodoID        string   `json:"todo_id"`
 	WritePrefixes []string `json:"write_prefixes,omitempty"`
 	ForceParallel bool     `json:"force_parallel,omitempty"`
@@ -113,7 +115,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	}
 	var a struct{ Tasks []PlanTask }
 	var previewParents bool
-	var contracts []taskContract
+	var contracts []briefs.TaskContract
 	lead := "" // optional initial leader assignment; omission keeps the planning lead or main
 	if scope != nil {
 		tasks, err := scope.workerTasks(args)
@@ -137,7 +139,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			return "", err
 		}
 		for i, t := range in.Tasks {
-			contract, err := t.validatedContract()
+			contract, err := t.ValidatedContract()
 			if err != nil {
 				return "", fmt.Errorf("task %d: %w", i+1, err)
 			}
@@ -188,7 +190,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	if err != nil {
 		return "", err
 	}
-	var origin *briefRecord
+	var origin *briefs.BriefRecord
 	for i := range a.Tasks {
 		task := &a.Tasks[i]
 		if task.Continues == "" && task.ReuseTodo == "" {
@@ -358,7 +360,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		t.EstimateSource, t.EstimateEvidence = "", nil
 		t.EstimateCalibration = true // hub-owned provenance of this tool's dispatch
 		if t.Continues == "" || t.ExpectMinutes > 0 {
-			t.ExpectMinutes, t.EstimateSource = automaticEstimate(t.ExpectMinutes, "")
+			t.ExpectMinutes, t.EstimateSource = briefs.AutomaticEstimate(t.ExpectMinutes, "")
 		}
 		if advisory, err := briefRequiredForPolicy(t, modelLed); err != nil && !(s.briefsOptional && t.Continues == "") {
 			return "", fmt.Errorf("task %d (%s): %w", i+1, t.Title, err)
@@ -602,11 +604,12 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		}
 		s.resolveTaskRepo(ctx, t) // the kind planStartsAtOnce looks up
 	}
+	multiReuse := s.todosConfig(ctx).AllowMultiAgentReuseOn()
 	for i, t := range a.Tasks {
 		if t.ReuseTodo == "" {
 			continue
 		}
-		if reused[t.ReuseTodo] {
+		if !multiReuse && reused[t.ReuseTodo] {
 			return "", fmt.Errorf("task %d: todo_id %s is already the todo of another task in this plan", i+1, t.ReuseTodo)
 		}
 		reused[t.ReuseTodo] = true
@@ -659,7 +662,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 				a.Tasks[i].OwnerRequestedVerified = a.Tasks[i].UserRequested
 			}
 		default:
-			var currentReq *BriefRequest
+			var currentReq *briefs.BriefRequest
 			var loadedCurrent bool
 			for i := range a.Tasks {
 				t := &a.Tasks[i]
@@ -921,7 +924,8 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		return "", err
 	}
 	var b strings.Builder
-	supervisor := ""
+	supervisor, independent := "", false
+	cfg := s.settings(ctx)
 	fmt.Fprintf(&b, "Queued %d task(s) for dispatch without asking (plan %s):\n", len(started.Tasks), started.ID)
 	seat, _ := s.activeSupervisor(ctx, sessionID)
 	for i, t := range started.Tasks {
@@ -940,18 +944,18 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		} else if t.Queue != nil {
 			b.WriteString(s.queuedPlanReceipt(t))
 			fmt.Fprintf(&b, " Automatic release: %s; todo %s on %s.%s\n", reason, t.TodoID, t.Machine, dispatchcap.EchoTask(t.Resolved, t.Permission))
-			if todo, ok := s.todoNow(t.TodoID); ok && todo.Supervision != nil {
-				supervisor = todo.Supervision.Supervisor
-			}
 		} else {
 			fmt.Fprintf(&b, "- %s: automatic start initiated (%s) → todo %s on %s (dispatching)%s\n", t.Title, reason, t.TodoID, t.Machine, dispatchcap.EchoTask(t.Resolved, t.Permission))
-			if todo, ok := s.todoNow(t.TodoID); ok && todo.Supervision != nil {
-				supervisor = todo.Supervision.Supervisor
-			}
+		}
+		if todo, ok := s.todoNow(t.TodoID); t.Error == "" && ok && todo.Supervision != nil {
+			supervisor = todo.Supervision.Supervisor
+			independent = independent || s.independentFollowup(cfg, superviseSignal{Todo: t.TodoID, Kind: sigReview})
 		}
 	}
 	b.WriteString("This is not confirmation that any agent started. Startup can still fail; the task cards and context snapshot show the outcome.")
 	switch {
+	case independent:
+		b.WriteString(" The background supervisor reviews new Main tasks without an explicit assignment. Main receives escalations.")
 	case supervisor == "":
 	case supervisor == sessionID:
 		b.WriteString(" You supervise them: a supervision message comes when one needs you (review it with task_review).")
@@ -965,7 +969,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	links := s.planReceiptLinks(ctx, started.Tasks)
 	if wait > 0 && len(started.Tasks) == 1 && scope == nil && started.Tasks[0].Error == "" && started.Tasks[0].Queue == nil {
 		t := started.Tasks[0]
-		receipt := s.waitAgentReply(ctx, b.String()+links, t.WaitInputID, wait, func(ctx context.Context) (string, string, error) {
+		receipt, _ := agentwait.Wait(ctx, s, b.String()+links, t.WaitInputID, wait, agentwait.PollInterval, func(ctx context.Context) (string, string, error) {
 			todo, ok, err := s.todo(ctx, t.TodoID)
 			if !ok || err != nil {
 				return "", "", nil
@@ -978,7 +982,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 				return a.MachineID, a.SessionID, nil
 			}
 			return "", "", nil
-		})
+		}, questionSummary)
 		if settled, err := s.loadPlan(ctx, started.ID); err == nil && len(settled.Tasks) == 1 && settled.Tasks[0].Dispatch != nil {
 			return receipt + taskPlanRoutingNotes(s.lang(ctx), settled.Tasks), nil
 		}
@@ -1223,12 +1227,12 @@ func (s *Service) executionOffer(ctx context.Context, todo Todo) *assistantwire.
 	}
 	preview := s.previewTaskPermission(ctx, PlanTask{Machine: pred.agent.MachineID, Cwd: pred.cwd(), Supervisor: supervisorOf(todo), TodoID: todo.ID}, "", false, false)
 	var scope string
-	if brief, exists := s.briefOfTodo(todo.ID); exists {
-		scope = brief.scopeRevision().UTC().String()
+	if brief, exists := s.tbriefs.OfTodo(s, todo.ID); exists {
+		scope = brief.ScopeRevision().UTC().String()
 	}
 	return permconfirm.BuildExecutionOffer(preview, pred.agent.SessionID, pred.agent.LinkedAt, scope)
 }
-func (s *Service) checkExecutionMode(ctx context.Context, todo Todo, ask *acceptAsk, index int) (context.Context, error) {
+func (s *Service) checkExecutionMode(ctx context.Context, todo Todo, ask *acceptance.Ask, index int) (context.Context, error) {
 	var grants bool
 	var offer *assistantwire.TodoExecutionPermission
 	if index >= 0 {
@@ -1321,7 +1325,7 @@ func (s *Service) previewTaskPermission(ctx context.Context, t PlanTask, request
 	}
 	r, _, fit, _, err := s.resolvePlanTask(ctx, &t, nil, s.taskKeep(ctx, &t), &m)
 	if err != nil || t.Machine != m.ID || string(r.Machine) != m.ID {
-		return p
+		return permconfirm.UnverifiedLaunchFailure(p, m.ID, t.Machine, string(r.Machine), err, s.logf)
 	}
 	permconfirm.FillTarget(&p, m.ID, m.Engine, r, fit)
 	if t.backendWorkspace() && t.backendHost() != "" && t.backendHost() != p.Host {
@@ -1429,7 +1433,7 @@ func (s *Service) reviewPlanPermissions(ctx context.Context, p *TaskPlan, edits 
 				}
 			}
 			fresh := s.previewTaskPermission(ctx, cand, requested, opts.support, opts.support)
-			if opts.support && fresh.Reason == "unsupported" { // judged again as its start will be: with its start defaults' tier
+			if opts.support && (fresh.Reason == "unsupported" || fresh.UnverifiedCause == assistantwire.PlanUnverifiedCauseLaunchFailed) { // judged again as its start will be: with its start defaults' tier
 				fresh = s.previewTaskPermission(ctx, cand, requested, true, false)
 			}
 			if fresh.Reason == "" && !opts.support {
@@ -1480,25 +1484,22 @@ func (s *Service) confirmPlanPermissions(ctx context.Context, p *TaskPlan, edits
 }
 func (s *Service) saveAdmittedTasks(ctx context.Context, p *TaskPlan, opts planStartOptions, reviewed *TaskPlan) (bool, error) {
 	if len(opts.excluded) == 0 && reviewed == nil { // reviewed: a permission resume claiming its deferred tasks
-		return s.movePlan(ctx, p, planStarted)
+		return s.movePlanVersion(ctx, p, planStarted, nil)
 	}
-	s.tasks.planEdits.acquire(p.ID)
-	defer s.tasks.planEdits.release(p.ID)
-	saved, err := permconfirm.RetrySavePlan(3, func() (bool, error) {
-		cur, err := s.loadPlan(ctx, p.ID)
-		if err != nil {
-			return false, err
-		}
-		if cur.State != planStarted || len(cur.Tasks) != len(p.Tasks) || reviewed != nil && !permconfirm.ResumedUnchanged(cur.Tasks, reviewed.Tasks, opts.excluded, marshalPlanTasks) {
-			return false, errPlanNotOpen
+	row := p.storedRow()
+	saved, err := s.tasks.planBook.SaveAdmission(ctx, s.store(), &row, func(saved db.TaskPlanRow) (json.RawMessage, error) {
+		cur := planFromRow(saved)
+		if len(cur.Tasks) != len(p.Tasks) || reviewed != nil && !permconfirm.ResumedUnchanged(cur.Tasks, reviewed.Tasks, opts.excluded, marshalPlanTasks) {
+			return nil, errPlanNotOpen
 		}
 		for i := range opts.excluded {
 			p.Tasks[i] = cur.Tasks[i]
 		}
-		return s.movePlanVersion(ctx, p, planStarted, &cur.UpdatedAt)
-	})
-	if err == nil && !saved {
-		return false, errPlanNotOpen
+		return marshalPlanTasks(p.Tasks), nil
+	}, errPlanNotOpen)
+	p.UpdatedAt = row.UpdatedAt
+	if errors.Is(err, db.ErrTaskPlanNotFound) {
+		return false, errPlanNotFound
 	}
 	return saved, err
 }
@@ -1523,10 +1524,6 @@ func (s *Service) checkRetryPermissions(ctx context.Context, t PlanTask) error {
 }
 
 func (t *PlanTask) checkRole(byLeader bool) error { return planproposal.CheckRole(t.Role, byLeader) }
-
-// planPushOver: a plan card is decided anywhere (Start, Don't start, a withdrawal). Its push carried the plan's id as
-// its card (Notification.CardID), so the card is over everywhere at once (resolveCard).
-func (s *Service) planPushOver(id string) { s.resolveCard(id) }
 
 // planSupervisorOrchestrates requires a supervision role and a ceiling covering every task.
 func (s *Service) planSupervisorOrchestrates(ctx context.Context, machine, sessionID string, tasks []PlanTask) bool {
