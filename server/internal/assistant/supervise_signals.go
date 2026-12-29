@@ -715,15 +715,15 @@ func (r relayRecord[R]) SetEntries(entries map[string]R) { *r.in(r.st) = entries
 // relayQueues is every queue of the relay state, as conversation/relay works on them (relay.Queues).
 type relayQueues struct{ s *Service }
 
-func (q relayQueues) Load(ctx context.Context) bool       { return q.s.relayLocked(ctx) }
-func (q relayQueues) All() map[string][]relayMsg          { return q.s.relays.st.Queue }
-func (q relayQueues) SetAll(queues map[string][]relayMsg) { q.s.relays.st.Queue = queues }
-func (q relayQueues) Sending(to string) bool              { return q.s.relays.sending.Sending(to) }
-func (q relayQueues) Held(to string) bool                 { return q.Sending(to) || q.s.relays.replacingLocked(to) }
-func (q relayQueues) Unsure(m relayMsg) bool              { return m.Withdrawn || !m.DoubtedAt.IsZero() }
-func (q relayQueues) Tried(m relayMsg) bool               { return isRelayHeadPinned(m) }
-func (q relayQueues) Save() error                         { return q.s.saveRelayLocked() }
-func (q relayQueues) SaveSoon()                           { q.s.saveRelayBestEffortLocked() }
+func (q relayQueues) Load(ctx context.Context) bool { return q.s.relayLocked(ctx) }
+func (q relayQueues) Loaded() bool                  { return q.s.relays.loaded }
+func (q relayQueues) Lines() *relay.Lines[relayMsg] { return &q.s.relays.st.Queue }
+func (q relayQueues) Sending(to string) bool        { return q.s.relays.sending.Sending(to) }
+func (q relayQueues) Held(to string) bool           { return q.Sending(to) || q.s.relays.replacingLocked(to) }
+func (q relayQueues) Unsure(m relayMsg) bool        { return m.Withdrawn || !m.DoubtedAt.IsZero() }
+func (q relayQueues) Tried(m relayMsg) bool         { return isRelayHeadPinned(m) }
+func (q relayQueues) Save() error                   { return q.s.saveRelayLocked() }
+func (q relayQueues) SaveSoon() error               { return q.s.saveRelayBestEffortLocked() }
 func (q relayQueues) SaveWithin(ctx context.Context) error {
 	_, err := q.s.commitRelayLocked(ctx, q.s.relays.st)
 	return err
@@ -733,7 +733,7 @@ func (q relayQueues) Left(to string, gone ...relayMsg) {
 	for _, m := range gone {
 		b.tries.Settled(relayMsgID(to, m))
 	}
-	if len(q.All()[to]) == 0 {
+	if b.st.Queue.Waiting(to) == 0 {
 		b.clearRetryLocked(to)
 	}
 }

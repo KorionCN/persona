@@ -25,16 +25,16 @@ func CommitRoute[M any](ctx context.Context, mu sync.Locker, queues Queues[M], c
 	if !queues.Load(ctx) {
 		return false, ErrUnreadable
 	}
-	to, msg, commit := choose(queues.All())
+	to, msg, commit := choose(shown(all(queues)))
 	if !commit {
 		return false, nil
 	}
-	before := queues.All()
+	before := all(queues)
 	next := maps.Clone(before)
 	next[to] = append(slices.Clone(next[to]), msg)
-	queues.SetAll(next)
+	setAll(queues, next)
 	if err := queues.Save(); err != nil {
-		queues.SetAll(before)
+		setAll(queues, before)
 		if restore != nil {
 			restore()
 		}
@@ -52,13 +52,13 @@ func Drop[M any](ctx context.Context, mu sync.Locker, queues Queues[M], to strin
 	if !queues.Load(ctx) {
 		return
 	}
-	all := queues.All()
+	all := all(queues)
 	kept := slices.DeleteFunc(slices.Clone(all[to]), match)
 	if len(kept) == len(all[to]) {
 		return
 	}
 	next := maps.Clone(all)
 	Put(&next, to, kept)
-	queues.SetAll(next)
+	setAll(queues, next)
 	queues.SaveSoon()
 }

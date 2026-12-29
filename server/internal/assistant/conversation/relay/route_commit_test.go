@@ -7,7 +7,7 @@ import (
 )
 
 func TestCommitRouteAppendsAndSaves(t *testing.T) {
-	p := newPost(&mail{queues: map[string][]note{"a": {{id: "old"}}}})
+	p := newPost(&mail{queues: filled(map[string][]note{"a": {{id: "old"}}})})
 	restored := 0
 	ok, err := CommitRoute(context.Background(), p, p,
 		func(map[string][]note) (string, note, bool) { return "a", note{id: "new"}, true },
@@ -22,7 +22,7 @@ func TestCommitRouteAppendsAndSaves(t *testing.T) {
 }
 
 func TestCommitRouteSaveFailureRestoresQueueAndRoute(t *testing.T) {
-	p := newPost(&mail{queues: map[string][]note{"a": {{id: "old"}}}})
+	p := newPost(&mail{queues: filled(map[string][]note{"a": {{id: "old"}}})})
 	p.fault = refused
 	restored := 0
 	ok, err := CommitRoute(context.Background(), p, p,
@@ -40,7 +40,7 @@ func TestCommitRouteSaveFailureRestoresQueueAndRoute(t *testing.T) {
 func TestCommitRouteAnswerLostRestoresMemory(t *testing.T) {
 	// The write reached disk but the answer was lost: the operation reports the error and puts memory back, so the
 	// caller retries; the stored copy is the same append and a retry does not duplicate it.
-	p := newPost(&mail{queues: map[string][]note{"a": {{id: "old"}}}})
+	p := newPost(&mail{queues: filled(map[string][]note{"a": {{id: "old"}}})})
 	p.fault = unheard
 	ok, err := CommitRoute(context.Background(), p, p,
 		func(map[string][]note) (string, note, bool) { return "a", note{id: "new"}, true }, nil)
@@ -56,7 +56,7 @@ func TestCommitRouteAnswerLostRestoresMemory(t *testing.T) {
 }
 
 func TestCommitRouteDeclinedChangesNothing(t *testing.T) {
-	p := newPost(&mail{queues: map[string][]note{"a": {{id: "old"}}}})
+	p := newPost(&mail{queues: filled(map[string][]note{"a": {{id: "old"}}})})
 	restored := 0
 	ok, err := CommitRoute(context.Background(), p, p,
 		func(map[string][]note) (string, note, bool) { return "a", note{}, false },
@@ -84,7 +84,7 @@ func TestCommitRouteUnreadable(t *testing.T) {
 }
 
 func TestDropRemovesMatchesBestEffort(t *testing.T) {
-	p := newPost(&mail{queues: map[string][]note{"a": {{id: "keep"}, {id: "gone"}, {id: "also"}}}})
+	p := newPost(&mail{queues: filled(map[string][]note{"a": {{id: "keep"}, {id: "gone"}, {id: "also"}}})})
 	Drop(context.Background(), p, p, "a", func(n note) bool { return n.id == "gone" })
 	p.want(t, "a:keep() a:also()", "a:keep() a:also()")
 	if p.later != 0 {
@@ -93,7 +93,7 @@ func TestDropRemovesMatchesBestEffort(t *testing.T) {
 }
 
 func TestDropSaveFailureKeepsInMemoryAndSchedulesLater(t *testing.T) {
-	p := newPost(&mail{queues: map[string][]note{"a": {{id: "gone"}, {id: "keep"}}}})
+	p := newPost(&mail{queues: filled(map[string][]note{"a": {{id: "gone"}, {id: "keep"}}})})
 	p.fault = refused
 	Drop(context.Background(), p, p, "a", func(n note) bool { return n.id == "gone" })
 	if got := p.now.String(); got != "a:keep()" {
@@ -105,21 +105,21 @@ func TestDropSaveFailureKeepsInMemoryAndSchedulesLater(t *testing.T) {
 }
 
 func TestCommitRouteLeavesSendingHeadUntouched(t *testing.T) {
-	p := newPost(&mail{queues: map[string][]note{"a": {{id: "head", says: "x"}, {id: "wait"}}}})
+	p := newPost(&mail{queues: filled(map[string][]note{"a": {{id: "head", says: "x"}, {id: "wait"}}})})
 	p.sending["a"] = true
 	ok, err := CommitRoute(context.Background(), p, p,
 		func(q map[string][]note) (string, note, bool) { return "a", note{id: "new"}, true }, nil)
 	if err != nil || !ok {
 		t.Fatalf("ok=%v err=%v", ok, err)
 	}
-	got := p.now.queues["a"]
+	got := p.now.queues["a"].queue
 	if len(got) != 3 || got[0].id != "head" || got[1].id != "wait" || got[2].id != "new" {
 		t.Fatalf("the sending head and its order changed: %+v", got)
 	}
 }
 
 func TestDropNoMatchWritesNothing(t *testing.T) {
-	p := newPost(&mail{queues: map[string][]note{"a": {{id: "keep"}}}})
+	p := newPost(&mail{queues: filled(map[string][]note{"a": {{id: "keep"}}})})
 	Drop(context.Background(), p, p, "a", func(n note) bool { return false })
 	if p.saves != 0 || p.later != 0 {
 		t.Fatalf("saves=%d later=%d", p.saves, p.later)

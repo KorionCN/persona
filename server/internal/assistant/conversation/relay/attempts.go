@@ -24,6 +24,7 @@ type Attempts[M comparable] struct {
 	projected map[string]bool                     // by receiver: a try failed while it was only projected
 	passed    map[string]M                        // by receiver: the message that could not go in at the last try
 	working   map[string]bool                     // by receiver: it refused until its old process's work ends; true once a list showed that work
+	stuck     map[string]map[string]bool          // by receiver and message: it was told or delivered, and could not leave as that was not saved; the next process does not hear of it
 }
 
 func set[K comparable, V any](m *map[K]V, key K, v V) {
@@ -192,6 +193,7 @@ func (a *Attempts[M]) Cleared(to string, empty bool) {
 	a.retryNow(to)
 	if empty {
 		delete(a.origins, to)
+		delete(a.stuck, to)
 	}
 }
 
@@ -203,6 +205,7 @@ func (a *Attempts[M]) left(to, id string, empty bool) {
 	dropIn(a.msgFailed, to, id)
 	dropIn(a.backoff, to, id)
 	dropIn(a.origins, to, id)
+	dropIn(a.stuck, to, id)
 	if empty {
 		delete(a.msgFailed, to)
 		delete(a.backoff, to)
