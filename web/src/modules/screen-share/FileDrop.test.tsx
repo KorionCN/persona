@@ -5,6 +5,7 @@ import { act, isValidElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
+import "../../lib/file-ops"; // loaded ahead: the queue imports it at the first drop, which a slow machine would outwait
 
 const hub = vi.hoisted(() => ({ silent: false, machine: { id: "mac", name: "Studio", online: true, file_transfer: { enabled: true } } }));
 const auth = vi.hoisted(() => ({ token: "tok" }));
