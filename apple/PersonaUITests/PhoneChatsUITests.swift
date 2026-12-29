@@ -445,12 +445,20 @@ import XCTest
         search.typeText("京都")
         XCTAssertTrue(tripRow.waitForExistence(timeout: 8))
 
-        // Clear search and expand "旅行" again.
-        app.typeKey("a", modifierFlags: .command)
-        app.typeText(XCUIKeyboardKey.delete.rawValue)
+        // Clear search, dismiss keyboard so lower section headers are not clipped, and expand "旅行" again.
+        let clearSearch = app.buttons["清除搜索"].firstMatch
+        if clearSearch.waitForExistence(timeout: 3) {
+            clearSearch.tap()
+        } else {
+            app.typeKey("a", modifierFlags: .command)
+            app.typeText(XCUIKeyboardKey.delete.rawValue)
+        }
+        if app.keyboards.firstMatch.exists {
+            app.typeText(XCUIKeyboardKey.return.rawValue)
+        }
         XCTAssertTrue(travelHeader.waitForExistence(timeout: 8))
         travelHeader.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.5)).tap()
-        try await assertRowBetween("京都五天行程", after: travelHeader, before: decorHeader)
+        try await assertRowBetween("京都五天行程", after: travelHeader, before: decorHeader, scroll: true)
 
         // 2. Close history and create a new group ("周末") from the active chat's top-right More menu.
         tap("assistant-drawer-close")
