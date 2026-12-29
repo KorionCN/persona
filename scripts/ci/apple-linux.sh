@@ -162,6 +162,7 @@ run_swift_package() {
 }
 
 run_packages() {
+  run_swift_package PersonaAssistant 300
   start_mock_hub
   run_swift_package PersonaWire 600
   run_swift_package PersonaAgentSwitch 300

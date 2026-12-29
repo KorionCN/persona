@@ -9,6 +9,7 @@
 cd "$(dirname "$0")/../.." || exit 0
 WATCH=(apple/PersonaWatch apple/PersonaWatchWidgets)
 # Every package the watch app and the share extension depend on is here too (apple/project.yml; #11250).
+# App-only packages such as PersonaAssistant stay in the lean build and do not need a watch/share warning.
 WATCH_AND_SHARE=(apple/Shared apple/PersonaShare apple/Packages/PersonaWire apple/Packages/PersonaClientInfo)
 base=$(git merge-base HEAD origin/main 2>/dev/null) || exit 0
 changed=$({

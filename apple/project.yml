@@ -57,6 +57,9 @@ packages:
   # The SSH tunnel to the hub (docs/operations/network.md「Connecting to hub through SSH」): the iOS and Vision apps, not the watch.
   PersonaSSH:
     path: Packages/PersonaSSH
+  # First-message completion decisions for the iOS and Vision apps and the iOS integration tests (#49349).
+  PersonaAssistant:
+    path: Packages/PersonaAssistant
   # The logic that needs no UI, its tests run with `swift test` (#2095, docs/operations/testing.md「PersonaKit」): the iOS and
   # Vision apps, not the watch or widgets.
   PersonaKit:
@@ -160,6 +163,7 @@ targets:
       - package: MarkdownUI
       - package: BeautifulUI
       - package: PersonaSSH
+      - package: PersonaAssistant
       - package: PersonaKit
       - package: PersonaCore
       - package: PersonaTerminalVT
@@ -357,6 +361,7 @@ targets:
       - package: MarkdownUI
       - package: BeautifulUI
       - package: PersonaSSH
+      - package: PersonaAssistant
       - package: PersonaKit
       - package: PersonaModuleAPI
     entitlements:
@@ -783,6 +788,7 @@ targets:
     dependencies:
       - package: PersonaWire
       - package: PersonaClientInfo
+      - package: PersonaAssistant
       - package: PersonaModuleAPI
       - package: PersonaNavigationSchedules
       - package: PersonaIntegrations

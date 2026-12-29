@@ -29,6 +29,7 @@ PACKAGES = {
     "MarkdownUI": {"url": "https://github.com/gonzalezreal/swift-markdown-ui", "from": "2.4.1"},
     "BeautifulUI": {"path": "Packages/BeautifulUI"},
     "PersonaSSH": {"path": "Packages/PersonaSSH"},
+    "PersonaAssistant": {"path": "Packages/PersonaAssistant"},
     "PersonaKit": {"path": "Packages/PersonaKit"},
     "PersonaWire": {"path": "Packages/PersonaWire"},
     "PersonaClientInfo": {"path": "Packages/PersonaClientInfo"},
@@ -93,7 +94,8 @@ DEPENDENCIES = {
         {"target": "PersonaWidgets"},
         {"target": "PersonaNotify"},
         *({"package": name} for name in (
-            "MarkdownUI", "BeautifulUI", "PersonaSSH", "PersonaKit", "PersonaCore", "PersonaTerminalVT", "MarqueeGlow",
+            "MarkdownUI", "BeautifulUI", "PersonaSSH", "PersonaAssistant", "PersonaKit", "PersonaCore",
+            "PersonaTerminalVT", "MarqueeGlow",
         )),
         {"package": "SentrySDK", "product": "Sentry"},
         *({"package": name} for name in (
@@ -107,6 +109,7 @@ DEPENDENCIES = {
     "PersonaTests": [
         {"package": "PersonaWire"},
         {"package": "PersonaClientInfo"},
+        {"package": "PersonaAssistant"},
         {"package": "PersonaModuleAPI"},
         {"package": "PersonaNavigationSchedules"},
         {"package": "PersonaIntegrations"},

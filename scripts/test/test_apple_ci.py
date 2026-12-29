@@ -1435,6 +1435,7 @@ class AppleRuntimeTests(unittest.TestCase):
 class MacOSDeploymentFloorTests(unittest.TestCase):
     AFFECTED_PACKAGES = {
         "BeautifulUI": [".iOS(.v18)", ".visionOS(.v26)"],
+        "PersonaAssistant": [".iOS(.v18)", ".visionOS(.v26)"],
         "PersonaClientInfo": [".iOS(.v18)", ".visionOS(.v26)", ".watchOS(.v10)"],
         "PersonaCore": [".iOS(.v18)"],
         "PersonaKit": [".iOS(.v18)", ".visionOS(.v26)"],
@@ -1487,6 +1488,7 @@ class AppleCoreOnlySplitTests(unittest.TestCase):
         "PersonaTerminalVT strict-concurrency tests and C-binding fixture replay",
         "PersonaWire unit tests",
         "PersonaClientInfo unit tests",
+        "PersonaAssistant unit tests",
         "PersonaKit unit tests",
         "PersonaScreenCore unit tests",
         "PersonaScreenKit unit tests",
@@ -2049,6 +2051,7 @@ class AppleCoreOnlySplitTests(unittest.TestCase):
             "Generate Apple project",
             "PersonaSSH native tunnel integration tests",
             "PersonaTerminalVT strict-concurrency tests and C-binding fixture replay",
+            "PersonaAssistant unit tests",
             "PersonaKit unit tests",
             "Blocking calls on the main actor (isolation lint)",
             "Resolve Swift packages (Persona)",
@@ -2206,6 +2209,13 @@ class AppleCoreOnlySplitTests(unittest.TestCase):
                 elif lane == "packages":
                     self.assertIn("PersonaSSH native tunnel integration tests", labels)
                     self.assertIn("PersonaClientInfo unit tests", labels)
+                    self.assertIn("PersonaAssistant unit tests", labels)
+                    assistant = next(s["command"] for s in steps if s["label"] == "PersonaAssistant unit tests")
+                    self.assertEqual(assistant[:4], ["xcrun", "swift", "test", "--package-path"])
+                    self.assertTrue(assistant[4].endswith("/apple/Packages/PersonaAssistant"))
+                    self.assertEqual(assistant[5], "--scratch-path")
+                    self.assertTrue(assistant[6].endswith("/PersonaAssistant"))
+                    self.assertEqual(assistant[7:], ["-Xswiftc", "-warnings-as-errors"])
                     self.assertIn("PersonaKit unit tests", labels)
                     self.assertNotIn("Unsigned iOS and embedded watch/extensions build", labels)
 
