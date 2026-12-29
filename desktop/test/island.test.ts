@@ -678,11 +678,11 @@ test("NotchIsland cancels pending hover-close timers when render() hides or coll
         const kinds: Array<string | undefined> = [undefined, "call", "ring", "recording"];
         const kind = kinds[nextInt(kinds.length)];
         ipcMain.emit("island:live", event, "open", kind);
-        const expectedDispatch = (hasCall || hasRing) && (kind === undefined || (kind === "call" && hasCall) || (kind === "ring" && hasRing));
+        const expectedDispatch: boolean = (hasCall || hasRing) && (kind === undefined || (kind === "call" && hasCall) || (kind === "ring" && hasRing));
         assert.equal(actions.length, before + (expectedDispatch ? 1 : 0), `seed=${seed} step=${step} kind=${String(kind)}`);
       }
 
-      const liveTimers = activeTimers();
+      const liveTimers: typeof timers = activeTimers();
       assert.ok(liveTimers.length <= 1, `seed=${seed} step=${step}: at most one hover-close timer may be active`);
       if (!w.visible) {
         assert.equal(liveTimers.length, 0, `seed=${seed} step=${step}: hidden island must not retain an active hover-close timer`);
