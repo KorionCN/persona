@@ -225,7 +225,11 @@ class OkHttpHubConnection(
             }
         }
     }
-    private val _endpoints = MutableStateFlow(config.endpoints)
+    private val relay = config.endpoints.firstOrNull()?.relayBase()?.takeIf { !config.hubId.isNullOrBlank() }
+    // Older pairings saved a snapshot from /endpoints. Only a fresh directory can bind those IPs to a key.
+    private val paired = if (relay == null) config.endpoints else config.endpoints.filterNot { it.privateV4() }
+    @Volatile private var directory: RelayDirectory? = null
+    private val _endpoints = MutableStateFlow(paired)
     /** The saved pairing candidates and the hub's latest advertised list. Manual candidates are separate. */
     val endpoints = _endpoints.asStateFlow()
     private val _advertised = MutableStateFlow<Set<String>>(emptySet())
@@ -306,7 +310,12 @@ class OkHttpHubConnection(
     private fun accessFor(url: HttpUrl): HubAccess? {
         fun List<Endpoint>.serve() = any { runCatching { it.baseUrl() }.getOrNull()?.sameOrigin(url) == true }
         if (!url.isHttps) return null
-        config.hubId?.let { home -> if ((config.endpoints + candidates()).serve()) return access(home) }
+        config.hubId?.let { home ->
+            if (relay != null) {
+                if (relay.hubPath(url) != null) return access(home)
+                if (candidates().serve()) return null
+            } else if ((config.endpoints + candidates()).serve()) return access(home)
+        }
         return members.firstOrNull { it.token != null && memberCandidates(it).serve() }?.let { access(it.hubId) }
     }
 
@@ -451,7 +460,9 @@ class OkHttpHubConnection(
             throw cancelled
         } catch (_: HubFailure) { null }
 
-        val selected = race(usual) ?: race(deferred) ?: throw (
+        val (lan, remaining) = usual.partition { endpointKey(it.url) in routes.relayLan }
+        if (lan.isNotEmpty()) firstVerified(lan, RELAY_LAN_PROBE_MILLIS, customOrder = false)?.let { return it }
+        val selected = race(remaining) ?: race(deferred) ?: throw (
             HubRouteSelector.worst(routes.candidates.mapNotNull { endpoint -> failures[endpoint]?.let { endpoint to it } })
                 ?: HubFailure(HubError.Unreachable)
             )
@@ -467,6 +478,7 @@ class OkHttpHubConnection(
         val candidates: List<Endpoint>,
         val customOrder: Boolean,
         val identities: List<Pair<String?, String?>>,
+        val relayLan: Set<String>,
     ) {
         val automaticRace: Boolean get() = !customOrder && candidates.size > 1
     }
@@ -478,7 +490,8 @@ class OkHttpHubConnection(
         val customOrder = routes.any { (_, owner) ->
             if (owner.home) overrides.order != null else owner.hubId in customMembers
         }
-        return DirectRoutes(routes.map { it.first }, customOrder, routes.map { (_, owner) -> owner.hubId to owner.fingerprint })
+        return DirectRoutes(routes.map { it.first }, customOrder,
+            routes.map { (_, owner) -> owner.hubId to owner.fingerprint }, directory?.keys.orEmpty())
     }
 
     /** The tunnel up and the hub answering its health check through it; null when either fails. */
@@ -616,8 +629,32 @@ class OkHttpHubConnection(
         reconnect()
     }
 
+    private suspend fun refreshDirectory(attemptNetwork: HubNetwork) {
+        val base = relay ?: return
+        if (homeExcluded || permissionMissing() || endpointKey(base.toString()) in _overrides.value.disabled) return
+        val answer = http.relayDirectory(base, config)
+        val context = currentCoroutineContext()
+        synchronized(lock) {
+            context.ensureActive()
+            if (network !== attemptNetwork || closed || revoked || homeExcluded ||
+                endpointKey(base.toString()) in _overrides.value.disabled) return
+            if (directory == answer) return
+            directory = answer
+            http.evictConnections()
+            syncPins()
+            publishEndpoints(answer?.addresses.orEmpty())
+        }
+    }
+
     private fun setAdvertisedEndpoints(value: List<Endpoint>): Boolean {
-        val merged = (value + config.endpoints).distinctBy { endpointKey(it.url) }
+        // A socket announcement has no directory binding. On changes, redial through authenticated discovery.
+        if (relay != null) return value.filter { it.kind == "lan" && it.privateV4() }
+            .mapTo(HashSet()) { endpointKey(it.url) } != directory?.keys.orEmpty()
+        return publishEndpoints(value)
+    }
+
+    private fun publishEndpoints(value: List<Endpoint>): Boolean {
+        val merged = (value + paired).distinctBy { endpointKey(it.url) }
         val changed = _endpoints.value != merged
         _endpoints.value = merged
         _advertised.value = value.mapTo(HashSet()) { endpointKey(it.url) }
@@ -671,7 +708,7 @@ class OkHttpHubConnection(
             if (value == members) return
             members = value.toList()
             excluded.entries.removeAll { (hubId, member) -> value.none { it.hubId == hubId } || value.first { it.hubId == hubId } != member }
-            http.updatePins(value.mapNotNullTo(LinkedHashSet()) { it.fingerprint })
+            if (relay == null) http.updatePins(value.mapNotNullTo(LinkedHashSet()) { it.fingerprint })
             syncPins()
             val owner = routeOwner?.takeIf { it.first === _route.value }?.second
             _route.value == null || (owner != null && !owner.home && value.none { it.hubId == owner.hubId })
@@ -946,6 +983,7 @@ class OkHttpHubConnection(
             publishState(ConnectionState.Connecting)
             updateDiagnostics { it.copy(nextRetryAt = null) }
             var openingDirectRoute: HubRoute? = null
+            if (pendingPromotion == null) refreshDirectory(attemptNetwork)
             val routes = directRoutes()
             val promoting = pendingPromotion?.takeIf { it.network === attemptNetwork && it.routes == routes }
             pendingPromotion = null
@@ -1086,7 +1124,7 @@ class OkHttpHubConnection(
                     val fingerprint = response.handshake?.peerCertificates?.firstOrNull()?.publicKey?.encoded?.let {
                         Base64.getUrlEncoder().withoutPadding().encodeToString(MessageDigest.getInstance("SHA-256").digest(it))
                     // A successful TLS upgrade has already passed SpkiTrustManager.
-                    } ?: http.seenPin(selected.endpoint.baseUrl()).takeIf { members.isNotEmpty() }
+                    } ?: http.seenPin(selected.endpoint.baseUrl()).takeIf { members.isNotEmpty() || directory != null }
                         ?: state.owner.fingerprint?.takeIf { selected.endpoint.baseUrl().isHttps }
                     updateDiagnostics { it.copy(fingerprint = fingerprint) }
                     state.messages.trySend(Signal.Open)
@@ -1239,12 +1277,18 @@ class OkHttpHubConnection(
         val transport = attemptNetwork.transport
         val rttRecheck = routePreferences.Recheck(transport, selectedKey)
         while (currentCoroutineContext().isActive) {
-            delay(if (tunnel != null) tunnelRecheckMillis else recheckMillis)
+            val viaRelay = relay != null && selectedKey == endpointKey(relay.toString())
+            delay(when {
+                tunnel != null -> tunnelRecheckMillis
+                viaRelay -> minOf(recheckMillis, 60_000L)
+                else -> recheckMillis
+            })
             if (network !== attemptNetwork) return
             if (!foreground || _currentHello.value?.generation != state.socketNumber) {
                 rttRecheck.reset()
                 continue
             }
+            if (viaRelay) refreshDirectory(attemptNetwork)
             val routes = directRoutes()
             val candidates = routes.candidates
             val position = candidates.indexOfFirst { endpointKey(it.url) == selectedKey }
@@ -1265,6 +1309,17 @@ class OkHttpHubConnection(
                     firstVerified(candidates.take(position), HubRouteSelector.MANUAL_STEP_MILLIS, customOrder = true)
                         ?: continue
                     null
+                }
+                selectedKey in routes.relayLan -> continue
+                viaRelay && routes.relayLan.isNotEmpty() -> {
+                    val lan = synchronized(lock) {
+                        candidates.filter {
+                            val key = endpointKey(it.url)
+                            key in routes.relayLan && !routePreferences.isDeferred(transport, key)
+                        }
+                    }
+                    val verified = firstVerified(lan, RELAY_LAN_PROBE_MILLIS, customOrder = false) ?: continue
+                    endpointKey(verified.endpoint.url)
                 }
                 candidates.size == 1 -> {
                     rttRecheck.reset()
@@ -1896,7 +1951,13 @@ class OkHttpHubConnection(
      * candidates of every hub, disabled ones too, so a settings test is held to the same pin as the connection.
      */
     private fun syncPins() {
-        if (members.isEmpty()) return http.expectPins(emptyMap())
+        val discovered = directory
+        if (relay != null) {
+            val trusted = members.mapNotNullTo(LinkedHashSet()) { it.fingerprint }
+            if (discovered != null && discovered.addresses.isNotEmpty()) trusted.add(discovered.pin)
+            http.updatePins(trusted)
+        }
+        if (members.isEmpty() && discovered == null) return http.expectPins(emptyMap())
         val pins = LinkedHashMap<HttpUrl, String>()
         val seenOrigins = HashSet<String>()
         fun add(endpoints: List<Endpoint>, pin: String?) = endpoints.forEach { endpoint ->
@@ -1907,6 +1968,7 @@ class OkHttpHubConnection(
             if (key in http.systemOrigins) return@forEach
             if (pin != null && seenOrigins.add(key)) pins[url] = pin
         }
+        if (discovered != null) add(discovered.addresses, discovered.pin)
         add(candidates(), config.fingerprint)
         members.forEach { add(memberCandidates(it), it.fingerprint) }
         http.expectPins(pins)
@@ -1929,6 +1991,11 @@ class OkHttpHubConnection(
     private suspend fun probe(endpoint: Endpoint, fresh: Boolean = false): Health {
         // A replacement tunnel can listen on the same loopback address: never probe it through the old listener's connection.
         val isolatedPool = fresh || endpoint.kind == "ssh" || endpoint.kind == "proxy"
+        directory?.let { answer ->
+            if (endpointKey(endpoint.url) in answer.keys) {
+                return http.health(endpoint, fresh = true, expectedHubId = config.hubId, expectedPin = answer.pin)
+            }
+        }
         if (members.isEmpty()) return http.health(endpoint, fresh = isolatedPool)
         val owner = ownerFor(endpoint)
         val baseUrl = endpoint.baseUrl()
@@ -2145,6 +2212,7 @@ class OkHttpHubConnection(
         const val TUNNEL_PROBE_MILLIS = 10_000L
         /** How long an address has to answer while the socket goes through a tunnel. */
         const val DIRECT_PROBE_MILLIS = 3_000L
+        const val RELAY_LAN_PROBE_MILLIS = 1_500L
         private val RecoveryKeepTargetStatuses = setOf(204, 401, 403, 404, 409)
         private val ConnectingOrOnlineStates = setOf(
             ConnectionState.Online, ConnectionState.Connecting, ConnectionState.Updating,

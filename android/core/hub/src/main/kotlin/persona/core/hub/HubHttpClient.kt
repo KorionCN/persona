@@ -81,7 +81,7 @@ class SpkiTrustManager(
 
     override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
 
-    private companion object {
+    internal companion object {
         private val PinPattern = Regex("[A-Za-z0-9_-]{43}")
 
         fun decodePin(pin: String): ByteArray {

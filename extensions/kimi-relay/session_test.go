@@ -92,6 +92,49 @@ func readRelay(t *testing.T, conn *websocket.Conn) relayMessage {
 	return message
 }
 
+func TestEndpointDiscoveryUsesCurrentAuthenticatedHubReply(t *testing.T) {
+	const path = "/api/v1/endpoints"
+	fixture := newSessionFixture(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != path || r.Header.Get("X-Persona-Client-Protocol") != "2" {
+			t.Error("unexpected discovery request")
+		}
+		if r.Header.Get("Authorization") != "Bearer device" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"hub_id":"test-hub","tls_port":19443,"endpoints":[]}`)
+	}))
+	for _, authorized := range []bool{true, false} {
+		headers := map[string]string{"X-Persona-Client-Protocol": "2"}
+		want := http.StatusUnauthorized
+		if authorized {
+			headers["Authorization"] = "Bearer device"
+			want = http.StatusOK
+		}
+		writeRelay(t, fixture.relay, relayMessage{Type: "http_request", RequestID: fmt.Sprintf("directory-%t", authorized),
+			Method: http.MethodGet, Path: path, Headers: headers})
+		if reply := readRelay(t, fixture.relay); reply.Type != "http_response" || reply.Status != want {
+			t.Fatalf("discovery returned %s status %d, want %d", reply.Type, reply.Status, want)
+		}
+		var body strings.Builder
+		for {
+			chunk := readRelay(t, fixture.relay)
+			data, err := base64.StdEncoding.DecodeString(chunk.Data)
+			if err != nil || chunk.Type != "http_body" {
+				t.Fatal("invalid discovery response")
+			}
+			body.Write(data)
+			if chunk.Final {
+				break
+			}
+		}
+		if strings.Contains(body.String(), "test-hub") != authorized {
+			t.Fatal("directory response did not reflect device authorization")
+		}
+	}
+}
+
 func TestHTTPStreamsFirstRequestAndResponseChunks(t *testing.T) {
 	firstUpload := make(chan struct{})
 	releaseUpload := make(chan struct{})
