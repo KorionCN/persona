@@ -77,7 +77,7 @@ import PersonaWire
         guard model.usesPhoneAgentRoot else { return }
         if model.latestAnswerFor == key {
             delivery = Delivery(request: request, key: key, destination: .latestAnswer)
-        } else if let jump = model.messageJump, jump.key == key {
+        } else if let jump = model.messageJump, jump.key == key, jump.item != nil {
             delivery = Delivery(request: request, key: key, destination: .message(jump.id))
         }
     }
@@ -95,7 +95,7 @@ import PersonaWire
         self.delivery = nil
         switch delivery.destination {
         case .message(let id):
-            if model.messageJump?.id == id { model.messageJump = nil }
+            if model.messageJump?.id == id, model.messageJump?.item != nil { model.messageJump = nil }
         case .latestAnswer:
             if model.latestAnswerFor == delivery.key { model.latestAnswerFor = nil }
         }
@@ -114,7 +114,7 @@ import PersonaWire
         let landing: Landing
         switch delivery.destination {
         case .message(let id):
-            guard let jump = model.messageJump, jump.id == id else { return nil }
+            guard let jump = model.messageJump, jump.id == id, jump.item != nil else { return nil }
             landing = .message(jump)
         case .latestAnswer:
             guard model.latestAnswerFor == key else { return nil }

@@ -178,7 +178,7 @@ import Testing
         }
     }
 
-    @Test(arguments: [CompactFloatingChromePrefs.enabledByDefault, false])
+    @Test(arguments: [true, false])
     func phoneAgentPinsOnlyTheHeaderOnCompactScreens(floating: Bool) {
         let ordinary = CompactFloatingChromeInputs(preferenceEnabled: floating, isCompactWidth: true)
         var root = ordinary
@@ -732,6 +732,59 @@ import Testing
             model.messageJump = card
             model.leavePhoneAgentRequest()
             #expect(model.messageJump == card, "Cancelling an older link cannot erase another stack's target")
+        }
+    }
+
+    @Test func phoneAgentVisitLeavesAssistantLatestJumpUntouchedAndPreservesExplicitTargets() throws {
+        try withPhone { model, _ in
+            var row = try session("same-key-agent")
+            row.assistant = false
+            model.adopt(row)
+            let key = row.key
+            let visit = model.phoneChats.agents
+
+            // A nil-item MessageJump.latest belongs exclusively to a foreground assistant view.
+            // PhoneAgentVisit must neither reserve it nor clear it on discard/leave/workspace return.
+            let latest = MessageJump.latest(in: key)
+            model.messageJump = latest
+            model.open(key)
+            let request = try #require(model.phoneAgentRequest)
+            #expect(visit.delivery == nil)
+            #expect(model.messageJump == latest)
+            #expect(visit.take(request, in: model) != nil)
+            #expect(visit.takeLanding(for: key, pane: .files, in: model) == nil)
+            #expect(visit.takeLanding(for: key, pane: .chat, in: model) == nil)
+            #expect(model.messageJump == latest)
+            visit.discardDelivery(in: model)
+            model.leavePhoneAgentRequest()
+            #expect(model.messageJump == latest)
+
+            // Returning to Main Chat via Run History produces MessageJump.latest; opening an Agent
+            // afterwards must not steal or wipe it, while an explicit Agent link still reserves,
+            // returns from workspace to chat, and consumes by UUID once.
+            let main = try #require(model.assistantMain)
+            model.openAssistantConversation(main, origin: .runHistory)
+            model.pickAssistantConversation(main)
+            let mainLatest = try #require(model.messageJump)
+            #expect(mainLatest.key == main && mainLatest.item == nil)
+            model.open(key)
+            let agentOnly = try #require(model.phoneAgentRequest)
+            #expect(visit.delivery == nil)
+            #expect(visit.take(agentOnly, in: model) != nil)
+            #expect(model.messageJump == mainLatest)
+
+            model.openLinked(key, item: "target-msg")
+            let explicit = try #require(model.messageJump)
+            #expect(explicit.key == key && explicit.item == "target-msg")
+            let explicitReq = try #require(model.phoneAgentRequest)
+            #expect(visit.delivery?.destination == .message(explicit.id))
+            #expect(!visit.canTakeInline(.message(explicit.id), for: key, root: true, visible: true, in: model))
+            #expect(!visit.canTakeInline(.message(explicit.id), for: key, root: false, visible: true, in: model))
+            #expect(visit.take(explicitReq, in: model) != nil)
+            #expect(visit.takeLanding(for: key, pane: .files, in: model) == .showChat)
+            #expect(model.messageJump == explicit)
+            #expect(visit.takeLanding(for: key, pane: .chat, in: model) == .message(explicit))
+            #expect(visit.takeLanding(for: key, pane: .chat, in: model) == nil && model.messageJump == nil)
         }
     }
 
