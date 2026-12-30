@@ -145,7 +145,7 @@ func (p archiveSeat) IsMain() bool         { return p.v.Main == p.id }
 func (p archiveSeat) IsBackground() bool   { return p.v.BackgroundSupervisor == p.id }
 func (p archiveSeat) LeadsDirection() bool { return slices.Contains(*p.leaders, p.id) }
 func (p archiveSeat) StepDown()            { convpins.End(p.leaders, p.id) }
-func (p archiveSeat) Unpin() bool          { return convpins.DropPin(&p.v.PinnedConversations, p.id) }
+func (p archiveSeat) Unpin() bool          { return p.v.Lists.Drop(p.id) }
 
 var sessionIDRe = lazyre.New(`^[A-Za-z0-9._-]{1,128}$`)
 var legacySuperviseEntryIDRe = lazyre.New(`(?m)^\d+\.\s+任务「[^\n]*?」（(todo_[A-Za-z0-9]+)(，链接 [^\n]+)?）：`) // i18n-ignore: pre-signals rendered entry header, not display copy
@@ -346,12 +346,13 @@ func (s *Service) saveRelayLocked() error {
 	return s.writeRelayLocked(context.WithoutCancel(s.runCtx()))
 }
 
-// saveRelayBestEffortLocked writes the relay queue and, when that fails in a way a later write can fix, retries it in
-func (s *Service) saveRelayBestEffortLocked() {
+// saveRelayBestEffortLocked schedules retries for recoverable errors and reports the first write to the caller.
+func (s *Service) saveRelayBestEffortLocked() (err error) {
 	bound := s.boundWriterLease()
-	if err := s.saveRelayLocked(); err != nil {
+	if err = s.saveRelayLocked(); err != nil {
 		s.scheduleRelayRetryLocked(bound, err)
 	}
+	return err
 }
 func (s *Service) scheduleRelayRetryLocked(bound *db.ManagerWriterLease, err error) {
 	b := &s.relays
@@ -851,6 +852,9 @@ func (s *Service) ordinaryAnswerTarget(ctx context.Context, machine, to string) 
 
 // sendRelay chooses the transport on every attempt, including answers queued by older managers.
 func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMsg) (superviseRoundReply, bool, error) {
+	if machine == "" && msg.Tool == superviseTool {
+		machine = s.directionMachineNow(ctx, to)
+	}
 	ctx, unfence := s.writerLease.Bind(ctx) // through the node call: it ends when the lease is no longer surely ours
 	defer unfence()
 	if err := context.Cause(ctx); errors.Is(err, db.ErrWriterLeaseLost) {
@@ -907,17 +911,21 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 	}
 	s.availability().AvailInput(machine, to, relayKind(msg), time.Now())
 	var res superviseRoundReply
+	background := msg.Tool == superviseTool && s.isBackground(ctx, to)
+	var receipt *supervisequeue.Receipt
+	if background {
+		receipt = supervisequeue.Sending(to, msg.TriedAt)
+	}
 	if msg.holdsSupervisionTurn() && hold {
 		// Register only after admission, but before dispatch: a fast MCP call may precede assistant.send's answer.
 		res.holdLease, err = s.holdPushesForLease(ctx, to, supervisionHold{
-			Machine: machine, RelayID: onceID, Stalled: stallRefsOf(msg)})
-		res.holdAt = res.holdLease.at
+			Machine: machine, RelayID: onceID, Stalled: stallRefsOf(msg), receipt: receipt})
 		if err != nil {
 			return superviseRoundReply{}, false, beforeNodeWrite(DeviceAssistantSend, err)
 		}
 	}
 	// A supervision message rendered as a round starts from the first turn (supervise_round.go): what the text says
-	round := s.isBackground(ctx, to) && msg.Tool == superviseTool && !backgroundKeepsContext(s.settings(ctx)) && prompts.IsSuperviseRound(msg.Text)
+	round := background && !backgroundKeepsContext(s.settings(ctx)) && prompts.IsSuperviseRound(msg.Text)
 	if round {
 		params[superviseRoundParam] = true
 	}
@@ -947,7 +955,12 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 	if !msg.fromPerson() {
 		ctx = safetyrefusal.Automatic(ctx)
 	}
-	if err := s.call(ctx, machine, method, params, &res); err != nil {
+	err = s.call(ctx, machine, method, params, &res)
+	if background && res.SessionID != "" {
+		s.bindSupervisionReceiver(ctx, to, res.holdLease, res.SessionID, false)
+		s.registerBackgroundRoundFork(ctx, machine, res.SessionID, to)
+	}
+	if err != nil {
 		if supervisequeue.IsSteerTimeout(err) {
 			go missingReplyOf(s).WatchSteerTimeout(s.runCtx(), machine, to, steerIssuedAt)
 		}
@@ -961,9 +974,6 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 		return res, round, supervisequeue.RelaySendError(err, method == DeviceSessionSendOnce, !msg.DoubtedAt.IsZero())
 	}
 	s.relays.setup.Unreachable().Clear(to) // it took a message: cards go to it again (#38697)
-	if s.isBackground(ctx, to) && res.SessionID != "" && res.SessionID != to {
-		s.registerBackgroundRoundFork(ctx, machine, res.SessionID, to)
-	}
 	return res, round, nil
 }
 
@@ -1972,7 +1982,7 @@ func (h taskConversationHost) Supervise(ctx context.Context, id, origin string) 
 	return h.s.superviseTodo(ctx, id, origin, nil, 0)
 }
 func (h taskConversationHost) Overview(ctx context.Context, id, origin string) {
-	if _, err := h.s.appendFeed(ctx, origin, feedTask, id, nil); err != nil {
+	if _, err := h.s.appendFeedAt(ctx, origin, feedTask, id, nil, time.Now()); err != nil {
 		h.s.logf("task %s: overview: %v", id, err)
 	}
 }

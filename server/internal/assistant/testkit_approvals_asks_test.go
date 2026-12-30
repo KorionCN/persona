@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/direction/directiontest"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
@@ -436,7 +437,7 @@ func newRouteEnvBuilt(t *testing.T, st Store, leaders bool, server func(convs []
 			v.Leaders, supervisor = []string{"lead1"}, "lead1"
 		} else {
 			off := false
-			v.MainTasksQuiet = &off // its card is pushed, as any non-quiet task's
+			v.TaskQuiet.Turn(off) // its card is pushed, as any non-quiet task's
 		}
 	})
 	todo, err := s.createTodo(ctx, "修登录崩溃", "iPad 横屏时登录页崩溃", supervisor, "")
@@ -848,7 +849,7 @@ func (c *outboundConnector) ReplyRef(ctx context.Context, reply connector.InboxR
 	return fmt.Sprintf("om_example_sent_%d", len(c.got)), nil
 }
 
-func outboundTestHub(t *testing.T) (*inboxHub, *outboundMemoryStore, *outboundConnector, *InboxItem) {
+func outboundTestHub(t *testing.T) (*inboxHub, *outboundMemoryStore, *outboundConnector, *record.InboxItem) {
 	t.Helper()
 	h, _, it := handledHub(t)
 	st := &outboundMemoryStore{inboxMemStore: h.st}
