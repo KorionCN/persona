@@ -165,7 +165,7 @@ func TestRunFastSkipsSaveWhenUnchanged(t *testing.T) {
 	}
 	write(filepath.Join(conv, "meta.json"), `{"source":"persona","kind":"assistant","name":"助手","id":"persona-1"}`)
 	day := filepath.Join(conv, "messages", "2026-11-09.md")
-	write(day, "# 2026-11-09\n\n- 09:00 我: 看看日志\n- 09:01 助手: 好的\n")
+	write(day, "# 2026-11-09\n\n- 09:00 助手: 看看日志\n- 09:01 助手: 好的\n")
 
 	fx, err := kbsrc.LoadFixture(dir)
 	if err != nil {

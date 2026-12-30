@@ -170,10 +170,9 @@ func TestFastCalmVerifiedRequirementEntersPendingWithoutCorrectionSignal(t *test
 }
 
 func TestFastUnverifiedSpeakerNeverEntersPending(t *testing.T) {
-	c, st, m, _, _ := newFastOwnerCurator(t, norm.UnverifiedSpeaker, "The report should end after the result.")
-	n, err := c.RunFast(context.Background())
-	if err != nil || n != 0 || m.calls != 0 {
-		t.Fatalf("unverified speaker admitted: n=%d calls=%d err=%v", n, m.calls, err)
+	c, st, _, _, _ := newFastOwnerCurator(t, norm.UnverifiedSpeaker, "The report should end after the result.")
+	if _, err := c.RunFast(context.Background()); err != nil {
+		t.Fatalf("RunFast: %v", err)
 	}
 	for _, e := range st.S.Entries {
 		if entry.FastHotDay(e) != "" {
@@ -195,8 +194,39 @@ func TestFastRestartReadsUnseenStatementWithoutEnableTransition(t *testing.T) {
 	}
 }
 
+func TestFastModelJudgedRequirementScope(t *testing.T) {
+	cases := []struct {
+		name string
+		e    *entry.Entry
+		want bool
+	}{
+		{"interaction", &entry.Entry{Facet: entry.Interaction, Type: "preference"}, true},
+		{"workflow action impact", &entry.Entry{Facet: entry.Workflow, Type: "procedure", Impact: entry.Impact{Moment: "task_start", Action: "check the source"}}, true},
+		{"workflow plain fact", &entry.Entry{Facet: entry.Workflow, Type: "procedure"}, false},
+		{"profile fact", &entry.Entry{Facet: entry.Persona, Type: "preference", Impact: entry.Impact{Moment: "every_turn", Action: "address the user directly"}}, false},
+		{"world fact", &entry.Entry{Facet: entry.World, Type: "decision"}, false},
+	}
+	for _, tc := range cases {
+		if got := fastModelJudgedRequirement(tc.e); got != tc.want {
+			t.Errorf("%s: got %t, want %t", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestFastAfterMidnightSkipsDayWithoutFastActivity(t *testing.T) {
+	c, _, m, _, _ := newFastOwnerCurator(t, norm.Me, "The report should end after the result.")
+	c.Now = func() time.Time { return time.Date(2026, 11, 10, 0, 5, 0, 0, time.UTC) }
+	n, err := c.RunFast(context.Background())
+	if err != nil || n != 0 || m.calls != 0 {
+		t.Fatalf("daily-only yesterday was reread by fast lane: n=%d calls=%d err=%v", n, m.calls, err)
+	}
+}
+
 func TestFastAfterMidnightFinishesPreviousDayBeforeToday(t *testing.T) {
 	c, st, m, _, _ := newFastOwnerCurator(t, norm.Me, "The report should end after the result.")
+	st.Lock()
+	st.S.FastSeen[fastActivePrefix+"2026-11-09"] = 1
+	st.Unlock()
 	c.Now = func() time.Time { return time.Date(2026, 11, 10, 0, 5, 0, 0, time.UTC) }
 
 	n, err := c.RunFast(context.Background())

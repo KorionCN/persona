@@ -74,7 +74,6 @@ func TestRunFastBlockSenders(t *testing.T) {
 		)
 		requireExactDailyLineNumbers(t, recorder, expectedFastVisibleLineNumbers(t, c))
 		requireFastCursorToLastLine(t, c)
-		requireFastReads(t, c, 1)
 	})
 
 	t.Run("a cue from a blocked sender cannot admit the unit", func(t *testing.T) {

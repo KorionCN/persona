@@ -100,14 +100,35 @@ func (c *Curator) FastArmPending() bool {
 	return c != nil && c.fastArmRequired.Load()
 }
 
-// fastEntryIsVerifiedRequirement reports whether the model extracted a rule-like
-// entry from a verified owner line in this unit/day. It deliberately does not
-// require correction wording, durable=true, or the Band 0 secondary signal.
-func fastEntryIsVerifiedRequirement(st *store.State, ref, day string, e *entry.Entry) bool {
-	if st == nil || e == nil || entry.KindOf(e) != entry.KindRules {
+// fastModelJudgedRequirement distinguishes an actionable requirement from a
+// profile/world/person observation. Interaction and tool observations already
+// describe assistant behavior; workflow/judgement observations additionally
+// need an explicit assistant-action impact unless the model typed/durably
+// marked them as a rule/correction.
+func fastModelJudgedRequirement(e *entry.Entry) bool {
+	if e == nil {
 		return false
 	}
-	for _, ev := range e.Evidence {
+	switch entry.Facet(e.Facet) {
+	case entry.Interaction, entry.Tools, entry.Workflow, entry.Judgement:
+	default:
+		return false
+	}
+	typ := strings.ToLower(strings.TrimSpace(e.Type))
+	if typ == "rule" || typ == "correction" || entry.IsDurableEntry(e) {
+		return true
+	}
+	return strings.TrimSpace(e.Impact.Moment) != "" && strings.TrimSpace(e.Impact.Action) != ""
+}
+
+// fastEntryIsVerifiedRequirement reports whether the model extracted a requirement
+// from a verified owner line in this unit/day. It deliberately does not require
+// correction wording or the Band 0 secondary signal.
+func fastEntryIsVerifiedRequirement(st *store.State, ref, day string, e *entry.Entry) bool {
+	if st == nil || !fastModelJudgedRequirement(e) {
+		return false
+	}
+	for _, ev := range st.EntryEvidence(e) {
 		if ev.Day != day {
 			continue
 		}
@@ -284,14 +305,30 @@ func scanFastUnitCues(u *Unit, last int, chatBlocked bool, cfg Config) fastUnitS
 	return scan
 }
 
-// RunFast looks at today's assistant conversations (S1) and direct-human/coding-agent sessions (S3)
-// past where it last stopped and digests those where the user corrected or directed the assistant.
+// RunFast looks at new owner statements in today's conversations and finishes
+// unseen previous-day units, past where it last stopped. Wording is not an
+// admission gate; the model decides whether a statement is a requirement.
 //
 // Concurrency: RunFast NEVER acquires c.runMu and NEVER blocks on c.St.Lock().
-// All extracted observations, Band 0 hot-slot tags (filtered by entry.PassesBand0SecondaryGate),
-// FastSeen cursors, and daily fast_cue_hits -> obs_kept telemetry are durably appended to
-// live-delta.jsonl so they are immediately visible on local exits even while Daily/Weekly holds runMu.
-// When idle (TryLockPrimary succeeds), RunFast opportunistically drains LiveDelta into primary state.
+// All extracted observations, pending-disposition markers, FastSeen cursors,
+// and run counts are durably appended to live-delta.jsonl so they are visible
+// even while Daily/Weekly holds runMu. When idle, RunFast drains LiveDelta
+// opportunistically into primary state.
+const fastActivePrefix = "@fast-active@"
+
+// fastDayActive reports whether the fast lane actually ran on day. The marker
+// lets after-midnight runs finish only days this lane was responsible for;
+// days handled solely by the daily pass are not reread through the fast lane.
+func (c *Curator) fastDayActive(day string) bool {
+	key := fastActivePrefix + day
+	if c.St != nil {
+		if seen, _ := c.St.FastSeenOverlay(); seen[key] > 0 {
+			return true
+		}
+	}
+	return c.snapshotForFast().FastSeen[key] > 0
+}
+
 func (c *Curator) RunFast(ctx context.Context) (int, error) {
 	if c.Model == nil {
 		return 0, nil
@@ -309,7 +346,7 @@ func (c *Curator) RunFast(ctx context.Context) (int, error) {
 	// A unit belongs to one day. Finish yesterday's unseen owner units once per
 	// new day before reading today; failed/timed-out work stays pending and is
 	// retried on the next tick. Enabling the switch never backfills yesterday.
-	if !arming && c.fastSweptDay != yesterday {
+	if !arming && c.fastSweptDay != yesterday && c.fastDayActive(yesterday) {
 		n, err := c.runFastDay(ctx, now, yesterday, today, false)
 		totalN += n
 		previousPending = c.FastPendingUnits()
@@ -631,6 +668,7 @@ func (c *Curator) runFastDay(ctx context.Context, now time.Time, day, today stri
 		}
 		sort.Strings(resetKeys)
 	}
+	seenUpdates[fastActivePrefix+day] = 1
 	if len(seenUpdates) > 0 {
 		deltaBatch = append(deltaBatch, store.LiveDeltaEvent{
 			Kind:          store.LiveDeltaFastSeen,

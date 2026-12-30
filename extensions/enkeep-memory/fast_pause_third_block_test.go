@@ -42,7 +42,16 @@ func TestFastRunsWhileBackgroundPausedOnlyWhenItsOwnSwitchIsOn(t *testing.T) {
 			t.Cleanup(a.Close)
 
 			a.tick(context.Background())
-			waitFastWG(t, a)
+			done := make(chan struct{})
+			go func() {
+				a.fastWG.Wait()
+				close(done)
+			}()
+			select {
+			case <-done:
+			case <-time.After(15 * time.Second):
+				t.Fatal("fastWG did not finish")
+			}
 			if got := calls.Load(); got != tc.wantCalls {
 				t.Fatalf("fast calls = %d, want %d", got, tc.wantCalls)
 			}
@@ -51,6 +60,9 @@ func TestFastRunsWhileBackgroundPausedOnlyWhenItsOwnSwitchIsOn(t *testing.T) {
 }
 
 func TestFastEnableWatermarkOnlyOnZeroToPositiveTransition(t *testing.T) {
+	if got := curate.Defaults().FastMinutes; got != 0 {
+		t.Fatalf("default fast_minutes = %d, want 0", got)
+	}
 	cfg := curate.Defaults()
 	cfg.FastMinutes = 10
 	a := &app{c: &curate.Curator{Cfg: cfg}}
