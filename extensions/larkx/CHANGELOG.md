@@ -1,5 +1,13 @@
 # larkx changelog
 
+## 0.29.1 - 2026-12-30
+
+- Accept a draft-less `connector.outbound.prepare` lookup (empty text, no mentions) for any verified numeric chat destination, so the owner sender is offered again in the Messages page and Inbox Feishu thread composers. `connector.outbound.send` still requires non-empty text; mentions, invalid text and unverified destinations still return a disabled option.
+
+## 0.29.0 - 2026-12-30
+
+- Add opt-in progress reactions for accepted visitor DM commands. A hold notice does not mark a reply as done.
+
 ## 0.28.1 - 2026-12-30
 
 - Treat Feishu large-group auto-mute (`Chat.userAutoMuteSetting.largeChatAutoMute.isMute`, also `chatAutoMuteSetting`) as whole-chat `"muted"` in `feed.mute_of` and `real.mute_state` even when legacy `isRemind` stays `True`, while continuing to ignore `isMuteAtAll`, `botAutoMutes`, and `noticeType`.
