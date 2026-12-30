@@ -66,6 +66,11 @@ struct PhoneAgentHome: View {
     @State private var space = SpaceOpener()
     @State private var push = SplitPush()
 
+    private struct ChatVisit: Hashable {
+        let key: SessionKey
+        let readingOwner: String?
+    }
+
     var body: some View {
         @Bindable var shell = shell
         let path = $shell.phoneAgentPath
@@ -86,12 +91,17 @@ struct PhoneAgentHome: View {
         .onChange(of: model.phoneChats.agents.selected) { _, key in
             if key == nil, shell.drawer.isOut, shell.page == 1, !shell.isCoveringTab { shell.drawer.close() }
         }
+        .onChange(of: model.phoneChats.agents.pairingReset) { _, _ in
+            shell.phoneAgentPath = NavigationPath()
+            if shell.drawer.isOut { shell.drawer.close() }
+        }
     }
 
     @ViewBuilder private var root: some View {
         if let key = model.phoneChats.agents.selected {
-            ChatView(key: key, readingOwner: model.phoneChats.scope?.suffix, phoneAgentRoot: true)
-                .id(key)
+            let visit = ChatVisit(key: key, readingOwner: model.phoneReadingOwner(for: key))
+            ChatView(key: key, readingOwner: visit.readingOwner, phoneAgentRoot: true)
+                .id(visit)
                 .modifier(PhoneAgentFront(drawer: shell.drawer))
         } else {
             PhoneAgentList(shell: shell, drawer: false)

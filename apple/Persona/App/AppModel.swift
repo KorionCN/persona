@@ -28,20 +28,123 @@ final class AppModel {
     var registry: HubRegistry {
         didSet {
             #if os(iOS)
-            guard phoneChats.hasRun else { return }
-            // All Hubs can be narrowed to a background group's computer. Compare that group's
-            // pairing too, including removal followed by a new pairing under the same group ID.
-            for group in oldValue.groups {
-                guard let old = oldValue.primary(group) else { continue }
+            syncPhonePrimaryAccounts()
+            guard phoneChats.hasRun, !loadingUnreadableRegistry else { return }
+            // All Hubs and cross-group links can target a background group, and a pairing can be
+            // replaced while the trial is off or after the group was removed and added back.
+            // Collect all changed groups first so multi-group transitions separate every group in
+            // memory before flushing generic files once with consistent per-group owners.
+            var groups = oldValue.groups
+            for group in registry.groups where !groups.contains(group) { groups.append(group) }
+            var changes: [(group: String, oldAccount: String?, nextAccount: String?)] = []
+            for group in groups {
+                let old = oldValue.primary(group)
                 let next = registry.primary(group)
-                guard old.id != next?.id || old.config.token != next?.config.token || old.tradedPairing != next?.tradedPairing,
-                      old.phoneAccountID != next?.phoneAccountID else { continue }
-                agentListFilters.forgetMachine(in: group)
-                sessionLists.phonePairingChanged(group, in: self)
+                guard old?.id != next?.id || old?.config.token != next?.config.token || old?.tradedPairing != next?.tradedPairing,
+                      old?.phoneAccountID != next?.phoneAccountID else { continue }
+                changes.append((group: group, oldAccount: old?.phoneAccountID, nextAccount: next?.phoneAccountID))
             }
+            guard !changes.isEmpty else { return }
+            handlePhonePairingChanges(changes)
             #endif
         }
     }
+    #if os(iOS)
+    @ObservationIgnored var loadingUnreadableRegistry = false
+    @ObservationIgnored var mutatingPhoneInputs = false
+    /// Unobserved mirror of each group's primary account ID and monotonic pairing epoch so composer bindings
+    /// and async callbacks check ownership without subscribing SwiftUI bodies to `registry` (P5).
+    @ObservationIgnored private(set) var phonePrimaryAccountsNow: [String: String] = [:]
+    @ObservationIgnored private var phonePairingEpochs: [String: UInt64] = [:]
+    /// Pending async boot draft load deferred while the keychain registry was unreadable at launch.
+    @ObservationIgnored var deferredBootDraftsForUnlock = false
+    /// Snapshot of `registry.phoneLegacyInputOwners` captured before `bootDraftsLoaded` completes.
+    @ObservationIgnored var pendingLegacyInputOwners: [String: String] = [:]
+    /// Single-file coalesced composer writer active once `phoneChats.hasRun` is true.
+    @ObservationIgnored let phoneInputsWriter = Debouncer()
+    /// Monotonic token tracking the latest in-flight pairing operation so an older pairing that finishes
+    /// awaiting handoff after a newer pairing or registry mutation never adopts tunnels or publishes.
+    @ObservationIgnored var activePairingAttemptID: UUID?
+    #endif
+
+    #if os(iOS)
+    func syncPhonePrimaryAccounts() {
+        var accounts: [String: String] = [:]
+        for group in registry.groups {
+            if let id = registry.primary(group)?.phoneAccountID { accounts[group] = id }
+        }
+        phonePrimaryAccountsNow = accounts
+    }
+
+    struct PhoneComposerOwnership: Equatable, Sendable {
+        let group: String
+        let account: String?
+        let epoch: UInt64
+    }
+
+    func phoneComposerOwnership(for group: String) -> PhoneComposerOwnership {
+        PhoneComposerOwnership(group: group, account: phonePrimaryAccountsNow[group], epoch: phonePairingEpochs[group] ?? 0)
+    }
+
+    func isCurrentPhoneComposerOwner(_ owner: PhoneComposerOwnership) -> Bool {
+        guard phoneChats.hasRun else { return true }
+        return (phonePairingEpochs[owner.group] ?? 0) == owner.epoch
+            && phonePrimaryAccountsNow[owner.group] == owner.account
+    }
+
+    private func handlePhonePairingChanges(_ changes: [(group: String, oldAccount: String?, nextAccount: String?)]) {
+        for change in changes {
+            phonePairingEpochs[change.group, default: 0] &+= 1
+            if !bootDraftsLoaded, pendingLegacyInputOwners[change.group] == nil, let old = change.oldAccount {
+                // Capture the earliest departing owner before boot draft load finishes so a cold-launch
+                // primary change (including `removeHub`, `removeGroup`, `regroup`, `pair`) never lets a
+                // successor adopt legacy untagged generic records.
+                pendingLegacyInputOwners[change.group] = change.nextAccount == nil ? "" : old
+            }
+            if change.oldAccount != nil {
+                agentListFilters.forgetMachine(in: change.group)
+                sessionLists.phonePairingChanged(change.group, in: self)
+                phoneChats.agents.pairingChanged(in: change.group, model: self)
+                if usesPhoneChats,
+                   phoneAgentRequest?.group == change.group || phoneAgentRequest?.owner?.group == change.group
+                   || openChat?.group == change.group || resolvingLink?.group == change.group || provisionalChat?.key.group == change.group {
+                    leavePhoneAgentRequest()
+                }
+            }
+        }
+        phoneChats.changedPairings(changes, in: self)
+    }
+
+    /// Stamps `phoneLegacyInputOwners` onto `r` before saving a registry whose primary changed while
+    /// cold boot composer disk reconciliation may not have completed yet.
+    func stampedForRegistrySave(_ r: HubRegistry) -> HubRegistry {
+        guard phoneChats.hasRun, !registryUnreadable else { return r }
+        var out = r
+        var merged = out.phoneLegacyInputOwners ?? [:]
+        for (group, owner) in pendingLegacyInputOwners where merged[group] == nil {
+            merged[group] = owner
+        }
+        out.phoneLegacyInputOwners = merged.isEmpty ? nil : merged
+        return out
+    }
+
+    /// Clears persisted `phoneLegacyInputOwners` once all generic disk records have been reconciled and stamped.
+    func clearPersistedLegacyInputOwnersIfNeeded() {
+        pendingLegacyInputOwners.removeAll()
+        guard registry.phoneLegacyInputOwners != nil, !registryUnreadable else { return }
+        var cleaned = registry
+        cleaned.phoneLegacyInputOwners = nil
+        loadingUnreadableRegistry = true
+        registry = cleaned
+        loadingUnreadableRegistry = false
+        saveRegistry(cleaned)
+    }
+
+    /// Compares two registries ignoring transient `phoneLegacyInputOwners` migration metadata.
+    nonisolated static func registriesMatchIgnoringLegacyOwners(_ a: HubRegistry, _ b: HubRegistry) -> Bool {
+        a.hubs == b.hubs && a.groupNames == b.groupNames
+    }
+    #endif
     #if os(iOS)
     @ObservationIgnored lazy var workoutReports = WorkoutReports.shared
     /// The personal to-dos page's copy on this phone, on this model's own disk in a test.
@@ -466,6 +569,11 @@ final class AppModel {
     @ObservationIgnored var pairingClientForTests: ((ServerConfig) -> APIClient)?
     @ObservationIgnored var pairingHelloForTests: (@Sendable (ServerConfig) async throws -> HubHello)?
     @ObservationIgnored var saveRegistryForTests: ((HubRegistry) -> Void)?
+    #if os(iOS)
+    /// Unit tests: invoked right when `preparePhonePairingHandoff` begins awaiting off-main-thread work,
+    /// so concurrency tests prove the task actually entered the suspension point before mutating state.
+    @ObservationIgnored var onPairingHandoffWaitForTests: (() -> Void)?
+    #endif
     /// Unit tests: what the address lines tell Developing Persona's tally, as if the switch were on (#11390).
     @ObservationIgnored var tallyForTests: ((DevProbe.Link) -> Void)?
     /// Unit tests: no machines, agents or cards, whatever `init` restored. A simulator paired by an earlier run keeps
@@ -1125,7 +1233,19 @@ final class AppModel {
         // `deferBootDraftsLoad`; production app boot loads once off the main thread via `CacheWrites` and merges
         // without overwriting any draft typed early.
         if stateFolder != nil, !deferBootDraftsLoad {
-            let saved = (Self.savedDrafts(in: stateFolder), Self.savedContexts(in: stateFolder), Self.savedComments(in: stateFolder))
+            let draftRecords = Self.savedDraftRecords(in: stateFolder)
+            let contextRecords = Self.savedContextRecords(in: stateFolder)
+            let commentRecords = Self.savedCommentRecords(in: stateFolder)
+            let saved = (
+                Dictionary(draftRecords.map { ($0.key, $0.text) }, uniquingKeysWith: { a, _ in a }),
+                Dictionary(contextRecords.map { ($0.key, $0.refs) }, uniquingKeysWith: { a, _ in a }),
+                Dictionary(commentRecords.map { ($0.key, $0.comments) }, uniquingKeysWith: { a, _ in a })
+            )
+            #if os(iOS)
+            bootSyncDraftRecords = draftRecords
+            bootSyncContextRecords = contextRecords
+            bootSyncCommentRecords = commentRecords
+            #endif
             draftStorage = saved.0
             composerContexts = saved.1
             composerComments = saved.2
@@ -1176,6 +1296,32 @@ final class AppModel {
         }
         #endif
         hubGroup = hubSelectionDefaults.string(forKey: Self.hubGroupKey) ?? ""
+        #if os(iOS)
+        syncPhonePrimaryAccounts()
+        if phoneChats.hasRun, let legacy = registry.phoneLegacyInputOwners {
+            pendingLegacyInputOwners = legacy
+        }
+        // Reconcile synchronous test-folder composer drafts against the now-known registry owners.
+        if bootDraftsLoaded, phoneChats.hasRun {
+            if registryUnreadable {
+                // Keep composer state empty while the keychain is locked; unlock will load once via `retryRegistry`.
+                mutatingPhoneInputs = true
+                draftCells = [:]
+                draftStorage = [:]
+                composerContexts = [:]
+                composerComments = [:]
+                draftMarks = []
+                mutatingPhoneInputs = false
+                bootDraftsLoaded = false
+                deferredBootDraftsForUnlock = true
+                bootSyncDraftRecords = []
+                bootSyncContextRecords = []
+                bootSyncCommentRecords = []
+            } else {
+                reconcileBootComposerOwnership()
+            }
+        }
+        #endif
         if !usesPhoneChats, let raw = homeDefaults?.string(forKey: "app.tab"), let tab = AppTab(rawValue: raw) {
             selectedTab = tab
         }
@@ -2911,6 +3057,11 @@ final class AppModel {
     @ObservationIgnored var bootContextsTouched: Set<SessionKey> = []
     @ObservationIgnored var bootCommentsTouched: Set<SessionKey> = []
     @ObservationIgnored var bootClearedGroups: Set<String> = []
+    #if os(iOS)
+    @ObservationIgnored var bootSyncDraftRecords: [SavedDraft] = []
+    @ObservationIgnored var bootSyncContextRecords: [SavedContexts] = []
+    @ObservationIgnored var bootSyncCommentRecords: [SavedComments] = []
+    #endif
     #if DEBUG
     @ObservationIgnored var fullDraftMarkScans = 0
     @ObservationIgnored var onBootDraftsDiskReadForTests: (@Sendable (Bool) -> Void)?
@@ -3107,6 +3258,7 @@ final class AppModel {
         drafts = drafts.filter { !gone.contains($0.key.group) }
         composerContexts = composerContexts.filter { !gone.contains($0.key.group) }
         composerComments = composerComments.filter { !gone.contains($0.key.group) }
+        for (key, holder) in heldAttachments where gone.contains(key.group) { holder.invalidate() }
         heldAttachments = heldAttachments.filter { !gone.contains($0.key.group) }
         healthReports = healthReports.filter { !gone.contains($0.key) }
         TodosV1.shared.forget(gone)
@@ -3122,6 +3274,11 @@ final class AppModel {
         #endif
         if let k = openChat, gone.contains(k.group) { openChat = nil }
         if let k = assistantCurrent, gone.contains(k.group) { assistantCurrent = nil }
+        #if os(iOS)
+        for g in gone {
+            phoneChats.forgetRemovedGroup(g, in: stateFolder)
+        }
+        #endif
         for g in gone {
             link(g)?.stopHealthRelay(notifyHub: false, forgetConsent: true)
             StateCache.remove(Self.snapshotName(g), in: stateFolder)
@@ -3153,6 +3310,13 @@ final class AppModel {
         didSet {
             guard !mergingBootDrafts else { return }
             if !bootDraftsLoaded { bootContextsTouched.formUnion(composerContexts.keys); bootContextsTouched.formUnion(oldValue.keys) }
+            #if os(iOS)
+            if !mutatingPhoneInputs, phoneChats.hasPendingReplacement {
+                for key in Set(oldValue.keys).union(composerContexts.keys) where oldValue[key] != composerContexts[key] {
+                    phoneChats.noteContextEdit(in: key)
+                }
+            }
+            #endif
             saveContexts()
             markDrafts()
         }
@@ -3164,6 +3328,13 @@ final class AppModel {
         didSet {
             guard !mergingBootDrafts else { return }
             if !bootDraftsLoaded { bootCommentsTouched.formUnion(composerComments.keys); bootCommentsTouched.formUnion(oldValue.keys) }
+            #if os(iOS)
+            if !mutatingPhoneInputs, phoneChats.hasPendingReplacement {
+                for key in Set(oldValue.keys).union(composerComments.keys) where oldValue[key] != composerComments[key] {
+                    phoneChats.noteCommentEdit(in: key)
+                }
+            }
+            #endif
             saveComments()
             markDrafts()
         }

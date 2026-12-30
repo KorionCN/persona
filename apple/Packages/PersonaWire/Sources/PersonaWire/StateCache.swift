@@ -21,11 +21,16 @@ public nonisolated enum StateCache {
         removeInWriteOrder(name, in: folder)
     }
 
+    /// Removes an entry synchronously on a background queue (`CacheWrites` only; never call on `@MainActor`).
+    public static func removeNow(_ name: String, in folder: URL? = nil) {
+        guard let url = url(name, in: folder) else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
+
     /// Removes an entry in submission order with queued writes.
     public static func removeInWriteOrder(_ name: String, in folder: URL? = nil) {
         CacheWrites.enqueue {
-            guard let url = url(name, in: folder) else { return }
-            try? FileManager.default.removeItem(at: url)
+            removeNow(name, in: folder)
         }
     }
 
@@ -45,16 +50,28 @@ public nonisolated enum StateCache {
     /// Queues a cache snapshot in submission order and leaves identical JSON on disk alone.
     public static func saveIfChanged<T: Encodable & Sendable>(_ name: String, _ value: T, in folder: URL? = nil) {
         CacheWrites.enqueue {
-            guard let url = url(name, in: folder), let data = try? CacheWrites.encoder.encode(value) else { return }
-            CacheWrites.writeIfChanged(data, to: url)
+            _ = saveIfChangedNow(name, value, in: folder)
         }
     }
 
+    /// Writes before returning only when the encoded bytes differ from disk (`CacheWrites` only; never call on `@MainActor`).
+    @discardableResult
+    public static func saveIfChangedNow<T: Encodable & Sendable>(_ name: String, _ value: T, in folder: URL? = nil) -> Bool {
+        guard let url = url(name, in: folder), let data = try? CacheWrites.encoder.encode(value) else { return false }
+        return CacheWrites.writeIfChanged(data, to: url)
+    }
+
     /// Writes before returning, for a background actor which serializes its own writes. Never call this on the main actor.
-    public static func saveNow<T: Encodable & Sendable>(_ name: String, _ value: T, in folder: URL? = nil) {
-        guard let url = url(name, in: folder), let data = try? JSON.encoder.encode(value) else { return }
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? data.write(to: url, options: .atomic)
+    @discardableResult
+    public static func saveNow<T: Encodable & Sendable>(_ name: String, _ value: T, in folder: URL? = nil) -> Bool {
+        guard let url = url(name, in: folder), let data = try? JSON.encoder.encode(value) else { return false }
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: url, options: .atomic)
+            return true
+        } catch {
+            return false
+        }
     }
 }
 
@@ -87,10 +104,16 @@ public nonisolated enum CacheWrites {
     }
 
     /// Call off the main actor. Reading the current file also handles cache eviction and retries after write errors.
-    public static func writeIfChanged(_ data: Data, to url: URL) {
-        guard (try? Data(contentsOf: url, options: .mappedIfSafe)) != data else { return }
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? data.write(to: url, options: .atomic)
+    @discardableResult
+    public static func writeIfChanged(_ data: Data, to url: URL) -> Bool {
+        guard (try? Data(contentsOf: url, options: .mappedIfSafe)) != data else { return true }
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: url, options: .atomic)
+            return true
+        } catch {
+            return false
+        }
     }
 }
 

@@ -177,6 +177,7 @@ import PersonaWire
     // The detail fetch may be shared. Invalidate only this intent, never the reader owned by AppModel.
     @ObservationIgnored private(set) var pending: Int?
     private(set) var selected: SessionKey?
+    private(set) var pairingReset = 0
 
     init(defaults: UserDefaults) { self.defaults = defaults }
 
@@ -282,6 +283,15 @@ import PersonaWire
         guard restoring, let key = selected, key == saved?.key, key.group == group, model.latest(key) == nil,
               manager?.isEmpty != false || manager == scope?.assistant else { return }
         forget(key)
+    }
+
+    func pairingChanged(in group: String, model: AppModel) {
+        if let delivery, delivery.key.group == group || delivery.request.group == group || delivery.request.owner?.group == group {
+            discardDelivery(in: model)
+        }
+        if scope?.group == group { cancelRestore() }
+        if selected?.group == group { showList() }
+        if model.usesPhoneChats { pairingReset &+= 1 }
     }
 
     func forget(_ key: SessionKey) {

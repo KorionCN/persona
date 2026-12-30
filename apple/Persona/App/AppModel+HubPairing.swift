@@ -8,15 +8,109 @@ import UserNotifications
 extension AppModel {
     /// Saves the registry, unless it could not be read: writing then would replace the real one (or delete it, empty).
     func saveRegistry(_ r: HubRegistry) {
+        #if os(iOS)
+        let persisted = stampedForRegistrySave(r)
+        #else
+        let persisted = r
+        #endif
         #if DEBUG
         if let save = saveRegistryForTests {
-            save(r)
+            save(persisted)
             return
         }
         #endif
-        HubStore.save(r, known: !registryUnreadable)
+        HubStore.save(persisted, known: !registryUnreadable)
         syncExtensionSurfaces()
     }
+
+    /// Local-only handoff when an unreadable keychain registry becomes readable: adopts `r` without
+    /// treating the initial unlock as a pairing replacement, and kicks off any deferred composer draft load.
+    func adoptUnlockedRegistry(_ r: HubRegistry) {
+        registryUnreadable = false
+        #if os(iOS)
+        pendingLegacyInputOwners = r.phoneLegacyInputOwners ?? [:]
+        loadingUnreadableRegistry = true
+        registry = r
+        loadingUnreadableRegistry = false
+        if deferredBootDraftsForUnlock, !bootDraftsLoaded {
+            deferredBootDraftsForUnlock = false
+            loadComposerDraftsAsync()
+        }
+        #else
+        registry = r
+        #endif
+    }
+
+    #if os(iOS)
+    /// Runs before publishing a replacement pairing (`registry = r; saveRegistry(r); buildLinks()`):
+    /// while the old account is still active, ensures any legacy untagged generic composer files for
+    /// departing groups are durably stamped with their current owner off the main thread, then re-validates
+    /// attempt ownership, cancellation, active sign-out, and expected registry at the synchronous commit point.
+    /// Throws on cancellation, active sign-out, superseded attempt/registry change, or write failure so
+    /// callers never adopt tunnels, publish stale registries, or report false success.
+    func preparePhonePairingHandoff(
+        from expected: HubRegistry,
+        to next: HubRegistry,
+        attempt: UUID? = nil
+    ) async throws {
+        try Task.checkCancellation()
+        try refusePairingWhileSigningOut()
+        guard !registryUnreadable, Self.registriesMatchIgnoringLegacyOwners(registry, expected) else { throw CancellationError() }
+        if let attempt, activePairingAttemptID != attempt { throw CancellationError() }
+
+        guard phoneChats.hasRun else { return }
+        var departingSet: Set<String> = []
+        for g in next.groups {
+            if let old = expected.primary(g), let fresh = next.primary(g),
+               old.phoneAccountID != fresh.phoneAccountID {
+                departingSet.insert(g)
+            }
+        }
+        guard !departingSet.isEmpty else { return }
+        var accountsMap: [String: String] = [:]
+        for g in expected.groups {
+            if let id = expected.primary(g)?.phoneAccountID { accountsMap[g] = id }
+        }
+        let departingGroups = departingSet
+        let priorAccounts = accountsMap
+        let legacyOwners = pendingLegacyInputOwners
+        let folder = stateFolder
+        #if DEBUG
+        let onWait = onPairingHandoffWaitForTests
+        #endif
+        let stamped: Bool = await withCheckedContinuation { continuation in
+            CacheWrites.enqueue {
+                let drafts = AppModel.savedDraftRecords(in: folder)
+                let contexts = AppModel.savedContextRecords(in: folder)
+                let comments = AppModel.savedCommentRecords(in: folder)
+                let hasUntagged = drafts.contains { $0.owner == nil && departingGroups.contains($0.key.group) }
+                    || contexts.contains { $0.owner == nil && departingGroups.contains($0.key.group) }
+                    || comments.contains { $0.owner == nil && departingGroups.contains($0.key.group) }
+                guard hasUntagged else {
+                    continuation.resume(returning: true)
+                    return
+                }
+                let result = PhoneChatResume.reconcileDiskInputs(
+                    drafts: drafts, contexts: contexts, comments: comments,
+                    currentAccounts: priorAccounts,
+                    legacyOwners: legacyOwners,
+                    in: folder
+                )
+                continuation.resume(returning: result.genericWriteSucceeded)
+            }
+            CacheWrites.hurry()
+            #if DEBUG
+            onWait?()
+            #endif
+        }
+        // Final synchronous commit-point checks before adopting tunnels or publishing the new registry.
+        try Task.checkCancellation()
+        try refusePairingWhileSigningOut()
+        guard !registryUnreadable, Self.registriesMatchIgnoringLegacyOwners(registry, expected) else { throw CancellationError() }
+        if let attempt, activePairingAttemptID != attempt { throw CancellationError() }
+        guard stamped else { throw CocoaError(.fileWriteUnknown) }
+    }
+    #endif
 
     /// The keychain could not be read at launch: try again (the app came to the front, the phone was unlocked), and
     /// once it reads, start as a launch with it would have.
@@ -25,8 +119,7 @@ extension AppModel {
         #if os(iOS)
         defer { resumeNavigationEntry() }
         #endif
-        registryUnreadable = false
-        registry = r
+        adoptUnlockedRegistry(r)
         buildLinks()
         if registry.hubs.isEmpty, UserDefaults.standard.bool(forKey: Self.demoKey) {
             links = [makeLink("", .demo)] // Demo Mode, as a launch that could read would have opened it
@@ -98,7 +191,6 @@ extension AppModel {
         if usesPhoneChats, let old = phoneChats.scope, let next = phoneChatScope,
            old.group == next.group, old.account != next.account {
             if phoneAgentRequest?.owner == old || archivedLinkLookup != nil { leavePhoneAgentRequest() }
-            phoneChats.changedPairing(from: old, to: next, in: self)
             phoneChats.resume(next, in: self)
         }
         pageVisibility.follow(hub?.group, link: hub.map(ObjectIdentifier.init))
@@ -289,6 +381,11 @@ extension AppModel {
         retryRegistry()
         // Unknown pairings would be written over (the keychain is not readable before the first unlock).
         guard !registryUnreadable else { throw APIError(status: 0, message: String(localized: "Can't read your saved pairings right now. Unlock your phone and try again.")) }
+        let attemptID = UUID()
+        #if os(iOS)
+        activePairingAttemptID = attemptID
+        defer { if activePairingAttemptID == attemptID { activePairingAttemptID = nil } }
+        #endif
         let tunnels = SSHTunnels.shared
         // Paired again: the tunnel it has, unless the pairing page set one.
         let ssh = ssh ?? registry.hubs.first { $0.config.url == new.url }?.ssh
@@ -304,26 +401,27 @@ extension AppModel {
         }
         if let ssh, ssh.isUsable {
             let direct = ssh.always ? false : await HubRoute.healthProbe(.init(config: new))
-            if !direct { try await tunnels.open(SSHTunnels.pairingID, route: ssh, hub: new.url) }
+            if !direct { try await tunnels.open(SSHTunnels.pairingID, route: ssh, hub: new.url, owner: attemptID) }
         }
         let client = pairingClient(for: new)
         let pairedMachines: [Machine]
         do {
             pairedMachines = try await client.machines()
         } catch {
-            tunnels.close(SSHTunnels.pairingID)
+            tunnels.close(SSHTunnels.pairingID, openedBy: attemptID)
             throw error
         }
         let identity = try? await client.identity()
         do {
             try refusePairingWhileSigningOut() // one may have started while the hub answered
         } catch {
-            tunnels.close(SSHTunnels.pairingID)
+            tunnels.close(SSHTunnels.pairingID, openedBy: attemptID)
             throw error
         }
-        if isDemo { leaveDemo() } // a real hub ends Demo Mode
-        var r = registry
+        let priorRegistry = registry
+        var r = priorRegistry
         let group: String
+        let adoptedHubID: String
         let same = r.hubs.firstIndex { h in
             if let id = identity?.hubID, !id.isEmpty, let had = h.hubID { return had == id }
             return h.configs.contains { HubAddressInput.key($0.url) == HubAddressInput.key(new.url) }
@@ -339,7 +437,7 @@ extension AppModel {
                 r.hubs[i].config.spkiPinNext = new.spkiPinNext
             }
             group = r.hubs[i].group
-            tunnels.adopt(SSHTunnels.pairingID, as: r.hubs[i].id)
+            adoptedHubID = r.hubs[i].id
         } else if let i = same {
             // The same hub paired again (a new pairing link): remember the prior credentials so upgradeCredentials
             // sends them in `replaces`, even for pairings created before PreviousDeviceCredentials existed.
@@ -352,17 +450,27 @@ extension AppModel {
             r.hubs[i].watchDeviceID = nil
             if let ssh { r.hubs[i].ssh = ssh }
             group = r.hubs[i].group
-            tunnels.adopt(SSHTunnels.pairingID, as: r.hubs[i].id)
+            adoptedHubID = r.hubs[i].id
         } else {
             var hub = PairedHub(config: new, hubID: identity?.hubID, hubName: identity?.hubName)
             hub.deviceID = deviceID
             hub.ssh = ssh
-            tunnels.adopt(SSHTunnels.pairingID, as: hub.id)
             // Listed in a group's mesh already: it joins that group (shown once, not as a group of its own).
             hub.group = identity?.hubID.flatMap { r.group(hubID: $0) } ?? r.newGroupID()
             r.hubs.append(hub)
             group = hub.group
+            adoptedHubID = hub.id
         }
+        #if os(iOS)
+        do {
+            try await preparePhonePairingHandoff(from: priorRegistry, to: r, attempt: attemptID)
+        } catch {
+            tunnels.close(SSHTunnels.pairingID, openedBy: attemptID)
+            throw error
+        }
+        #endif
+        if isDemo { leaveDemo() } // a real hub ends Demo Mode
+        tunnels.adopt(SSHTunnels.pairingID, as: adoptedHubID, openedBy: attemptID)
         let fresh = link(group) == nil
         registry = r
         saveRegistry(r)
@@ -403,6 +511,11 @@ extension AppModel {
         try refusePairingWhileSigningOut()
         retryRegistry()
         guard !registryUnreadable else { throw APIError(status: 0, message: String(localized: "Can't read your saved pairings right now. Unlock your phone and try again.")) }
+        let attemptID = UUID()
+        #if os(iOS)
+        activePairingAttemptID = attemptID
+        defer { if activePairingAttemptID == attemptID { activePairingAttemptID = nil } }
+        #endif
         let tunnels = SSHTunnels.shared
         func existingIndex(in registry: HubRegistry, hubID: String?, urls: [URL]) -> Int? {
             if let hubID, let match = registry.hubs.firstIndex(where: { $0.hubID == hubID }) { return match }
@@ -448,7 +561,7 @@ extension AppModel {
         var winnerIdentity: HubRoute.HealthIdentity?
         var tried: [HubRoute.Tried] = []
         if let ssh, ssh.isUsable, ssh.always {
-            try await tunnels.open(SSHTunnels.pairingID, route: ssh, hub: primaryConfig.url)
+            try await tunnels.open(SSHTunnels.pairingID, route: ssh, hub: primaryConfig.url, owner: attemptID)
             let first = candidates[0]
             let res = await inspectTunneled(first)
             tried = [.init(candidate: first, outcome: res.outcome, at: Date())]
@@ -462,7 +575,7 @@ extension AppModel {
             winnerIdentity = probe.identity
             tried = probe.tried
             if winner == nil, let ssh, ssh.isUsable {
-                try await tunnels.open(SSHTunnels.pairingID, route: ssh, hub: primaryConfig.url)
+                try await tunnels.open(SSHTunnels.pairingID, route: ssh, hub: primaryConfig.url, owner: attemptID)
                 let first = candidates[0]
                 let res = await inspectTunneled(first)
                 tried.append(.init(candidate: first, outcome: res.outcome, at: Date()))
@@ -473,7 +586,7 @@ extension AppModel {
             }
         }
         guard let winner else {
-            tunnels.close(SSHTunnels.pairingID)
+            tunnels.close(SSHTunnels.pairingID, openedBy: attemptID)
             let worst = HubOutcome.worst(tried.map(\.outcome))
             throw PairProbeError(outcome: worst == .unknown ? .unreachable : worst)
         }
@@ -512,7 +625,7 @@ extension AppModel {
                     replaces: replaces
                 )
                 guard t.role == "full", !t.id.isEmpty, !t.token.isEmpty else {
-                    tunnels.close(SSHTunnels.pairingID)
+                    tunnels.close(SSHTunnels.pairingID, openedBy: attemptID)
                     throw URLError(.cannotParseResponse)
                 }
                 activeToken = t.token
@@ -522,7 +635,7 @@ extension AppModel {
             } catch let apiError as APIError where apiError.status == 404 {
                 activeToken = primaryConfig.token
             } catch {
-                tunnels.close(SSHTunnels.pairingID)
+                tunnels.close(SSHTunnels.pairingID, openedBy: attemptID)
                 throw error
             }
         }
@@ -533,11 +646,11 @@ extension AppModel {
         do {
             hello = try await fetchHello(activeConfig)
         } catch {
-            tunnels.close(SSHTunnels.pairingID)
+            tunnels.close(SSHTunnels.pairingID, openedBy: attemptID)
             throw error
         }
         if let expectedHubID, hello.hubID != expectedHubID {
-            tunnels.close(SSHTunnels.pairingID)
+            tunnels.close(SSHTunnels.pairingID, openedBy: attemptID)
             throw PairProbeError(outcome: .notYourHub)
         }
 
@@ -545,17 +658,16 @@ extension AppModel {
         do {
             pairedMachines = try await pairingClient(for: activeConfig, sameOriginOnly: true).machines()
         } catch {
-            tunnels.close(SSHTunnels.pairingID)
+            tunnels.close(SSHTunnels.pairingID, openedBy: attemptID)
             throw error
         }
         do {
             try refusePairingWhileSigningOut()
         } catch {
-            tunnels.close(SSHTunnels.pairingID)
+            tunnels.close(SSHTunnels.pairingID, openedBy: attemptID)
             throw error
         }
 
-        if isDemo { leaveDemo() }
         let savedHubID = expectedHubID ?? hello.hubID
         var savedConfig = viaMember ? primaryConfig : activeConfig
         savedConfig.token = activeToken
@@ -578,12 +690,11 @@ extension AppModel {
         } else {
             hello.mesh
         }
-        if didTradeToken {
-            tradedTokens[primaryConfig.token] = activeToken
-        }
 
-        var r = registry
+        let priorRegistry = registry
+        var r = priorRegistry
         let group: String
+        let adoptedHubID: String
         let same = existingIndex(in: r, hubID: savedHubID, urls: directURLs)
         let pairedIndex: Int
         var replacedPrevious: (device: String?, watch: String?, hubID: String?, url: URL)?
@@ -603,7 +714,7 @@ extension AppModel {
             if let savedHubName { r.hubs[i].hubName = savedHubName }
             if let savedMesh { r.hubs[i].mesh = savedMesh }
             group = r.hubs[i].group
-            tunnels.adopt(SSHTunnels.pairingID, as: r.hubs[i].id)
+            adoptedHubID = r.hubs[i].id
         } else if let i = same {
             pairedIndex = i
             replacedPrevious = (didTradeToken ? nil : r.hubs[i].deviceID, r.hubs[i].watchDeviceID, r.hubs[i].hubID ?? savedHubID, r.hubs[i].config.url)
@@ -617,20 +728,33 @@ extension AppModel {
             if let savedMesh { r.hubs[i].mesh = savedMesh }
             if let ssh { r.hubs[i].ssh = ssh }
             group = r.hubs[i].group
-            tunnels.adopt(SSHTunnels.pairingID, as: r.hubs[i].id)
+            adoptedHubID = r.hubs[i].id
         } else {
             pairedIndex = r.hubs.count
             var hub = PairedHub(config: savedConfig, hubID: savedHubID, hubName: savedHubName,
                                 deviceID: resolvedDeviceID, mesh: savedMesh)
             hub.tradedPairing = tradedPairingHash
             hub.ssh = ssh
-            tunnels.adopt(SSHTunnels.pairingID, as: hub.id)
             hub.group = savedHubID.flatMap { r.group(hubID: $0) } ?? r.newGroupID()
             r.hubs.append(hub)
             group = hub.group
+            adoptedHubID = hub.id
         }
 
         r.hubs[pairedIndex].mergePairingAddresses(candidates.filter(\.center).map(\.config))
+        #if os(iOS)
+        do {
+            try await preparePhonePairingHandoff(from: priorRegistry, to: r, attempt: attemptID)
+        } catch {
+            tunnels.close(SSHTunnels.pairingID, openedBy: attemptID)
+            throw error
+        }
+        #endif
+        if isDemo { leaveDemo() }
+        if didTradeToken {
+            tradedTokens[primaryConfig.token] = activeToken
+        }
+        tunnels.adopt(SSHTunnels.pairingID, as: adoptedHubID, openedBy: attemptID)
         let fresh = self.link(group) == nil
         registry = r
         saveRegistry(r)
@@ -861,6 +985,7 @@ extension AppModel {
         clearAllCells()
         terminalStreams.clearAll()
         // What was picked for a next message goes with the hubs it was for (#2626), Health's reports too (#2836).
+        for holder in heldAttachments.values { holder.invalidate() }
         heldAttachments = [:]
         starterDrafts = [:]
         healthReports = [:]
