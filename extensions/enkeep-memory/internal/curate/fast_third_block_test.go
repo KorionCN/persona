@@ -194,6 +194,21 @@ func TestFastRestartReadsUnseenStatementWithoutEnableTransition(t *testing.T) {
 	}
 }
 
+func TestFastEntryRejectsUnverifiedEvidenceEvenForRuleShape(t *testing.T) {
+	const day = "2026-11-09"
+	e := &entry.Entry{
+		Facet: entry.Interaction,
+		Type:  "rule",
+		Evidence: []entry.Evidence{{
+			Source: entry.SrcAssistant, Ref: "chats/persona-1", Day: day,
+			Who: "", Role: "", Quote: "Synthetic requirement without an owner proof",
+		}},
+	}
+	if fastEntryIsVerifiedRequirement(&store.State{}, "chats/persona-1", day, e) {
+		t.Fatal("unverified evidence entered pending disposition")
+	}
+}
+
 func TestFastModelJudgedRequirementScope(t *testing.T) {
 	cases := []struct {
 		name string
