@@ -48,11 +48,17 @@ func TestRunFastInvalidOutputKeepsCursorPending(t *testing.T) {
 	if seen, _ := st.FastSeenOverlay(); seen[key] != 0 || seen["@reads@"+day] != 0 {
 		t.Fatalf("fast progress advanced: %v", seen)
 	}
+	if got := c.FastPendingUnits(); got != 1 {
+		t.Fatalf("pending units after failed digest = %d, want 1", got)
+	}
 	m.fn = func(context.Context, model.Request) (model.Response, error) {
 		return model.Response{Text: `{"summary":[],"facts":[],"mentions":[],"assertions":[],"observations":[]}`}, nil
 	}
 	if n, err := c.RunFast(ctx); err != nil || n != 1 || m.calls.Load() != 2 {
 		t.Fatalf("retry: processed=%d calls=%d error=%v", n, m.calls.Load(), err)
+	}
+	if got := c.FastPendingUnits(); got != 0 {
+		t.Fatalf("pending units after successful retry = %d, want 0", got)
 	}
 	if n, err := c.RunFast(ctx); err != nil || n != 0 || m.calls.Load() != 2 {
 		t.Fatalf("repeated run: processed=%d calls=%d error=%v", n, m.calls.Load(), err)

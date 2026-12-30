@@ -181,3 +181,38 @@ func TestFastUnverifiedSpeakerNeverEntersPending(t *testing.T) {
 		}
 	}
 }
+
+func TestFastRestartReadsUnseenStatementWithoutEnableTransition(t *testing.T) {
+	c, st, m, _, _ := newFastOwnerCurator(t, norm.Me, "The report should end after the result.")
+	// A stale cursor from an earlier day is the only state a restarted process has.
+	st.Lock()
+	st.S.FastSeen = map[string]int{"chats/persona-1@2026-10-30": 99}
+	st.Unlock()
+
+	n, err := c.RunFast(context.Background())
+	if err != nil || n != 1 || m.calls == 0 {
+		t.Fatalf("restart skipped unseen statement: n=%d calls=%d err=%v", n, m.calls, err)
+	}
+}
+
+func TestFastAfterMidnightFinishesPreviousDayBeforeToday(t *testing.T) {
+	c, st, m, _, _ := newFastOwnerCurator(t, norm.Me, "The report should end after the result.")
+	c.Now = func() time.Time { return time.Date(2026, 11, 10, 0, 5, 0, 0, time.UTC) }
+
+	n, err := c.RunFast(context.Background())
+	if err != nil || n != 1 || m.calls == 0 {
+		t.Fatalf("previous day was not drained: n=%d calls=%d err=%v", n, m.calls, err)
+	}
+	seen, _ := st.FastSeenOverlay()
+	if got := seen["chats/persona-1@2026-11-09"]; got < 1 {
+		t.Fatalf("previous-day cursor not advanced: %v", seen)
+	}
+	if got := c.FastPendingUnits(); got != 0 {
+		t.Fatalf("previous-day pending = %d, want 0", got)
+	}
+	before := m.calls
+	n, err = c.RunFast(context.Background())
+	if err != nil || n != 0 || m.calls != before {
+		t.Fatalf("completed previous day was read again: n=%d calls=%d before=%d err=%v", n, m.calls, before, err)
+	}
+}

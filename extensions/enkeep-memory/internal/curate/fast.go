@@ -95,6 +95,11 @@ func (c *Curator) FastPendingUnits() int {
 	return int(c.fastPending.Load())
 }
 
+// FastArmPending reports whether the next run still has to establish the enable watermark.
+func (c *Curator) FastArmPending() bool {
+	return c != nil && c.fastArmRequired.Load()
+}
+
 // fastEntryIsVerifiedRequirement reports whether the model extracted a rule-like
 // entry from a verified owner line in this unit/day. It deliberately does not
 // require correction wording, durable=true, or the Band 0 secondary signal.
@@ -292,9 +297,43 @@ func (c *Curator) RunFast(ctx context.Context) (int, error) {
 		return 0, nil
 	}
 	c.fastMu.Lock()
+	defer func() { c.fastMu.Unlock() }()
 
 	now := c.now()
-	day := now.In(c.loc()).Format("2006-01-02")
+	today := now.In(c.loc()).Format("2006-01-02")
+	yesterday := now.In(c.loc()).AddDate(0, 0, -1).Format("2006-01-02")
+	arming := c.fastArmRequired.Load()
+	totalN := 0
+	previousPending := 0
+
+	// A unit belongs to one day. Finish yesterday's unseen owner units once per
+	// new day before reading today; failed/timed-out work stays pending and is
+	// retried on the next tick. Enabling the switch never backfills yesterday.
+	if !arming && c.fastSweptDay != yesterday {
+		n, err := c.runFastDay(ctx, now, yesterday, today, false)
+		totalN += n
+		previousPending = c.FastPendingUnits()
+		if err != nil {
+			return totalN, err
+		}
+		if previousPending == 0 {
+			c.fastSweptDay = yesterday
+		}
+	} else if arming {
+		c.fastSweptDay = yesterday
+	}
+
+	n, err := c.runFastDay(ctx, now, today, today, arming)
+	totalN += n
+	c.fastPending.Store(int64(previousPending + c.FastPendingUnits()))
+	return totalN, err
+}
+
+// runFastDay digests one day's units while fastMu is held by RunFast.
+func (c *Curator) runFastDay(ctx context.Context, now time.Time, day, today string, arming bool) (int, error) {
+	if c.Model == nil {
+		return 0, nil
+	}
 	nowRFC := now.UTC().Format(time.RFC3339)
 
 	base := c.snapshotForFast()
@@ -311,7 +350,7 @@ func (c *Curator) RunFast(ctx context.Context) (int, error) {
 	}
 	staleFastSeen := false
 	for k := range effectiveSeen {
-		if !strings.HasSuffix(k, "@"+day) {
+		if !store.FastSeenKeyRetained(k, today) {
 			delete(effectiveSeen, k)
 			staleFastSeen = true
 		}
@@ -339,7 +378,6 @@ func (c *Curator) RunFast(ctx context.Context) (int, error) {
 		return (kind == "chats" && strings.HasPrefix(id, "persona-")) || kind == srcs.KindAgents
 	})
 	if err != nil {
-		c.fastMu.Unlock()
 		return 0, err
 	}
 	c.Live.SetReadRefused("fast", day, refusedSkipped)
@@ -347,7 +385,6 @@ func (c *Curator) RunFast(ctx context.Context) (int, error) {
 	owner := stageC.ownerNames(ctx)
 	known := stageC.knownEntities(ctx)
 	if err := ctx.Err(); err != nil {
-		c.fastMu.Unlock()
 		return 0, err
 	}
 	b := stageC.builder(day, owner)
@@ -373,7 +410,6 @@ func (c *Curator) RunFast(ctx context.Context) (int, error) {
 	cfg := c.Config()
 	factCueEnabled := cfg.SettleV2Active()
 	digestIncomplete := false
-	arming := c.fastArmRequired.Load()
 
 	prepareUnit := func(u *Unit) (last int, rewritten bool, scan fastUnitScan, ok bool) {
 		code := unitCode(u)
@@ -516,7 +552,9 @@ func (c *Curator) RunFast(ctx context.Context) (int, error) {
 			})
 		}
 		n++
-		pendingUnits--
+		if pendingUnits > 0 {
+			pendingUnits--
+		}
 	}
 	if arming {
 		pendingUnits = 0
@@ -657,7 +695,6 @@ func (c *Curator) RunFast(ctx context.Context) (int, error) {
 					FastSeenReset: resetKeys,
 				}
 				if _, inserted, err := ld.Append(ev); err != nil {
-					c.fastMu.Unlock()
 					return n, err
 				} else if inserted {
 					if fn := c.liveDeltaChangeHook(); fn != nil {
@@ -668,7 +705,6 @@ func (c *Curator) RunFast(ctx context.Context) (int, error) {
 		}
 		if len(seenUpdates) > 0 || len(resetKeys) > 0 || staleFastSeen {
 			if err := c.St.RecordFastSeenWithReset(day, resetKeys, seenUpdates, nil); err != nil {
-				c.fastMu.Unlock()
 				return n, err
 			}
 		}
@@ -676,7 +712,6 @@ func (c *Curator) RunFast(ctx context.Context) (int, error) {
 			c.fastArmRequired.Store(false)
 		}
 		commitFastRewrites()
-		c.fastMu.Unlock()
 		if stopped {
 			return n, ctx.Err()
 		}
@@ -686,7 +721,6 @@ func (c *Curator) RunFast(ctx context.Context) (int, error) {
 	// Step A: Durably append substantive observations (plus cursors/telemetry) to live-delta.jsonl
 	// WITHOUT acquiring c.runMu or c.St.Lock().
 	if _, _, err := c.St.LiveDelta().AppendBatch(deltaBatch); err != nil {
-		c.fastMu.Unlock()
 		return n, err
 	}
 	if len(seenUpdates) > 0 || len(resetKeys) > 0 || staleFastSeen {
@@ -696,7 +730,6 @@ func (c *Curator) RunFast(ctx context.Context) (int, error) {
 	if fn := c.liveDeltaChangeHook(); fn != nil {
 		fn()
 	}
-	c.fastMu.Unlock()
 
 	// Step B: Opportunistic non-blocking drain ONLY when idle (both runMu and St.Lock immediately free).
 	// If Daily/Weekly holds runMu, return immediately; LiveDelta already serves all exits and will be
@@ -745,7 +778,7 @@ func (c *Curator) tryDrainFastRun(day string, run *store.Run, usage *bufferedUsa
 	dirty := applied > 0
 	if pruneStale && len(c.St.S.FastSeen) > 0 {
 		for k := range c.St.S.FastSeen {
-			if !strings.HasSuffix(k, "@"+day) {
+			if !store.FastSeenKeyRetained(k, day) {
 				delete(c.St.S.FastSeen, k)
 				dirty = true
 			}

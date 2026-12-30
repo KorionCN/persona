@@ -472,10 +472,6 @@ func (a *app) init(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[string]
 	}
 	overview.SetExitApplicabilityMerge(a.applicabilityMergeMode())
 	a.c.SetPauseBackground(cfg.PauseBackground)
-	if cfg.FastMinutes > 0 {
-		// A process start or upgrade is a new opening: never digest old backlog through the fast lane.
-		a.c.ArmFastNextRun()
-	}
 	a.c.OnKBProjects = a.noteKBProjectsFetched
 	a.ensurePostWeeklyHooks()
 	a.openOverview(st.Dir) // before the first snapshot: its light refresh runs on every one

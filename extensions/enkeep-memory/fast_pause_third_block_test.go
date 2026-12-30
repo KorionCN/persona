@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -46,5 +47,31 @@ func TestFastRunsWhileBackgroundPausedOnlyWhenItsOwnSwitchIsOn(t *testing.T) {
 				t.Fatalf("fast calls = %d, want %d", got, tc.wantCalls)
 			}
 		})
+	}
+}
+
+func TestFastEnableWatermarkOnlyOnZeroToPositiveTransition(t *testing.T) {
+	cfg := curate.Defaults()
+	cfg.FastMinutes = 10
+	a := &app{c: &curate.Curator{Cfg: cfg}}
+	apply := func(minutes int) {
+		t.Helper()
+		raw, _ := json.Marshal(map[string]int{"fast_minutes": minutes})
+		if err := a.UpdateConfig(raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	apply(10) // positive -> positive: a restart/reload must not arm.
+	if a.c.FastArmPending() {
+		t.Fatal("unchanged enabled switch armed the no-backfill watermark")
+	}
+	apply(0)
+	if a.c.FastArmPending() {
+		t.Fatal("switching off armed the watermark")
+	}
+	apply(10)
+	if !a.c.FastArmPending() {
+		t.Fatal("0 -> enabled did not arm the no-backfill watermark")
 	}
 }

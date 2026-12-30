@@ -1,0 +1,109 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/kbsrc"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/model"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/schema"
+)
+
+type rootFastRequirementModel struct{}
+
+func (rootFastRequirementModel) Complete(_ context.Context, r model.Request) (model.Response, error) {
+	if r.Step != "daily" {
+		return model.Response{Text: `{}`}, nil
+	}
+	var in schema.DailyInput
+	if err := json.Unmarshal([]byte(r.User), &in); err != nil {
+		return model.Response{}, err
+	}
+	var ev []schema.Evidence
+	for _, l := range in.Lines {
+		if l.Speaker == norm.Me || l.Who == "self" {
+			ev = append(ev, schema.Evidence{N: l.N, Quote: l.Text})
+			break
+		}
+	}
+	out := schema.DailyOutput{
+		Summary: []schema.Point{}, Facts: []schema.Item{}, Practices: []schema.Item{},
+		Knowledge: []schema.Item{}, Mentions: []schema.Mention{}, Assertions: []schema.Assertion{},
+	}
+	if len(ev) > 0 {
+		out.Observations = []schema.Observation{{
+			Facet: "interaction", Type: "rule",
+			Text:      "Close the reply after delivering the result.",
+			Situation: "When the answer is complete.", Choice: "Stop without a follow-up hook.",
+			Domain: "work", Confidence: "high",
+			Impact:   schema.ObsImpact{Moment: "every_turn", Action: "end after the result"},
+			Evidence: ev,
+		}}
+	}
+	b, err := json.Marshal(out)
+	if err != nil {
+		return model.Response{}, err
+	}
+	return model.Response{Text: string(b)}, nil
+}
+
+func TestFastRequirementReachesCorrectionListFromRealTool(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.CopyFS(dir, os.DirFS("testdata/sample")); err != nil {
+		t.Fatal(err)
+	}
+	conv := filepath.Join(dir, "chats", "persona-1")
+	if err := os.MkdirAll(filepath.Join(conv, "messages"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(conv, "meta.json"),
+		[]byte(`{"source":"persona","kind":"assistant","name":"Assistant","id":"persona-1"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(conv, "messages", "2026-11-09.md"), []byte(
+		"# 2026-11-09\n\n- 09:00 我: The report should end after the result.\n- 09:01 Assistant: Understood.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	a, _ := newDispositionApp(t, nil)
+	fx, err := kbsrc.LoadFixture(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := a.c
+	c.Src = fx
+	c.Model = rootFastRequirementModel{}
+	c.Loc = time.UTC
+	c.Now = func() time.Time { return time.Date(2026, 11, 9, 12, 0, 0, 0, time.UTC) }
+	c.Cfg.Language = "en"
+	c.Cfg.BackfillDays = 0
+	c.Cfg.AdmitAllBelowTokens = 100000
+
+	n, err := c.RunFast(context.Background())
+	if err != nil || n != 1 {
+		t.Fatalf("RunFast n=%d err=%v", n, err)
+	}
+	raw, _ := json.Marshal(correctionListArgs{State: "pending", Limit: 50})
+	text, err := a.callTool(context.Background(), "enkeep_correction_list", raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out struct {
+		Total int `json:"total"`
+		Items []struct {
+			CorrectionID string `json:"correction_id"`
+			Day          string `json:"day"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal([]byte(text), &out); err != nil {
+		t.Fatalf("decode list: %v\n%s", err, text)
+	}
+	if out.Total == 0 || len(out.Items) == 0 || out.Items[0].CorrectionID == "" || out.Items[0].Day != "2026-11-09" {
+		t.Fatalf("pending list did not include fast requirement: %s", text)
+	}
+}

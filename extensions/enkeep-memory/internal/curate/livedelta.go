@@ -636,7 +636,7 @@ func (c *Curator) drainLiveDeltaWithOptionsLocked(allowClearEpochs bool) (drainS
 				}
 				if ev.Day != "" {
 					for k := range c.St.S.FastSeen {
-						if !strings.HasSuffix(k, "@"+ev.Day) && strings.Contains(k, "@") {
+						if !store.FastSeenKeyRetained(k, ev.Day) && strings.Contains(k, "@") {
 							delete(c.St.S.FastSeen, k)
 						}
 					}
