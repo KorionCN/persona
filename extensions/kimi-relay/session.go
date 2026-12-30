@@ -20,6 +20,7 @@ import (
 )
 
 type session struct {
+	v2     bool
 	ctx    context.Context
 	cancel context.CancelFunc
 	cfg    Config
@@ -27,6 +28,7 @@ type session struct {
 	conn   *websocket.Conn
 
 	writeMu   sync.Mutex
+	pending   *handoff
 	closeOnce sync.Once
 
 	requestsMu sync.Mutex
@@ -69,15 +71,19 @@ func newSession(parent context.Context, cfg Config, client *http.Client, conn *w
 
 func (s *session) serve() error {
 	for {
-		_, raw, err := s.conn.Read(s.ctx)
+		kind, raw, err := s.conn.Read(s.ctx)
 		if err != nil {
 			return errors.New("relay control connection closed")
 		}
-		var message relayMessage
-		if json.Unmarshal(raw, &message) != nil {
-			return errors.New("invalid relay control message")
+		message, err := decodeFrame(s.v2, kind, raw)
+		if err != nil {
+			return err
 		}
 		switch message.Type {
+		case "handoff_ack":
+			if err := s.finishHandoff(message.HandoffID); err != nil {
+				return err
+			}
 		case "ping":
 			if err := s.write(s.ctx, relayMessage{Type: "pong", TS: message.TS}); err != nil {
 				return err
@@ -97,15 +103,45 @@ func (s *session) serve() error {
 }
 
 func (s *session) write(parent context.Context, message relayMessage) error {
-	raw, err := json.Marshal(message)
+	var raw []byte
+	var err error
+	if message.Type == "http_response" && message.BodySize == 0 {
+		// A zero length is required on response heads even when there are no chunks.
+		raw, err = json.Marshal(struct {
+			relayMessage
+			Size int64 `json:"body_size"`
+		}{relayMessage: message})
+	} else {
+		raw, err = json.Marshal(message)
+	}
 	if err != nil || len(raw) > maxControlFrame {
 		return errors.New("relay control message is too large")
 	}
+	return s.writeFrame(parent, websocket.MessageText, raw)
+}
+
+func (s *session) writeChunk(message relayMessage, data []byte) error {
+	if !s.v2 {
+		message.Data = base64.StdEncoding.EncodeToString(data)
+		return s.write(s.ctx, message)
+	}
+	raw, err := encodeChunk(message, data)
+	if err != nil {
+		return err
+	}
+	return s.writeFrame(s.ctx, websocket.MessageBinary, raw)
+}
+
+func (s *session) writeFrame(parent context.Context, kind websocket.MessageType, raw []byte) error {
 	ctx, cancel := context.WithTimeout(parent, 15*time.Second)
 	defer cancel()
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	if err := s.conn.Write(ctx, websocket.MessageText, raw); err != nil {
+	writer := s.conn
+	if s.pending != nil {
+		writer = s.pending.conn
+	}
+	if err := writer.Write(ctx, kind, raw); err != nil {
 		return errors.New("relay control write failed")
 	}
 	return nil
@@ -113,7 +149,13 @@ func (s *session) write(parent context.Context, message relayMessage) error {
 
 func (s *session) abort() {
 	s.cancel()
-	_ = s.conn.CloseNow()
+	s.writeMu.Lock()
+	conn, pending := s.conn, s.pending
+	s.writeMu.Unlock()
+	_ = conn.CloseNow()
+	if pending != nil {
+		_ = pending.conn.CloseNow()
+	}
 }
 
 func (s *session) close() {
@@ -144,7 +186,7 @@ func (s *session) close() {
 		for _, conn := range streams {
 			_ = conn.CloseNow()
 		}
-		_ = s.conn.CloseNow()
+		s.abort()
 	})
 }
 
@@ -186,8 +228,8 @@ func (s *session) handleHTTPBody(message relayMessage) {
 	if state == nil || state.upload == nil {
 		return
 	}
-	chunk, err := base64.StdEncoding.Strict().DecodeString(message.Data)
-	if err != nil || len(chunk) > bodyChunk || (len(chunk) == 0 && !message.Final) {
+	chunk, err := message.chunk()
+	if message.Aborted || err != nil || len(chunk) > bodyChunk || (len(chunk) == 0 && !message.Final) {
 		s.failRequest(state)
 		return
 	}
@@ -302,8 +344,8 @@ func (s *session) streamResponse(requestID string, body io.Reader, contentLength
 				return errors.New("local response exceeds limit")
 			}
 			finished = contentLength >= 0 && total == contentLength
-			if writeErr := s.write(s.ctx, relayMessage{Type: "http_body", RequestID: requestID,
-				Data: base64.StdEncoding.EncodeToString(buffer[:n]), Final: finished}); writeErr != nil {
+			if writeErr := s.writeChunk(relayMessage{Type: "http_body", RequestID: requestID,
+				Final: finished}, buffer[:n]); writeErr != nil {
 				return writeErr
 			}
 		}
@@ -311,7 +353,7 @@ func (s *session) streamResponse(requestID string, body io.Reader, contentLength
 			if finished {
 				return nil
 			}
-			return s.write(s.ctx, relayMessage{Type: "http_body", RequestID: requestID, Data: "", Final: true})
+			return s.writeChunk(relayMessage{Type: "http_body", RequestID: requestID, Final: true}, nil)
 		}
 		if err != nil {
 			return errors.New("local response failed")
@@ -329,8 +371,8 @@ func (s *session) sendHTTPError(requestID string, status int, code string) error
 		BodySize: int64(len(payload))}); err != nil {
 		return err
 	}
-	return s.write(s.ctx, relayMessage{Type: "http_body", RequestID: requestID,
-		Data: base64.StdEncoding.EncodeToString(payload), Final: true})
+	return s.writeChunk(relayMessage{Type: "http_body", RequestID: requestID,
+		Final: true}, payload)
 }
 
 func strconvQuote(value string) string {
@@ -444,13 +486,13 @@ func (s *session) sendWSMessage(streamID, encoding string, payload []byte) error
 		return err
 	}
 	if len(payload) == 0 {
-		return s.write(s.ctx, relayMessage{Type: "ws_message", StreamID: streamID, MessageID: id,
-			Encoding: encoding, Data: "", Final: true})
+		return s.writeChunk(relayMessage{Type: "ws_message", StreamID: streamID, MessageID: id,
+			Encoding: encoding, Final: true}, nil)
 	}
 	for offset := 0; offset < len(payload); offset += bodyChunk {
 		end := min(offset+bodyChunk, len(payload))
-		if err := s.write(s.ctx, relayMessage{Type: "ws_message", StreamID: streamID, MessageID: id,
-			Encoding: encoding, Data: base64.StdEncoding.EncodeToString(payload[offset:end]), Final: end == len(payload)}); err != nil {
+		if err := s.writeChunk(relayMessage{Type: "ws_message", StreamID: streamID, MessageID: id,
+			Encoding: encoding, Final: end == len(payload)}, payload[offset:end]); err != nil {
 			return err
 		}
 	}
@@ -483,7 +525,7 @@ func (s *session) handleWSMessage(message relayMessage) {
 	if incoming.id != message.MessageID || incoming.encoding != message.Encoding {
 		return
 	}
-	chunk, err := base64.StdEncoding.Strict().DecodeString(message.Data)
+	chunk, err := message.chunk()
 	if err != nil || len(chunk) > bodyChunk || len(incoming.body)+len(chunk) > maxWSMessage {
 		s.dropWS(message.StreamID, websocket.StatusMessageTooBig, "invalid_message", true)
 		return

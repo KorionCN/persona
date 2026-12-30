@@ -82,12 +82,16 @@ func validateTarget(raw string) error {
 }
 
 func (c Config) agentURL() (string, error) {
+	return c.agentEndpoint("/relay/agent")
+}
+
+func (c Config) agentEndpoint(path string) (string, error) {
 	u, err := url.Parse(c.BackendURL)
 	if err != nil {
 		return "", errors.New("invalid backend")
 	}
 	u.Scheme = "wss"
-	u.Path = "/relay/agent"
+	u.Path = path
 	u.RawPath = ""
 	q := u.Query()
 	q.Set("channel", c.Channel)

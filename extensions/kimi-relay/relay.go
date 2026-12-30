@@ -13,56 +13,79 @@ import (
 )
 
 type relayMessage struct {
-	Type      string            `json:"type"`
-	Operation string            `json:"operation,omitempty"`
-	RequestID string            `json:"request_id,omitempty"`
-	StreamID  string            `json:"stream_id,omitempty"`
-	MessageID string            `json:"message_id,omitempty"`
-	Path      string            `json:"path,omitempty"`
-	Method    string            `json:"method,omitempty"`
-	Headers   map[string]string `json:"headers,omitempty"`
-	BodySize  int64             `json:"body_size,omitempty"`
-	Data      string            `json:"data,omitempty"`
-	Encoding  string            `json:"encoding,omitempty"`
-	Final     bool              `json:"final,omitempty"`
-	Status    int               `json:"status,omitempty"`
-	OK        bool              `json:"ok,omitempty"`
-	Protocol  string            `json:"protocol,omitempty"`
-	Code      int               `json:"code,omitempty"`
-	Reason    string            `json:"reason,omitempty"`
-	TS        json.RawMessage   `json:"ts,omitempty"`
-	Channel   string            `json:"channel,omitempty"`
-	RelayPath string            `json:"relay_path,omitempty"`
-	ProxyPath string            `json:"proxy_path,omitempty"`
+	HandoffID     string `json:"handoff_id,omitempty"`
+	RelayProtocol int    `json:"relay_protocol,omitempty"`
+	Aborted       bool   `json:"aborted,omitempty"`
+	payload       []byte
+	Type          string            `json:"type"`
+	Operation     string            `json:"operation,omitempty"`
+	RequestID     string            `json:"request_id,omitempty"`
+	StreamID      string            `json:"stream_id,omitempty"`
+	MessageID     string            `json:"message_id,omitempty"`
+	Path          string            `json:"path,omitempty"`
+	Method        string            `json:"method,omitempty"`
+	Headers       map[string]string `json:"headers,omitempty"`
+	BodySize      int64             `json:"body_size,omitempty"`
+	Data          string            `json:"data,omitempty"`
+	Encoding      string            `json:"encoding,omitempty"`
+	Final         bool              `json:"final,omitempty"`
+	Status        int               `json:"status,omitempty"`
+	OK            bool              `json:"ok,omitempty"`
+	Protocol      string            `json:"protocol,omitempty"`
+	Code          int               `json:"code,omitempty"`
+	Reason        string            `json:"reason,omitempty"`
+	TS            json.RawMessage   `json:"ts,omitempty"`
+	Channel       string            `json:"channel,omitempty"`
+	RelayPath     string            `json:"relay_path,omitempty"`
+	ProxyPath     string            `json:"proxy_path,omitempty"`
 }
 
-func (a *agent) runOnce(ctx context.Context) error {
-	endpoint, err := a.cfg.agentURL()
-	if err != nil {
-		return err
+func (a *agent) dialRelay(ctx context.Context, previous string) (*websocket.Conn, relayMessage, error) {
+	path, offer := "/relay/agent", "1"
+	if previous != "" {
+		path, offer = "/relay/agent/renew", previous
 	}
-	dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	endpoint, err := a.cfg.agentEndpoint(path)
+	if err != nil {
+		return nil, relayMessage{}, err
+	}
+	dialCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	headers := accessHeaders(a.cfg)
+	headers.Set("X-Persona-Relay-Protocol", "2")
+	headers.Set("X-Persona-Relay-Handoff", offer)
 	control, response, err := websocket.Dial(dialCtx, endpoint, &websocket.DialOptions{
-		HTTPClient: a.client, HTTPHeader: accessHeaders(a.cfg),
+		HTTPClient: a.client, HTTPHeader: headers,
 	})
-	cancel()
 	if response != nil && response.Body != nil {
 		_ = response.Body.Close()
 	}
 	if err != nil {
-		return errors.New("relay handshake failed")
+		return nil, relayMessage{}, errors.New("relay handshake failed")
 	}
 	control.SetReadLimit(maxControlFrame)
-	_, raw, err := control.Read(ctx)
+	kind, raw, err := control.Read(dialCtx)
 	if err != nil {
 		_ = control.CloseNow()
-		return errors.New("relay readiness failed")
+		return nil, relayMessage{}, errors.New("relay readiness failed")
 	}
 	var ready relayMessage
-	if json.Unmarshal(raw, &ready) != nil || ready.Type != "ready" || ready.Channel != a.cfg.Channel ||
+	if kind != websocket.MessageText || json.Unmarshal(raw, &ready) != nil ||
+		(ready.RelayProtocol != 0 && ready.RelayProtocol != 1 && ready.RelayProtocol != protocolV2) ||
+		(ready.HandoffID != "" && (ready.RelayProtocol != protocolV2 || !validChunkID(ready.HandoffID))) ||
+		(previous != "" && (ready.HandoffID == "" || ready.HandoffID == previous || ready.ProxyPath != "/r/"+a.cfg.Channel+"/"+a.cfg.ClientToken)) ||
+		ready.Type != "ready" || ready.Channel != a.cfg.Channel ||
 		!strings.HasPrefix(ready.ProxyPath, "/r/") || strings.ContainsAny(ready.ProxyPath, "\r\n") {
 		_ = control.CloseNow()
-		return errors.New("relay returned invalid readiness")
+		return nil, relayMessage{}, errors.New("relay returned invalid readiness")
+	}
+	return control, ready, nil
+}
+
+func (a *agent) runOnce(ctx context.Context) error {
+	control, ready, err := a.dialRelay(ctx, "")
+	if err != nil {
+		return err
 	}
 	if a.cfg.URLFile != "" {
 		clientURL := a.cfg.clientURL(ready.ProxyPath)
@@ -75,9 +98,13 @@ func (a *agent) runOnce(ctx context.Context) error {
 			return err
 		}
 	}
-	fmt.Fprintln(os.Stderr, "kimi-relay: connected")
 	session := newSession(ctx, a.cfg, a.client, control)
+	session.v2 = ready.RelayProtocol == protocolV2
+	fmt.Fprintf(os.Stderr, "kimi-relay: connected protocol=v%d\n", max(1, ready.RelayProtocol))
 	defer session.close()
+	if ready.HandoffID != "" {
+		go session.renewLoop(a, ready.HandoffID, 4*time.Minute)
+	}
 	return &sessionError{err: session.serve()}
 }
 

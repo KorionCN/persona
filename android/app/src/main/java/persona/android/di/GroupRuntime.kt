@@ -123,9 +123,11 @@ class GroupRuntime internal constructor(
         val isCenter = credentials.hubId.takeUnless { it.startsWith("legacy-") }?.let { id ->
             id == group.centerHubId
         } ?: false
-        val connection = OkHttpHubConnection(
+        val endpoints = pairingEndpoints(credentials)
+        lateinit var connection: OkHttpHubConnection
+        connection = OkHttpHubConnection(
             HubConnectionConfig(credentials.hubId.takeUnless { it.startsWith("legacy-") }, credentials.fp,
-                credentials.deviceToken, pairingEndpoints(credentials), settings.version, systemOrigins = credentials.systemOrigins.toSet(),
+                credentials.deviceToken, endpoints, settings.version, systemOrigins = credentials.systemOrigins.toSet(),
                 deviceId = credentials.deviceId,
                 clientFeatures = setOf("lock_test", "extension_operations", "extension_auth", "managers", "closeout.markdown.v1", VisualizationsFeature), build = settings.build, os = settings.os,
                 heartbeatPolicy = settings.heartbeatPolicy, members = members, center = isCenter, centerHubId = group.centerHubId,
@@ -157,6 +159,7 @@ class GroupRuntime internal constructor(
             onMemberRevoked = { hubId, ownToken -> listener.onMemberRevoked(this, hubId, ownToken) },
             ways = ways,
             access = listener::access,
+            webSocketFactory = RelaySocketFactory(endpoints.firstOrNull()?.url) { connection.http.client },
             connectOnCreation = false,
         )
         // The connection owns its dispatcher scope, so cancelling the app must close it explicitly.
