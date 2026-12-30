@@ -2107,7 +2107,6 @@ func TestEntryReflection_HealthPhraseNeverLeaks(t *testing.T) {
 		"Flags":             true, // internal flags ("secret", etc.), not returned or matched
 		"Clock":             true, // internal clock kind, not projected or matched
 		"TrustLevel":        true, // internal trust tag, not projected or matched
-		"MapSuggestion":     true, // advisory daily-map destination IDs/scope, not projected or matched
 		"ObservedUserWeeks": true, // internal week buckets, not projected or matched
 		"IngestedAt":        true, // offline evaluation timestamp, not projected or matched
 	}
@@ -2120,7 +2119,7 @@ func TestEntryReflection_HealthPhraseNeverLeaks(t *testing.T) {
 		"Chances": true, "Sessions": true, "Seed": true, "User": true,
 		"Pinned": true, "Deleted": true, "Verdicts": true, "Export": true,
 		"Leverage": true, "GuardrailExempt": true, "MemberSummary": true,
-		"Claims": true, "gen": true, "privacyHints": true,
+		"Claims": true, "gen": true, "privacyHints": true, "MapSuggestion": true,
 	}
 
 	phrases := []string{
