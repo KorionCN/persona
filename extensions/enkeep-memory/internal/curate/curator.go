@@ -141,6 +141,7 @@ type Curator struct {
 	runMu sync.Mutex
 	// fastMu serializes concurrent RunFast invocations against each other without ever contending on runMu.
 	fastMu          sync.Mutex
+	fastOuterMu     sync.Mutex   // serializes the optional yesterday + today RunFast sequence
 	fastArmRequired atomic.Bool  // one 0 -> enabled transition advances existing cursors without model calls
 	fastPending     atomic.Int64 // owner-speaking units left for the next fast run
 	fastSweptDay    string       // previous day whose unfinished fast units were checked in this process

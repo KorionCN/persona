@@ -110,7 +110,9 @@ func fastModelJudgedRequirement(e *entry.Entry) bool {
 		return false
 	}
 	switch entry.Facet(e.Facet) {
-	case entry.Interaction, entry.Tools, entry.Workflow, entry.Judgement:
+	case entry.Interaction, entry.Tools:
+		return true
+	case entry.Workflow, entry.Judgement:
 	default:
 		return false
 	}
@@ -333,8 +335,8 @@ func (c *Curator) RunFast(ctx context.Context) (int, error) {
 	if c.Model == nil {
 		return 0, nil
 	}
-	c.fastMu.Lock()
-	defer func() { c.fastMu.Unlock() }()
+	c.fastOuterMu.Lock()
+	defer c.fastOuterMu.Unlock()
 
 	now := c.now()
 	today := now.In(c.loc()).Format("2006-01-02")
@@ -371,6 +373,13 @@ func (c *Curator) runFastDay(ctx context.Context, now time.Time, day, today stri
 	if c.Model == nil {
 		return 0, nil
 	}
+	c.fastMu.Lock()
+	locked := true
+	defer func() {
+		if locked {
+			c.fastMu.Unlock()
+		}
+	}()
 	nowRFC := now.UTC().Format(time.RFC3339)
 
 	base := c.snapshotForFast()
@@ -768,6 +777,10 @@ func (c *Curator) runFastDay(ctx context.Context, now time.Time, day, today stri
 	if fn := c.liveDeltaChangeHook(); fn != nil {
 		fn()
 	}
+	// Phase 2 and other claim-epoch writers use TryLock(fastMu) to serialize
+	// with fast commits. Release it before the opportunistic drain, as before.
+	c.fastMu.Unlock()
+	locked = false
 
 	// Step B: Opportunistic non-blocking drain ONLY when idle (both runMu and St.Lock immediately free).
 	// If Daily/Weekly holds runMu, return immediately; LiveDelta already serves all exits and will be

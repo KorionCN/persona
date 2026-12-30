@@ -214,8 +214,8 @@ func TestRunFastSkipsSaveWhenUnchanged(t *testing.T) {
 		t.Fatalf("state.json was unexpectedly rewritten when nothing changed: err=%v mtime=%v want=%v", err, fi.ModTime(), past)
 	}
 
-	// Appending a new non-cue line advances fast-seen.json while keeping state.json writes at 0.
-	write(day, "# 2026-11-09\n\n- 09:00 我: 看看日志\n- 09:01 助手: 好的\n- 09:02 我: 知道了\n")
+	// Appending a new assistant line advances fast-seen.json while keeping state.json writes at 0.
+	write(day, "# 2026-11-09\n\n- 09:00 我: 看看日志\n- 09:01 助手: 好的\n- 09:02 助手: 知道了\n")
 	if fx, err = kbsrc.LoadFixture(dir); err != nil {
 		t.Fatal(err)
 	}

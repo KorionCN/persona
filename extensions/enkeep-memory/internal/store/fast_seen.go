@@ -17,15 +17,23 @@ import (
 // adjacent dates. The fast lane may finish yesterday after midnight while also
 // retaining today's cursors; older day keys can be dropped.
 func FastSeenKeyRetained(key, day string) bool {
-	if key == "" || !strings.Contains(key, "@") {
+	if key == "" {
 		return true
+	}
+	at := strings.LastIndex(key, "@")
+	if at < 0 {
+		return true
+	}
+	stamp := key[at+1:]
+	if _, err := time.Parse("2006-01-02", stamp); err != nil {
+		return true // control key without a day suffix
 	}
 	d, err := time.Parse("2006-01-02", day)
 	if err != nil {
-		return strings.HasSuffix(key, "@"+day)
+		return stamp == day
 	}
 	for delta := -1; delta <= 1; delta++ {
-		if strings.HasSuffix(key, "@"+d.AddDate(0, 0, delta).Format("2006-01-02")) {
+		if stamp == d.AddDate(0, 0, delta).Format("2006-01-02") {
 			return true
 		}
 	}

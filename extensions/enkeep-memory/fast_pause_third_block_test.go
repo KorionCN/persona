@@ -32,7 +32,7 @@ func TestFastRunsWhileBackgroundPausedOnlyWhenItsOwnSwitchIsOn(t *testing.T) {
 			cfg.BackfillDays = 0
 			a := newApp()
 			a.c = &curate.Curator{St: st, Cfg: cfg, Loc: time.UTC, Now: func() time.Time { return now }, Live: &curate.Live{}}
-			a.fastStartupDelay = 0
+			a.fastStartupDelay = time.Millisecond
 			a.fastRunTimeout = 5 * time.Second
 			var calls atomic.Int32
 			a.fastRun = func(context.Context) error {

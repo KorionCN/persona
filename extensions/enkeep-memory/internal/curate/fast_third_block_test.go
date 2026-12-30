@@ -225,6 +225,9 @@ func TestFastAfterMidnightSkipsDayWithoutFastActivity(t *testing.T) {
 func TestFastAfterMidnightFinishesPreviousDayBeforeToday(t *testing.T) {
 	c, st, m, _, _ := newFastOwnerCurator(t, norm.Me, "The report should end after the result.")
 	st.Lock()
+	if st.S.FastSeen == nil {
+		st.S.FastSeen = map[string]int{}
+	}
 	st.S.FastSeen[fastActivePrefix+"2026-11-09"] = 1
 	st.Unlock()
 	c.Now = func() time.Time { return time.Date(2026, 11, 10, 0, 5, 0, 0, time.UTC) }

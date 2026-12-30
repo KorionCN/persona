@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/kbsrc"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/ledger"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/model"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/schema"
@@ -112,8 +113,20 @@ func TestFastRequirementReachesCorrectionListFromRealTool(t *testing.T) {
 		t.Fatalf("suggestion before daily map must be empty with a reason: %s", text)
 	}
 
-	if _, err := a.runLedgerMap(context.Background(), "2026-11-09", true, true); err != nil {
-		t.Fatalf("daily ledger map: %v", err)
+	correctionID := out.Items[0].CorrectionID
+	for i := 0; i < 2; i++ {
+		if _, err := a.runLedgerMap(context.Background(), "2026-11-09", true, true); err != nil {
+			t.Fatalf("daily ledger map %d: %v", i+1, err)
+		}
+	}
+	var mappedRuleID string
+	for id, r := range a.ledgerSnapshot().Rules {
+		if r.Status == ledger.StatusHard || r.ConfirmedBy == ledger.ConfirmedBySupervisor {
+			t.Fatalf("daily mapping promoted pending correction without supervisor: %s status=%s by=%s", id, r.Status, r.ConfirmedBy)
+		}
+		if mappedRuleID == "" {
+			mappedRuleID = id
+		}
 	}
 	text, err = a.callTool(context.Background(), "enkeep_correction_list", raw)
 	if err != nil {
@@ -133,5 +146,18 @@ func TestFastRequirementReachesCorrectionListFromRealTool(t *testing.T) {
 	}
 	if action, _ := mapped.Items[0].Suggestion["action"].(string); action != "new" && action != "merge" {
 		t.Fatalf("unexpected suggestion action: %s", text)
+	}
+	if mappedRuleID == "" {
+		t.Fatal("daily map did not create or attach a ledger rule")
+	}
+	rev := a.ledgerSnapshot().Rules[mappedRuleID].Revision
+	if _, err := callDecide(a, dispositionDecision{
+		Action: "harden", RuleID: mappedRuleID, CorrectionIDs: []string{correctionID}, ExpectedRevision: &rev,
+	}); err != nil {
+		t.Fatalf("supervisor harden: %v", err)
+	}
+	r := a.ledgerSnapshot().Rules[mappedRuleID]
+	if r.Status != ledger.StatusHard || r.ConfirmedBy != ledger.ConfirmedBySupervisor {
+		t.Fatalf("supervisor decision did not enter long-term ledger: %+v", r)
 	}
 }
