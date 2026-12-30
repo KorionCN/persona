@@ -51,7 +51,7 @@ func (n *Node) openAssistantCodex(ctx context.Context, c *nodeassistant.CodexCon
 	timing.Mark("codex_initialized", true)
 	home := canonicalCodexHome(initialHome, n.home)
 	if link.ResumeHome != "" && home != link.ResumeHome {
-		return errors.New("Codex did not attest the expected home")
+		return nodeassistant.CodexHomeMismatch(ctx)
 	}
 	if c.Process().StartedWith().Agent == "codex" && !resume && n.codices != nil &&
 		(home == "" || n.sessionScope != nil && !sameScopePath(home, n.sessionScope.codex)) {
