@@ -58,6 +58,7 @@ import { UrgentCallSettingsPage } from './UrgentCallSettingsPage';
 import { LabsSettingsPage } from './LabsSettingsPage';
 import { AssistantWatchesPage } from './AssistantWatchesPage';
 import { InboxTwinSettingsPage } from './settings/InboxTwinSettingsPage';
+import { MachineScreenActionRow } from './settings/MachineScreenActionRow';
 import { isInboxTwinSettingsRoute, parseInboxTwinRouteManager } from '../core/InboxTwinSettings';
 import { IntegrationsV2Page } from './IntegrationsV2Page';
 import { SettingsV2View } from './SettingsV2View';
@@ -1555,11 +1556,12 @@ export struct SettingsPage {
                 .onClick(() => { const row = this.screenMachine(); if (this.active && row) this.onNewSession(row); })
             }
             if (this.canOpenScreen()) ListItem() {
-              Button(tr('computer_screen_open')).attributeModifier(ButtonStyles.secondary).width('100%')
-                .onClick(() => {
+              MachineScreenActionRow({
+                onOpenScreen: () => {
                   const row = this.screenMachine();
                   if (row && this.canOpenScreen()) this.onComputer(row);
-                }).id('machines.screen')
+                }
+              })
             }
           }
           if (this.machineOwner && this.management.canRenameMachine(this.machineOwner, this.machineRow()!)) {
@@ -5411,6 +5413,7 @@ export struct SettingsPage {
       else if (this.page === '' || this.page === 'settings_v2' || isSettingsV2CategoryPage(this.page)) {
         SettingsV2View({
           model: this.model,
+          active: this.active,
           category: parseSettingsV2CategoryPage(this.page),
           onOpen: (targetPage: string) => this.onOpen(targetPage),
           onPair: () => this.onPair(),

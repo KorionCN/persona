@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
@@ -36,7 +37,7 @@ func needsUserWakeEligible(t Todo) bool {
 // needsUserRoundKey returns a stable identifier for t's currently open needs_user round, truncated to microsecond
 // precision so keys stay identical across Postgres round-trips and restarts.
 func (s *Service) needsUserRoundKey(t Todo) string {
-	if a, ok := s.askCopy(t.ID); ok && decideAsk(&a) && a.AcceptedAt.IsZero() && !a.AskedAt.IsZero() && !acceptAskStale(&a, t) {
+	if a, ok := s.accept.Ask(t.ID); ok && a.IsDecision() && a.AcceptedAt.IsZero() && !a.AskedAt.IsZero() && !a.Stale(taskFacts(t)) {
 		return a.AskedAt.UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano)
 	}
 	if r := triageLatestReview(t.Supervision); r != nil && r.Verdict == reviewNeedsUser && !r.At.IsZero() {
@@ -53,7 +54,7 @@ func (s *Service) needsUserRoundKey(t Todo) string {
 
 // pendingNeedsUserSummary returns a concise read-only summary (question, recommendation) of t's open needs_user ask.
 func (s *Service) pendingNeedsUserSummary(t Todo) (question, recommend string) {
-	if a, ok := s.askCopy(t.ID); ok && decideAsk(&a) && a.AcceptedAt.IsZero() && !acceptAskStale(&a, t) {
+	if a, ok := s.accept.Ask(t.ID); ok && a.IsDecision() && a.AcceptedAt.IsZero() && !a.Stale(taskFacts(t)) {
 		question = clip(oneLine(cmp.Or(a.Reason, a.Changed)), 240)
 		recommend = clip(oneLine(a.Recommend), 120)
 	}
@@ -139,9 +140,11 @@ func (s *Service) needsUserExternalInfoStillHolds(ctx context.Context, t Todo, g
 	if delivers && g.PRURL != "" {
 		delivers, err = s.stageDelivery(ctx, t.ID, g.PRURL)
 	}
-	if foreign := false; delivers && g.Inbox != nil {
-		foreign, err = s.inboxForeignPRChecked(ctx, t, g.Inbox.Item, s.inboxItemLinksNow(g.Inbox.Item, g.Inbox.URL, g.Inbox.PRs...))
-		delivers = !foreign && err == nil
+	if delivers && g.Inbox != nil {
+		delivers, err = s.inboxItemSendable(ctx, t, g.Inbox)
+		if err != nil {
+			return false, err
+		}
 	}
 	if round := "@round:" + s.needsUserRoundKey(t); !delivers || g.PREventID == "" {
 		return delivers && strings.HasSuffix(g.Key, round), err
@@ -165,15 +168,15 @@ func (s *Service) needsUserExternalInfoEntry(ctx context.Context, t Todo, source
 
 // hasOpenNeedsUserAsk reports whether t currently has an unanswered owner decision card.
 func (s *Service) hasOpenNeedsUserAsk(t Todo) bool {
-	a, ok := s.askCopy(t.ID)
-	return ok && decideAsk(&a) && a.AcceptedAt.IsZero() && !acceptAskStale(&a, t)
+	a, ok := s.accept.Ask(t.ID)
+	return ok && a.IsDecision() && a.AcceptedAt.IsZero() && !a.Stale(taskFacts(t))
 }
 
 // maybeWakeNeedsUserForPR checks newly observed PR status facts for an open task in reviewNeedsUser and emits
 // idempotent wakes for meaningful external updates (merged, closed, approved, changes_requested, CI transitions,
 // conflicts) without touching the pending needs_user card. Returns true when a merged PR was owned by an open
 // needs_user ask card so applyPRStatus does not double-emit sigPRMerged for the same merge (#13100, #13112).
-func (s *Service) maybeWakeNeedsUserForPR(ctx context.Context, t Todo, prev *TodoPRStatus, status TodoPRStatus, wake func(superviseSignal)) bool {
+func (s *Service) maybeWakeNeedsUserForPR(ctx context.Context, t Todo, prev *stages.TodoPRStatus, status stages.TodoPRStatus, wake func(superviseSignal)) bool {
 	if !needsUserWakeEligible(t) {
 		return false
 	}
@@ -216,11 +219,11 @@ func (s *Service) maybeWakeNeedsUserForPR(ctx context.Context, t Todo, prev *Tod
 		reviewChanged := prev == nil ||
 			prev.Review != "approved" ||
 			(status.HeadOID != "" && prev.HeadOID != status.HeadOID) ||
-			(status.submittedReview.ID > 0 && status.submittedReview.ID != prev.submittedReview.ID)
+			(status.SubmittedReview.ID > 0 && status.SubmittedReview.ID != prev.SubmittedReview.ID)
 		if reviewChanged {
 			key := "pr:" + normURL + ":approved@" + headPart
-			if status.submittedReview.ID > 0 {
-				key += fmt.Sprintf(":rev:%d", status.submittedReview.ID)
+			if status.SubmittedReview.ID > 0 {
+				key += fmt.Sprintf(":rev:%d", status.SubmittedReview.ID)
 			}
 			summary := fmt.Sprintf("PR %s was approved (checks: %s).", status.URL, cmp.Or(status.Checks, "none"))
 			emit(summary, key)
@@ -232,21 +235,21 @@ func (s *Service) maybeWakeNeedsUserForPR(ctx context.Context, t Todo, prev *Tod
 			prev.Review != "changes_requested" ||
 			(status.HeadOID != "" && prev.HeadOID != status.HeadOID) ||
 			(status.ChangesRequestedAt != nil && (prev.ChangesRequestedAt == nil || !status.ChangesRequestedAt.Equal(*prev.ChangesRequestedAt))) ||
-			(status.actionableReview.ID > 0 && status.actionableReview.ID != prev.actionableReview.ID)
+			(status.ActionableReview.ID > 0 && status.ActionableReview.ID != prev.ActionableReview.ID)
 		if reviewChanged {
 			key := "pr:" + normURL + ":changes_requested@" + headPart
 			switch {
-			case status.actionableReview.ID > 0:
-				key += fmt.Sprintf(":rev:%d", status.actionableReview.ID)
+			case status.ActionableReview.ID > 0:
+				key += fmt.Sprintf(":rev:%d", status.ActionableReview.ID)
 			case status.ChangesRequestedAt != nil:
 				key += ":" + status.ChangesRequestedAt.UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano)
 			}
 			summary := fmt.Sprintf("PR %s has changes requested", status.URL)
-			if status.actionableReview.Author != "" {
-				summary += " by " + status.actionableReview.Author
+			if status.ActionableReview.Author != "" {
+				summary += " by " + status.ActionableReview.Author
 			}
-			if status.actionableReview.Body != "" {
-				summary += ": " + clip(oneLine(status.actionableReview.Body), 240)
+			if status.ActionableReview.Body != "" {
+				summary += ": " + clip(oneLine(status.ActionableReview.Body), 240)
 			} else {
 				summary += "."
 			}

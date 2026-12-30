@@ -433,17 +433,27 @@ describe("InterfaceLayout composition-root reconciliation & pure model", () => {
     );
     const validCategories = new Set(Object.values(SETTINGS_CATEGORY_GROUPS).flat());
 
-    expect(WORKBENCH_REGIONS.length).toBe(59);
+    expect(WORKBENCH_REGIONS.length).toBe(70);
     for (const id of [
       "core/conversation.header-actions",
       "core/conversation.header-overflow",
       "core/settings.meeting-auto-join",
+      "core/composer.attachment-preview-tools",
+      "core/message.attachment-actions",
+      "core/conversation.side-chat-actions",
+      "core/conversation.search-topics-and-pins",
+      "core/extensions.published-pages-toolbar",
+      "core/knowledge.toolbar",
+      "core/execution.pool-studio-actions",
+      "core/devices.screen-sharing-toolbar",
+      "core/shell.desktop-and-spatial-chrome",
       "core/agents.launch-bar",
       "core/composer.trailing-actions",
       "core/composer.draft-tools",
       "core/composer.attachments-menu",
       "core/conversation.checkpoint-fork",
       "core/conversation.background-drawer",
+      "core/conversation.queue-wait",
       "core/conversation.rewind",
       "core/conversation.compact-window",
       "core/model.agy-accounts",
@@ -518,6 +528,7 @@ describe("InterfaceLayout composition-root reconciliation & pure model", () => {
       "core/tasks.role-pipeline": "hidden",
       "core/tasks.story-diagram": "hidden",
       "core/tasks.story-claim-link": "hidden",
+      "core/tasks.agent-steps": "hidden",
       "core/tasks.watch-info": "pinned",
     });
     const footerRegion = WORKBENCH_REGIONS.find((r) => r.id === "core/message.footer")!;
@@ -1349,7 +1360,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     // the 4 module-only regions (online-meetings/recording, health-starter/health,
     // direction-okr/task-workspace, meeting-auto-join/lark) stay hidden when their modules are not registered/enabled.
     // composer.trailing-actions stays visible because the quota ring has no module dependency.
-    // Filter to "agents" narrows to 6 regions, and "workspace" narrows to 18 enabled regions.
+    // Filter to "agents" narrows to 6 regions, and "workspace" narrows to 22 enabled regions.
     expect(host.querySelectorAll("[data-feed-slot]")).toHaveLength(WORKBENCH_REGIONS.length - 4 + 1);
     await act(async () => {
       host.querySelector<HTMLButtonElement>('[data-feed-filter="agents"]')!.click();
@@ -1360,7 +1371,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
       host.querySelector<HTMLButtonElement>('[data-feed-filter="workspace"]')!.click();
     });
     await flush();
-    expect(host.querySelectorAll("[data-feed-slot]")).toHaveLength(18);
+    expect(host.querySelectorAll("[data-feed-slot]")).toHaveLength(23);
 
     // Expand "More" (collapsed by default to match real Sidebar 1:1), then click nav:kb -> opens Notion 36px FloatBar portaled to document.body
     const moreToggle1 = host.querySelector<HTMLButtonElement>('[data-preview-more-toggle="true"]');
@@ -2604,7 +2615,8 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     // Agent session snooze (core/agents.row-snooze + core/navigation.sidebar-agents-snoozed, #44352) adds two opt-in hidden entries.
     // Per-turn referenced memories capsule (core/message.turn-memory, #45551) adds one opt-in hidden entry.
     // Decision custom reply image picker button (core/conversation.decision-reply-images, #45841) adds one opt-in hidden entry.
-    expect(hiddenToggle.querySelector('[data-testid="uil-hud-hidden-count"]')?.textContent).toBe("85");
+    // The Steps section of task detail (core/tasks.agent-steps, #49376) adds one opt-in hidden entry.
+    expect(hiddenToggle.querySelector('[data-testid="uil-hud-hidden-count"]')?.textContent).toBe("87");
     expect(host.querySelector('[data-vis-btn="core/agents.worktree-project-groups:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/conversation.new-segment:more"]')?.getAttribute("aria-pressed")).toBe("true");
     // Auto Rename, the row direction badge, the direction view switcher, inbox hand-off images, decision reply images, Keep in Unread, Select, and Snooze are all opt-in.

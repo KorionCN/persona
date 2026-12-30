@@ -13,7 +13,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -193,7 +195,7 @@ func TestConversationSendTurningIdleDuringEnqueueDrainsImmediately(t *testing.T)
 	})
 }
 
-// When a turn starts and finishes while b.draining[id] is still active for the preceding message, the next queued
+// When a turn starts and finishes while b.sending.Sending(id) is still active for the preceding message, the next queued
 // message must drain immediately once the in-flight drain finishes rather than waiting forever for another list edge.
 func TestFastTurnEndingDuringDrainDrainsNextQueuedMessage(t *testing.T) {
 	s, f := newQuietService(t)
@@ -363,7 +365,7 @@ func TestDigestRetriesAdvanceIdleRelaysAcrossTurns(t *testing.T) {
 			ctx := context.Background()
 			row := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusWorking}
 			f.setSessions("server", row)
-			if err := s.applyPRStatus(ctx, task, TodoPRStatus{URL: task.PRURL, State: "open", HeadOID: "head-idle-relay", Conflicts: true, CheckedAt: time.Now()}); err != nil {
+			if err := s.applyPRStatus(ctx, task, stages.TodoPRStatus{URL: task.PRURL, State: "open", HeadOID: "head-idle-relay", Conflicts: true, CheckedAt: time.Now()}); err != nil {
 				t.Fatal(err)
 			}
 			g, ok := pendingPRConflict(s, task.ID)
@@ -467,7 +469,7 @@ func TestRefusalClosesAssistantConversationsOnly(t *testing.T) {
 		{SessionID: "agent", Cwd: "/home/u/trip", TurnError: "The model's safeguards flagged this request."}})
 	s, _ := newQuietServiceWithOpts(t, nil, shortSuperviseTimings, Options{Devices: d})
 	stopHolds(t, s)
-	s.originSet(t.Context(), "server", "own-folder", OriginUser, "", "")
+	s.originSet(t.Context(), "server", "own-folder", conversationhistory.OriginUser, "", "")
 	if own, agent := s.refusalCloses(t.Context(), "server", "own-folder"), s.refusalCloses(t.Context(), "server", "agent"); !own || agent {
 		t.Fatalf("closed: the conversation in its own folder %v, the ordinary Agent %v", own, agent)
 	}

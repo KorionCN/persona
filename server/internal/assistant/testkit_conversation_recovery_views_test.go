@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -15,10 +16,14 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/readiness"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
+	"github.com/nwverse/persona/server/internal/assistant/startdefaults"
 	"github.com/nwverse/persona/server/internal/assistant/tonecards"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -489,7 +494,7 @@ type ownerBuiltinPrepareResult struct {
 	err  error
 }
 
-func prepareOwnerBuiltins(t *testing.T, s *Service, book *ownerActionBook, items []map[string]any, allow bool) (ownerActionBatch, string, []proto.Interaction) {
+func prepareOwnerBuiltins(t *testing.T, s *Service, book *ownerActionBook, items []map[string]any, allow bool, reason ...string) (ownerActionBatch, string, []proto.Interaction) {
 	t.Helper()
 	args := managedJSON(t, map[string]any{"items": items})
 	done := make(chan ownerBuiltinPrepareResult, 1)
@@ -525,7 +530,7 @@ func prepareOwnerBuiltins(t *testing.T, s *Service, book *ownerActionBook, items
 	if batchCard.ID == "" {
 		t.Fatalf("no built-in batch card: %+v", cards)
 	}
-	if err := s.resolveApproved(context.Background(), batchCard.ID, proto.Resolution{Allow: &allow}, nil); err != nil {
+	if err := s.resolveApproved(context.Background(), batchCard.ID, proto.Resolution{Allow: &allow, Message: strings.Join(reason, "")}, nil); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -623,12 +628,7 @@ func ownerActionPoll(t *testing.T, timeout time.Duration, check func() bool) boo
 }
 
 func putOwnerReplyPending(s *Service, ix proto.Interaction) {
-	s.fleet.mu.Lock()
-	if s.fleet.interactions == nil {
-		s.fleet.interactions = map[string]*pending{}
-	}
-	s.fleet.interactions[ix.ID] = &pending{ix: ix, done: make(chan proto.Resolution, 1)}
-	s.fleet.mu.Unlock()
+	pendCard(s, cardbooktest.Card{Ix: ix})
 }
 
 func ownerReplyBatchIX(batch ownerActionBatch) proto.Interaction {
@@ -904,13 +904,23 @@ func (s *Service) deliverRelay(ctx context.Context, machine, to string, msg rela
 func drainingNow(s *Service, id string) bool {
 	s.relays.mu.Lock()
 	defer s.relays.mu.Unlock()
-	return s.relays.draining[id]
+	return s.relays.sending.Sending(id)
+}
+
+// markSending has the first message of id's queue on its way; the caller holds the lock.
+func markSending(b *relayBook, id string) {
+	relay.Begin(&b.sending, id, append(slices.Clone(b.st.Queue[id]), relayMsg{}), 0)
+}
+
+// relayFacts is what the relay remembers of its tries; the caller holds the lock.
+func relayFacts(s *Service) db.DeliveryTries {
+	return s.relays.tries.Snapshot(time.Time{}, math.MaxInt, math.MaxInt)
 }
 
 func drainFinished(s *Service, id string) bool {
 	s.relays.mu.Lock()
 	defer s.relays.mu.Unlock()
-	return !s.relays.draining[id] && s.relays.drainActive[id] == 0
+	return !s.relays.sending.Sending(id) && s.relays.inflightCount.Load() == 0
 }
 
 func drainRelayTest(t *testing.T, s *Service, c proto.Session) {
@@ -1010,21 +1020,7 @@ func quiesceRelaysBeforeRestore(t testing.TB, s *Service) {
 	t.Helper()
 	t.Cleanup(func() {
 		stopRelayCallbacks(&s.relays)
-		waitFor(t, "relay drains to finish", func() bool {
-			s.relays.mu.Lock()
-			defer s.relays.mu.Unlock()
-			for _, active := range s.relays.draining {
-				if active {
-					return false
-				}
-			}
-			for _, count := range s.relays.drainActive {
-				if count > 0 {
-					return false
-				}
-			}
-			return true
-		})
+		waitFor(t, "relay drains to finish", func() bool { return s.relays.inflightCount.Load() == 0 })
 	})
 }
 
@@ -1216,7 +1212,7 @@ func saveTiers(t *testing.T, s *Service, tiers map[string]models.ModelTier) {
 // fullDefaults asks for everything: ultracode, effort max, a goal from done_when, and these presets in order.
 func fullDefaults(presets ...string) StartDefaults {
 	on := true
-	d := StartDefaults{Ultracode: &on, Effort: "max", Goal: GoalFromDoneWhen, By: "Example"}
+	d := StartDefaults{Ultracode: &on, Effort: "max", Goal: startdefaults.GoalFromDoneWhen, By: "Example"}
 	for _, p := range presets {
 		d.Presets = append(d.Presets, PresetChoice{Name: p})
 	}
@@ -1457,7 +1453,7 @@ func launcherRetryHub(t *testing.T) (*Service, *fakeHub) {
 	f.launcherList = []proto.Launcher{{Name: "work"}, {Name: "work2"}, {Name: "cx", Agent: "codex"}}
 	f.checks = map[string]proto.LauncherCheck{}
 	f.hello.Agents.LauncherHealth.Enabled = new(true)
-	f.settings = &Settings{Timezone: "Asia/Shanghai"}
+	f.settings = &Settings{Zone: timezone.Named("Asia/Shanghai")}
 	return newStorelessService(t, f), f
 }
 
@@ -1492,7 +1488,7 @@ func failOnWork(t *testing.T, s *Service, f *fakeHub, failure error, writable ..
 // retryMoves reports whether conversation's feed records a move of todo's start from launcher from to launcher to.
 func retryMoves(s *Service, conversation, todo, from, to string) bool {
 	items, _, _ := s.feed(context.Background(), conversation, time.Time{})
-	return slices.ContainsFunc(items, func(it FeedItem) bool {
+	return slices.ContainsFunc(items, func(it assistantwire.FeedItem) bool {
 		var b startRemedyBody
 		_ = json.Unmarshal(it.Body, &b)
 		return it.Kind == feedStartRemedy && it.Ref == todo && b.LauncherFrom == from && b.LauncherTo == to
@@ -1546,7 +1542,7 @@ func styleFleet(s *Service, machine string, list ...proto.Session) *fleetDevs {
 	s.devs = &styleNodes{fleetDevs: fd}
 	m, _ := s.fleetMachine(machine)
 	for i := range list {
-		list[i].Cwd, list[i].Assistant = m.assistantCwd(), true
+		list[i].Cwd, list[i].Assistant = m.AssistantCwd(), true
 	}
 	fd.setSessions(machine, list)
 	storeToneSentinels(s)

@@ -251,7 +251,7 @@ func (r *Registry) commitPlan(ctx context.Context, id, previewID, digest string,
 			}
 		}
 		if plan.old != nil && plan.old.Record.ID != plan.row.ID {
-			if err = r.mayRemove(ctx, plan.old.Record.ID); err != nil {
+			if err = r.mayRemove(ctx, plan.old.Record); err != nil {
 				return nil, nil, err
 			}
 		}
@@ -702,6 +702,11 @@ func (r *Registry) validatePlan(ctx context.Context, id, previewID, digest strin
 	held := repositoryHostsOf(combined)
 	for _, plan := range plans {
 		m := plan.preview.Manifest
+		if p := combined[m.ID]; p.Record.Enabled {
+			if err := exclusiveConflict(combined, p.Manifest); err != nil {
+				return nil, err
+			}
+		}
 		if errs := claimClashes(m, owners); len(errs) > 0 {
 			return nil, errors.Join(errs...)
 		}

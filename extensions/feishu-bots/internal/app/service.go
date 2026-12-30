@@ -648,10 +648,10 @@ func (s *Service) onFeishuPayload(ctx context.Context, runner *botRunner, payloa
 	case "vc.bot.meeting_ended_v1":
 		if ev, err := feishu.ParseMeetingEndedEvent(env.Event); err == nil && mgr != nil {
 			if ev.MeetingID != "" {
-				mgr.OnMeetingEnded(ev.MeetingID)
+				mgr.OnMeetingEndedForBot(botID, ev.MeetingID)
 			}
 			if ev.MeetingNo != "" {
-				mgr.OnMeetingEnded(ev.MeetingNo)
+				mgr.OnMeetingEndedForBot(botID, ev.MeetingNo)
 			}
 		}
 		return nil, nil
@@ -738,7 +738,7 @@ func (s *Service) handleMessageEvent(runner *botRunner, ev feishu.MessageEvent) 
 	}
 
 	isDM := ev.Message.ChatType == "p2p"
-	isOwner := cfg.OwnerOpenID == "" || senderOpenID == cfg.OwnerOpenID
+	isOwner := ev.Sender.SenderType == "user" && strings.TrimSpace(cfg.OwnerOpenID) != "" && senderOpenID == cfg.OwnerOpenID
 
 	// Slash commands (always owner-only).
 	if isOwner && (isDM || mentionedBot) && strings.HasPrefix(text, "/") {

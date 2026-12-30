@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/feishutier"
 	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -39,7 +40,7 @@ func (s *Service) feishuPushToldFor(ctx context.Context, notifID, machine, sessi
 	receipt := assistantwire.LarkPushCopy{
 		Started: func() { started = true; r.Going(pushgrade.Copy{Channel: channel.Feishu}) },
 		Delivered: func() {
-			s.markPushed(channel.Feishu, machine, session)
+			s.channels().Pushed(channel.Feishu, machine, session)
 			s.markNotificationFeishuCopied(notifID)
 			r.Went(channel.Feishu, nil)
 		},
@@ -75,7 +76,7 @@ func (s *Service) larkReminder(ctx context.Context, to assistantwire.SessionRef,
 			}
 			return noticeTitle, noticeBody, true
 		},
-		Delivered: func() { s.markPushed(channel.Feishu, to.MachineID, to.SessionID) },
+		Delivered: func() { s.channels().Pushed(channel.Feishu, to.MachineID, to.SessionID) },
 	}
 	if todo.RemindAt != nil {
 		at := *todo.RemindAt
@@ -109,7 +110,7 @@ func (s *Service) feishuMirrorChecked(ctx context.Context, machine, session stri
 		task = s.taskOfConversation(ctx, machine, session)
 	}
 	group := schedule.IsFeishuDelivery(delivery)
-	if !(main && f.Sync || task != "" && (f.Pushes || group)) || f.Pushes && !group && s.pushedLately(channel.Feishu, machine, session) {
+	if !(main && f.Sync || task != "" && (f.Pushes || group)) || f.Pushes && !group && s.channels().PushedLately(channel.Feishu, machine, session) {
 		return
 	}
 	// Enforce the push: "asked" zero-noise contract here as well as in channelTurnEnded so direct
@@ -143,7 +144,7 @@ func (s *Service) feishuMirrorChecked(ctx context.Context, machine, session stri
 		}
 	}
 	to := s.larkMirror(machine, session, label, main, answer, turn, delivery)
-	mt := assistantwire.LarkMirrorTurn{Asked: asked, Question: clip(oneLine(stripContext(asked)), 80), Answer: answer, Turn: turn}
+	mt := assistantwire.LarkMirrorTurn{Asked: asked, Question: channelpace.MirrorQuestion(asked), Answer: answer, Turn: turn}
 	// Feishu-PR1: routine task results coalesce; decisions/errors and the kill switch stay on Mirror.
 	if !main && !group && s.taskDigestTier(ctx, sess, answer).Coalesce() {
 		layer.TaskDigestMirror(ctx, to, mt)
@@ -167,7 +168,7 @@ func (s *Service) larkMirror(machine, session, label string, main bool, answer, 
 			if group && s.schedule().MayBeMain(ctx, session) || s.quietTaskTurn(ctx, machine, session) {
 				return false
 			}
-			if pushes && !group && s.pushedLately(channel.Feishu, machine, session) {
+			if pushes && !group && s.channels().PushedLately(channel.Feishu, machine, session) {
 				return false
 			}
 			_, current, last, ok := s.channelLastTurnOf(ctx, machine, session)
@@ -198,7 +199,7 @@ func (s *Service) feishuAgentDone(machine string, sess proto.Session, head, text
 		var storyText, taskLink string
 		if task, found := s.taskOf(ctx, s.canonical(machine), session); found {
 			story := taskWorkspaceOf(s).TaskStoryNotice(ctx, journeyTodo{t: s.withBrief(task)})
-			if story != nil && !s.askPolicyBlocked(ctx, task, &acceptAsk{Reason: text, Story: story}) {
+			if story != nil && !s.askPolicyBlocked(ctx, task, &acceptance.Ask{Reason: text, Story: story}) {
 				storyText, taskLink = story.Text(s.botLang(ctx)), todoLink(s.webBase(ctx), task.ID)
 			}
 		}

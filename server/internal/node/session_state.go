@@ -16,19 +16,23 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
-	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 // stateFile remembers which sessions Persona started and with which launcher. It lives in the hub's Postgres:
 // loaded with `state.load` when the node starts and written through with `state.put` events. A session in Sessions
-// is Persona's (takesReport, close and decorate's StartedByPersona go by that): what the node only observes of the
+// is Persona's (takesReport, close and decorateIn's StartedByPersona go by that): what the node only observes of the
 // user's own sessions never goes in (ultracode.go keeps that in memory, #5510).
 type stateFile struct {
 	// persistMu orders each snapshot and Sessions mutation with its persist callback. Acquire it before mu and release
@@ -165,6 +169,7 @@ type sessionState struct {
 	PlanThen                 string `json:"plan_then"`
 	PlanSelfEntered          bool   `json:"plan_self_entered,omitempty"`
 	DispatchReadonly         bool   `json:"dispatch_readonly,omitempty"` // hub-resolved readonly capability; survives resume/switch
+	SkipLiveReplies          bool   `json:"skip_live_replies,omitempty"`
 	EnforceReadonlyRuntime   string `json:"enforce_readonly_runtime,omitempty"`
 	EnforceReadonlyOSSandbox bool   `json:"enforce_readonly_os_sandbox,omitempty"`
 	AppMode                  string `json:"app_mode,omitempty"`
@@ -186,7 +191,7 @@ type sessionState struct {
 	Compaction *proto.Compaction `json:"compaction,omitempty"`
 	// AutomaticCompacts binds Persona requests to exact transcript boundary IDs.
 	// Emit null when cleared; omission belongs to older nodes and preserves persisted provenance.
-	AutomaticCompacts []automaticCompact `json:"automatic_compacts"`
+	AutomaticCompacts []recordwire.AutomaticCompact `json:"automatic_compacts"`
 	// RecoveryPending survives restarts until an input carrying this checkpoint is delivered.
 	RecoveryPending     string                       `json:"recovery_pending,omitempty"`
 	RecoveryHookPending bool                         `json:"recovery_hook_pending,omitempty"`
@@ -194,14 +199,14 @@ type sessionState struct {
 	CompactProfile      compaction.CompactionProfile `json:"compact_profile,omitzero"`
 	CompactInstructions string                       `json:"compact_instructions,omitempty"`
 	// IdleCompaction is the main chat's user-idle clock and unattended compaction latch.
-	IdleCompaction *idleCompactionState `json:"idle_compaction,omitempty"`
+	IdleCompaction *recordwire.IdleCompactionState `json:"idle_compaction,omitempty"`
 	// AgyIdleUncompactable marks an Antigravity session whose idle auto-compaction hit a permanent unreadable/missing
 	// session error, so node restarts do not re-trigger fruitless compactions until the session advances or drops below
 	// its token threshold.
-	AgyIdleUncompactable *agyIdleUncompactableState `json:"agy_idle_uncompactable,omitempty"`
+	AgyIdleUncompactable *recordwire.AgyIdleMarker `json:"agy_idle_uncompactable,omitempty"`
 	// AgyIdleCompacted records the last row timestamp at which idle auto-compaction already succeeded, so node
 	// restarts do not immediately re-compact stale sessions whose reported context_tokens stay above threshold.
-	AgyIdleCompacted *agyIdleCompactedState `json:"agy_idle_compacted,omitempty"`
+	AgyIdleCompacted *recordwire.AgyIdleMarker `json:"agy_idle_compacted,omitempty"`
 	// Guest: a guest conversation's tools (assistant_guest.go): every process it runs in has no built-in tools and
 	// only these of Persona's. Nil is an ordinary conversation; non-nil empty []string{} is a revoked/fail-closed guest.
 	Guest []string `json:"guest"`
@@ -519,8 +524,8 @@ func (s *stateFile) adoptPending(newest *atomic.Pointer[stateFile]) {
 
 // acceptedStart is what a runtime's accepted start says of its session; runtime is the one that enforces read-only, if any.
 type acceptedStart struct {
-	launcher, cwd, model, effort, runtime string
-	dispatch, sandbox, remote             bool
+	launcher, cwd, model, effort, insteadModel, runtime string
+	dispatch, sandbox, remote, keepDefaultModel         bool
 }
 
 // admit tightens v by what an accepted start proves and fills in the launcher and directory v lacks. The accept
@@ -539,7 +544,9 @@ func (s *stateFile) acceptStart(id string, st acceptedStart, transcript, engine 
 		if first {
 			s.indexStartAlias(id, transcript)
 		}
-		return cmp.Or(v.admit(st), record.SetIf(&v.Model, st.model, st.model != ""), record.SetIf(&v.ModelEffort, st.effort, st.effort != ""), record.SetIf(&v.LaunchTranscript, transcript, first))
+		clearModel := st.model == "" && (st.keepDefaultModel || st.insteadModel != "")
+		modelChanged := record.SetIf(&v.Model, st.model, st.model != "" || clearModel)
+		return cmp.Or(v.admit(st), modelChanged, record.SetIf(&v.ModelFingerprint, "", modelChanged), record.SetIf(&v.ModelEffort, st.effort, st.effort != ""), record.SetIf(&v.LaunchTranscript, transcript, first))
 	}) {
 		return
 	}
@@ -557,7 +564,8 @@ func (s *stateFile) acceptRemote(id string) {
 func (s *stateFile) acceptAgyStart(id string, st acceptedStart, mode string, asked, degraded bool, src modelhttp.Source, managed bool) {
 	if s.update(id, func(v *sessionState) bool {
 		changed := v.admit(st)
-		return cmp.Or(changed, record.SetIf(&v.AppMode, mode, mode != ""), record.SetIf(&v.AutoDegraded, degraded, asked),
+		return cmp.Or(changed, record.SetIf(&v.Model, st.model, st.model != ""), record.SetIf(&v.ModelEffort, st.effort, st.effort != ""),
+			record.SetIf(&v.AppMode, mode, mode != ""), record.SetIf(&v.AutoDegraded, degraded, asked),
 			record.SetIf(&v.Launcher, st.launcher, managed && v.EnforceReadonlyRuntime == ""), record.SetIf(&v.ModelSource, src, src.Role != ""))
 	}) {
 		return
@@ -582,6 +590,206 @@ func (s *stateFile) acceptReadonlyAssistant(id string, st acceptedStart, main bo
 		learned := originKnown && !v.OriginKnown
 		return cmp.Or(v.admit(st), record.SetIf(&v.RuntimeAssistant, true, true), record.SetIf(&v.IsMain, main, true), record.SetIf(&v.Origin, origin, learned),
 			record.SetIf(&v.OriginKnown, true, learned), record.SetIf(&v.StartedAt, now, v.StartedAt.IsZero()))
+	})
+}
+
+// reserveStart records an async start when it is answered: the model it asked for and the policy it will run with. Nothing
+// runs yet, so it names no pane.
+func (s *stateFile) reserveStart(id string, spec *startSpec, at time.Time, policy recordwire.MCPPolicy, taskHost string) {
+	e := spec.execution
+	v := sessionState{Launcher: spec.launcher, Cwd: spec.cwd, StartedAt: at, Model: e.Model, Visitor: e.Visitor, MCPPolicy: &policy}
+	if ts := e.taskSpace; ts != nil {
+		v.TaskID, v.WorkspaceHost, v.WorkspaceID, v.WorkspaceLabel = ts.task, taskHost, ts.id, ts.label
+	}
+	s.put(id, v)
+}
+
+// startPlace is where a terminal start put its Agent, as its host proved it before the record is written (startPlaceOf).
+type startPlace struct {
+	pane, taskHost   string
+	task             *taskSpace // nil without one
+	owner            *orcaTerminalOwner
+	backend, adopted bool                // adopted: the user's pane, not a tab the start opened
+	cleared          *sessionClearLaunch // the conversation Clear Context replaces, nil for none
+}
+
+// startTerminal records v, a start that has its pane, under the id its session has now (current), which it returns. The
+// record before, of which at keeps what stays, and the write are of that one id, with no move between them (handOverStart).
+func (s *stateFile) startTerminal(ctx context.Context, id string, current func(string) string, at startPlace, v sessionState) string {
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+	id = current(id)
+	previous, had := s.get(id)
+	v.Pane, v.OrcaTerminal, v.OrcaBackendWorkspace = at.pane, at.owner, at.backend
+	if ts := at.task; ts != nil {
+		v.TaskID, v.WorkspaceHost = ts.task, at.taskHost
+		same := had && previous.WorkspaceHost == v.WorkspaceHost && previous.TaskID == v.TaskID
+		v.WorkspaceID, v.WorkspaceLabel = record.TaskPlace(ts.current(), ts.label, previous.WorkspaceID, previous.WorkspaceLabel, ts.adopted, same)
+	}
+	if legs, ok := engineHistoryOf(ctx); ok { // a switch from another engine starts it (engine_switch.go)
+		v.EngineHistory = legs
+	}
+	if host.ParsePane(v.Pane).Kind == host.Herdr {
+		v.PersonaTab = !at.adopted || previous.PersonaTab && previous.Pane == v.Pane
+	}
+	v.inheritCleared(at.cleared)
+	s.putPersistLocked(id, v)
+	return id
+}
+
+// inheritCleared keeps the Agent's identity in Persona without copying conversational state or history.
+func (v *sessionState) inheritCleared(p *sessionClearLaunch) {
+	if p == nil {
+		return
+	}
+	old := p.previous
+	v.InheritedTitle, v.PersonaTab, v.DispatchReadonly, v.SkipLiveReplies = p.title, old.PersonaTab, v.DispatchReadonly || old.DispatchReadonly, v.SkipLiveReplies || old.SkipLiveReplies
+	v.BoundaryConstraints = proto.MergeBoundaryConstraints(v.BoundaryConstraints, old.BoundaryConstraints)
+	v.TaskID, v.WorkspaceID, v.WorkspaceHost, v.WorkspaceLabel = old.TaskID, old.WorkspaceID, old.WorkspaceHost, old.WorkspaceLabel
+	v.SideOf, v.IsSubagent = old.SideOf, old.IsSubagent
+	v.ParentSessionID, v.ParentMachineID, v.SubagentOrigin = old.ParentSessionID, old.ParentMachineID, old.SubagentOrigin
+}
+
+// claudeStartFacts is what a Claude start settled before it had a tab. prev is the record a resume goes on from, zero for none;
+// queued is the model pick the stop ended.
+type claudeStartFacts struct {
+	effort, mode, planThen, instructionFile, instructionChannel string
+	explicitMode, readonly, visitor, resumed, skipLiveReplies   bool
+	policy                                                      *recordwire.MCPPolicy
+	queued                                                      *recordwire.QueuedModel
+	prev                                                        sessionState
+}
+
+func (s *stateFile) startClaude(ctx context.Context, id string, current func(string) string, at startPlace, launcher, cwd string, e modelExecution, c claudeStartFacts) {
+	v := sessionState{ModelSource: e.Source, Launcher: launcher, ConfigDir: e.ConfigDir, Cwd: cwd, MCPPolicy: recordwire.CloneMCPPolicy(c.policy), StartedAt: time.Now().UTC(), Model: e.Model, ModelEffort: c.effort, ModelFingerprint: e.Fingerprint,
+		PlanThen: c.planThen, DispatchReadonly: c.readonly, SkipLiveReplies: c.skipLiveReplies, Visitor: c.visitor, AppMode: c.mode, AppModeExplicit: c.explicitMode, TaskInstructions: e.TaskInstructions, TaskInstructionFile: c.instructionFile, TaskInstructionChannel: c.instructionChannel}
+	if prev := c.prev; c.resumed {
+		v.ExternalResume = !s.ownsLaunch(id)
+		if !prev.StartedAt.IsZero() { // a branch (fork.go) has none: it starts now
+			v.StartedAt = prev.StartedAt
+		}
+		v.Cwd, v.Ultracode, v.PendingModel = keepSpaceCwd(prev.Cwd, cwd), prev.Ultracode, c.queued
+		// A switch to another launcher still waits for the next message (launcher_switch.go): a Resume on the launcher
+		// the agent ran on keeps it; the switch's own start leaves it for the switch to clear.
+		v.PendingSwitch = prev.PendingSwitch
+		v.EngineHistory = prev.EngineHistory   // the conversation's earlier stretches (engine_switch.go)
+		v.PendingHandoff = prev.PendingHandoff // still waiting for a message to go in front of (send.go)
+		v.FreshFork = prev.FreshFork           // a branch stays one until it has run (forkStarted), a failed start included
+	}
+	s.startTerminal(ctx, id, current, at, v)
+}
+
+// codexStarted is what a Codex start and its waiting row say alike.
+func codexStarted(launcher, cwd, mode string, e modelExecution, began time.Time) sessionState {
+	v := sessionState{Launcher: launcher, Cwd: cwd, StartedAt: began.UTC(), Model: e.Model, ModelEffort: e.Effort, CodexStartTier: e.ServiceTier, DispatchReadonly: e.EnforceReadonly}
+	v.AppMode, v.PlanThen = codex.KeptStartMode(mode, e.PlanThen)
+	return v
+}
+
+// startCodex records a Codex start whose thread is known. dedicated: its task instructions have a channel of their own.
+func (s *stateFile) startCodex(ctx context.Context, id string, current func(string) string, at startPlace, launcher, cwd, mode string, e modelExecution, began time.Time, dedicated bool) {
+	v := codexStarted(launcher, cwd, mode, e, began)
+	v.Visitor, v.ModelSource, v.TaskInstructions = e.Visitor, e.Source, e.TaskInstructions
+	if dedicated {
+		v.TaskInstructionChannel = "codex"
+	}
+	s.startTerminal(ctx, id, current, at, v)
+}
+
+// startCodexWait records the waiting row of a Codex opened with no message, for its thread to take.
+func (s *stateFile) startCodexWait(id string, at startPlace, launcher, cwd, mode string, e modelExecution, began time.Time) {
+	v := codexStarted(launcher, cwd, mode, e, began)
+	v.Pane, v.OrcaBackendWorkspace = at.pane, at.backend
+	v.inheritCleared(at.cleared)
+	s.put(id, v)
+}
+
+// startWorkAgent records a pi, Cursor or Antigravity start; mode is the one its flags started it in.
+func (s *stateFile) startWorkAgent(ctx context.Context, id string, current func(string) string, at startPlace, launcher, cwd, model, effort, mode, title string, src modelhttp.Source) string {
+	v := sessionState{ModelSource: src, Launcher: launcher, Cwd: cwd, Model: model, ModelEffort: effort, AppMode: mode, StartTitle: title, StartedAt: time.Now().UTC()}
+	return s.startTerminal(ctx, id, current, at, v)
+}
+
+// startOtherAgent records a start the host found by itself. A resume stays in the space it was recorded in.
+func (s *stateFile) startOtherAgent(ctx context.Context, id string, current func(string) string, at startPlace, launcher, cwd, model, effort string, resumed bool) string {
+	v := sessionState{Launcher: launcher, Cwd: cwd, Model: model, ModelEffort: effort, StartedAt: time.Now().UTC(), ExternalResume: resumed && !s.ownsLaunch(id)}
+	if previous, _ := s.get(id); resumed {
+		v.Cwd = keepSpaceCwd(previous.Cwd, cwd)
+	}
+	return s.startTerminal(ctx, id, current, at, v)
+}
+
+// resumeCodex records what a Codex thread was resumed with, also when the start was not confirmed: it may be up by now.
+func (s *stateFile) resumeCodex(id, launcher, cwd, mode, pane string) {
+	s.updateOrCreate(id, sessionState{ExternalResume: !s.ownsLaunch(id)}, func(v *sessionState) bool {
+		v.Launcher, v.Cwd, v.AppMode, v.Pane = launcher, cwd, mode, pane
+		return true
+	})
+}
+
+// takeOverCodex records a thread another program ran, once its new terminal has it.
+func (s *stateFile) takeOverCodex(id, launcher, cwd, pane string) {
+	s.put(id, sessionState{Launcher: launcher, Cwd: cwd, Pane: pane})
+}
+
+// startAgyCompanion records the companion row of an Antigravity pane that runs as st says, in mode.
+func (s *stateFile) startAgyCompanion(id string, st herdr.BackfillState, mode string) {
+	s.put(id, sessionState{Launcher: st.Launcher, Cwd: st.Cwd, Model: st.Model, ModelEffort: st.ModelEffort, AppMode: mode, StartedAt: st.StartedAt})
+}
+
+// followRename has a title carried over by Clear Context follow a rename the Agent took; one that has none gets none.
+func (s *stateFile) followRename(id, title string) {
+	s.update(id, func(v *sessionState) bool { return record.SetIf(&v.InheritedTitle, title, v.InheritedTitle != "") })
+}
+
+// The operations below say of a session that has started who asked for it. They go to the id it has by then (current): a
+// scan may have named it since the start answered.
+
+// startedRow is the record of a started session that has none yet.
+func startedRow(started *proto.Session) sessionState {
+	return sessionState{Launcher: started.Launcher, Cwd: started.Cwd, StartedAt: time.Now().UTC()}
+}
+
+// identifyStart keeps the first op_id of a start, so start.status finds it after a node restart (#10674).
+func (s *stateFile) identifyStart(started *proto.Session, current func(string) string, opID string) {
+	if started == nil || started.SessionID == "" {
+		return
+	}
+	panes.WriteCurrent(started.SessionID, current, func(id string) {
+		s.updateOrCreate(id, startedRow(started), func(v *sessionState) bool { return record.SetIf(&v.StartOpID, opID, v.StartOpID == "") })
+	})
+}
+
+// confirmCreation records a sharing receipt, when it is whole, and the first to-do in one write. A receipt other than the
+// recorded one changes nothing: agreed is false. shown is the creation id to list, sent whether there was a way to send it.
+func (s *stateFile) confirmCreation(started *proto.Session, current func(string) string, creation, incarnation, todo string) (shown string, sent, agreed bool) {
+	if creation == "" || incarnation == "" {
+		creation, incarnation = "", ""
+	}
+	shown = cmp.Or(todo, legacyTodoCreationID(creation))
+	panes.WriteCurrent(started.SessionID, current, func(id string) {
+		agreed = true
+		s.updateOrCreate(id, startedRow(started), func(v *sessionState) bool {
+			if creation != "" {
+				if agreed = v.CreationID == "" || v.CreationID == creation && v.Incarnation == incarnation; !agreed {
+					return false
+				}
+				v.CreationID, v.Incarnation = creation, incarnation
+			}
+			v.TodoCreationID = cmp.Or(v.TodoCreationID, todo)
+			shown, sent = cmp.Or(v.TodoCreationID, legacyTodoCreationID(v.CreationID)), s.persist != nil
+			return true
+		})
+	})
+	return shown, sent, agreed
+}
+
+// attachParent records the Agent a session was started for.
+func (s *stateFile) attachParent(started *proto.Session, current func(string) string, parent, machine, origin string) {
+	panes.WriteCurrent(started.SessionID, current, func(id string) {
+		s.updateOrCreate(id, startedRow(started), func(v *sessionState) bool {
+			return cmp.Or(record.SetIf(&v.IsSubagent, true, true), record.SetIf(&v.ParentSessionID, parent, true), record.SetIf(&v.ParentMachineID, machine, true), record.SetIf(&v.SubagentOrigin, origin, true))
+		})
 	})
 }
 
@@ -714,11 +922,11 @@ func (s *stateFile) claimTerminalModel(id, model string) bool {
 	})
 }
 
-// recordCursorModelEffort applies a Cursor runtime model/effort readback: model-only clears effort, effort-only keeps model.
-func (s *stateFile) recordCursorModelEffort(id, model, effort string) bool {
+// recordRuntimeModelEffort records a confirmed runtime session.modes model/effort change on the session record.
+func (s *stateFile) recordRuntimeModelEffort(id, agent, reqModel, reqEffort, resModel, resEffort string) bool {
 	return s.update(id, func(st *sessionState) bool {
-		nextModel, nextEffort, changed := runtimeextras.CursorModelEffortPatch(st.Model, st.ModelEffort, model, effort)
-		st.Model, st.ModelEffort = nextModel, nextEffort
+		nextModel, nextEffort, nextFP, changed := modelswitch.RuntimeModeSwitchPatch(agent, st.Model, st.ModelEffort, st.ModelFingerprint, reqModel, reqEffort, resModel, resEffort)
+		st.Model, st.ModelEffort, st.ModelFingerprint = nextModel, nextEffort, nextFP
 		return changed
 	})
 }
@@ -885,14 +1093,14 @@ func (s *stateFile) forgetToldTasks(id string, told []string) {
 // commitAssistantTasks is the only way a process's list reaches its record: commit applies once, on the connection p is on
 // (n while none is bound). persistMu comes before every lock the commit takes and is the only one held as the record is
 // written, so lists reach the hub in the order they were committed.
-func (n *Node) commitAssistantTasks(p *assistantProc, commit taskCommit) {
+func (n *Node) commitAssistantTasks(p *nodeassistant.Process, commit taskCommit) {
 	for here := false; !here; {
-		o := p.ownerOr(n)
+		o := ownerOf(p, n)
 		o.state.persistMu.Lock()
-		_, recorded := o.state.get(p.id)
+		_, recorded := o.state.get(p.ID())
 		tasks, save, applied := o.applyTaskCommit(p, n, commit, recorded)
 		if here = applied; save {
-			o.state.setAssistantTasksPersistLocked(p.launch(p.id), tasks)
+			o.state.setAssistantTasksPersistLocked(launchOf(p, p.ID()), tasks)
 		}
 		o.state.persistMu.Unlock()
 	}
@@ -1498,13 +1706,30 @@ func (s *stateFile) bindPane(id, pane string, bindings sync.Locker, bind func() 
 	}
 }
 
-// movePane writes what a scan found: pane is id's and not left's any more. A start record st goes over from left to id
-// whatever became of the pane since: what it restricts goes with it. Only the pane follows the bindings, as bound tells them
-// under their lock: who holds pane now, where id is ("" for nowhere) and when it was seen there. Without a record to hand
-// over nothing is written once pane is another's. It keeps bindPane's order.
-func (s *stateFile) movePane(id, pane string, st *sessionState, left []string, bindings sync.Locker, bound func() (holder, at string, seen time.Time)) {
+// movePane writes what a scan found: pane is id's and not left's any more. Only the pane follows the bindings, as bound
+// tells them under their lock: who holds pane now, where id is ("" for nowhere) and when it was seen there. Nothing is
+// written once pane is another's. A record made for id starts from initial (nil: empty). It keeps bindPane's order.
+func (s *stateFile) movePane(id, pane string, initial *sessionState, left []string, bindings sync.Locker, bound func() (holder, at string, seen time.Time)) {
 	s.persistMu.Lock()
 	defer s.persistMu.Unlock()
+	s.movePanePersistLocked(id, pane, initial, false, left, bindings, bound)
+}
+
+// handOverStart is movePane with the record a start wrote under the placeholder from, as it is now: it goes over to id
+// whatever became of the pane since, and what it restricts with it. A start writes under the id its session has as it
+// writes (startTerminal), and the scan has named the session before this: one written before is found here, and one after goes
+// to id itself, so none stays behind under from with the pane. It returns false, and writes nothing, when there is none.
+func (s *stateFile) handOverStart(id, pane, from string, left []string, bindings sync.Locker, bound func() (holder, at string, seen time.Time)) bool {
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+	start, ok := s.get(from)
+	if ok {
+		s.movePanePersistLocked(id, pane, &start, true, left, bindings, bound)
+	}
+	return ok
+}
+
+func (s *stateFile) movePanePersistLocked(id, pane string, st *sessionState, handOver bool, left []string, bindings sync.Locker, bound func() (holder, at string, seen time.Time)) {
 	var writes []func()
 	stage := func(id string, initial *sessionState, change func(v *sessionState) bool) {
 		if v, persist, _ := s.updateRecordLocked(id, initial, change); persist != nil {
@@ -1512,7 +1737,7 @@ func (s *stateFile) movePane(id, pane string, st *sessionState, left []string, b
 		}
 	}
 	bindings.Lock()
-	if holder, at, seen := bound(); holder == id || st != nil && len(left) > 0 {
+	if holder, at, seen := bound(); holder == id || handOver {
 		stage(id, &sessionState{}, func(v *sessionState) bool {
 			if st != nil {
 				next := *st
@@ -1628,6 +1853,10 @@ func (v *sessionState) mergeExisting(old sessionState) {
 func (s *stateFile) put(id string, v sessionState) bool {
 	s.persistMu.Lock()
 	defer s.persistMu.Unlock()
+	return s.putPersistLocked(id, v)
+}
+
+func (s *stateFile) putPersistLocked(id string, v sessionState) bool {
 	s.mu.Lock()
 	v, ok := s.preserveLocked(id, v)
 	if !ok {
@@ -1755,4 +1984,266 @@ func (s *stateFile) delete(id string) {
 	} else if !wasGuest && onDelete != nil {
 		onDelete(id)
 	}
+}
+
+// ---- compaction, idle and context-recovery operations (#33387) ----
+
+// finishCompaction moves a running compaction record to its terminal state once. It reports
+// whether this call wrote that terminal record: a missing row, a revoked guest, a nil or
+// already-ended compaction changes nothing, so a concurrent or repeated ending cannot
+// overwrite the first terminal result.
+func (s *stateFile) finishCompaction(id, failure string) (ended bool) {
+	s.update(id, func(v *sessionState) bool {
+		ended = record.FinishRunningCompaction(&v.Compaction, time.Now().UTC(), failure)
+		return ended
+	})
+	return
+}
+
+// startCompaction records a running in-place compaction generation for an existing or new row. The cwd is only
+// filled when the row lacks one; the write always persists when a row exists or is created.
+func (s *stateFile) startCompaction(id, cwd string, at time.Time) {
+	s.updateOrCreate(id, sessionState{Cwd: cwd}, func(v *sessionState) bool {
+		v.Compaction = record.StartRunningCompaction(at)
+		v.Cwd = record.FillEmptyCwd(v.Cwd, cwd)
+		return true
+	})
+}
+
+// startIdleCompaction records the idle compaction generation on the current row (it never creates one) and stamps
+// the attempt in the same write for a current main or leader conversation that has not attempted yet.
+func (s *stateFile) startIdleCompaction(id string, at time.Time) {
+	s.update(id, func(v *sessionState) bool {
+		v.Compaction = record.StartRunningCompaction(at)
+		if next, changed := record.StartIdleAttempt(v.IdleCompaction, v.IsMain || v.IsLeader, at); changed {
+			v.IdleCompaction = &next
+		}
+		return true
+	})
+}
+
+// attestCompactOrigin records the launch origin and visitor decision a cold compaction resolved, creating the row
+// only when it is missing and filling an empty cwd.
+func (s *stateFile) attestCompactOrigin(id, launcher, cwd, origin string, known, visitor bool) {
+	s.updateOrCreate(id, sessionState{Launcher: launcher, Cwd: cwd, Visitor: visitor}, func(v *sessionState) bool {
+		record.ApplyOriginAttestation(&v.Origin, &v.OriginKnown, &v.Visitor, &v.Cwd, origin, known, visitor, cwd)
+		return true
+	})
+}
+
+// saveCompactPolicy stores the supervision instructions, role and style, creating the row when missing.
+func (s *stateFile) saveCompactPolicy(id, launcher, cwd, supervision string, role assistantwire.SupervisionRole, style string) {
+	s.updateOrCreate(id, sessionState{Launcher: launcher, Cwd: cwd}, func(v *sessionState) bool {
+		record.ApplyCompactPolicy(&v.SupervisionInstructions, &v.SupervisionRole, &v.StyleInstructions, &v.Cwd,
+			supervision, role, style, cwd)
+		return true
+	})
+}
+
+// healOnlyOverflow settles an overflow-only compaction, touching an existing row only, and returns its cwd.
+func (s *stateFile) healOnlyOverflow(id string, now time.Time) (cwd string) {
+	s.update(id, func(v *sessionState) bool {
+		record.ApplyHealedOverflow(&v.Compaction, now)
+		cwd = v.Cwd
+		return true
+	})
+	return
+}
+
+// beginAutomaticCompact appends a pending attribution; repeated requests append rather than deduplicating.
+func (s *stateFile) beginAutomaticCompact(id string, after int, history string) {
+	s.update(id, func(v *sessionState) bool {
+		v.AutomaticCompacts = record.AppendPendingAutomaticCompact(v.AutomaticCompacts, after, history)
+		return true
+	})
+}
+
+// bindAutomaticCompact binds every matching pending row in one write; an empty boundary or no match writes nothing.
+func (s *stateFile) bindAutomaticCompact(id string, after int, history, boundary string) {
+	s.update(id, func(v *sessionState) bool {
+		next, changed := record.BindAutomaticCompactBoundary(v.AutomaticCompacts, after, history, boundary)
+		if !changed {
+			return false
+		}
+		v.AutomaticCompacts = next
+		return true
+	})
+}
+
+// finishAutomaticCompact drops all unresolved attributions, keeping rows that already bound a boundary.
+func (s *stateFile) finishAutomaticCompact(id string) {
+	s.update(id, func(v *sessionState) bool {
+		v.AutomaticCompacts = record.DropPendingAutomaticCompacts(v.AutomaticCompacts)
+		return true
+	})
+}
+
+// Record user activity on receipt, before typing/lifecycle locks that may be held
+// by a background send waiting for compaction. A later replay cannot move it back.
+//
+// The role is manager-authoritative and persisted (IsMain/IsLeader); a request that merely
+// carries an idle_compaction policy never opens the gate for an Inbox or ordinary side
+// conversation. Main is admitted even without a policy (legacy managers keep its record).
+func (s *stateFile) noteIdleCompactionInput(id string, at time.Time, policy *assistantwire.IdleCompaction, user bool) {
+	s.update(id, func(v *sessionState) bool {
+		next, changed := record.NoteIdleInput(v.IdleCompaction, at, policy, user, v.IsMain || v.IsLeader)
+		if !changed {
+			return false
+		}
+		v.IdleCompaction = &next
+		return true
+	})
+}
+
+// Tokens are the last real main-model request (input plus both cache components),
+// never result.usage/modelUsage's cumulative totals. A reduction restarts the idle interval;
+// dropping below the threshold also rearms the attempt latch. Negative or implausible counts are
+// ignored before taking the store lock.
+func (s *stateFile) RecordIdleContext(id string, tokens int) {
+	if tokens < 0 || !transcript.PlausibleContext(tokens, 0) {
+		return
+	}
+	s.update(id, func(v *sessionState) bool {
+		if v.IdleCompaction == nil {
+			return false
+		}
+		next, changed := record.RecordIdleContext(v.IdleCompaction, tokens, time.Now().UTC(), v.IsMain || v.IsLeader)
+		if !changed {
+			return false
+		}
+		v.IdleCompaction = &next
+		return true
+	})
+}
+
+// ClaimIdleAttempt atomically applies the idle attempt latch and reports whether this delivery owns the compaction start.
+func (s *stateFile) ClaimIdleAttempt(id string, c *assistantwire.IdleCompaction, now time.Time) bool {
+	start := false
+	s.update(id, func(v *sessionState) bool {
+		if v.IdleCompaction == nil {
+			return false
+		}
+		next, claimed := record.ClaimIdleAttempt(v.IdleCompaction, c, now, v.Compaction, v.IsMain || v.IsLeader)
+		if !claimed {
+			return false
+		}
+		v.IdleCompaction = &next
+		start = true
+		return true
+	})
+	return start
+}
+
+// ObserveAgyIdle applies the agy compactor marker observation to the two persisted watermarks in one
+// write. It never creates a row and ignores an empty id or a nil store.
+func (s *stateFile) ObserveAgyIdle(id string, sample record.AgyIdleObservation) {
+	if s == nil || id == "" {
+		return
+	}
+	s.update(id, func(v *sessionState) bool {
+		var unreadableAt, compactedAt *time.Time
+		if v.AgyIdleUncompactable != nil {
+			at := v.AgyIdleUncompactable.RowUpdatedAt
+			unreadableAt = &at
+		}
+		if v.AgyIdleCompacted != nil {
+			at := v.AgyIdleCompacted.RowUpdatedAt
+			compactedAt = &at
+		}
+		next, changed := record.NewAgyIdleMarkers(unreadableAt, compactedAt).Observe(sample)
+		if !changed {
+			return false
+		}
+		if sample.ClearsUnreadable() || sample.SetsUnreadable() {
+			if next.Unreadable() {
+				v.AgyIdleUncompactable = &recordwire.AgyIdleMarker{RowUpdatedAt: next.UnreadableAt()}
+			} else {
+				v.AgyIdleUncompactable = nil
+			}
+		}
+		if sample.ClearsCompacted() || sample.SetsCompacted() {
+			if next.Compacted() {
+				v.AgyIdleCompacted = &recordwire.AgyIdleMarker{RowUpdatedAt: next.CompactedAt()}
+			} else {
+				v.AgyIdleCompacted = nil
+			}
+		}
+		return true
+	})
+}
+
+// saveCompactInstructions stores the hub-attested profile and instructions when they differ.
+func (s *stateFile) saveCompactInstructions(id string, profile compaction.CompactionProfile, instructions string) {
+	s.update(id, func(v *sessionState) bool {
+		return record.SaveCompactInstructions(&v.CompactProfile, &v.CompactInstructions, profile, instructions)
+	})
+}
+
+// contextCompacted replaces the opening record after compaction and advances the recovery number
+// unless a hook-generated recovery is still pending.
+func (s *stateFile) contextCompacted(id string, newID func() string) {
+	s.update(id, func(v *sessionState) bool {
+		opening, recovery, hookPending := record.ContextCompactedNext(
+			v.Opening, v.Guest != nil || v.Visitor, v.RecoveryPending, v.RecoveryHookPending, newID)
+		v.Opening, v.RecoveryPending, v.RecoveryHookPending = opening, recovery, hookPending
+		return true
+	})
+}
+
+// beginHookRecovery generates a number only while none exists and sets the hook latch in one write.
+// Claude can run SessionStart before its compact_boundary reaches the stream reader, so the latch
+// records that this number came from the hook ahead of the boundary.
+func (s *stateFile) beginHookRecovery(id string, newID func() string) {
+	s.update(id, func(v *sessionState) bool {
+		next, hookPending, changed := record.BeginHookRecovery(v.RecoveryPending, newID)
+		if !changed {
+			return false
+		}
+		v.RecoveryPending, v.RecoveryHookPending = next, hookPending
+		return true
+	})
+}
+
+// hookRecoveryDelivered clears the number only for the matching delivered checkpoint.
+func (s *stateFile) hookRecoveryDelivered(id, checkpoint string) {
+	s.update(id, func(v *sessionState) bool {
+		next, changed := record.DeliverHookRecovery(v.RecoveryPending, checkpoint)
+		if !changed {
+			return false
+		}
+		v.RecoveryPending = next
+		return true
+	})
+}
+
+// contextDelivered consumes a matching recovery number and independently clears AwaitingFirstMessage.
+func (s *stateFile) contextDelivered(id, recovery, checkpoint string) {
+	s.update(id, func(v *sessionState) bool {
+		nextRecovery, nextAwaiting, changed := record.DeliverContext(
+			v.RecoveryPending, recovery, checkpoint, v.AwaitingFirstMessage)
+		if !changed {
+			return false
+		}
+		v.RecoveryPending, v.AwaitingFirstMessage = nextRecovery, nextAwaiting
+		return true
+	})
+}
+
+// recordDiscussion validates and stores a captured discussion ledger; identical content is accepted
+// but not written. A missing/revoked row or any mismatch returns false.
+func (s *stateFile) recordDiscussion(ctx context.Context, id, prior, next, incarnation string) (accepted bool) {
+	s.update(id, func(v *sessionState) bool {
+		ok, write := record.DiscussionCommitAllowed(ctx, s.loading != nil, v.DiscussionLedger, prior,
+			v.CompactProfile, v.Guest != nil, v.SegmentRetired, v.Incarnation, incarnation, next)
+		if !ok {
+			return false
+		}
+		accepted = true
+		if !write {
+			return false
+		}
+		v.DiscussionLedger = next
+		return true
+	})
+	return
 }

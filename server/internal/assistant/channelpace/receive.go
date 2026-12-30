@@ -11,41 +11,38 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
-// ReceiveBook is the locked ask book plus the command effects Receive needs. The root adapter owns every lock and
-// hub/DB/map boundary; the delivery-specific note/checkpoint/route/forward effects arrive as hooks because they name
-// the frozen root delivery type.
+// ReceiveBook is the answer of a pending ask plus the command effects Receive needs. The delivery-specific
+// note/route/forward effects arrive as hooks because they name the root's delivery.
 type ReceiveBook interface {
-	AskBook
+	// AnswerAsk takes the message as the answer to what waits in the channel (AnswerAsk).
+	AnswerAsk(ctx context.Context, binding Binding, m channel.Message, text, action string, reply func(string)) (bool, error)
 	CommandPort
 	// PluginView loads the channel plugin view once for this message (the root caches the error alongside).
 	PluginView(ctx context.Context, id string) (channel.View, bool, error)
 }
 
-// ReceiveHooks are the delivery-bound effects the root keeps: the note sink / delivery notice, the single-use
-// checkpoint for an answered ask, and the command route/checkpoint/reply callbacks. A nil checkpoint means no
-// delivery is in flight. The fields are unexported because this is an application-layer callback bag assembled by
+// ReceiveHooks are the delivery-bound effects the root keeps: the note sink / delivery notice, and the command
+// route/checkpoint/reply callbacks. A nil checkpoint means no delivery is in flight. The fields are unexported because this is an application-layer callback bag assembled by
 // the root adapter through NewReceiveHooks.
 type ReceiveHooks struct {
-	inDelivery          bool
-	reply               func(text string)
-	singleUseCheckpoint func() error
-	commandReply        func(text string)
-	applyRoute          func(target channel.Target) (Binding, error)
-	commandCheckpoint   func() error
-	forward             func(m channel.Message, v channel.View) (*channel.Run, error)
+	inDelivery        bool
+	reply             func(text string)
+	commandReply      func(text string)
+	applyRoute        func(target channel.Target) (Binding, error)
+	commandCheckpoint func() error
+	forward           func(m channel.Message, v channel.View) (*channel.Run, error)
 }
 
 // NewReceiveHooks assembles the delivery-bound receive/command callbacks.
 func NewReceiveHooks(inDelivery bool, reply, commandReply func(text string), applyRoute func(target channel.Target) (Binding, error),
-	singleUseCheckpoint, commandCheckpoint func() error, forward func(m channel.Message, v channel.View) (*channel.Run, error)) ReceiveHooks {
+	commandCheckpoint func() error, forward func(m channel.Message, v channel.View) (*channel.Run, error)) ReceiveHooks {
 	return ReceiveHooks{
-		inDelivery:          inDelivery,
-		reply:               reply,
-		singleUseCheckpoint: singleUseCheckpoint,
-		commandReply:        commandReply,
-		applyRoute:          applyRoute,
-		commandCheckpoint:   commandCheckpoint,
-		forward:             forward,
+		inDelivery:        inDelivery,
+		reply:             reply,
+		commandReply:      commandReply,
+		applyRoute:        applyRoute,
+		commandCheckpoint: commandCheckpoint,
+		forward:           forward,
 	}
 }
 
@@ -74,7 +71,7 @@ func Receive(ctx context.Context, b ReceiveBook, data botcard.CommandData, bindi
 	// message waits, so a private chat loses nothing.
 	refused := notOwners(m)
 	if m.Owner == nil && !refused {
-		refused = plugin().Kind == channel.KindMention
+		refused = plugin().Kind != channel.KindIM || strings.HasPrefix(strings.TrimSpace(m.Text), "/")
 		if pluginErr != nil {
 			return nil, false, NewRetry(pluginErr)
 		}
@@ -82,9 +79,15 @@ func Receive(ctx context.Context, b ReceiveBook, data botcard.CommandData, bindi
 	if refused {
 		return nil, false, errors.New(i18n.T(b.BotLang(ctx), "assistant-channels_plugin.mention_owner_required"))
 	}
+	// Older IM plugins may deliver ordinary text without an attestation.
+	// Never consume that text as an owner command or an answer to a pending card.
+	if !m.VerifiedOwner() {
+		run, err := hooks.forward(m, plugin())
+		return run, false, err
+	}
 	text := strings.TrimSpace(m.Text)
 	if strings.HasPrefix(text, "/") && len(m.Images) == 0 && len(m.Files) == 0 {
-		cmd := &pluginMessage{p: b, binding: binding, hooks: hooks, plugin: func() (channel.View, error) { return plugin(), pluginErr }}
+		cmd := &pluginMessage{p: b, binding: binding, message: m, hooks: hooks, plugin: func() (channel.View, error) { return plugin(), pluginErr }}
 		cmdHandled, rest, cmdErr := botcard.RunCommand(ctx, b.BotLang(ctx), pluginCommands, data, cmd, m.ID, text)
 		binding = cmd.binding
 		if cmdHandled {
@@ -103,7 +106,7 @@ func Receive(ctx context.Context, b ReceiveBook, data botcard.CommandData, bindi
 	if !b.ThreadBindingCurrent(binding) {
 		return nil, false, ErrAdmissionChanged
 	}
-	answered, aerr := AnswerAsk(ctx, b, binding, m, text, action, hooks.reply, hooks.singleUseCheckpoint)
+	answered, aerr := b.AnswerAsk(ctx, binding, m, text, action, hooks.reply)
 	if aerr != nil {
 		return nil, false, aerr
 	}

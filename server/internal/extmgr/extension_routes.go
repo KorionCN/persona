@@ -12,8 +12,9 @@ import (
 	"strconv"
 	"strings"
 
+	"golang.org/x/net/http/httpguts"
+
 	"github.com/nwverse/persona/server/internal/extension"
-	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/extmgr/memoryhost"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -455,20 +456,16 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 	}
 	drain := owner(func(w http.ResponseWriter, r *http.Request) {
 		var req ExtensionDrainRequest
-		if !readExtensionJSON(w, r, &req) {
+		// A field this version does not know asks for something it cannot do: draining instead would be a surprise.
+		dec := json.NewDecoder(io.LimitReader(r.Body, extensionRequestMost))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&req); err != nil {
+			writeExtensionResponseError(w, r, http.StatusBadRequest, "bad_request", err)
 			return
 		}
 		if req.Action != "" && !req.Action.Valid() || req.TimeoutMS < 0 || req.TimeoutMS > int(maxDrainTimeout.Milliseconds()) {
 			writeExtensionResponseError(w, r, http.StatusBadRequest, "bad_request", errors.New("invalid drain action or timeout"))
 			return
-		}
-		if req.RecordingWriter != "" {
-			manager := r.URL.Query().Get("manager")
-			if manager == "" || manager != h.opts.ManagerID || len(req.ExtensionIDs) != 1 ||
-				string(req.ExtensionIDs[0]) != recordingExtensionID || req.Action == extension.DrainActionResume {
-				writeExtensionResponseError(w, r, http.StatusBadRequest, "bad_request", errors.New("invalid recording writer trial request"))
-				return
-			}
 		}
 		req.Reason = "manager_roll"
 		writeJSON(w, h.DrainExtensions(r.Context(), req))
@@ -833,7 +830,11 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 		}
 		ps().packageMu.Lock()
 		defer ps().packageMu.Unlock()
-		p, err := ps().reg.Attach(r.Context(), r.PathValue("id"), in.Source, actorOr(r, "personad extension"))
+		var p *extension.Extension
+		err := h.checkPackageSwap(r.Context(), ps().reg.CanonicalID(r.PathValue("id")))
+		if err == nil {
+			p, err = ps().reg.Attach(r.Context(), r.PathValue("id"), in.Source, actorOr(r, "personad extension"))
+		}
 		if err != nil {
 			writeExtensionResponseError(w, r, http.StatusBadRequest, "attach_failed", err)
 			return
@@ -905,35 +906,33 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 		}
 		rest := strings.TrimPrefix(r.URL.Path, "/api/v1/extensions/"+id)
 		// /transcription/ and /meeting-audio/ are the manager's only: meeting audio never comes from an app.
-		if hp == nil || hp.proxy == nil || hp.proc == nil || strings.HasPrefix(rest, "/-/") || transcriptionPath(rest) || meetingAudioPath(rest) {
+		_, leaf, voice := extwire.VoiceExtensionPath(r.URL.Path)
+		provider := voice && hp != nil && hp.started != nil && len(hp.started.Full.Items("voice")) > 0
+		if hp == nil || hp.proxy == nil || hp.proc == nil || strings.HasPrefix(rest, "/-/") || transcriptionPath(rest) || meetingAudioPath(rest) ||
+			provider && !ps().servesVoice(hp.id) {
 			writeExtensionResponseError(w, r, http.StatusNotFound, "not_found", errNoExtension)
 			return
 		}
-		if err := h.dispatchHTTP(hp, w, r); err != nil {
+		end, err := hp.proc.BeginHTTP(r.Context())
+		if err != nil {
 			writeExtensionResponseErr(w, r, http.StatusBadGateway, fmt.Errorf("plugin %s is not answering: %w", id, err))
+			return
 		}
+		defer end()
+		h.setCallerHeaders(r)
+		p, _ := r.Context().Value(principalKey{}).(principal)
+		if provider && leaf == "ws" && r.Method == http.MethodGet && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") &&
+			httpguts.HeaderValuesContainsToken(r.Header.Values("Connection"), "upgrade") &&
+			p.Role == roleFull && !p.Paired && p.Extension == "" && h.opts.AnswerableCalls != nil {
+			if calls := h.opts.AnswerableCalls(r.Context(), hp.id, h.usesHubCredential(hp.started)); calls != "" {
+				r.Header.Set("X-Persona-Answerable-Calls", calls)
+			}
+		}
+		hp.serveExtensionHTTP(w, r)
 	})
 }
 
-func (manager *Manager) dispatchHTTP(runtime *hubExtension, out http.ResponseWriter, req *http.Request) error {
-	end, err := runtime.proc.BeginHTTP(req.Context())
-	if err != nil {
-		return err
-	}
-	defer end()
-	if req.Context().Value(installationHTTP{}) != nil {
-		ctx, cancel := context.WithTimeout(req.Context(), host.ReadyWithin)
-		defer cancel()
-		if err := runtime.proc.Wait(ctx); err != nil {
-			return err
-		}
-	}
-	manager.setCallerHeaders(req)
-	runtime.serveExtensionHTTP(out, req)
-	return nil
-}
-
-// listCtx is list with the request's context (for what needs the database).
+// listCtx resolves the views with the request context.
 func (ps *extensions) listCtx(ctx context.Context) []ExtensionView {
 	out := []ExtensionView{}
 	for _, p := range ps.reg.Snapshots() {

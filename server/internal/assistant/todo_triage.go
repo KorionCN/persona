@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
@@ -290,12 +292,12 @@ func triageNormalizePRURL(raw string) string { return taskapp.NormalizePRURL(raw
 
 // triageOpenPRs are t's PRs with a fresh observation saying open and non-draft: its current PR first, then its earlier
 // ones newest first (#7935). Stale, absent or mismatched facts count for nothing.
-func triageOpenPRs(t Todo, now time.Time) []TodoPRStatus {
-	fresh := func(f TodoPRStatus) bool {
+func triageOpenPRs(t Todo, now time.Time) []stages.TodoPRStatus {
+	fresh := func(f stages.TodoPRStatus) bool {
 		age := now.Sub(f.CheckedAt)
 		return f.State == "open" && !f.Draft && !f.CheckedAt.IsZero() && age >= 0 && age <= triagePRStatusFreshFor
 	}
-	var out []TodoPRStatus
+	var out []stages.TodoPRStatus
 	if f := t.PRStatus; f != nil && t.PRURL != "" && triageNormalizePRURL(t.PRURL) == triageNormalizePRURL(f.URL) && fresh(*f) {
 		out = append(out, *f)
 	}
@@ -309,7 +311,7 @@ func triageOpenPRs(t Todo, now time.Time) []TodoPRStatus {
 
 // openPRSnapshotState maps fresh open non-draft PR facts (or a non-draft target repo gate) to a snapshot status key.
 // Empty when no open non-draft PR applies.
-func openPRSnapshotState(prs []TodoPRStatus, gate *assistantwire.RepoGate) string {
+func openPRSnapshotState(prs []stages.TodoPRStatus, gate *assistantwire.RepoGate) string {
 	if len(prs) > 0 {
 		for _, p := range prs {
 			if p.Conflicts {
@@ -371,7 +373,7 @@ func triageWaitingForMerge(t listedTodo, status string, now time.Time) bool {
 	if status == "failed" || status == "needs_you" || status == "interrupted" || status == "working" || status == "waiting" {
 		return false
 	}
-	if !t.decisionHidden() && (triageReviewState(t.Todo) == reviewNeedsUser || triageReviewState(t.Todo) == reviewUserCheck || t.Ask != nil && (t.Ask.Outcome == outcomeDecide || t.Ask.Outcome == outcomeCannot)) {
+	if !t.decisionHidden() && (triageReviewState(t.Todo) == reviewNeedsUser || triageReviewState(t.Todo) == reviewUserCheck || t.Ask != nil && (t.Ask.Outcome == acceptance.OutcomeDecide || t.Ask.Outcome == acceptance.OutcomeCannot)) {
 		return false
 	}
 	return true
@@ -440,10 +442,10 @@ func triageTodo(t listedTodo, look triageLookup, now, restoredAt time.Time, loc 
 	// An open concern closes only with the secretary's report: nothing else files it with the finished ones.
 	concern := t.Kind == db.KindConcern && t.DoneAt == nil
 	// rule 8's signals: a turn nobody has seen, a review not done yet, an ask that says done / please verify
-	finished := status == "unread" || review == reviewPending || ask != nil && (ask.Outcome == "" || ask.Outcome == outcomeDone)
+	finished := status == "unread" || review == reviewPending || ask != nil && (ask.Outcome == "" || ask.Outcome == acceptance.OutcomeDone)
 	acceptanceRequired := review == reviewPending || t.Supervision != nil && t.Supervision.Supervisor != ""
 	// accepted or delivered work keeps its finished semantics whatever its PR facts say (#7614, #5732)
-	settled := !concern && (acceptanceStands(t.Todo) || t.Delivery != nil && t.Delivery.State == deliveryLive)
+	settled := !concern && (acceptanceStands(t.Todo) || t.Delivery != nil && t.Delivery.State == stages.DeliveryLive)
 
 	switch {
 	case t.Cancelled():
@@ -461,8 +463,8 @@ func triageTodo(t listedTodo, look triageLookup, now, restoredAt time.Time, loc 
 		return at(triageDone, ruleFailedStart)
 	case status == "needs_you" || status == "interrupted":
 		return at(triageWaiting, ruleAgentAsks)
-	case t.DoneAt == nil && (t.Delivery.waitsForOwner() ||
-		!t.decisionHidden() && (review == reviewUserCheck || review == reviewNeedsUser || ask != nil && (ask.Outcome == outcomeDecide || ask.Outcome == outcomeCannot))):
+	case t.DoneAt == nil && (t.Delivery.WaitsForOwner() ||
+		!t.decisionHidden() && (review == reviewUserCheck || review == reviewNeedsUser || ask != nil && (ask.Outcome == acceptance.OutcomeDecide || ask.Outcome == acceptance.OutcomeCannot))):
 		return at(triageWaiting, ruleOwnerDecides)
 	case t.DoneAt == nil && review == reviewParked && triageExecuting(t.Todo, look):
 		return at(triageWorking, ruleAgentRunning)
@@ -480,7 +482,7 @@ func triageTodo(t listedTodo, look triageLookup, now, restoredAt time.Time, loc 
 		return at(cond(t.Kind == db.KindConcern && fresh(*t.DoneAt), triageJustDone, triageDone), ruleClosed)
 	case !concern && acceptanceStands(t.Todo):
 		return at(triageDone, ruleAccepted)
-	case !concern && t.Delivery != nil && t.Delivery.State == deliveryLive:
+	case !concern && t.Delivery != nil && t.Delivery.State == stages.DeliveryLive:
 		// Live is delivery, not acceptance. Until a review or the owner closes it, it stays open and awaiting review (#5732).
 		return at(triageJustDone, ruleFinishedUnseen)
 	case finished && (!seen(last) || acceptanceRequired):

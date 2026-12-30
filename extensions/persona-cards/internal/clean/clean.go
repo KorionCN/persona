@@ -48,8 +48,8 @@ var (
 	moneyRe      = regexp.MustCompile(`[$¥￥€£]\s*[0-9０-９][0-9０-９,.]*`)
 	numberRe     = regexp.MustCompile(`[0-9０-９]+(?:[.,:：][0-9０-９]+)*\s*[%％]?`)
 	bigNumberRe  = regexp.MustCompile(`[0-9０-９]{3,}(?:[.,:：][0-9０-９]+)*\s*[%％]?|[0-9０-９]+(?:[.,][0-9０-９]+)+\s*[%％]?|[0-9０-９]+\s*[%％]`)
-	attachmentRe = regexp.MustCompile(`^(?:\s*[\[【](?:图片|视频|文件|语音|附件|表情|贴纸|image|photo|file|video|voice|audio|sticker|attachment)[\]】]\s*)+$`)
-	voiceTagRe   = regexp.MustCompile(`^\s*[\[【](?:语音|voice|audio|音声)[\]】]`)
+	attachmentRe = regexp.MustCompile(`(?i)^(?:\s*[\[【](?:图片|视频|文件|语音|附件|表情|贴纸|image|photo|file|video|voice|audio|sticker|attachment)[\]】]\s*)+$`)
+	voiceTagRe   = regexp.MustCompile(`(?i)^\s*[\[【](?:语音|voice|audio|音声)[\]】]`)
 	slashRe      = regexp.MustCompile(`^/[A-Za-z]`)
 	pastedRe     = regexp.MustCompile(`(?s)<pasted_content[^>]*>.*?(</pasted_content[^>]*>|$)`)
 	dayLineRe    = regexp.MustCompile(`(?s)^\s*(\d{1,2}:\d{2})\s+([^:：\n]{1,64}?)\s*[:：]\s?(.*)$`)
@@ -332,7 +332,7 @@ func compileNames(in []string) []compiledName {
 	out := make([]compiledName, len(raw))
 	for i, n := range raw {
 		cn := compiledName{raw: n, ascii: isASCII(n)}
-		if cn.ascii {
+		if cn.ascii || strings.ToLower(n) != strings.ToUpper(n) {
 			cn.re = regexp.MustCompile("(?i)" + regexp.QuoteMeta(n))
 		}
 		out[i] = cn
@@ -355,7 +355,7 @@ func (s *Scrubber) scrub(in string, numbers *regexp.Regexp) string {
 		return ""
 	}
 	segs := []scrubSegment{{text: in}}
-	segs = replaceRegexpSegments(segs, httpURLRe, s.ph.Link)
+	segs = replaceHTTPURLSegments(segs, s.ph.Link)
 	segs = replaceFileURLSegments(segs, s.ph.Link)
 	segs = replaceHostPathSegments(segs, s.ph.Path)
 	segs = replaceRegexpSegments(segs, emailRe, s.ph.Email)
@@ -409,9 +409,59 @@ func replaceNameSegments(segs []scrubSegment, list []compiledName, with string) 
 			segs = replaceASCIIWordSegments(segs, n.re, with)
 			continue
 		}
+		if n.re != nil {
+			segs = replaceCasedNameSegments(segs, n.raw, n.re, with)
+			continue
+		}
 		segs = replaceLiteralSegments(segs, n.raw, with)
 	}
 	return segs
+}
+
+// replaceCasedNameSegments replaces case-insensitive occurrences of a non-ASCII name that contains cased letters
+// (such as "Renée" or "Bluebird项目"), honoring ASCII word boundaries on any ASCII-word edge while leaving already
+// protected placeholder segments untouched.
+func replaceCasedNameSegments(segs []scrubSegment, raw string, re *regexp.Regexp, with string) []scrubSegment {
+	leftASCII := len(raw) > 0 && raw[0] < utf8.RuneSelf && isASCIIWordByte(raw[0])
+	rightASCII := len(raw) > 0 && raw[len(raw)-1] < utf8.RuneSelf && isASCIIWordByte(raw[len(raw)-1])
+	var out []scrubSegment
+	for _, seg := range segs {
+		if seg.protected || seg.text == "" {
+			out = append(out, seg)
+			continue
+		}
+		s := seg.text
+		copied, pos := 0, 0
+		matched := false
+		for pos < len(s) {
+			loc := re.FindStringIndex(s[pos:])
+			if loc == nil {
+				break
+			}
+			start := pos + loc[0]
+			end := pos + loc[1]
+			leftOK := !leftASCII || start == 0 || !isASCIIWordByte(s[start-1])
+			rightOK := !rightASCII || end == len(s) || !isASCIIWordByte(s[end])
+			if leftOK && rightOK {
+				matched = true
+				if start > copied {
+					out = append(out, scrubSegment{text: s[copied:start]})
+				}
+				out = append(out, scrubSegment{text: with, protected: true})
+				copied = end
+				pos = end
+				continue
+			}
+			_, w := utf8.DecodeRuneInString(s[start:])
+			pos = start + max(w, 1)
+		}
+		if !matched {
+			out = append(out, seg)
+		} else if copied < len(s) {
+			out = append(out, scrubSegment{text: s[copied:]})
+		}
+	}
+	return out
 }
 
 func replaceLiteralSegments(segs []scrubSegment, name, with string) []scrubSegment {
@@ -496,10 +546,12 @@ func isASCIILetterByte(b byte) bool {
 var hostPathPrefixes = [...]string{"/home/", "/var/", "/private/", "/tmp/", "/etc/", "/opt/", "/root/", "/mnt/", "/volumes/", "/usr/", "/srv/", "/library/", "/applications/", "/system/", "/run/"}
 
 const (
-	macUsersPrefix     = "/Users/"
-	homeEnvPrefix      = "$HOME/"
-	userProfilePrefix  = `%USERPROFILE%\`
-	windowsUsersPrefix = `\Users\`
+	macUsersPrefix         = "/Users/"
+	homeEnvPrefix          = "$HOME/"
+	homeBraceEnvPrefix     = "${HOME}/"
+	userProfilePrefix      = `%USERPROFILE%\`
+	userProfileSlashPrefix = `%USERPROFILE%/`
+	windowsUsersPrefix     = `\Users\`
 )
 
 // replaceHostPathSegments replaces local host filesystem paths in unprotected segments with a placeholder, leaving
@@ -552,7 +604,7 @@ func matchHostPathAt(s string, pos int) (int, bool) {
 				return consumeHostPath(s, pos+len(prefix)), true
 			}
 		}
-	case s[pos] == '~' && pos+1 < len(s) && s[pos+1] == '/':
+	case s[pos] == '~' && pos+1 < len(s) && (s[pos+1] == '/' || s[pos+1] == '\\'):
 		return consumeHostPath(s, pos+2), true
 	case s[pos] == '~' && pos+1 < len(s) && isHostPathByte(s[pos+1]):
 		for k := pos + 1; k < len(s); k++ {
@@ -565,7 +617,9 @@ func matchHostPathAt(s string, pos int) (int, bool) {
 		}
 	case s[pos] == '$' && len(s)-pos >= len(homeEnvPrefix) && strings.EqualFold(s[pos:pos+len(homeEnvPrefix)], homeEnvPrefix):
 		return consumeHostPath(s, pos+len(homeEnvPrefix)), true
-	case s[pos] == '%' && len(s)-pos >= len(userProfilePrefix) && strings.EqualFold(s[pos:pos+len(userProfilePrefix)], userProfilePrefix):
+	case s[pos] == '$' && len(s)-pos >= len(homeBraceEnvPrefix) && strings.EqualFold(s[pos:pos+len(homeBraceEnvPrefix)], homeBraceEnvPrefix):
+		return consumeHostPath(s, pos+len(homeBraceEnvPrefix)), true
+	case s[pos] == '%' && len(s)-pos >= len(userProfilePrefix) && (strings.EqualFold(s[pos:pos+len(userProfilePrefix)], userProfilePrefix) || strings.EqualFold(s[pos:pos+len(userProfileSlashPrefix)], userProfileSlashPrefix)):
 		return consumeHostPath(s, pos+len(userProfilePrefix)), true
 	case s[pos] == '\\' && pos+1 < len(s) && s[pos+1] == '\\':
 		if pos+3 < len(s) && (s[pos+2] == '?' || s[pos+2] == '.') && s[pos+3] == '\\' {
@@ -600,6 +654,49 @@ func consumeDevicePath(s string, j int) (int, bool) {
 		return consumeHostPath(s, j), true
 	}
 	return j, false
+}
+
+// replaceHTTPURLSegments replaces HTTP and www links in unprotected segments with a placeholder. A link whose match
+// embeds a file:// URL consumes the same spaced path continuation as a standalone file URL, so a nested file path with
+// spaces is scrubbed as one link and never leaks its tail.
+func replaceHTTPURLSegments(segs []scrubSegment, with string) []scrubSegment {
+	var out []scrubSegment
+	for _, seg := range segs {
+		if seg.protected || seg.text == "" {
+			out = append(out, seg)
+			continue
+		}
+		s := seg.text
+		copied := 0
+		for _, m := range httpURLRe.FindAllStringIndex(s, -1) {
+			start, end := m[0], m[1]
+			if start < copied {
+				continue
+			}
+			if containsFileURL(s[start:end]) {
+				end = consumeFileURL(s, end)
+			}
+			if start > copied {
+				out = append(out, scrubSegment{text: s[copied:start]})
+			}
+			out = append(out, scrubSegment{text: with, protected: true})
+			copied = end
+		}
+		if copied < len(s) {
+			out = append(out, scrubSegment{text: s[copied:]})
+		}
+	}
+	return out
+}
+
+// containsFileURL says whether token embeds a file:// URL on a word boundary.
+func containsFileURL(token string) bool {
+	for i := 0; i < len(token); i++ {
+		if matchFileURLAt(token, i) {
+			return true
+		}
+	}
+	return false
 }
 
 // replaceFileURLSegments replaces file:// URLs with a placeholder, allowing the same safe horizontal-space path
@@ -693,24 +790,26 @@ func consumeHostPath(s string, j int) int {
 	return end
 }
 
+// slashPhrases are ordinary English slash phrases and connectors that are not path continuations.
+var slashPhrases = map[string]bool{
+	"and/or": true, "or/and": true, "yes/no": true, "true/false": true, "on/off": true, "in/out": true,
+	"up/down": true, "he/she": true, "his/her": true, "her/his": true, "him/her": true, "she/he": true,
+	"s/he": true, "w/o": true, "n/a": true, "i/o": true, "either/or": true, "neither/nor": true,
+}
+
 // continuesHostPath says whether the token after horizontal whitespace is still part of a path with spaces: it
-// contains a path separator, or is a final file name with a plain extension. Ordinary words after a path
-// ("Please", "Next Monday") and any newline end the path.
+// contains a path separator and is not a common English slash phrase, or is a final file name with a plain extension.
+// Ordinary words after a path ("Please", "Next Monday") and any newline end the path.
 func continuesHostPath(rest string) bool {
 	end := 0
-	sep, upper, digit := false, false, false
+	sep := false
 	for end < len(rest) {
 		r, size := utf8.DecodeRuneInString(rest[end:])
 		if isHostPathTerminator(r) {
 			break
 		}
-		switch {
-		case r == '/' || r == '\\':
+		if r == '/' || r == '\\' {
 			sep = true
-		case r >= 'A' && r <= 'Z':
-			upper = true
-		case r >= '0' && r <= '9':
-			digit = true
 		}
 		end += size
 	}
@@ -721,7 +820,11 @@ func continuesHostPath(rest string) bool {
 	if token[0] == '/' || token[0] == '\\' {
 		return false
 	}
-	if sep && (upper || digit) {
+	// A real path continuation never contains a URL scheme separator, so a separate URL after a space ends the path.
+	if strings.Contains(token, "://") {
+		return false
+	}
+	if sep && !slashPhrases[strings.ToLower(token)] {
 		return true
 	}
 	return hasPlainExtension(token)

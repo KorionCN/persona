@@ -87,6 +87,7 @@ func (pl *Plugin) serveTranscriptionInfo(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	cfg := pl.snapshot()
+	print := fingerprint(cfg.cred, cfg.form)
 	info := wire.TranscriptionInfo{Protocol: wire.TranscriptionProtocol,
 		Features: []string{wire.TranscriptionLive, wire.TranscriptionReplay, wire.TranscriptionInterim, wire.TranscriptionExactTimes}}
 	if speakerModel(cfg.form.asrModel()) {
@@ -95,7 +96,7 @@ func (pl *Plugin) serveTranscriptionInfo(w http.ResponseWriter, r *http.Request)
 	switch {
 	case !cfg.cred.set():
 		info.Setup = setupKey
-	case pl.keyRejected(serviceASR):
+	case pl.keyRejected(print, serviceASR):
 		info.Setup = setupKeyRejected
 	}
 	writeJSON(w, http.StatusOK, info)
@@ -106,12 +107,15 @@ func (pl *Plugin) serveTranscriptionWS(w http.ResponseWriter, r *http.Request) {
 	if !pl.transcriptionCaller(w, r) {
 		return
 	}
-	c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true}) // the extension's own socket
+	c, err := websocket.Accept(w, r, nil)
 	if err != nil {
 		return
 	}
 	c.SetReadLimit(1 << 20)
-	ctx, cancel := context.WithCancel(context.WithoutCancel(r.Context()))
+	// A job outlives the HTTP request (the socket is hijacked), but not the
+	// program: when the hub stops the extension, the job closes its upstream
+	// sessions and the manager's socket instead of leaking them.
+	ctx, cancel := context.WithCancel(pl.lifeCtx())
 	j := &job{pl: pl, id: pl.jobs.Add(1), c: c, ctx: ctx, cancel: cancel, began: time.Now(),
 		in: make(chan inMsg, 64), evs: make(chan sessEv, 64), ups: make(chan dialed)}
 	j.run()
@@ -236,6 +240,7 @@ type job struct {
 	form   Form
 	cred   credentials
 	key    string
+	print  string
 	began  time.Time
 	in     chan inMsg
 	evs    chan sessEv
@@ -466,6 +471,11 @@ func (j *job) onFrame(raw []byte) {
 func (j *job) onStart(f wire.TranscriptionFrame) {
 	cfg := j.pl.snapshot()
 	j.form, j.cred, j.key = cfg.form, cfg.cred, cfg.cred.key
+	j.print = fingerprint(cfg.cred, cfg.form)
+	// The job's clock starts with the manager's start frame: the ready
+	// deadline ("within 30 seconds of start") and the done log count from it,
+	// not from when the socket happened to be opened.
+	j.began = time.Now()
 	j.started = true
 	j.mode = wire.TranscriptionLive
 	if f.Mode == wire.TranscriptionReplay {
@@ -659,7 +669,7 @@ func (j *job) onDialed(d dialed) {
 		}
 		switch kindOf(d.err) {
 		case failForbidden, failNotEnabled, failVoice:
-			j.pl.board.set(serviceASR, d.err, 0, sourceUse)
+			j.pl.board.recordIfCurrent(j.print, serviceASR, d.err, 0, sourceUse)
 			j.fail(wire.TEUpstreamForbidden, d.err.Error())
 			return
 		}
@@ -669,7 +679,7 @@ func (j *job) onDialed(d dialed) {
 	ss.s = d.s
 	ss.paceSvc, ss.paceT = ss.svc, time.Now()
 	if ss.n == 1 { // the page's word on recognition: it works (once a job: not on every session)
-		j.pl.board.set(serviceASR, nil, 0, sourceUse)
+		j.pl.board.recordIfCurrent(j.print, serviceASR, nil, 0, sourceUse)
 	}
 	j.logf("session %d (%s) at %.1f%s", ss.n, ss.why, ss.at, logidNote(d.s.logid))
 	if ss.until < 0 {

@@ -136,6 +136,8 @@ type Spec struct {
 	Release func()
 	// Check runs before each start (a built-in program must be the hub's build); its error is the status's.
 	Check func(ctx context.Context) error
+	// Moved reports whether the installation this Spec was made from has changed since, or is gone.
+	Moved func() bool
 	// Accept holds what the program said to what the hub expects; an error stops it.
 	Accept func(extension.InitializeResult) error
 	// Handle answers the program's calls; OnEvent takes its events.
@@ -390,6 +392,17 @@ func (p *Proc) BindRun(ctx context.Context) (context.Context, context.CancelFunc
 	work, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(p.sess.lifetime, cancel)
 	return work, func() { stop(); cancel() }, true
+}
+
+// WithGeneration orders local publication with the end of this exact run.
+// The callback must not call back into the process or perform network I/O.
+func (p *Proc) WithGeneration(ctx context.Context, generation uint64, publish func() error) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if ctx.Err() != nil || !p.ready || p.sess == nil || p.sess.lifetime.Err() != nil || generation == 0 || p.generation != generation {
+		return ErrNotRunning
+	}
+	return publish()
 }
 
 // Generation identifies the active initialized process run, never a source claim.

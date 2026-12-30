@@ -526,10 +526,24 @@ private class ChatPageContext(
     fun deliveryAction(message: OutboxMessage, action: DeliveryAction) =
         interactionController.deliveryAction(message, action)
 
-    fun undeliveredAction(message: UndeliveredMessage, action: DeliveryAction) = runUndeliveredAction(
-        session, inputs.chrome.actions, message, action, scope, res, feedback, flags.undeliveredBusy, flags.undeliveredEdits,
-        pageSession.refreshDetail, inputs.sessions::refresh,
-    ) { interactionController.notice.value = it }
+    fun undeliveredAction(message: UndeliveredMessage, action: DeliveryAction) {
+        val target = session ?: return
+        runUndeliveredAction(
+            target, inputs.chrome.actions, message, action, scope, res, feedback, flags.undeliveredBusy, flags.undeliveredEdits,
+            pageSession.refreshDetail, inputs.sessions::refresh,
+            onNotice = { interactionController.notice.value = it },
+            onRestoreEdit = { restored ->
+                val restoredContexts = inputs.composer.restoreQueued(restored.text, photosBeside = restored.images)
+                if (restoredContexts.isNotEmpty()) {
+                    saveables.linkContexts.value = restoredContexts.fold(saveables.linkContexts.value, ::withQuote)
+                }
+            },
+            isCurrentSession = {
+                val active = pageSession.session
+                key == target.key && (active == null || active.key == target.key)
+            },
+        )
+    }
 
     fun readFullText(owner: SessionKey, item: Item) {
         scope.launch {
@@ -766,7 +780,24 @@ private class ChatPageContext(
     fun approveTray(captured: List<Pair<Interaction, Resolution>>) =
         interactionController.approve(captured, pageRequests.taskAgentSessions.value)
 
-    fun sendTray(draft: TrayDraft) = interactionController.sendTray(draft) { current ->
+    fun sendTray(draft: TrayDraft) {
+        if (draft.requiresFullBodyConfirmation) {
+            pageTrays.pendingTraySend.value = draft
+            return
+        }
+        sendTrayNow(draft)
+    }
+
+    fun confirmTraySend(draft: TrayDraft) {
+        pageTrays.pendingTraySend.value = null
+        sendTrayNow(draft)
+    }
+
+    fun cancelTraySend() {
+        pageTrays.pendingTraySend.value = null
+    }
+
+    private fun sendTrayNow(draft: TrayDraft) = interactionController.sendTray(draft, confirmedFullBody = true) { current ->
         val chrome = inputs.chrome
         when (current) {
             is TrayDraft.Inbox -> {
@@ -1336,6 +1367,10 @@ private fun ChatPage(inputs: ChatPageInputs) {
         onRevealWithheld = actions.onRevealWithheldTimeline,
         onJumpToRow = onQuestionReadJump,
         onExpandFold = actions.onExpand,
+        projectedSnapshot = pageProjection.projectedSnapshot,
+        projectedCurrent = flags.projectedFrom.value === viewSnapshot.items,
+        viewingHistory = rewindEdit.branchView.viewingHistory,
+        engineWindows = windows,
     )
     ChatPageBodyHost(ctx)
 }
@@ -1346,6 +1381,7 @@ private fun ChatPageAuxiliarySheets(ctx: ChatPageContext) {
     val taskHost = ctx.taskHost
     val actions = ctx.actions
     AssistantTrayDetailSheets(ctx.pageTrays, taskHost)
+    AssistantTraySendDialog(ctx)
     if (ctx.pushedDetail == null) taskHost?.let { AssistantTaskSheets(it) }
     ChatRouteAttachmentDialog(ctx.interactionController.routeAttachmentPrompt, taskHost, ctx.res)
     if (ctx.taskState.backgroundOpen.value) CompositionLocalProvider(LocalAssistantTaskHost provides taskHost) {
@@ -1990,7 +2026,13 @@ private fun ChatPageBottomBar(
             }
             val stoppedSession = ctx.pageCloseout.switchSession ?: session
             val stoppedOnline = (ctx.connection == null || ctx.connection == ConnectionState.Online) && !ctx.pageSession.managerOffline
-            val canConfigureStopped = !ctx.readOnly && stoppedSession.stoppedClaudeModes
+            val permissionModeShown = currentConversationShell().composer.shown(ComposerFixedSlot.PermissionMode)
+            val (canModel, canEffort) = AgentModelPanel.switches(stoppedSession)
+            // A stopped Claude session always has a control when this is true: the permission/effort entry or the
+            // model/effort pill. After the permission entry is hidden, omit the whole "next start" block only when
+            // the model/effort pill cannot be shown either (#45619).
+            val canConfigureStopped = !ctx.readOnly && stoppedSession.stoppedClaudeModes &&
+                ((permissionModeShown && stoppedSession.canConfigureStoppedClaudeModes) || canModel || canEffort)
             ChatStoppedNote(
                 ctx.pageFolds.agentTerminal,
                 ctx.pageFolds.resumeInTerminal?.takeIf { terminalResume(session, machine) == TerminalResume.Available },
@@ -2003,7 +2045,6 @@ private fun ChatPageBottomBar(
                             onOverlay = actions.onModeOverlay,
                         )
                     }
-                    val (canModel, canEffort) = AgentModelPanel.switches(stoppedSession)
                     if (canModel || canEffort) {
                         AgentModelPill(
                             stoppedSession,
@@ -2203,10 +2244,11 @@ private fun ChatPageActiveFooter(
         val taskKeys = ctx.pageRequests.taskKeys
         val mainConversation by host.tasks.mainConversation.collectAsStateWithLifecycle()
         val isMainConversation = mainConversation != null && mainConversation == ctx.key.sessionId
-        val trayRequests = remember(allRequests, taps, ctx.key, taskKeys, host.sessions, owner, managerChoice.defaultId, isMainConversation) {
+        val passedUpFrom = ctx.pageRequests.passedUpFrom
+        val trayRequests = remember(allRequests, taps, ctx.key, taskKeys, host.sessions, owner, managerChoice.defaultId, isMainConversation, passedUpFrom) {
             persona.core.domain.tasks.trayRequests(
                 ctx.key, taps.shown(allRequests), host.sessions, taskKeys, owner, managerChoice.defaultId,
-                includeSessionlessOwnerCards = isMainConversation,
+                includeSessionlessOwnerCards = isMainConversation, passedUpFrom = passedUpFrom,
             )
         }
         val inboxDrafts = pageTrays.inboxDrafts.value
@@ -2215,6 +2257,7 @@ private fun ChatPageActiveFooter(
         }
         AssistantTrays(
             host, assistantTrays, trayRequests, trayInboxDrafts,
+            passedUpFrom = passedUpFrom,
             maximumHeight = footerMeasure.trayMax,
             busy = pageTrays.trayApproving.value || pageTrays.traySending.value || taps.busy,
             enabled = ctx.canSend,
@@ -2403,6 +2446,16 @@ private fun ChatPageReaderHost(ctx: ChatPageContext, pagePaddingValues: PaddingV
     val pageListKeys = ctx.pageListKeys
     val pageFolds = ctx.pageFolds
     val readOnly = ctx.readOnly
+    val canSendQueuedNow = canSendQueuedUndeliveredNow(
+        session = ctx.session,
+        withdrawnTail = ctx.pageAwait.withdrawnTail,
+        agentChat = ctx.agentChat,
+        machineOnline = ctx.pageRequests.machine?.online != false,
+        online = (ctx.connection == null || ctx.connection == ConnectionState.Online) && !ctx.pageSession.managerOffline,
+        readOnly = readOnly || ctx.rewindEdit.branchView.viewingHistory,
+        canSend = ctx.canSend,
+        controlsBusy = ctx.controls.busy,
+    )
     ChatPageReaderContent(
         pagePaddingValues, ctx.pageCloseout.closeoutShown, ctx.pageCloseout.closeoutWork, ctx.key,
         ctx.chatList, ctx.search, ctx.lines, pageReader.list, pageListKeys.listKeys, ctx.virtualReplies,
@@ -2444,6 +2497,7 @@ private fun ChatPageReaderHost(ctx: ChatPageContext, pagePaddingValues: PaddingV
         turnLauncher = ctx.session?.launcher, hasPendingCards = ctx.pageRequests.requests.isNotEmpty(),
         supervisionActivities = ctx.pageLines.assistantPresentation.supervisionActivities,
         onJumpToRow = ctx.onQuestionReadJump,
+        canSendQueuedNow = canSendQueuedNow,
     )
 }
 
@@ -2585,6 +2639,18 @@ private inline fun ChatFooterColumn(
 ) {
     val policy = remember(budget) { chatFooterMeasurePolicy(budget) }
     Layout(content = content, modifier = modifier, measurePolicy = policy)
+}
+
+@Composable
+private fun AssistantTraySendDialog(ctx: ChatPageContext) {
+    val draft = ctx.pageTrays.pendingTraySend.value ?: return
+    val destination = draft.title.ifBlank { ctx.res.getString(R.string.chat_tasks_message_destination_fallback) }
+    persona.feature.inbox.SendAsYouDialog(
+        confirmation = persona.feature.inbox.SendConfirmation(destination = destination, text = draft.text.trim()),
+        onSend = { ctx.confirmTraySend(draft) },
+        onDismiss = { ctx.cancelTraySend() },
+        enabled = ctx.canSend && ctx.pageTrays.traySending.value != true,
+    )
 }
 
 @Composable

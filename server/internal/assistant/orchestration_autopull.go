@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -215,18 +216,11 @@ func (s *Service) IdleCapacityTick(ctx context.Context) int { return s.direction
 
 // Recovery follows existing supervised work even when idle-backlog dispatch is disabled.
 func (s *Service) recoverSupervisor(ctx context.Context, cfg Settings, now time.Time) int {
-	s.accept.mu.Lock()
-	if s.loadAcceptLocked(ctx) {
-		for id, a := range s.accept.asks {
-			if a != nil && decideAsk(a) && !a.Superseded && !a.BySupervisor && !a.ByAssistant &&
-				!a.AcceptedAt.IsZero() && now.Sub(a.AcceptedAt) <= autopull.RecoveryHorizon {
-				s.autopull.ObserveDecision(id, acceptCardKey(id, a.AskedAt), a.AskedAt, a.AcceptedAt, a.WithdrawnAt, a.ByDefault)
-			}
-		}
+	for id, a := range s.accept.Decided(ctx, now.Add(-autopull.RecoveryHorizon)) {
+		s.autopull.ObserveDecision(id, acceptance.CardKey(id, a.AskedAt), a.AskedAt, a.AcceptedAt, a.WithdrawnAt, a.ByDefault)
 	}
-	s.accept.mu.Unlock()
 	recipient := func(id string) (string, proto.Session, bool) {
-		if id == cfg.Main && cfg.mainBackgroundHoldsTurn() {
+		if id == cfg.Main && cfg.MainBackground.HoldsTurn() {
 			return "", proto.Session{}, false
 		}
 		machine := s.conversationMachineWithSettings(ctx, cfg, id)
@@ -244,7 +238,7 @@ func (s *Service) recoverSupervisor(ctx context.Context, cfg Settings, now time.
 		v := t.Supervision
 		if !ok || v == nil || t.DoneAt != nil || t.Cancelled() || t.CancelledAt != nil || t.StartError != "" || t.MergedInto != "" ||
 			t.CoveredBy != "" || t.isConcern() || t.planPending || t.Responsible != nil || t.ExternalRun != nil ||
-			t.WaitingKind != "" || t.WaitingOn != "" || t.SomedayUntil != nil && t.SomedayUntil.After(now) || t.Delivery != nil && t.Delivery.held() ||
+			t.WaitingKind != "" || t.WaitingOn != "" || t.SomedayUntil != nil && t.SomedayUntil.After(now) || t.Delivery != nil && t.Delivery.Held() ||
 			v.parking() != nil || !r.ReviewAllows(v.State, v.UpdatedAt) || v.QuietUntil != nil && v.QuietUntil.After(now) {
 			return "", ""
 		}
@@ -256,7 +250,7 @@ func (s *Service) recoverSupervisor(ctx context.Context, cfg Settings, now time.
 		if v.Waits != nil && !r.MatchesCard(v.Waits.InteractionID) || r.HoldsWait(t.Phase, t.WaitState) || s.tasks.workspaces.Dispatching(t.ID) {
 			return "", ""
 		}
-		if a, readable, has := s.askCopyReadable(t.ID); !readable || has && !acceptAskStale(&a, t) &&
+		if a, readable, has := s.accept.Read(t.ID); !readable || has && !a.Stale(taskFacts(t)) &&
 			r.HeldByDecision(a.AskedAt, a.AcceptedAt, a.Superseded, a.Answer != nil && a.Answer.Delivery != decisionAnswerNone) {
 			return "", ""
 		}
@@ -621,7 +615,7 @@ func (s *Service) autopullActiveDirections(ctx context.Context, cfg Settings) ([
 		if id == "" || id == cfg.Main || id == cfg.BackgroundSupervisor || inactiveSet[id] {
 			continue
 		}
-		d, _, loaded := s.directionSnapshot(ctx, id)
+		d, _, loaded := s.directions().Snapshot(ctx, id)
 		if !loaded {
 			return nil, false
 		}
@@ -814,7 +808,7 @@ func (s *Service) autopullPendingCards(recovery ...autopull.Recovery) autopull.P
 	for _, ix := range s.pendingQuestions() {
 		snap.AddInteraction(ix)
 	}
-	for _, v := range s.fleet.activeCardViews() {
+	for _, v := range s.fleet.cards.Views() {
 		if !v.Claimed() || v.HasPrepared() {
 			snap.AddInteraction(v.Ix())
 		}
@@ -984,7 +978,7 @@ func autopullTodoStructurallyReady(t Todo, policy string, now time.Time) bool {
 		strings.TrimSpace(t.WaitingKind) != "" || strings.TrimSpace(t.WaitingOn) != "" ||
 		(t.WaitState != nil && (t.WaitState.WaitingOn != "" || strings.TrimSpace(t.WaitState.Reason) != "" || (!t.WaitState.Until.IsZero() && t.WaitState.Until.After(now)))) ||
 		(t.Supervision != nil && (t.Supervision.parking() != nil || t.Supervision.Waits != nil || strings.TrimSpace(t.Supervision.State) != "")) ||
-		(t.Delivery != nil && t.Delivery.held()) || t.ExternalRun != nil ||
+		(t.Delivery != nil && t.Delivery.Held()) || t.ExternalRun != nil ||
 		t.Responsible != nil || t.Audience == db.AudienceHuman || t.Thread != nil || t.Source != nil || strings.TrimSpace(t.InboxItem) != "" {
 		return false
 	}
@@ -1048,7 +1042,7 @@ func (s *Service) autopullAncestorsBlocked(ctx context.Context, machine string, 
 			strings.TrimSpace(anc.WaitingKind) != "" || strings.TrimSpace(anc.WaitingOn) != "" ||
 			(anc.WaitState != nil && (anc.WaitState.WaitingOn != "" || strings.TrimSpace(anc.WaitState.Reason) != "" || (!anc.WaitState.Until.IsZero() && anc.WaitState.Until.After(now)))) ||
 			(anc.Supervision != nil && (anc.Supervision.parking() != nil || anc.Supervision.Waits != nil || strings.TrimSpace(anc.Supervision.State) != "")) ||
-			(anc.Delivery != nil && anc.Delivery.held()) ||
+			(anc.Delivery != nil && anc.Delivery.Held()) ||
 			autopullPendingHasTodoCard(pending, anc) || autopullTodoCategoryOrTextBlocked(anc, s.settings(ctx).OrchestrationPolicy) || s.autopullTodoPolicyOrSpacesBlocked(ctx, machine, anc) {
 			return true
 		}
@@ -1128,7 +1122,7 @@ func (s *Service) autopullPrerequisites(ctx context.Context, todo Todo, task Pla
 }
 
 func autopullInQuietHours(cfg Settings, now time.Time) (string, bool) {
-	return autopull.InQuietHours(cfg.todosV2QuietHours(), zoneOf(cfg.Timezone), now)
+	return autopull.InQuietHours(cfg.todosV2QuietHours(), cfg.Zone.Location(), now)
 }
 
 func (s *Service) autopullDirectionBoundRepos(ctx context.Context, dir autopullDirection) autopull.BoundRepos {

@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"maps"
 	"slices"
 	"strings"
@@ -156,7 +157,7 @@ func (s *Service) dropQueuedChatReplies(ctx context.Context, feed string, before
 	for to, q := range b.st.Queue {
 		kept := q[:0:0]
 		for i, m := range q {
-			if m.Tool == chatReplyTool && !(i == 0 && b.draining[to]) && chatReplyMatchesDrop(m, feed, before) {
+			if m.Tool == chatReplyTool && !(i == 0 && b.sending.Sending(to)) && chatReplyMatchesDrop(m, feed, before) {
 				changed = true
 				continue
 			}
@@ -184,7 +185,7 @@ func chatReplyMatchesDrop(m relayMsg, feed string, before time.Time) bool {
 	if m.Chat == nil {
 		return false
 	}
-	f, ok := larkChatFeed(m.Chat.Thread)
+	f, ok := outboundvoice.LarkChatFeed(m.Chat.Thread)
 	if !ok || f != feed {
 		return false
 	}
@@ -204,7 +205,7 @@ func (s *Service) chatReplyStale(ctx context.Context, msg relayMsg) bool {
 	if msg.Chat == nil {
 		return false
 	}
-	feed, ok := larkChatFeed(msg.Chat.Thread)
+	feed, ok := outboundvoice.LarkChatFeed(msg.Chat.Thread)
 	if !ok {
 		return false
 	}
@@ -349,7 +350,7 @@ func (s *Service) tellChatWriters(ctx context.Context, src assistantwire.InboxSo
 		if g := t.Group; g == nil || g.Batch == "" || len(g.New) == 0 || t.Done != "" || t.Kind == KindBot {
 			continue
 		}
-		if _, ok := larkChatFeed(t.Thread); ok {
+		if _, ok := outboundvoice.LarkChatFeed(t.Thread); ok {
 			batches = append(batches, t)
 		}
 	}
@@ -392,7 +393,7 @@ func (s *Service) tellChatBatches(ctx context.Context, batches []connector.Inbox
 	var list []proto.Session
 	listed := false
 	for _, t := range batches {
-		feed, _ := larkChatFeed(t.Thread)
+		feed, _ := outboundvoice.LarkChatFeed(t.Thread)
 		s.noteChatMeta(feed, clip(oneLine(t.Title), 60), t.Kind != KindDM, now)
 		cfg := s.settings(ctx)
 		if chatReplyChatMuted(cfg, feed) {
@@ -872,7 +873,7 @@ func (s *Service) mergeChatReply(to string, c *chatReply, batch []string, loc *t
 	q := b.st.Queue[to]
 	for i := range q {
 		old := q[i].Chat
-		if q[i].Tool != chatReplyTool || old == nil || old.Thread != c.Thread || i == 0 && b.draining[to] {
+		if q[i].Tool != chatReplyTool || old == nil || old.Thread != c.Thread || i == 0 && b.sending.Sending(to) {
 			continue
 		}
 		m := *c
@@ -910,7 +911,7 @@ func (s *Service) chatReplyGoing(to, thread string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	q := b.st.Queue[to]
-	return len(q) > 0 && b.draining[to] && q[0].Tool == chatReplyTool && q[0].Chat != nil && q[0].Chat.Thread == thread
+	return len(q) > 0 && b.sending.Sending(to) && q[0].Tool == chatReplyTool && q[0].Chat != nil && q[0].Chat.Thread == thread
 }
 
 // chatReplyDelivered: a chat_reply went into conversation to; the next one about that chat waits chatReplyGap. Its

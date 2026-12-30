@@ -53,6 +53,8 @@ type Record struct {
 	// LegacyDataOwner is durable proof that this installed row continues a real persisted built-in installation.
 	// Unlike BuiltinPredecessor it is never set for a handoff from an in-memory shell without a stored predecessor.
 	LegacyDataOwner bool `json:"-"`
+	// PredatesOwnerProof preserves a pre-migration default for this installation only.
+	PredatesOwnerProof bool `json:"-"`
 	// DeleteSecrets removes these sealed rows in the same transaction as the record write.
 	DeleteSecrets []string `json:"-"`
 	// PutSecrets seals and saves these names in the same transaction as a first installation insert.
@@ -272,9 +274,9 @@ type Registry struct {
 	// the manifest id alone never proves the source. Nil keeps the strict hub-ownership
 	// rule for every point.
 	HostClaim func(m *Manifest, source Source, verifiedOfficial bool, point, id string) bool
-	// MayRemove says why the installed extension id may not leave now, nil when it may: asked before it is uninstalled,
+	// MayRemove says why the installed extension of rec may not leave now, nil when it may: asked before it is uninstalled,
 	// whether its data stays or not, and before an upgrade or a rollback gives its slot another id. Nil: any may.
-	MayRemove func(ctx context.Context, id string) error
+	MayRemove func(ctx context.Context, rec Record) error
 
 	operationMu sync.Mutex // serializes package/record changes, including plan recovery and cleanup
 	planProblem error      // while a commit confirmation or package recovery is unresolved, no new writes; wait for a reload
@@ -420,20 +422,27 @@ func (r *Registry) addBuiltin(m *Manifest, dir string, enabled bool, translation
 	if r.extensions[m.ID] != nil {
 		return fmt.Errorf("plugin %q: duplicate id", m.ID)
 	}
-	var disabled []string
 	if standard {
 		if err := r.conflictsBuiltin(m); err != nil {
 			return err
 		}
-		disabled = m.StartsOff(nil, nil)
 	}
-	raw, _ := json.Marshal(m)
+	row := builtinRecord(m, standard)
+	row.Enabled = enabled
 	mutation := r.settingsWriteLocked(m.ID)
-	r.extensions[m.ID] = &Extension{Record: Record{ID: m.ID, Source: SourceBuiltin, Version: m.Version, Manifest: raw,
-		standardBuiltin: standard, DisabledContributions: disabled, Granted: m.Permissions, GrantedDigest: Digest(m), Enabled: enabled},
-		Manifest: m.Without(disabled), Full: m, Schema: schema, Dir: dir, L10n: translations, builtinDefaultEnabled: enabled}
+	r.extensions[m.ID] = &Extension{Record: row, Manifest: m.Without(row.DisabledContributions), Full: m,
+		Schema: schema, Dir: dir, L10n: translations, builtinDefaultEnabled: enabled}
 	mutation.finishLocked()
 	return nil
+}
+
+func builtinRecord(m *Manifest, standard bool) Record {
+	row := Record{ID: m.ID, Source: SourceBuiltin, standardBuiltin: standard}
+	if standard {
+		row.DisabledContributions = m.StartsOff(nil, nil)
+	}
+	row.adoptBuiltinManifest(m)
+	return row
 }
 
 // AddBuiltinTranslated is AddBuiltin for a manifest written in English, with its text in the other languages (a
@@ -469,6 +478,7 @@ func (r *Registry) Load(ctx context.Context) error {
 	}
 	defer unlock()
 	r.bootstrapBuiltins(ctx)
+	defer r.isolateConflicts()
 	if r.store == nil {
 		return nil
 	}
@@ -534,6 +544,30 @@ func (r *Registry) Load(ctx context.Context) error {
 	err = r.prepareStandardBuiltins(ctx, rows)
 	r.refreshAllReferences(ctx)
 	return err
+}
+
+// Older hubs preferred a slot registered on this boot, then the lowest ID.
+// A past handoff alone does not give an installed package that priority.
+// Turning off the incumbent and restarting releases the other enabled row.
+func (r *Registry) isolateConflicts() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	ids := sortedKeys(r.extensions)
+	admitted := make(map[string]*Extension)
+	for _, compiled := range []bool{true, false} {
+		for _, id := range ids {
+			p := r.extensions[id]
+			inSlot := p.Record.Source == SourceBuiltin || r.yielded[id] != nil
+			if !p.Record.Enabled || p.Problem != "" || inSlot != compiled {
+				continue
+			}
+			if err := exclusiveConflict(admitted, p.Manifest); err != nil {
+				p.Problem, p.problemErr = err.Error(), err
+			} else {
+				admitted[id] = p
+			}
+		}
+	}
 }
 
 // markMemoryOnlyLocked gives a rowless compiled standard built-in its stable runtime generation. Called with
@@ -652,6 +686,7 @@ func (r *Registry) loadBuiltinRow(p *Extension, row Record) {
 // Keep the compiled program and its grants separate from the owner's choices.
 func (r *Registry) loadBuiltinSettings(p *Extension, row Record) {
 	p.Record.Enabled, p.Record.Config = row.Enabled, row.Config
+	p.Record.PredatesOwnerProof = row.PredatesOwnerProof
 	if held := r.keptOff[row.ID]; held != nil {
 		held.row, p.Record.Enabled = row.Enabled, false
 	}
@@ -977,6 +1012,8 @@ func (row Record) freshBuiltinShell() bool {
 // pinBaseline makes the store write conditional on the slot still holding the row this plan was validated against.
 // Origin is pinned even when empty, so a concurrent provenance change cannot be overwritten by a stale preview.
 func (r *Record) pinBaseline(saved Record) {
+	// Updates leave the migration-only column untouched, including a rollback to the compiled program.
+	r.PredatesOwnerProof = saved.PredatesOwnerProof
 	r.ExpectedID, r.ExpectedVersion = saved.ID, saved.Version
 	r.ExpectedSource = saved.Source
 	r.ExpectedUpdatedAt = saved.UpdatedAt

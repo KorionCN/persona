@@ -3,6 +3,7 @@ import SwiftUI
 import Testing
 @testable import Persona
 import PersonaWire
+import PersonaExtensionWire
 
 /// The plugins' UI slots (docs/extensions/extensions.md「UI slots」): what the hub lists and the app keeps (entries, cards, badges),
 /// the new items (chart, stat_grid), refresh_after, and the plugin_ui event.
@@ -445,5 +446,31 @@ import PersonaWire
         let page = ExtensionViewModel(plugin: "p", ui: "gpu", deps: .init(api: { hub.client }))
         await page.load()
         #expect(!page.unsupported && page.error != nil, "elsewhere a 404 is an error to show")
+    }
+
+    @Test func loadedOwnerIsHiddenWhenSourceChangesAndStaleReloadIsDiscarded() async throws {
+        let hub = FakeHub()
+        hub.on("GET", "/api/v1/extensions/-/ui") { _ in Data(Self.all.utf8) }
+        var defaultManagerID: String? = "mgr-a"
+        let slots = ExtensionSlots(deps: .init(api: { hub.client }), source: {
+            ExtensionSlots.Source(
+                scope: ExtensionSlots.Scope(hub: hub.url.absoluteString, group: "home", manager: nil),
+                defaultManagerID: defaultManagerID,
+                slots: true
+            )
+        })
+        await slots.reload()
+        #expect(slots.loadedCatalog?.defaultManagerID == "mgr-a")
+        #expect(slots.pages.isEmpty == false)
+
+        // Default manager switches A -> C: the source identity changes (owner fact), but the page/inbox `scope`
+        // (hub/group/manager) is unchanged. The old catalog and its owner are no longer current immediately.
+        defaultManagerID = "mgr-c"
+        #expect(slots.loadedCatalog == nil)
+        #expect(slots.pages.isEmpty, "the previous default's catalog must not stay visible")
+
+        await slots.reload()
+        #expect(slots.loadedCatalog?.defaultManagerID == "mgr-c")
+        #expect(slots.pages.isEmpty == false)
     }
 }

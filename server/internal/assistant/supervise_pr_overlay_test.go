@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -24,7 +25,7 @@ func TestRemovingFalsePRDropsQueuedConflict(t *testing.T) {
 		t.Run(replacement, func(t *testing.T) {
 			s, f, task := newPRConflictTask(t, nil)
 			ctx := context.Background()
-			status := TodoPRStatus{URL: task.PRURL, State: "open", HeadOID: "false-pr-head", Conflicts: true, CheckedAt: time.Now()}
+			status := stages.TodoPRStatus{URL: task.PRURL, State: "open", HeadOID: "false-pr-head", Conflicts: true, CheckedAt: time.Now()}
 			if err := s.applyPRStatus(ctx, task, status); err != nil {
 				t.Fatal(err)
 			}
@@ -437,9 +438,8 @@ func TestLeaderReportsParkedInsideWindowIsNotStuck(t *testing.T) {
 			t.Fatalf("an in-window parked to-do produced a leader stuck report: %+v", r)
 		}
 	}
-	e.s.lreports.mu.Lock()
-	_, told := e.s.lreports.told.Stuck[id]
-	e.s.lreports.mu.Unlock()
+	stuck, _ := e.s.directions().Reported(t.Context())
+	_, told := stuck[id]
 	if told {
 		t.Fatal("an in-window parked to-do recorded a stuck tell, which also raises sigLeaderStuck")
 	}
@@ -664,7 +664,7 @@ func TestAcceptedReviewDeferredScope(t *testing.T) {
 			before := todoNow(s, todo.ID)
 			result, err := s.runTool(ctx, "server", "conv1", "task_review", reviewRaw(t, todo.ID, fields))
 			cur := todoNow(s, todo.ID)
-			ask, hasAsk := s.askCopy(todo.ID)
+			ask, hasAsk := s.accept.Ask(todo.ID)
 			switch route {
 			case "bare", "unlinked", "closed", "user_check":
 				if err == nil {
@@ -688,7 +688,7 @@ func TestAcceptedReviewDeferredScope(t *testing.T) {
 				}
 			case "existing_decide":
 				if err != nil || cur.Supervision.State != reviewNeedsUser || len(cur.Supervision.Reviews) != len(before.Supervision.Reviews) ||
-					!hasAsk || !decisionOpen(&ask, cur) {
+					!hasAsk || !ask.Open(taskFacts(cur)) {
 					t.Fatalf("acceptance displaced the existing decision: %s, %v, %+v", result, err, ask)
 				}
 			}

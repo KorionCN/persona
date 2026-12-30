@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"math/rand/v2"
 	"strings"
 	"testing"
 	"time"
@@ -336,5 +337,186 @@ func TestAccountSummaryHandlesMinInt64(t *testing.T) {
 	want := "1 configured, 0 online, 0 synced; -9223372036854775808 steps today, -9223372036854775808 steps retained"
 	if got != want {
 		t.Fatalf("fmtAccountSummary = %q, want %q", got, want)
+	}
+}
+
+func TestConnectorStatusIsMemoryOnlyAndToolsStillRefreshKnownMachines(t *testing.T) {
+	now := time.Date(2026, 12, 27, 14, 0, 0, 0, time.UTC)
+	known := []hubMachine{
+		{ID: "m-1", Name: "Workstation A", Online: true},
+		{ID: "m-2", Name: "Laptop B", Online: false},
+	}
+	records := map[string]machineRecord{
+		"m-1": recSnap(now, "Workstation A", row("2026-12-27", RuntimeCodex, "model-a", "high", Counters{Steps: 2})),
+		"m-2": recSnap(now, "Laptop B", row("2026-12-27", RuntimeCodex, "model-a", "high", Counters{Steps: 1})),
+	}
+
+	// Cold start: known cache is empty and knownAt is zero. Status must not call the lister.
+	cold := newInsightApp(now, "UTC", []string{"m-1", "m-2"}, nil, records)
+	cold.knownAt = time.Time{}
+	coldLister := &countingLister{machines: known}
+	cold.lister = coldLister
+	cold.nodes = panicNodes{}
+	coldStatus := cold.connectorStatus(context.Background())
+	if coldLister.calls != 0 {
+		t.Fatalf("cold status must be memory-only, lister calls = %d", coldLister.calls)
+	}
+	if !strings.Contains(coldStatus.Account, "2 configured, 0 online, 2 synced") {
+		t.Fatalf("cold status account = %q", coldStatus.Account)
+	}
+
+	// Expired cache: knownAt is older than the TTL, but cached known must still be read with zero calls.
+	expired := newInsightApp(now, "UTC", []string{"m-1", "m-2"}, known, records)
+	expired.knownAt = now.Add(-time.Hour)
+	expiredLister := &countingLister{machines: known}
+	expired.lister = expiredLister
+	expired.nodes = panicNodes{}
+	expiredStatus := expired.connectorStatus(context.Background())
+	if expiredLister.calls != 0 {
+		t.Fatalf("expired status must be memory-only, lister calls = %d", expiredLister.calls)
+	}
+	if !strings.Contains(expiredStatus.Account, "2 configured, 1 online, 2 synced") {
+		t.Fatalf("expired status account = %q", expiredStatus.Account)
+	}
+	healthStates := map[wire.SyncState]int{}
+	for _, sh := range expiredStatus.SyncHealth {
+		healthStates[sh.State]++
+	}
+	if healthStates[wire.SyncStateHealthy] != 1 || healthStates[wire.SyncStateDegraded] != 1 {
+		t.Fatalf("expired status sync health states: %v", healthStates)
+	}
+
+	// Tools still refresh the known-machine cache through fetchKnownMachines(ctx).
+	nodes := decodeJSONMap(t, callToolOK(t, cold, toolNodes, `{}`))
+	if coldLister.calls != 1 {
+		t.Fatalf("toolNodes should refresh known machines once, lister calls = %d", coldLister.calls)
+	}
+	if numOf(t, nodes, "online") != 1 || numOf(t, nodes, "configured") != 2 || numOf(t, nodes, "synced") != 2 {
+		t.Fatalf("toolNodes after refresh: %v", nodes)
+	}
+	byID := map[string]map[string]any{}
+	for _, item := range nodes["computers"].([]any) {
+		m := item.(map[string]any)
+		byID[m["id"].(string)] = m
+	}
+	if byID["m-1"]["name"] != "Workstation A" || byID["m-1"]["status"] != "online" {
+		t.Fatalf("toolNodes online entry: %v", byID["m-1"])
+	}
+	if byID["m-2"]["name"] != "Laptop B" || byID["m-2"]["status"] != "offline" {
+		t.Fatalf("toolNodes offline entry: %v", byID["m-2"])
+	}
+	// Status now reads the refreshed cache without making another lister call.
+	refreshedStatus := cold.connectorStatus(context.Background())
+	if coldLister.calls != 1 {
+		t.Fatalf("status after tool refresh must not call lister, calls = %d", coldLister.calls)
+	}
+	if !strings.Contains(refreshedStatus.Account, "2 configured, 1 online, 2 synced") {
+		t.Fatalf("refreshed status account = %q", refreshedStatus.Account)
+	}
+
+	// Summary and models tools also refresh an expired cache.
+	expired.knownAt = now.Add(-time.Hour)
+	callToolOK(t, expired, toolSummary, `{"window":"today"}`)
+	if expiredLister.calls != 1 {
+		t.Fatalf("toolSummary should refresh expired known machines, lister calls = %d", expiredLister.calls)
+	}
+	expired.knownAt = now.Add(-time.Hour)
+	callToolOK(t, expired, toolModels, `{"window":"today"}`)
+	if expiredLister.calls != 2 {
+		t.Fatalf("toolModels should refresh expired known machines, lister calls = %d", expiredLister.calls)
+	}
+}
+
+func hexEscape(code int) string {
+	const digits = "0123456789ABCDEF"
+	return string([]byte{'\\', 'u', digits[(code>>12)&0xf], digits[(code>>8)&0xf], digits[(code>>4)&0xf], digits[code&0xf]})
+}
+
+func TestConnectorStrictJSONLoneSurrogatesAcrossSeeds(t *testing.T) {
+	now := time.Date(2026, 12, 27, 14, 0, 0, 0, time.UTC)
+	records := map[string]machineRecord{
+		"m-1": recSnap(now, "Box \U0001F600", row("2026-12-27", RuntimeCodex, "gpt-test", "high", Counters{Steps: 1})),
+	}
+	a := newInsightApp(now, "UTC", []string{"m-1"}, []hubMachine{{ID: "m-1", Name: "Box \U0001F600", Online: true}}, records)
+
+	out := callToolOK(t, a, toolSummary, `{"window":"today","machine":"Box \uD83D\uDE00"}`)
+	if !strings.Contains(out, `"steps": 1`) {
+		t.Fatalf("valid surrogate pair failed to match computer: %s", out)
+	}
+
+	var parsed summaryArgs
+	if err := decodeStrictObject(json.RawMessage(`{"machine":"box\\uD800"}`), summaryArgKeys, &parsed); err != nil {
+		t.Fatalf("escaped backslash before uD800 must be accepted by JSON decoder: %v", err)
+	}
+
+	loneCases := []struct {
+		name string
+		raw  string
+	}{
+		{"lone high end", `{"machine":"Box\uD800"}`},
+		{"lone high max", `{"machine":"\uDBFF"}`},
+		{"lone low min", `{"machine":"\uDC00"}`},
+		{"lone low max", `{"machine":"Box\uDFFF"}`},
+		{"high then ascii", `{"machine":"\uD83Da"}`},
+		{"high then non-low unicode", `{"machine":"\uD83D\u0041"}`},
+		{"high then high then low", `{"machine":"\uD83D\uD83D\uDE00"}`},
+		{"valid pair then lone low", `{"machine":"\uD83D\uDE00\uDC00"}`},
+		{"odd backslashes before lone high", `{"machine":"box\\\uD800"}`},
+		{"lowercase hex lone surrogate", `{"machine":"\ud800"}`},
+		{"lone surrogate in window", `{"window":"\uD800"}`},
+	}
+	for _, tc := range loneCases {
+		var dst summaryArgs
+		err := decodeStrictObject(json.RawMessage(tc.raw), summaryArgKeys, &dst)
+		var extErr *ext.Error
+		if !errors.As(err, &extErr) || extErr.Code != "invalid_params" {
+			t.Fatalf("decodeStrictObject(%s: %s) = %v, want invalid_params", tc.name, tc.raw, err)
+		}
+		_, err = mustToolCall(t, a, toolSummary, tc.raw)
+		if !errors.As(err, &extErr) || extErr.Code != "invalid_params" {
+			t.Fatalf("toolSummary(%s: %s) = %v, want invalid_params", tc.name, tc.raw, err)
+		}
+	}
+
+	const numSeeds = 16
+	var validPairChecks, loneRejected, escapedLiteralAccepted int
+	for seed := uint64(1); seed <= numSeeds; seed++ {
+		rng := rand.New(rand.NewPCG(seed, seed*0x9e3779b97f4a7c15+53))
+		for i := 0; i < 20; i++ {
+			hi := 0xD800 + rng.IntN(0x400)
+			lo := 0xDC00 + rng.IntN(0x400)
+			prefix := strings.Repeat("a", rng.IntN(5))
+			suffix := strings.Repeat("b", rng.IntN(5))
+
+			rawValid := []byte(`{"machine":"` + prefix + hexEscape(hi) + hexEscape(lo) + suffix + `"}`)
+			var s summaryArgs
+			if err := decodeStrictObject(rawValid, summaryArgKeys, &s); err != nil {
+				t.Fatalf("seed %d valid pair rejected: %s -> %v", seed, rawValid, err)
+			}
+			validPairChecks++
+
+			var rawLone []byte
+			if rng.IntN(2) == 0 {
+				rawLone = []byte(`{"machine":"` + prefix + hexEscape(hi) + suffix + `"}`)
+			} else {
+				rawLone = []byte(`{"machine":"` + prefix + hexEscape(lo) + suffix + `"}`)
+			}
+			var s2 summaryArgs
+			if err := decodeStrictObject(rawLone, summaryArgKeys, &s2); err == nil {
+				t.Fatalf("seed %d lone surrogate unexpectedly accepted: %s", seed, rawLone)
+			}
+			loneRejected++
+
+			slashes := strings.Repeat(`\\`, rng.IntN(3)+1)
+			rawEsc := []byte(`{"machine":"` + prefix + slashes + hexEscape(hi)[1:] + suffix + `"}`)
+			var s3 summaryArgs
+			if err := decodeStrictObject(rawEsc, summaryArgKeys, &s3); err != nil {
+				t.Fatalf("seed %d escaped literal rejected: %s -> %v", seed, rawEsc, err)
+			}
+			escapedLiteralAccepted++
+		}
+	}
+	if validPairChecks == 0 || loneRejected == 0 || escapedLiteralAccepted == 0 {
+		t.Fatalf("anti-vacuity failed: valid=%d lone=%d escaped=%d", validPairChecks, loneRejected, escapedLiteralAccepted)
 	}
 }

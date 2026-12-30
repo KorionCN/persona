@@ -207,7 +207,7 @@ func (r *Registry) PreviewMarket(ctx context.Context, mk *Market, marketID strin
 func MorePermissions(cur *Extension, m *Manifest) bool {
 	was := cur.Full
 	return !cur.Record.Granted.Covers(m.Permissions) || (m.Runtime != nil && was.Runtime == nil) || NodeAdds(was, m) ||
-		len(NewTools(was, m)) > 0 || len(newHostIntegrations(was, m)) > 0 || len(newSecrets(was, m)) > 0 ||
+		len(NewTools(was, m)) > 0 || len(newSecrets(was, m)) > 0 ||
 		slices.ContainsFunc(m.Topics(), func(t string) bool { return !slices.Contains(was.Topics(), t) }) ||
 		slices.ContainsFunc(m.Surfaces(), func(t string) bool { return !slices.Contains(was.Surfaces(), t) }) ||
 		len(quickActionNames(m, was)) > 0 ||
@@ -431,6 +431,11 @@ func (r *Registry) previewIdentity(ctx context.Context, src Source, upgrade, ren
 	if err := r.conflictsCandidates(m, candidates, src, verifiedOfficial); err != nil {
 		return fail(err)
 	}
+	if upgrade == "" {
+		if err := exclusiveConflict(r.extensions, m.Without(m.StartsOff(nil, nil))); err != nil {
+			return fail(err)
+		}
+	}
 	if err := r.checkDependencyGraph(candidates...); err != nil {
 		return fail(err)
 	}
@@ -551,6 +556,27 @@ func checkProgram(root, at, cmd string) error {
 	return nil
 }
 
+// exclusiveConflict checks the effective contributions after a change. The
+// caller holds the registry lock and supplies the final set for a batch.
+func exclusiveConflict(all map[string]*Extension, candidate *Manifest) error {
+	for point := range candidate.Contributes {
+		if !Points[point].exclusive || len(candidate.Items(point)) == 0 {
+			continue
+		}
+		owners := []string{candidate.ID}
+		for id, p := range all {
+			if id != candidate.ID && p.Record.Enabled && p.Manifest != nil && len(p.Manifest.Items(point)) != 0 {
+				owners = append(owners, id)
+			}
+		}
+		if len(owners) > 1 {
+			slices.Sort(owners)
+			return i18n.Err("extension-status.exclusive_conflict", i18n.Args{"point": point, "ids": strings.Join(owners, ", ")})
+		}
+	}
+	return nil
+}
+
 // conflicts says which contribution of m another plugin or the hub has already. Called with r.mu held. Provenance comes
 // from the installed row when the package is an upgrade, settings change or rollback; a new package passes its preview
 // source through conflictsCandidates.
@@ -570,7 +596,8 @@ func (r *Registry) provenance(id string) (Source, bool) {
 }
 
 // ProvenanceOf is the install source and official-signature provenance of an installed extension, for host rules
-// that must tell a verified package from a same-id local one.
+// that must tell a verified package from a same-id local one. A package that only names the official market, without its
+// key saved, is not official.
 func ProvenanceOf(p *Extension) (Source, bool) {
 	if p == nil {
 		return Source{}, false
@@ -581,9 +608,7 @@ func ProvenanceOf(p *Extension) (Source, bool) {
 		return Source{Kind: SourceBuiltin}, true
 	case SourceInstalled:
 		if market := FromMarket(row.Origin); market != "" {
-			official := market == officialMarketID() || row.MarketKey == Official.SigningKey ||
-				slices.Contains(Official.PreviousSigningKeys, row.MarketKey)
-			return Source{Kind: "market", Path: market}, official
+			return Source{Kind: "market", Path: market}, row.hasOfficialMarketKey()
 		}
 		return Source{Kind: "installed", Path: row.Origin}, false
 	default:

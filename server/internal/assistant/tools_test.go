@@ -863,7 +863,7 @@ func TestAgentStartDelayedCreationKeepsOriginalRun(t *testing.T) {
 			if err := again.ensureTodosLoaded(ctx); err != nil {
 				t.Fatal(err)
 			}
-			if saved, ok := again.creationLinkRun(todo.ID); !ok || saved == nil || *saved != first {
+			if saved, ok := again.stages().CreationRun(todo.ID); !ok || saved == nil || *saved != first {
 				t.Fatalf("saved creation run = %+v, want %+v", saved, first)
 			}
 			again.autoLinkTodos("box", []proto.Session{{SessionID: "s-late", MachineID: "box", Agent: "claude",
@@ -1122,7 +1122,9 @@ func TestAgentStartConfirmationAcknowledgesOtherSignalsAfterSuccessfulHead(t *te
 				if tc.restart {
 					simulateSupervisionRestart(t, s)
 					s.relays.mu.Lock()
-					s.relays.doubted = nil // a real process restart loses the in-memory doubt book too
+					for id := range s.relays.tries.Doubts() {
+						s.relays.tries.Settled(id)
+					} // a real process restart loses the in-memory doubt book too
 					s.relays.mu.Unlock()
 				}
 				f.setItems(append(f.items, proto.Item{Seq: 1, Role: "user", Kind: proto.KindText, Text: sent, TS: time.Now()})...)
