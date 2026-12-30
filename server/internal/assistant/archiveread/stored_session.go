@@ -42,39 +42,46 @@ type storedSession struct {
 	extra            *proto.Session
 }
 
+func takeField[T any](src *T) T {
+	value := *src
+	var zero T
+	*src = zero
+	return value
+}
+
 // KeepSession retains just the fields of Snapshot for ordinary records.
 // Preserve uncommon legacy fields losslessly when a row has any.
 func KeepSession(s proto.Session) storedSession {
 	kept := storedSession{
-		MachineID:        s.MachineID,
-		SessionID:        s.SessionID,
-		Title:            s.Title,
-		Cwd:              s.Cwd,
-		WorkspaceCwd:     s.WorkspaceCwd,
-		RepoRoot:         s.RepoRoot,
-		Worktree:         s.Worktree,
-		Branch:           s.Branch,
-		Space:            s.Space,
-		Agent:            s.Agent,
-		AgentLabel:       s.AgentLabel,
-		AgentName:        s.AgentName,
-		SourceKind:       s.SourceKind,
-		SourceThreadID:   s.SourceThreadID,
-		SourceInstanceID: s.SourceInstanceID,
-		ParentThreadID:   s.ParentThreadID,
-		ParentSessionID:  s.ParentSessionID,
-		RootSessionID:    s.RootSessionID,
-		LastText:         s.LastText,
-		ReadOnlyReason:   s.ReadOnlyReason,
-		Status:           s.Status,
-		State:            s.State,
-		IsSubagent:       s.IsSubagent,
-		UpdatedAt:        s.UpdatedAt,
-		Capabilities:     s.Capabilities,
-		Hierarchy:        s.Hierarchy,
+		MachineID:        takeField(&s.MachineID),
+		SessionID:        takeField(&s.SessionID),
+		Title:            takeField(&s.Title),
+		Cwd:              takeField(&s.Cwd),
+		WorkspaceCwd:     takeField(&s.WorkspaceCwd),
+		RepoRoot:         takeField(&s.RepoRoot),
+		Worktree:         takeField(&s.Worktree),
+		Branch:           takeField(&s.Branch),
+		Space:            takeField(&s.Space),
+		Agent:            takeField(&s.Agent),
+		AgentLabel:       takeField(&s.AgentLabel),
+		AgentName:        takeField(&s.AgentName),
+		SourceKind:       takeField(&s.SourceKind),
+		SourceThreadID:   takeField(&s.SourceThreadID),
+		SourceInstanceID: takeField(&s.SourceInstanceID),
+		ParentThreadID:   takeField(&s.ParentThreadID),
+		ParentSessionID:  takeField(&s.ParentSessionID),
+		RootSessionID:    takeField(&s.RootSessionID),
+		LastText:         takeField(&s.LastText),
+		ReadOnlyReason:   takeField(&s.ReadOnlyReason),
+		Status:           takeField(&s.Status),
+		State:            takeField(&s.State),
+		IsSubagent:       takeField(&s.IsSubagent),
+		UpdatedAt:        takeField(&s.UpdatedAt),
+		Capabilities:     takeField(&s.Capabilities),
+		Hierarchy:        takeField(&s.Hierarchy),
 	}
-	if !reflect.DeepEqual(s, kept.Expand()) {
-		kept.extra = &s
+	if !reflect.ValueOf(&s).Elem().IsZero() {
+		kept.extra = new(s)
 	}
 	return kept
 }

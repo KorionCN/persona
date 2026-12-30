@@ -973,7 +973,7 @@ func (svc *Service) stageIdleArchiveRecord(ctx context.Context, row proto.Sessio
 		b.unlock()
 		return idleArchiveStage{}, err
 	}
-	snapshot := archiveread.Snapshot(row)
+	snapshot := archiveSnapshot(row)
 	snapshot.SessionID = archiveread.SessionIDOf(row)
 	key := runtimeListID(row.MachineID, snapshot.SessionID)
 	prev, hadPrev := b.records[key]
@@ -982,7 +982,7 @@ func (svc *Service) stageIdleArchiveRecord(ctx context.Context, row proto.Sessio
 		baseChanged = *row.ArchiveChangedAt
 	}
 	changedAt := archiveread.NextChangedAt(baseChanged, time.Now().UTC())
-	rec := agentArchive{Session: archiveread.KeepSession(snapshot), Archived: true, ChangedAt: changedAt, Source: archiveSourceFrom(ctx)}
+	rec := agentArchive{Session: snapshot, Archived: true, ChangedAt: changedAt, Source: archiveSourceFrom(ctx)}
 	if provisionalClose {
 		rec.ClosedAt = time.Now().UTC().Add(agentArchiveCloseTimeout + agentArchiveTimeout)
 	}
@@ -999,7 +999,7 @@ func (svc *Service) stageIdleArchiveRecord(ctx context.Context, row proto.Sessio
 		hadPrev:   hadPrev,
 		prev:      prev,
 		changedAt: changedAt,
-		snapshot:  snapshot,
+		snapshot:  snapshot.Expand(),
 	}, nil
 }
 

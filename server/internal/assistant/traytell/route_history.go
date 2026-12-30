@@ -98,7 +98,8 @@ func InvalidatePlan(id string) {
 		e.planFlights, e.bindingFlights, e.historyFlights = nil, nil, nil
 		e.bindings = nil
 		h := &e.history
-		if _, ok := h.values.([]*Route); !ok {
+		routes, ok := h.values.([]*Route)
+		if !ok {
 			*h = historyEntry{}
 			continue
 		}
@@ -108,6 +109,16 @@ func InvalidatePlan(id string) {
 		if !h.dirty[id] {
 			h.dirty[id] = true
 			h.bytes += 64 + len(id)
+			if h.bytes > historyBudget {
+				// Leave room for a burst of writes without discarding the whole index.
+				dirtyBytes := h.bytes - routeBytes(routes)
+				if dirtyBytes+128 > historyBudget {
+					*h = historyEntry{}
+					continue
+				}
+				routes = boundRoutes(routes, h.limit, max(128, historyBudget-dirtyBytes-(64<<10)))
+				h.values, h.bytes = routes, dirtyBytes+routeBytes(routes)
+			}
 		}
 	}
 	trimHistoriesLocked()
@@ -132,12 +143,18 @@ func trimHistoriesLocked() {
 	}
 }
 
+func routeBytes(routes []*Route) int {
+	n := 0
+	for _, r := range routes {
+		n += r.cost()
+	}
+	return n
+}
+
 func (e *ownerEntry) rememberHistory(limit int, since time.Time, values any) {
 	h := historyEntry{valid: true, limit: limit, since: since, values: values}
 	if routes, ok := values.([]*Route); ok {
-		for _, r := range routes {
-			h.bytes += r.cost()
-		}
+		h.bytes = routeBytes(routes)
 	}
 	e.history = h
 	trimHistoriesLocked()

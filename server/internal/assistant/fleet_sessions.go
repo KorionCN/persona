@@ -655,7 +655,7 @@ func (s *Service) decorateSessionSnapshot(machine string, list []proto.Session, 
 func (s *Service) addHeldRows(machine string, list []proto.Session, held map[string][]proto.UndeliveredMessage) []proto.Session {
 	s.fleet.mu.Lock()
 	defer s.fleet.mu.Unlock()
-	return fleetinventory.AddHeldRows(&s.fleet.heldRows, machine, list, held, archiveSnapshot)
+	return fleetinventory.AddHeldRows(&s.fleet.heldRows, machine, list, held, archiveread.Snapshot)
 }
 
 type inventoryOption struct {

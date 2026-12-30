@@ -87,6 +87,9 @@ func MapRows[P any](ctx context.Context, owner any, ids []string, decode func(db
 			return nil, err
 		}
 		plans := make(map[string]*P, len(missing))
+		for _, id := range missing {
+			plans[id] = nil
+		}
 		for _, row := range rows {
 			plans[row.ID] = decode(row)
 		}
