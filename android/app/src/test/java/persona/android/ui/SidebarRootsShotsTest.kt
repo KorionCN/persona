@@ -91,10 +91,10 @@ import persona.android.navigation.showsPlaceRootLeading
 import persona.android.navigation.sidebarShadeKey
 import persona.core.contracts.InboxEventFields
 import persona.core.contracts.Session
-import persona.core.contracts.Todo
 import persona.core.contracts.api.AssistantManagerChoice
 import persona.core.contracts.api.AssistantRepository
 import persona.core.contracts.api.AssistantSnapshot
+import persona.core.contracts.api.SidebarPrefs
 import persona.core.contracts.api.ConnectionState
 import persona.core.contracts.api.InboxEntry
 import persona.core.designsystem.AppStyle
@@ -116,7 +116,6 @@ import persona.core.navigation.AssistantRoute
 import persona.core.navigation.InboxRoute
 import persona.core.navigation.Navigator
 import persona.core.navigation.TodosRoute
-import persona.feature.agents.TodosScreen
 import persona.feature.assistant.AssistantSidebarContent
 import persona.feature.inbox.InboxConversations
 import persona.feature.inbox.InboxEventRoute
@@ -599,6 +598,9 @@ private fun SidebarRootsHarness(
                     todoCount = 1, showTodos = true, inboxCount = 2, settingsCount = 0, settingsDot = false,
                     settingsBadge = null, pages = emptyList(), onPage = { _ -> }, onRetired = { _ -> },
                     fullWindowSearch = true,
+                    sidebarPrefs = SidebarPrefs(shown = listOf("inbox", "todos")),
+                    // Settings stays enabled but unplaced so it keeps the More group used as the shade reference.
+                    sidebarEnabled = listOf("inbox", "todos", "settings"),
                     shadedPlace = hosts.current.firstOrNull()?.let { sidebarShadeKey(it) })
             },
             width = if (overlay) persona.android.navigation.PaneSplits.DefaultLeft.dp else 320.dp,
@@ -661,8 +663,19 @@ private fun SidebarRootsHarness(
                                             Box(Modifier.fillMaxSize().testTag("page-inbox")) { InboxScreen(inbox, navigator) }
                                         }
                                         entry<TodosRoute> {
-                                            Box(Modifier.fillMaxSize().testTag("page-todos")) {
-                                                TodosScreen(listOf(Todo(id = "t1", title = "Ship the notes")), emptyList(), null, navigator::back, {})
+                                            // This suite covers sidebar chrome, shading and transition frames, not
+                                            // To-dos content; the live task kernel hosts the real page. The static
+                                            // marker keeps the route present for the existence and frame checks. It
+                                            // also composes the root-leading slot JPage renders on a place root so the
+                                            // Sidebar toggle stays placed on this route; beside the column that slot is
+                                            // the empty room the chevron-pixel check expects.
+                                            val rootLeading = LocalRootLeading.current
+                                            Column(Modifier.fillMaxSize().testTag("page-todos")) {
+                                                rootLeading?.invoke()
+                                                Text(
+                                                    "Ship the notes",
+                                                    Modifier.padding(start = 16.dp, top = 12.dp),
+                                                )
                                             }
                                         }
                                         entry<InboxEventRoute> {

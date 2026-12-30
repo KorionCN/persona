@@ -1,11 +1,15 @@
 package assistantwire
 
 import (
+	"context"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"pgregory.net/rapid"
 )
 
 func TestReadTaskPageFiltersCorePhases(t *testing.T) {
@@ -106,4 +110,123 @@ func TestTaskPageSearch(t *testing.T) {
 			t.Errorf("q %q with that cursor: %v, want accepted %t", tc.q, err, tc.ok)
 		}
 	}
+}
+
+// The include=owner_rows opt-in (#34745 W2-S4, owner option A): closed value
+// set, a separate cache key, and cursors that never mix the two projections.
+func TestTaskPageOwnerRowsInclude(t *testing.T) {
+	def, err := ReadTaskPage(url.Values{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if def.OwnerRows() || def.CacheKey() != "" {
+		t.Fatalf("default page: owner=%v cacheKey=%q", def.OwnerRows(), def.CacheKey())
+	}
+	on, err := ReadTaskPage(url.Values{"include": {"owner_rows"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !on.OwnerRows() || on.CacheKey() != TaskIncludeOwnerRows {
+		t.Fatalf("owner page: owner=%v cacheKey=%q", on.OwnerRows(), on.CacheKey())
+	}
+	if spaced, err := ReadTaskPage(url.Values{"include": {" owner_rows "}}); err != nil || !spaced.OwnerRows() {
+		t.Fatalf("trimmed include: %v %v", spaced, err)
+	}
+	if repeated, err := ReadTaskPage(url.Values{"include": {"owner_rows,owner_rows"}}); err != nil || !repeated.OwnerRows() {
+		t.Fatalf("repeated include token: %v %v", repeated, err)
+	}
+	for _, raw := range []string{"ledger", "owner_rows,ledger", "LEDGER", "owner"} {
+		if _, err := ReadTaskPage(url.Values{"include": {raw}}); err == nil || TaskPageErrorCode(err) != "invalid_task_include" {
+			t.Errorf("include=%q: err=%v, want invalid_task_include", raw, err)
+		}
+	}
+
+	if OwnerRowsEnabled(context.Background()) {
+		t.Error("bare context must not enable owner rows")
+	}
+	if !OwnerRowsEnabled(WithOwnerRows(context.Background(), true)) {
+		t.Error("WithOwnerRows(true) must enable")
+	}
+	if OwnerRowsEnabled(WithOwnerRows(context.Background(), false)) {
+		t.Error("WithOwnerRows(false) must leave the value absent")
+	}
+
+	now := time.Date(2026, 12, 19, 9, 0, 0, 0, time.UTC)
+	rows := []TaskSummary{{ID: "a", Manager: "m", UpdatedAt: now}}
+	makeCursor := func(page TaskPage) string {
+		_, next := page.Slice(slices.Clone(rows), true)
+		if next == "" {
+			t.Fatal("expected cursor")
+		}
+		return string(next)
+	}
+	ownerCursor := makeCursor(on)
+	defaultCursor := makeCursor(def)
+	if _, err := ReadTaskPage(url.Values{"include": {"owner_rows"}, "cursor": {ownerCursor}}); err != nil {
+		t.Errorf("owner cursor on owner page: %v", err)
+	}
+	if _, err := ReadTaskPage(url.Values{"cursor": {ownerCursor}}); err == nil || TaskPageErrorCode(err) != "invalid_task_cursor" {
+		t.Errorf("owner cursor on default page: err=%v, want invalid_task_cursor", err)
+	}
+	if _, err := ReadTaskPage(url.Values{"include": {"owner_rows"}, "cursor": {defaultCursor}}); err == nil || TaskPageErrorCode(err) != "invalid_task_cursor" {
+		t.Errorf("default cursor on owner page: err=%v, want invalid_task_cursor", err)
+	}
+}
+
+func TestTaskPagePlanningScopes(t *testing.T) {
+	rows := []TaskSummary{{ID: "task", Manager: "assistant", UpdatedAt: time.Unix(1, 0).UTC()}}
+	for _, include := range []string{"", "owner_rows", "planning", "owner_rows,planning"} {
+		query := url.Values{"include": {include}}
+		page, err := ReadTaskPage(query)
+		if err != nil || page.Planning() != strings.Contains(include, "planning") || page.OwnerRows() != strings.Contains(include, "owner_rows") ||
+			page.BaseCacheKey() != strings.ReplaceAll(include, ",", "/") || page.NeedsColdDetails() != page.Planning() {
+			t.Fatalf("include=%q: %+v, %v", include, page, err)
+		}
+		_, cursor := page.WithSnapshot("pin").Slice(rows, true)
+		for _, other := range []string{"", "owner_rows", "planning", " planning , owner_rows "} {
+			read, err := ReadTaskPage(url.Values{"include": {other}, "cursor": {cursor.String()}})
+			same := strings.Contains(other, "owner_rows") == page.OwnerRows() && strings.Contains(other, "planning") == page.Planning()
+			if same && (err != nil || read.CursorSnapshot() != "pin" || read.CacheKey() != page.CacheKey()) ||
+				!same && (err == nil || TaskPageErrorCode(err) != "invalid_task_cursor") {
+				t.Errorf("cursor %q -> %q: %v", include, other, err)
+			}
+		}
+	}
+	if _, err := ReadTaskPage(url.Values{"include": {"planning,other"}}); err == nil || TaskPageErrorCode(err) != "invalid_task_include" {
+		t.Fatalf("unknown include: %v", err)
+	}
+}
+
+// Partition a stream with equal timestamps and overlapping task IDs at
+// arbitrary manager boundaries. No continuation may repeat or skip a key.
+func TestPlanningCursorProperties(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		n := rapid.IntRange(2, 100).Draw(rt, "rows")
+		limit := rapid.IntRange(1, 200).Draw(rt, "limit")
+		width := rapid.IntRange(1, n).Draw(rt, "manager prefix")
+		plan := &TaskPlanning{After: []TaskID{}, Agents: []TaskPlanningAgent{}, PrerequisiteBlockers: []TaskPrerequisiteID{}, DependenciesComplete: true}
+		rows := make([]TaskSummary, n)
+		for i := range rows {
+			rows[i] = TaskSummary{ID: TaskID(strconv.Itoa(i / 2)), Manager: TaskManagerID(strconv.Itoa(i % 2)), Phase: CoreTaskPhaseDone,
+				UpdatedAt: time.Unix(int64(n-i/2), 0).UTC(), Planning: plan}
+		}
+		q := url.Values{"include": {"planning"}, "limit": {strconv.Itoa(limit)}}
+		for seen := 0; seen < n; {
+			page, err := ReadTaskPage(q)
+			if err != nil {
+				rt.Fatal(err)
+			}
+			more := seen+width < n
+			if more {
+				page = page.Through(rows[seen+width-1])
+			}
+			got, cursor, err := page.ListPage(slices.Clone(rows), more)
+			end := min(n, seen+width, seen+limit)
+			if err != nil || !slices.Equal(got, rows[seen:end]) || (cursor == "") != (end == n) {
+				rt.Fatalf("window %d..%d returned %d rows, cursor %q: %v", seen, end, len(got), cursor, err)
+			}
+			q.Set("cursor", cursor.String())
+			seen = end
+		}
+	})
 }

@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import com.pico.spatial.ui.platform.containers.closeWindowContainer
 import com.pico.spatial.ui.platform.containers.openWindowContainer
 import persona.spacepro.AGENT_WINDOW_ID
@@ -33,8 +34,52 @@ object PicoOsHooks {
 
     const val EXTRA_MACHINE_ID = "machine_id"
     const val EXTRA_SESSION_ID = "session_id"
+    const val EXTRA_HUB_GEN = "hub_gen"
+    const val EXTRA_FOCUS_EPOCH = "focus_epoch"
+    const val EXTRA_LAYOUT_VERSION = "layout_version"
+    const val EXTRA_LAUNCH_TOKEN = "launch_token"
 
     private const val PICO_QR_PACKAGE = "com.picoxr.qrcode"
+    private const val HOOK_LOG_TAG = "PersonaSpaceProHooks"
+
+    /** One structured hook log entry (`event` plus scalar `fields`, never card content or secrets). */
+    internal data class HookLogRecord(
+        val level: String,
+        val event: String,
+        val fields: Map<String, Any?>,
+    )
+
+    /** Unit tests capture hook logs here instead of entering Android's `Log` (absent on the JVM). */
+    internal var hookLogSinkForTest: ((HookLogRecord) -> Unit)? = null
+
+    private fun logHook(level: String, event: String, vararg fields: Pair<String, Any?>) {
+        val record = HookLogRecord(level, event, fields.toMap())
+        val sink = hookLogSinkForTest
+        if (sink != null) {
+            sink(record)
+            return
+        }
+        val encoded = record.fields.entries.joinToString(" ") { "${it.key}=${it.value}" }
+        val message = if (encoded.isEmpty()) event else "$event $encoded"
+        try {
+            when (level) {
+                "w" -> Log.w(HOOK_LOG_TAG, message)
+                "e" -> Log.e(HOOK_LOG_TAG, message)
+                else -> Log.i(HOOK_LOG_TAG, message)
+            }
+        } catch (_: Throwable) {
+            // JVM unit tests do not host Android's Log; dropping the log there never changes the returned outcome.
+        }
+    }
+
+    /**
+     * The spatial SDK's `openWindowContainer` reports refusal either as a `false` return or by throwing; older builds
+     * return `Unit`. Only an explicit `false` is treated as a failed open.
+     */
+    private fun openedFromSdkResult(result: Any?): Boolean = when (result) {
+        is Boolean -> result
+        else -> true
+    }
 
     data class AppFunctionSpec(
         val id: String,
@@ -103,46 +148,185 @@ object PicoOsHooks {
         else -> null
     }
 
-    fun openDetachedAgentWindow(context: Context, machineId: String, sessionId: String) {
+    internal var openDetachedAgentWindowHookForTest: ((machineId: String, sessionId: String, expectedHubGen: Long?, focusEpoch: Long?) -> Boolean)? = null
+    internal var openDetachedRemoteScreenWindowHookForTest: ((machineId: String, expectedHubGen: Long?, focusEpoch: Long?) -> Boolean)? = null
+    internal var lastLaunchedDetachedAgentLayoutVersionForTest: Long? = null
+    internal var lastLaunchedRemoteScreenLayoutVersionForTest: Long? = null
+    internal var lastLaunchedDetachedAgentTokenForTest: Long? = null
+    internal var lastLaunchedRemoteScreenTokenForTest: Long? = null
+
+    fun openDetachedAgentWindow(
+        context: Context,
+        machineId: String,
+        sessionId: String,
+        expectedHubGen: Long? = null,
+        focusEpoch: Long? = null,
+        expectedLayoutVersion: Long? = null,
+        launchToken: Long? = null,
+    ): Boolean {
+        lastLaunchedDetachedAgentLayoutVersionForTest = expectedLayoutVersion
+        lastLaunchedDetachedAgentTokenForTest = launchToken
+        openDetachedAgentWindowHookForTest?.let { hook ->
+            val opened = hook(machineId, sessionId, expectedHubGen, focusEpoch)
+            logWindowOpen(
+                opened = opened,
+                windowId = AGENT_WINDOW_ID,
+                tag = "${machineId}_$sessionId",
+                reason = if (opened) "hook" else "hook_false",
+                extra = arrayOf<Pair<String, Any?>>("machine_id" to machineId, "session_id" to sessionId, "hub_gen" to expectedHubGen, "focus_epoch" to focusEpoch),
+            )
+            return opened
+        }
         val bundle = Bundle().apply {
             putString(EXTRA_MACHINE_ID, machineId)
             putString(EXTRA_SESSION_ID, sessionId)
+            if (expectedHubGen != null && expectedHubGen > 0L) {
+                putLong(EXTRA_HUB_GEN, expectedHubGen)
+            }
+            if (focusEpoch != null && focusEpoch >= 0L) {
+                putLong(EXTRA_FOCUS_EPOCH, focusEpoch)
+            }
+            if (expectedLayoutVersion != null && expectedLayoutVersion > 0L) {
+                putLong(EXTRA_LAYOUT_VERSION, expectedLayoutVersion)
+            }
+            if (launchToken != null && launchToken > 0L) {
+                putLong(EXTRA_LAUNCH_TOKEN, launchToken)
+            }
         }
-        try {
+        val tag = "${machineId}_$sessionId"
+        val result: Any? = try {
             context.openWindowContainer(
                 id = AGENT_WINDOW_ID,
-                tag = "${machineId}_$sessionId",
+                tag = tag,
                 bundle = bundle,
             )
-        } catch (_: RuntimeException) {
+        } catch (e: RuntimeException) {
             // Non-spatial Android preview environments do not host the PICO window container manager.
+            logWindowOpen(
+                opened = false,
+                windowId = AGENT_WINDOW_ID,
+                tag = tag,
+                reason = "exception",
+                error = e,
+                extra = arrayOf<Pair<String, Any?>>("machine_id" to machineId, "session_id" to sessionId, "hub_gen" to expectedHubGen, "focus_epoch" to focusEpoch),
+            )
+            return false
         }
+        val opened = openedFromSdkResult(result)
+        logWindowOpen(
+            opened = opened,
+            windowId = AGENT_WINDOW_ID,
+            tag = tag,
+            reason = if (opened) "sdk" else "sdk_false",
+            extra = arrayOf<Pair<String, Any?>>("machine_id" to machineId, "session_id" to sessionId, "hub_gen" to expectedHubGen, "focus_epoch" to focusEpoch),
+        )
+        return opened
     }
 
-    fun openDetachedRemoteScreenWindow(context: Context, machineId: String) {
+    fun openDetachedRemoteScreenWindow(
+        context: Context,
+        machineId: String,
+        expectedHubGen: Long? = null,
+        focusEpoch: Long? = null,
+        expectedLayoutVersion: Long? = null,
+        launchToken: Long? = null,
+    ): Boolean {
+        lastLaunchedRemoteScreenLayoutVersionForTest = expectedLayoutVersion
+        lastLaunchedRemoteScreenTokenForTest = launchToken
+        openDetachedRemoteScreenWindowHookForTest?.let { hook ->
+            val opened = hook(machineId, expectedHubGen, focusEpoch)
+            logWindowOpen(
+                opened = opened,
+                windowId = REMOTE_SCREEN_WINDOW_ID,
+                tag = "screen_$machineId",
+                reason = if (opened) "hook" else "hook_false",
+                extra = arrayOf<Pair<String, Any?>>("machine_id" to machineId, "hub_gen" to expectedHubGen, "focus_epoch" to focusEpoch),
+            )
+            return opened
+        }
         val bundle = Bundle().apply {
             putString(EXTRA_MACHINE_ID, machineId)
+            if (expectedHubGen != null && expectedHubGen > 0L) {
+                putLong(EXTRA_HUB_GEN, expectedHubGen)
+            }
+            if (focusEpoch != null && focusEpoch >= 0L) {
+                putLong(EXTRA_FOCUS_EPOCH, focusEpoch)
+            }
+            if (expectedLayoutVersion != null && expectedLayoutVersion > 0L) {
+                putLong(EXTRA_LAYOUT_VERSION, expectedLayoutVersion)
+            }
+            if (launchToken != null && launchToken > 0L) {
+                putLong(EXTRA_LAUNCH_TOKEN, launchToken)
+            }
         }
-        try {
+        val tag = "screen_$machineId"
+        val result: Any? = try {
             context.openWindowContainer(
                 id = REMOTE_SCREEN_WINDOW_ID,
-                tag = "screen_$machineId",
+                tag = tag,
                 bundle = bundle,
             )
-        } catch (_: RuntimeException) {
+        } catch (e: RuntimeException) {
             // Non-spatial Android preview environments do not host the PICO window container manager.
+            logWindowOpen(
+                opened = false,
+                windowId = REMOTE_SCREEN_WINDOW_ID,
+                tag = tag,
+                reason = "exception",
+                error = e,
+                extra = arrayOf<Pair<String, Any?>>("machine_id" to machineId, "hub_gen" to expectedHubGen, "focus_epoch" to focusEpoch),
+            )
+            return false
         }
+        val opened = openedFromSdkResult(result)
+        logWindowOpen(
+            opened = opened,
+            windowId = REMOTE_SCREEN_WINDOW_ID,
+            tag = tag,
+            reason = if (opened) "sdk" else "sdk_false",
+            extra = arrayOf<Pair<String, Any?>>("machine_id" to machineId, "hub_gen" to expectedHubGen, "focus_epoch" to focusEpoch),
+        )
+        return opened
     }
 
-    fun openVoiceOrbWindow(context: Context) {
-        try {
+    internal var openVoiceOrbWindowHookForTest: ((Context) -> Boolean)? = null
+
+    /** Opens the volumetric voice orb; returns whether the spatial SDK accepted the window container. */
+    fun openVoiceOrbWindow(context: Context): Boolean {
+        openVoiceOrbWindowHookForTest?.let { hook ->
+            val opened = hook(context)
+            logWindowOpen(
+                opened = opened,
+                windowId = VOICE_ORB_WINDOW_ID,
+                tag = "voice_orb",
+                reason = if (opened) "hook" else "hook_false",
+            )
+            return opened
+        }
+        val result: Any? = try {
             context.openWindowContainer(
                 id = VOICE_ORB_WINDOW_ID,
                 tag = "voice_orb",
             )
-        } catch (_: RuntimeException) {
+        } catch (e: RuntimeException) {
             // Non-spatial Android preview environments do not host the PICO window container manager.
+            logWindowOpen(
+                opened = false,
+                windowId = VOICE_ORB_WINDOW_ID,
+                tag = "voice_orb",
+                reason = "exception",
+                error = e,
+            )
+            return false
         }
+        val opened = openedFromSdkResult(result)
+        logWindowOpen(
+            opened = opened,
+            windowId = VOICE_ORB_WINDOW_ID,
+            tag = "voice_orb",
+            reason = if (opened) "sdk" else "sdk_false",
+        )
+        return opened
     }
 
     const val OVERVIEW_WINDOW_TAG = "overview"
@@ -150,12 +334,139 @@ object PicoOsHooks {
     /** How long a recall waits between closing the Overview window and opening it again, so the close lands first. */
     const val OVERVIEW_RECALL_REOPEN_DELAY_MS = 280L
 
+    internal var openOverviewWindowHookForTest: ((focusEpoch: Long?) -> Boolean)? = null
+    internal var recallOverviewWindowHookForTest: ((focusEpoch: Long?, reopen: () -> Unit) -> Unit)? = null
+
     /** Opens the Overview glance window; PICO OS 6 brings an already open one forward rather than opening a second. */
-    fun openOverviewWindow(context: Context) {
-        try {
-            context.openWindowContainer(id = OVERVIEW_WINDOW_ID, tag = OVERVIEW_WINDOW_TAG)
-        } catch (_: RuntimeException) {
+    fun openOverviewWindow(context: Context, focusEpoch: Long? = null): Boolean {
+        openOverviewWindowHookForTest?.let { hook ->
+            val opened = hook(focusEpoch)
+            logWindowOpen(
+                opened = opened,
+                windowId = OVERVIEW_WINDOW_ID,
+                tag = OVERVIEW_WINDOW_TAG,
+                reason = if (opened) "hook" else "hook_false",
+                extra = arrayOf<Pair<String, Any?>>("focus_epoch" to focusEpoch),
+            )
+            return opened
+        }
+        val result: Any? = try {
+            val bundle = focusEpoch?.takeIf { it >= 0L }?.let { epoch ->
+                Bundle().apply { putLong(EXTRA_FOCUS_EPOCH, epoch) }
+            }
+            if (bundle != null) {
+                context.openWindowContainer(id = OVERVIEW_WINDOW_ID, tag = OVERVIEW_WINDOW_TAG, bundle = bundle)
+            } else {
+                context.openWindowContainer(id = OVERVIEW_WINDOW_ID, tag = OVERVIEW_WINDOW_TAG)
+            }
+        } catch (e: RuntimeException) {
             // Non-spatial Android preview environments do not host the PICO window container manager.
+            logWindowOpen(
+                opened = false,
+                windowId = OVERVIEW_WINDOW_ID,
+                tag = OVERVIEW_WINDOW_TAG,
+                reason = "exception",
+                error = e,
+                extra = arrayOf<Pair<String, Any?>>("focus_epoch" to focusEpoch),
+            )
+            return false
+        }
+        val opened = openedFromSdkResult(result)
+        logWindowOpen(
+            opened = opened,
+            windowId = OVERVIEW_WINDOW_ID,
+            tag = OVERVIEW_WINDOW_TAG,
+            reason = if (opened) "sdk" else "sdk_false",
+            extra = arrayOf<Pair<String, Any?>>("focus_epoch" to focusEpoch),
+        )
+        return opened
+    }
+
+    private fun logWindowOpen(
+        opened: Boolean,
+        windowId: String,
+        tag: String,
+        reason: String,
+        error: Throwable? = null,
+        extra: Array<Pair<String, Any?>> = emptyArray(),
+    ) {
+        val fields = buildList<Pair<String, Any?>> {
+            add("window" to windowId)
+            add("tag" to tag)
+            add("ok" to opened)
+            add("reason" to reason)
+            if (error != null) add("error" to error.javaClass.simpleName)
+            addAll(extra)
+        }
+        logHook(
+            if (opened) "i" else "w",
+            if (opened) "window_open" else "window_open_failed",
+            *fields.toTypedArray(),
+        )
+    }
+
+    internal var closeOverviewWindowHookForTest: (() -> Unit)? = null
+    internal var closeDetachedAgentWindowHookForTest: ((machineId: String, sessionId: String) -> Unit)? = null
+    internal var closeDetachedRemoteScreenWindowHookForTest: ((machineId: String) -> Unit)? = null
+
+    /** Closes the Overview glance window when Focus hides companion surfaces. */
+    fun closeOverviewWindow(context: Context) {
+        closeOverviewWindowHookForTest?.let { hook ->
+            hook()
+            logHook("i", "window_closed", "window" to OVERVIEW_WINDOW_ID, "tag" to OVERVIEW_WINDOW_TAG, "reason" to "hook")
+            return
+        }
+        try {
+            context.closeWindowContainer(id = OVERVIEW_WINDOW_ID, tag = OVERVIEW_WINDOW_TAG)
+            logHook("i", "window_closed", "window" to OVERVIEW_WINDOW_ID, "tag" to OVERVIEW_WINDOW_TAG, "reason" to "sdk")
+        } catch (e: RuntimeException) {
+            // Not open, or no window container manager here.
+            logHook("w", "window_close_failed", "window" to OVERVIEW_WINDOW_ID, "tag" to OVERVIEW_WINDOW_TAG,
+                "reason" to "exception", "error" to e.javaClass.simpleName)
+        }
+    }
+
+    /** Closes a Detached Agent window when Focus hides companion surfaces. */
+    fun closeDetachedAgentWindow(context: Context, machineId: String, sessionId: String) {
+        closeDetachedAgentWindowHookForTest?.let { hook ->
+            hook(machineId, sessionId)
+            logHook("i", "window_closed", "window" to AGENT_WINDOW_ID, "tag" to "${machineId}_$sessionId",
+                "reason" to "hook", "machine_id" to machineId, "session_id" to sessionId)
+            return
+        }
+        try {
+            context.closeWindowContainer(
+                id = AGENT_WINDOW_ID,
+                tag = "${machineId}_$sessionId",
+            )
+            logHook("i", "window_closed", "window" to AGENT_WINDOW_ID, "tag" to "${machineId}_$sessionId",
+                "reason" to "sdk", "machine_id" to machineId, "session_id" to sessionId)
+        } catch (e: RuntimeException) {
+            // Not open, or no window container manager here.
+            logHook("w", "window_close_failed", "window" to AGENT_WINDOW_ID, "tag" to "${machineId}_$sessionId",
+                "reason" to "exception", "error" to e.javaClass.simpleName, "machine_id" to machineId, "session_id" to sessionId)
+        }
+    }
+
+    /** Closes a Detached Remote Screen window when Focus hides companion surfaces. */
+    fun closeDetachedRemoteScreenWindow(context: Context, machineId: String) {
+        closeDetachedRemoteScreenWindowHookForTest?.let { hook ->
+            hook(machineId)
+            logHook("i", "window_closed", "window" to REMOTE_SCREEN_WINDOW_ID, "tag" to "screen_$machineId",
+                "reason" to "hook", "machine_id" to machineId)
+            return
+        }
+        try {
+            context.closeWindowContainer(
+                id = REMOTE_SCREEN_WINDOW_ID,
+                tag = "screen_$machineId",
+            )
+            logHook("i", "window_closed", "window" to REMOTE_SCREEN_WINDOW_ID, "tag" to "screen_$machineId",
+                "reason" to "sdk", "machine_id" to machineId)
+        } catch (e: RuntimeException) {
+            // Not open, or no window container manager here.
+            logHook("w", "window_close_failed", "window" to REMOTE_SCREEN_WINDOW_ID, "tag" to "screen_$machineId",
+                "reason" to "exception", "error" to e.javaClass.simpleName, "machine_id" to machineId)
         }
     }
 
@@ -166,14 +477,33 @@ object PicoOsHooks {
      * it again, which lets the system place it anew where the user is looking. System Recenter (holding the Home button)
      * moves every window back too.
      */
-    fun recallOverviewWindow(context: Context) {
-        try {
-            context.closeWindowContainer(id = OVERVIEW_WINDOW_ID, tag = OVERVIEW_WINDOW_TAG)
-        } catch (_: RuntimeException) {
-            // Not open, or no window container manager here; opening below still applies.
+    fun recallOverviewWindow(
+        context: Context,
+        focusEpoch: Long? = null,
+        shouldReopen: () -> Boolean = { true },
+        onReopenFinished: (opened: Boolean) -> Unit = {},
+    ) {
+        logHook("i", "window_recall_requested", "window" to OVERVIEW_WINDOW_ID, "tag" to OVERVIEW_WINDOW_TAG,
+            "focus_epoch" to focusEpoch)
+        closeOverviewWindow(context)
+        val reopenAction: () -> Unit = {
+            val should = shouldReopen()
+            val opened = if (should) openOverviewWindow(context, focusEpoch = focusEpoch) else false
+            if (!should) {
+                logHook("i", "window_recall_cancelled", "window" to OVERVIEW_WINDOW_ID, "tag" to OVERVIEW_WINDOW_TAG,
+                    "reason" to "should_reopen_false", "focus_epoch" to focusEpoch)
+            }
+            onReopenFinished(opened)
+        }
+        recallOverviewWindowHookForTest?.let { hook ->
+            hook(focusEpoch, reopenAction)
+            return
         }
         // The calling window's context, as every other open here uses; held only for the short delay.
-        Handler(Looper.getMainLooper()).postDelayed({ openOverviewWindow(context) }, OVERVIEW_RECALL_REOPEN_DELAY_MS)
+        Handler(Looper.getMainLooper()).postDelayed(
+            reopenAction,
+            OVERVIEW_RECALL_REOPEN_DELAY_MS,
+        )
     }
 
     /** Safely invokes PICO OS 6's system QR launcher when installed; returns false on non-PICO hosts. */

@@ -106,7 +106,7 @@ extension AppModel {
 
     /// Nothing kept about this device's credentials outside the registry any more (the registry goes with `unpair`).
     func forgetDeviceCredentials() {
-        UserDefaults.standard.removeObject(forKey: HubStore.legacyDeviceIDKey)
+        UserDefaults.standard.removePref(.legacyDeviceID)
     }
 }
 
@@ -197,7 +197,8 @@ nonisolated enum DeviceCredentialTrade {
               r.hubs[i].config == expected.config, r.hubs[i].watch == expected.watch,
               r.hubs[i].watchDeviceID == expected.watchDeviceID else { return nil }
         var out = r
-        out.hubs[i].watch = ServerConfig(url: expected.config.url, token: token.token, spkiPin: expected.config.spkiPin)
+        out.hubs[i].watch = ServerConfig(url: expected.config.url, token: token.token,
+                                         spkiPin: expected.config.spkiPin, spkiPinNext: expected.config.spkiPinNext)
         out.hubs[i].watchDeviceID = token.id
         return out
     }

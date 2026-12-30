@@ -8,10 +8,10 @@ import { loadPages } from "../../lib/lazy-page";
 import { splitSkillDraft } from "../../lib/skill-mentions";
 import { t } from "../../i18n";
 import { storeDraft } from "../../lib/drafts";
-import { HISTORY_PREFIX, recordSent } from "../../lib/send-history";
+import { HISTORY_PREFIX, historyScopePrefix, recordSent } from "../../lib/send-history";
 import { reloadSavedPrompts, resetSavedPrompts } from "../../lib/saved-prompts";
 import { chooseManager, MANAGER_HEADER, resetManagerChoice } from "../../lib/manager-choice";
-import { useMentionRows, type MentionSource } from "../chat/ComposerPanel";
+import { useMentionRows, type MentionSource } from "../shell/chat/ComposerPanel";
 import { toast } from "../../ui/atoms";
 import { changeComposerField, composerField, composerFieldText } from "../chat/composer-test-field";
 import { readInlineBody } from "../../lib/inline-message";
@@ -341,7 +341,7 @@ it("keeps task typing and saved prompt selection out of chat drafts and send his
   recordSent(chat, "Previously sent chat message");
   const before = chatStorage();
   expect(before).toHaveProperty("draft:chat-fixture", "Unsent chat draft");
-  expect(before[HISTORY_PREFIX + chat]).toContain("Previously sent chat message");
+  expect(before[historyScopePrefix() + chat]).toContain("Previously sent chat message");
   api.mockImplementation(async (path) => {
     if (path === contextPath) return { execution, task_input: true };
     if (path === "/assistant/saved-prompts") return { prompts: [reusable] };

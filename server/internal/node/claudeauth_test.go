@@ -1,3 +1,5 @@
+//go:build !node_shard || node_claude
+
 package node
 
 import (
@@ -12,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
+	usagemeterlocal "github.com/nwverse/persona/server/internal/usagemeter/local"
 )
 
 // authNode is a node in the fake home fakeClaudeHome made, its claude at version (cached, as the self-check reads it).
@@ -446,22 +449,9 @@ func TestClaudeAuthStatusAssistantConversationProfile(t *testing.T) {
 
 // A wrapper launcher that sets its own CLAUDE_CONFIG_DIR checks that profile rather than Persona's private profile.
 func TestClaudeAuthStatusAssistantWrapperLauncher(t *testing.T) {
-	resetLauncherCache := func(t *testing.T) {
-		t.Helper()
-		launcherCache.Lock()
-		oldAt, oldList := launcherCache.at, launcherCache.list
-		launcherCache.at, launcherCache.list = time.Time{}, nil
-		launcherCache.Unlock()
-		t.Cleanup(func() {
-			launcherCache.Lock()
-			launcherCache.at, launcherCache.list = oldAt, oldList
-			launcherCache.Unlock()
-		})
-	}
-
 	t.Run("explicit-wrapper-dir", func(t *testing.T) {
 		f := newAuthProfileFixture(t)
-		resetLauncherCache(t)
+		shellLaunchersOf(t) // no list: the shell is read
 		wrapperDir := filepath.Join(f.home, "wrapper-profile")
 		writeFile(t, filepath.Join(f.home, ".zshrc"),
 			"_claude_launchers() { echo work; }\n"+
@@ -482,7 +472,7 @@ func TestClaudeAuthStatusAssistantWrapperLauncher(t *testing.T) {
 
 	t.Run("default-fallback-wrapper-dir", func(t *testing.T) {
 		f := newAuthProfileFixture(t)
-		resetLauncherCache(t)
+		shellLaunchersOf(t) // no list: the shell is read
 		wrapperDir := filepath.Join(f.home, "wrapper-fallback-profile")
 		writeFile(t, filepath.Join(f.home, ".zshrc"),
 			"_claude_launchers() { echo workfb; }\n"+
@@ -516,7 +506,7 @@ func TestClaudeAuthStatusAssistantScopedNode(t *testing.T) {
 		}
 	}
 	t.Setenv("PERSONA_HOME", workDir)
-	t.Setenv(nodeSessionDirEnv, scopeDir)
+	t.Setenv(usagemeterlocal.NodeSessionDirEnv, scopeDir)
 	t.Setenv("CLAUDE_CONFIG_DIR", scopedClaude)
 	t.Setenv("CODEX_HOME", scopedCodex)
 	scope, err := readNodeSessionScope(f.home, workDir)
@@ -652,7 +642,7 @@ exit 1
 		}
 	}
 	t.Setenv("PERSONA_HOME", workDir)
-	t.Setenv(nodeSessionDirEnv, scopeDir)
+	t.Setenv(usagemeterlocal.NodeSessionDirEnv, scopeDir)
 	t.Setenv("CLAUDE_CONFIG_DIR", scopedClaude)
 	t.Setenv("CODEX_HOME", scopedCodex)
 	scope, err := readNodeSessionScope(f.home, workDir)

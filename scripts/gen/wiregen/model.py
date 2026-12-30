@@ -66,7 +66,7 @@ class Def:
     union: str = ""  # the union a variant belongs to
     extra: bool = False  # explicit additionalProperties: retain extra keys as opaque JSON
     side: str = ""  # the file's x-side: "plugin" is generated into the SDKs only
-    exclusive: list[str] = field(default_factory=list)  # object oneOf: exactly one required payload
+    exclusive: list[list[str]] = field(default_factory=list)  # object oneOf: disjoint required field groups
     json_types: list[TypeRef] = field(default_factory=list)  # bounded untagged JSON, typed in TS
     preserve_required: bool = False  # strict stream fields/serialization; legacy native models stay permissive
     unknown_policy: str = "skip"  # stream operations recover; lifecycle requests reject
@@ -78,6 +78,7 @@ class Def:
     strict: bool = False  # x-decode "strict": decoding throws on a missing or mistyped field instead of defaulting
     reason: str = ""  # x-opaque: why this JSON stays open
     keyed: str = ""  # a struct made from an enum-keyed map: the closed enum its fields are the values of
+    plugin_values: list[str] = field(default_factory=list)  # SDK-only members of an open enum
     external: str = ""  # a definition from a sibling wire schema: referenced, never emitted again
     embedded: str = ""  # x-embed: a flat object whose fields precede this object's own
 
@@ -321,13 +322,16 @@ def load(schema_dir: Path, schema_files: list[str], *, shared: tuple[str, ...] =
                 if sum((g.go_name or go_field(g.name)) == renamed.go_name for g in fields) > 1:
                     raise SchemaError(f"{name}.{renamed.name}: x-go-name {renamed.go_name} is another field's Go name")
             exclusive = []
+            used = set()
             for option in s.get("oneOf", []):
-                if set(option) != {"required"} or len(option["required"]) != 1:
-                    raise SchemaError(f"{name}: object oneOf supports only single required payload fields")
-                payload = option["required"][0]
-                if payload not in s.get("properties", {}) or payload in req or payload in exclusive:
-                    raise SchemaError(f"{name}: object oneOf payload must be distinct, declared and optional")
-                exclusive.append(payload)
+                group = option.get("required")
+                if set(option) != {"required"} or not isinstance(group, list) or not group:
+                    raise SchemaError(f"{name}: object oneOf supports only a single required payload group per branch")
+                for payload in group:
+                    if payload not in s.get("properties", {}) or payload in req or payload in used:
+                        raise SchemaError(f"{name}: object oneOf payload must be distinct, declared and optional")
+                    used.add(payload)
+                exclusive.append(group)
             extra = s.get("additionalProperties")
             keep_extra = extra is True or isinstance(extra, dict)
             if keep_extra and any(go_field(f.name) == "AdditionalProperties" or lower_camel(f.name) == "additionalProperties"
@@ -351,7 +355,15 @@ def load(schema_dir: Path, schema_files: list[str], *, shared: tuple[str, ...] =
             if defs[name].extra:
                 raise SchemaError(f"{name}: x-decode strict with additionalProperties is not in the subset")
             defs[name].strict = True
-        defs[name].side = sides[f]
+        defs[name].side = s.get("x-side", sides[f])
+        if "x-side" in s and defs[name].side != "plugin":
+            raise SchemaError(f"{name}: x-side must be plugin")
+        if "x-plugin-values" in s:
+            values = s["x-plugin-values"]
+            d = defs[name]
+            if d.closed or d.kind != "enum" or not isinstance(values, list) or not set(values) < set(d.values):
+                raise SchemaError(f"{name}: x-plugin-values must be a subset of an open enum")
+            d.plugin_values = values
         defs[name].preserve_required = bool(s.get("x-preserve-required"))
         defs[name].unknown_policy = s.get("x-unknown-policy", "skip")
         if defs[name].unknown_policy not in ("skip", "recover", "reject"):
@@ -486,7 +498,8 @@ def reserved_keys(defs: dict[str, Def], d: Def) -> list[str]:
 
 def for_apps(defs: dict[str, Def]) -> dict[str, Def]:
     """The definitions the apps read: none of a plugin-side file's, which the apps' own may not refer to."""
-    apps = {n: replace(d, fields=[f for f in d.fields if not f.side]) for n, d in defs.items() if not d.side}
+    apps = {n: replace(d, fields=[f for f in d.fields if not f.side],
+                       values=[v for v in d.values if v not in d.plugin_values]) for n, d in defs.items() if not d.side}
 
     def refs(t: TypeRef):
         while t is not None:
@@ -504,3 +517,41 @@ def for_apps(defs: dict[str, Def]) -> dict[str, Def]:
             if defs[r].side:
                 raise SchemaError(f"{d.name} refers to {r}, which is {defs[r].side}-side: the apps do not have it")
     return apps
+
+
+def for_apple(defs: dict[str, Def], roots: tuple[str, ...] | list[str]) -> dict[str, Def]:
+    """The subset of app-side definitions reachable from Apple's declared consumer roots.
+
+    Preserves the original definition order while skipping Hub/Web-only RPC/manifest definitions that have zero
+    references across Apple production code and tests. Fails loudly on an unknown root so typos never silently drop
+    types."""
+    missing = [r for r in roots if r not in defs]
+    if missing:
+        raise SchemaError(f"Apple extension manifest lists unknown definitions: {', '.join(missing)}")
+
+    def refs(t: TypeRef):
+        while t is not None:
+            if t.ref:
+                yield t.ref
+            t = t.of
+
+    reachable: set[str] = set(roots)
+    queue = list(roots)
+    while queue:
+        d = defs[queue.pop()]
+        deps: list[str] = []
+        for f in d.fields:
+            ft = legacy_type_ref(f.legacy_type) if f.legacy_type else f.type
+            deps.extend(refs(ft))
+        for jt in d.json_types:
+            deps.extend(refs(jt))
+        deps.extend(d.variants)
+        if d.keyed:
+            deps.append(d.keyed)
+        if d.extra and d.union:
+            deps.append(d.union)
+        for dep in deps:
+            if dep in defs and dep not in reachable:
+                reachable.add(dep)
+                queue.append(dep)
+    return {name: d for name, d in defs.items() if name in reachable}

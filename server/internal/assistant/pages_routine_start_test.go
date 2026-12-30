@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/origins"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/schedule/scheduletest"
@@ -46,8 +48,7 @@ func (s *routineStartStore) AssistantPage(_ context.Context, id string) (*db.Ass
 	if !ok {
 		return nil, db.ErrAssistantPageNotFound
 	}
-	copy := p
-	return &copy, nil
+	return &p, nil
 }
 
 func (s *routineStartStore) HasAssistantPageDataGrant(_ context.Context, page, kind, ref string) (bool, error) {
@@ -72,12 +73,6 @@ func (s *routineStartStore) WithAssistantPageSlots(ctx context.Context, page, ro
 func (s *routineStartStore) putPage(page db.AssistantPageRow, granted bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.pages == nil {
-		s.pages = map[string]db.AssistantPageRow{}
-	}
-	if s.grants == nil {
-		s.grants = map[string]bool{}
-	}
 	s.pages[page.ID] = page
 	s.grants[page.ID+"\x00"+db.AssistantPageGrantRoutine+"\x00"+page.RoutineID] = granted
 }
@@ -90,18 +85,19 @@ func (s *routineStartStore) pageState(id string) db.AssistantPageRow {
 
 func newRoutineStartService(t *testing.T) (*Service, *fakeHub, *routineStartStore) {
 	t.Helper()
-	st := &routineStartStore{}
+	st := &routineStartStore{pages: make(map[string]db.AssistantPageRow), grants: make(map[string]bool)}
 	s, hub := newQuietServiceOn(t, st)
 	setSettings(t, s, func(v *Settings) {
 		on := true
-		v.MachineID, v.MainMachineID, v.Dashboards = "server", "server", &on
+		v.MachineID, v.MainMachineID = "server", "server"
+		v.Pages.Turn(on)
 	})
 	return s, hub, st
 }
 
 func putRoutineStartFixture(t *testing.T, s *Service, st *routineStartStore, routine, page, session string, started time.Time) {
 	t.Helper()
-	st.putPage(db.AssistantPageRow{ID: page, RoutineID: routine, Status: db.AssistantPageActive, Version: 1,
+	st.putPage(db.AssistantPageRow{ID: page, OwnerKind: db.AssistantPageOwnerMain, RoutineID: routine, Status: db.AssistantPageActive, Version: 1,
 		Watch: json.RawMessage(`{"question":"Status","display":"status"}`)}, true)
 	sc, err := s.schedule().LockedSchedule(context.Background())
 	if err != nil {
@@ -155,17 +151,12 @@ func requireNarrowedRoutineTools(t *testing.T, s *Service, ctx context.Context, 
 		}
 	}
 	if pageTool == nil {
-		t.Fatalf("routine discovery has no narrowed page tool: %v", routineStartToolNames(tools))
+		t.Fatal("routine discovery has no narrowed page tool")
 	}
 	schema := string(pageTool.InputSchema)
-	for _, action := range []string{"create", "update", "list", "remove"} {
-		if strings.Contains(schema, fmt.Sprintf("%q", action)) {
-			t.Fatalf("routine page schema contains %s: %s", action, schema)
-		}
-	}
-	for _, action := range []string{"get", "patch"} {
-		if !strings.Contains(schema, fmt.Sprintf("%q", action)) {
-			t.Fatalf("routine page schema lacks %q: %s", action, schema)
+	for action, want := range map[string]bool{"get": true, "patch": true, "create": false, "update": false, "list": false, "remove": false} {
+		if strings.Contains(schema, fmt.Sprintf("%q", action)) != want {
+			t.Fatalf("routine schema action %s: want present=%t: %s", action, want, schema)
 		}
 	}
 	if !strings.Contains(schema, page) {
@@ -193,7 +184,7 @@ func beginRoutineStartForTest(t *testing.T, s *Service, routine string) (string,
 	t.Helper()
 	finish := s.beginAssistantStartSpace("server", "", "")
 	id := s.beginPageRoutineStart(context.Background(), "server", StartParams{
-		Origin: OriginTask, OriginRef: routine, MachineID: "server", TaskExecution: true,
+		Origin: conversationhistory.OriginTask, OriginRef: routine, MachineID: "server", TaskExecution: true,
 	}, false)
 	if id == "" {
 		finish()
@@ -205,7 +196,7 @@ func beginRoutineStartForTest(t *testing.T, s *Service, routine string) (string,
 func finalizeRoutineStartForTest(t *testing.T, s *Service, st *routineStartStore, routine, page, session string, started time.Time) {
 	t.Helper()
 	putRoutineStartFixture(t, s, st, routine, page, session, started)
-	s.originSet(context.Background(), "server", session, OriginTask, routine, "")
+	s.originSet(context.Background(), "server", session, conversationhistory.OriginTask, routine, "")
 	s.pageRoutineRunRecorded(context.Background(), routine, "run_test", "server", session)
 }
 
@@ -234,7 +225,7 @@ func TestPageRoutineFreshDiscoveryFirstEverAndFreshEachRun(t *testing.T) {
 			if freshEachRun {
 				old = time.Now().Add(-time.Minute).UTC()
 				putRoutineStartFixture(t, s, st, routine, page, "old-session", old)
-				s.originSet(ctx, "server", "old-session", OriginTask, routine, "")
+				s.originSet(ctx, "server", "old-session", conversationhistory.OriginTask, routine, "")
 				hub.setSessions("server", proto.Session{SessionID: "conv1", Assistant: true}, proto.Session{SessionID: "old-session", Assistant: true})
 			} else {
 				putRoutineStartFixture(t, s, st, routine, page, "", time.Time{})
@@ -297,7 +288,7 @@ func TestPageRoutineConcurrentStartsAndOldNodeAmbiguityRecover(t *testing.T) {
 	defer finishTwo()
 
 	failed, tools := routineDiscovery(t, s, ctx, "fresh-one", "")
-	if failed["revision"] != nil || slices.Contains(routineStartToolNames(tools), views.PageToolName) {
+	if failed["revision"] != nil || routinePageListed(tools) {
 		t.Fatalf("ambiguous old-node start became ordinary/cacheable page access: %+v", failed)
 	}
 	requireRoutineDiscovery(t, s, routineAttestedContext("rt_one"), "fresh-one", "pg_0000000000000002")
@@ -309,7 +300,7 @@ func TestPageRoutineConcurrentStartsAndOldNodeAmbiguityRecover(t *testing.T) {
 	finalizeRoutineStartForTest(t, s, st, "rt_one", "pg_0000000000000002", "fresh-one", time.Now().UTC())
 	requireRoutineDiscovery(t, s, ctx, "fresh-one", "pg_0000000000000002")
 	unknown, unknownTools := routineDiscovery(t, s, routineAttestedContext("rt_not_pending"), "unrecorded-routine", "")
-	if unknown["revision"] != nil || slices.Contains(routineStartToolNames(unknownTools), views.PageToolName) {
+	if unknown["revision"] != nil || routinePageListed(unknownTools) {
 		t.Fatalf("unrecorded attested routine fell through to ordinary/cacheable page access: %+v", unknown)
 	}
 }
@@ -319,9 +310,21 @@ func TestPageRoutineDiscoveryCursorFollowsGrantAndCurrentRun(t *testing.T) {
 	ctx := context.Background()
 	routine, page := "rt_revision", "pg_0000000000000004"
 	putRoutineStartFixture(t, s, st, routine, page, "current", time.Now().Add(-time.Minute).UTC())
-	s.originSet(ctx, "server", "current", OriginTask, routine, "")
-	allowed := requireRoutineDiscovery(t, s, ctx, "current", page)
-	allowedRev, _ := allowed["revision"].(string)
+	s.originSet(ctx, "server", "current", conversationhistory.OriginTask, routine, "")
+	requireRoutineDiscovery(t, s, ctx, "current", page)
+	row := st.pageState(page)
+	for _, owner := range []string{"space", db.AssistantPageOwnerConversation} {
+		row.OwnerKind, row.OwnerMachine = owner, "server"
+		st.putPage(row, true)
+		s.pageRoutineAccessChanged(ctx)
+		if out, tools := routineDiscovery(t, s, ctx, "current", "older"); out["error"] != nil || routinePageListed(tools) {
+			t.Fatalf("invalid owner %s: %v", owner, out)
+		}
+	}
+	row.OwnerRef = "chat"
+	st.putPage(row, true)
+	s.pageRoutineAccessChanged(ctx)
+	allowedRev, _ := requireRoutineDiscovery(t, s, ctx, "current", page)["revision"].(string)
 	watcher := newRoutineDiscoveryWatch(t, s, ctx, "current")
 	rotate := func(previous string, mutate func()) string {
 		watcher.Start(previous)
@@ -330,22 +333,21 @@ func TestPageRoutineDiscoveryCursorFollowsGrantAndCurrentRun(t *testing.T) {
 		return scheduletest.ChangedRevision(t, watcher.Await(), previous)
 	}
 
-	paused := st.pageState(page)
-	pausedRev := rotate(allowedRev, func() { paused.Paused = true; st.putPage(paused, true) })
+	pausedRev := rotate(allowedRev, func() { row.Paused = true; st.putPage(row, true) })
 	_, pausedTools := routineDiscovery(t, s, ctx, "current", "older")
-	if slices.Contains(routineStartToolNames(pausedTools), views.PageToolName) {
+	if routinePageListed(pausedTools) {
 		t.Fatal("paused routine retained page tool")
 	}
-	restoredRev := rotate(pausedRev, func() { paused.Paused = false; st.putPage(paused, true) })
+	restoredRev := rotate(pausedRev, func() { row.Paused = false; st.putPage(row, true) })
 	if restoredRev == allowedRev {
 		t.Fatal("restored grant reused the pre-pause revision")
 	}
-	revokedRev := rotate(restoredRev, func() { st.putPage(paused, false) })
+	revokedRev := rotate(restoredRev, func() { st.putPage(row, false) })
 	_, revokedTools := routineDiscovery(t, s, ctx, "current", "older")
-	if slices.Contains(routineStartToolNames(revokedTools), views.PageToolName) {
+	if routinePageListed(revokedTools) {
 		t.Fatal("revoked routine retained page tool")
 	}
-	grantRev := rotate(revokedRev, func() { st.putPage(paused, true) })
+	grantRev := rotate(revokedRev, func() { st.putPage(row, true) })
 
 	watcher.Start(grantRev)
 	_, finish := beginRoutineStartForTest(t, s, routine)
@@ -361,7 +363,7 @@ func TestPageRoutineDiscoveryCursorExpiresAndRestoresCurrentRun(t *testing.T) {
 	ctx := context.Background()
 	routine, page := "rt_expiry", "pg_0000000000000008"
 	putRoutineStartFixture(t, s, st, routine, page, "current", time.Now().UTC())
-	s.originSet(ctx, "server", "current", OriginTask, routine, "")
+	s.originSet(ctx, "server", "current", conversationhistory.OriginTask, routine, "")
 	allowed := requireRoutineDiscovery(t, s, ctx, "current", page)
 	allowedRev, _ := allowed["revision"].(string)
 	setRunAt := func(at time.Time) {
@@ -388,7 +390,7 @@ func TestPageRoutineDiscoveryCursorExpiresAndRestoresCurrentRun(t *testing.T) {
 	expired := watcher.Await()
 	expiredRev := scheduletest.ChangedRevision(t, expired, allowedRev)
 	expiredTools, _ := expired["tools"].([]proto.Tool)
-	if slices.Contains(routineStartToolNames(expiredTools), views.PageToolName) {
+	if routinePageListed(expiredTools) {
 		t.Fatal("expired current run retained page tool")
 	}
 
@@ -409,7 +411,7 @@ func TestPageRoutineDiscoveryCursorExpiresAndRestoresCurrentRun(t *testing.T) {
 	missing := watcher.Await()
 	scheduletest.ChangedRevision(t, missing, restoredRev)
 	missingTools, _ := missing["tools"].([]proto.Tool)
-	if slices.Contains(routineStartToolNames(missingTools), views.PageToolName) {
+	if routinePageListed(missingTools) {
 		t.Fatal("post-recovery missing grant retained page tool")
 	}
 }
@@ -419,17 +421,15 @@ func TestPageRoutineFailedIdentityReadIsNotCacheableAndRecovers(t *testing.T) {
 	ctx := context.Background()
 	routine, page := "rt_identity", "pg_0000000000000005"
 	putRoutineStartFixture(t, s, st, routine, page, "", time.Time{})
-	s.originSet(ctx, "server", "current", OriginTask, routine, "")
-	s.origins.mu.Lock()
-	s.origins.loaded = false
-	s.origins.mu.Unlock()
+	s.originSet(ctx, "server", "current", conversationhistory.OriginTask, routine, "")
+	s.originsBook.Store(nil)
 
-	st.FailKey(originsKey, errors.New("identity store canary must not be logged"))
+	st.FailKey(origins.Key, errors.New("identity store canary must not be logged"))
 	failed := s.sessionMCPToolsSince(ctx, "server", "current", true, false, "")
 	if failed["error"] == nil || failed["revision"] != nil || failed["tools"] != nil {
 		t.Fatalf("identity failure became a cacheable list with revision %v", failed["revision"])
 	}
-	st.FailKey(originsKey, nil)
+	st.FailKey(origins.Key, nil)
 	// Once the current run is durable, the very next healthy read must return the narrowed list; no TTL or unrelated
 	// notification is needed after the failed, revision-less reply.
 	putRoutineStartFixture(t, s, st, routine, page, "current", time.Now().UTC())
@@ -437,7 +437,7 @@ func TestPageRoutineFailedIdentityReadIsNotCacheableAndRecovers(t *testing.T) {
 }
 
 func TestPageRoutineAuthorizationLogsOnlyMetadata(t *testing.T) {
-	st := &routineStartStore{}
+	st := &routineStartStore{pages: make(map[string]db.AssistantPageRow), grants: make(map[string]bool)}
 	var mu sync.Mutex
 	var lines []string
 	s, hub := newQuietServiceWithOpts(t, st, shortSuperviseTimings, Options{Logf: func(format string, args ...any) {
@@ -447,17 +447,18 @@ func TestPageRoutineAuthorizationLogsOnlyMetadata(t *testing.T) {
 	}})
 	setSettings(t, s, func(v *Settings) {
 		on := true
-		v.MachineID, v.MainMachineID, v.Dashboards = "server", "server", &on
+		v.MachineID, v.MainMachineID = "server", "server"
+		v.Pages.Turn(on)
 	})
 	putRoutineStartFixture(t, s, st, "rt_logs", "pg_0000000000000006", "old", time.Now().Add(-3*time.Hour).UTC())
-	s.originSet(context.Background(), "server", "old", OriginTask, "rt_logs", "")
+	s.originSet(context.Background(), "server", "old", conversationhistory.OriginTask, "rt_logs", "")
 	hub.setSessions("server", proto.Session{SessionID: "conv1", Assistant: true}, proto.Session{SessionID: "old", Assistant: true})
 	_, _, _, _, err := s.pageRoutineGrant(context.Background(), "server", "old", "rt_logs", "pg_0000000000000006", "patch", "pg_0000000000000006", false)
 	if err == nil {
 		t.Fatal("expired run unexpectedly authorized")
 	}
 	putRoutineStartFixture(t, s, st, "rt_logs", "pg_0000000000000006", "current", time.Now().UTC())
-	s.originSet(context.Background(), "server", "current", OriginTask, "rt_logs", "")
+	s.originSet(context.Background(), "server", "current", conversationhistory.OriginTask, "rt_logs", "")
 	hub.setSessions("server", proto.Session{SessionID: "conv1", Assistant: true}, proto.Session{SessionID: "current", Assistant: true})
 	st.mu.Lock()
 	st.pageErr = errors.New("read failed: reading-body-canary saved-state-canary token-canary")
@@ -555,10 +556,6 @@ func TestPageRoutineRecoversPendingStartFromDelayedDispatch(t *testing.T) {
 	}
 }
 
-func routineStartToolNames(tools []proto.Tool) []string {
-	out := make([]string, len(tools))
-	for i, tool := range tools {
-		out[i] = tool.Name
-	}
-	return out
+func routinePageListed(tools []proto.Tool) bool {
+	return slices.ContainsFunc(tools, func(tool proto.Tool) bool { return tool.Name == views.PageToolName })
 }

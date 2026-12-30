@@ -114,8 +114,11 @@ func (h *Manager) inboxAppCall(ctx context.Context, p assistantwire.AppCall) (js
 		h.kickInbox()
 		out = map[string]any{}
 	case assistantwire.AppInbox + " " + assistantwire.InboxConfigMethod:
-		var options struct{ Cached bool }
-		out, err = h.readInboxConfig(ctx, json.Unmarshal(p.Params, &options) == nil && options.Cached)
+		var options assistantwire.InboxConfigParams
+		if json.Unmarshal(p.Params, &options) != nil {
+			options = assistantwire.InboxConfigParams{}
+		}
+		out, err = h.readInboxConfig(ctx, options)
 	case assistantwire.AppInbox + " " + assistantwire.InboxMailBody:
 		var ref assistantwire.InboxMailRef
 		if err = json.Unmarshal(p.Params, &ref); err == nil {
@@ -151,11 +154,6 @@ func (h *Manager) inboxAppCall(ctx context.Context, p assistantwire.AppCall) (js
 		if err = json.Unmarshal(p.Params, &a); err == nil {
 			out, err = h.inboxThreadPage(ctx, a)
 		}
-	case assistantwire.AppInbox + " " + assistantwire.InboxOutboundPrepare:
-		var a assistantwire.InboxOutboundPrepareParams
-		if err = json.Unmarshal(p.Params, &a); err == nil {
-			out, err = h.outboundPrepare(ctx, a)
-		}
 	case assistantwire.AppInbox + " " + assistantwire.InboxOutboundSend:
 		var a assistantwire.InboxOutboundSendParams
 		if err = json.Unmarshal(p.Params, &a); err == nil {
@@ -164,31 +162,52 @@ func (h *Manager) inboxAppCall(ctx context.Context, p assistantwire.AppCall) (js
 	case assistantwire.AppInbox + " " + assistantwire.InboxReplyMail:
 		var a struct {
 			assistantwire.InboxMailRef
-			Text   string                        `json:"text"`
-			SendID string                        `json:"send_id"`
-			Draft  *assistantwire.InboxDraftSent `json:"draft"`
+			Text            string                        `json:"text"`
+			SendID          string                        `json:"send_id"`
+			Draft           *assistantwire.InboxDraftSent `json:"draft"`
+			OutboundEventID connectorwire.OutboundEventID `json:"outbound_event_id"`
+			PreRecorded     bool                          `json:"pre_recorded"`
+			InboxItemID     string                        `json:"inbox_item_id"`
+			Chat            string                        `json:"chat"`
+			Thread          string                        `json:"thread"`
 		}
 		if err = json.Unmarshal(p.Params, &a); err == nil {
 			var sent assistantwire.InboxSent
 			sent.Already, err = h.sendInboxOnce(ctx, a.SendID, "mail", func(ctx context.Context) error {
+				target := map[string]string{
+					"account_id": a.AccountID,
+					"mailbox":    a.Mailbox,
+					"uid":        strconv.FormatUint(uint64(a.UID), 10),
+				}
+				if v := shortValue(a.Chat); v != "" {
+					target["chat"] = v
+				}
+				intent, release := h.beginInboxSendFact(ctx, a.PreRecorded, a.Draft, "mail", "", a.Thread, a.AccountID, "", "", false, a.SendID, a.InboxItemID, a.OutboundEventID, target, a.Text)
+				defer release()
 				err := h.replyMail(ctx, a.InboxMailRef, a.Text)
-				h.recordInboxDraft(ctx, a.Draft, "mail", "", "", map[string]string{"account_id": a.AccountID, "mailbox": a.Mailbox,
-					"uid": strconv.FormatUint(uint64(a.UID), 10)}, a.Text, "", err)
+				h.finishInboxSendFact(ctx, intent, release, "", err)
 				return err
 			})
 			out = sent
 		}
 	case assistantwire.AppInbox + " " + assistantwire.InboxReply:
 		var a struct {
-			Source         string                        `json:"source"`
-			Reply          connector.InboxReply          `json:"reply"`
-			SendID         string                        `json:"send_id"`
-			SenderIdentity string                        `json:"sender_identity"`
-			Draft          *assistantwire.InboxDraftSent `json:"draft"`
+			Source          string                        `json:"source"`
+			Reply           connector.InboxReply          `json:"reply"`
+			SendID          string                        `json:"send_id"`
+			SenderIdentity  string                        `json:"sender_identity"`
+			Draft           *assistantwire.InboxDraftSent `json:"draft"`
+			OutboundEventID connectorwire.OutboundEventID `json:"outbound_event_id"`
+			PreRecorded     bool                          `json:"pre_recorded"`
+			AccountScope    string                        `json:"account_scope"`
+			TargetKind      connectorwire.TargetKind      `json:"target_kind"`
+			ReplyTo         string                        `json:"reply_to"`
+			ReplyInThread   bool                          `json:"reply_in_thread"`
+			InboxItemID     string                        `json:"inbox_item_id"`
 		}
 		if err = json.Unmarshal(p.Params, &a); err == nil {
 			in, ok := connector.As[connector.Inbox](h.connectorOf(a.Source))
-			if !ok && h.subs != nil {
+			if !ok && h.subs.Running() {
 				// A subscription's row (#6198): its connector answers, by the thread it knows the row's item by. A row it
 				// cannot answer is refused as such (inbox_cannot_reply), not as a source that is not here (#9194).
 				target, thread, err := h.subs.ReplyTarget(ctx, a.Source, a.Reply.Thread, a.Reply.Last)
@@ -204,11 +223,17 @@ func (h *Manager) inboxAppCall(ctx context.Context, p assistantwire.AppCall) (js
 				return nil, true, inboxSendRefusal(errCannotReply) // its connector is not here (the plugin switched off)
 			}
 			var sent assistantwire.InboxSent
-			if a.SenderIdentity != "" && (a.Source != "larkcli" || a.SenderIdentity != "bot" && a.SenderIdentity != "user") {
+			// Check the actual reply target, including subscription redirects.
+			// A program proxy cannot inherit a host sender's identity on replacement.
+			if c, ok := in.(connector.Connector); a.SenderIdentity != "" && (!ok || c.Manifest().Proxy || !connectorwire.OutboundIdentity(a.SenderIdentity).Valid()) {
 				return nil, true, errors.New("this source does not support the selected sender identity")
 			}
 			var messageRef string
+			statusOnlyDoc := strings.TrimSpace(a.Reply.Text) == "" && len(a.Reply.Changes) > 0
+			itemID := cmp.Or(strings.TrimSpace(a.InboxItemID), strings.TrimSpace(a.Reply.ItemID))
 			sent.Already, err = h.sendInboxOnce(ctx, a.SendID, a.Source, func(ctx context.Context) error {
+				intent, release := h.beginInboxSendFact(ctx, a.PreRecorded || statusOnlyDoc, a.Draft, a.Source, a.SenderIdentity, a.Reply.Thread, a.AccountScope, a.TargetKind, a.ReplyTo, a.ReplyInThread, a.SendID, itemID, a.OutboundEventID, nil, a.Reply.Text)
+				defer release()
 				rctx := connectorwire.WithSendIdentity(ctx, a.SenderIdentity)
 				var sendErr error
 				if ri, ok := in.(connector.RefInbox); ok {
@@ -216,7 +241,7 @@ func (h *Manager) inboxAppCall(ctx context.Context, p assistantwire.AppCall) (js
 				} else {
 					sendErr = in.Reply(rctx, a.Reply)
 				}
-				h.recordInboxDraft(ctx, a.Draft, a.Source, a.SenderIdentity, a.Reply.Thread, nil, a.Reply.Text, messageRef, sendErr)
+				h.finishInboxSendFact(ctx, intent, release, messageRef, sendErr)
 				return sendErr
 			})
 			if err == nil && !sent.Already {
@@ -378,14 +403,14 @@ func (h *Manager) inboxThreadPage(ctx context.Context, a assistantwire.InboxThre
 }
 
 // inboxConfigView is what the inbox goes by of this code's: the triage rules and the AI twin's (settings over
-// manager.json), the default Feishu account (the Feishu extension's, inboxLarkAccount), the
-// plugins' connectors, and the languages the devices want mail translated into.
+// manager.json), the default Feishu account (the Feishu extension's, inboxLarkAccount) and the
+// plugins' connectors.
 func (h *Manager) inboxConfigView(ctx context.Context) (assistantwire.InboxConfig, error) {
-	return h.readInboxConfig(ctx, false)
+	return h.readInboxConfig(ctx, assistantwire.InboxConfigParams{})
 }
 
-func (h *Manager) readInboxConfig(ctx context.Context, cached bool) (assistantwire.InboxConfig, error) {
-	values, err := h.inbox.settings.Read(ctx, h.store, twinKeys, cached)
+func (h *Manager) readInboxConfig(ctx context.Context, options assistantwire.InboxConfigParams) (assistantwire.InboxConfig, error) {
+	values, err := h.inbox.settings.Read(ctx, h.store, twinKeys, options.Cached)
 	if err != nil {
 		return assistantwire.InboxConfig{}, err
 	}
@@ -419,6 +444,7 @@ func (h *Manager) readInboxConfig(ctx context.Context, cached bool) (assistantwi
 	}
 
 	out.Agent.Enabled = twin.Enabled
+	out.Agent.Machine = twin.Machine
 	out.Agent.AutoStartAgent = twin.AutoStartAgent
 	delay := twin.AutoStartDelayMinutes
 	out.Agent.AutoStartDelayMinutes = &delay
@@ -440,7 +466,7 @@ func (h *Manager) readInboxConfig(ctx context.Context, cached bool) (assistantwi
 	out.Agent.SessionReuseWindowMinutes = &reuseMins
 	out.LarkAccount = h.inboxLarkAccount(ctx)
 	out.AgentPrefixes, out.AgentPrefixesUnreadable = h.inboxAgentPrefixes()
-	if h.mailAvailable() {
+	if options.Translate && h.mailAvailable() {
 		out.Translate = h.mailTargets(ctx)
 	}
 	return out, nil

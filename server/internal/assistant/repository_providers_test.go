@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -98,7 +99,7 @@ func TestRepositoryCatalogThroughAProvider(t *testing.T) {
 	if w := placeDo(s, "", "POST", repoBase, `{"url":"https://code.acme.test/team/new"}`); w.Code != 409 || !strings.Contains(w.Body.String(), `"repository_provider_off"`) || !strings.Contains(w.Body.String(), "Acme Code") {
 		t.Fatalf("new reference, provider off: %d %s", w.Code, w.Body)
 	}
-	if _, err := s.toolRepositoryAdd(t.Context(), "server", "c1", json.RawMessage(`{"url":"https://code.acme.test/team/new"}`)); err == nil ||
+	if _, err := s.runTool(t.Context(), "server", "c1", "repository_add", json.RawMessage(`{"url":"https://code.acme.test/team/new"}`)); err == nil ||
 		!strings.HasPrefix(err.Error(), "repository_provider_off: ") || !strings.Contains(err.Error(), "Acme Code") {
 		t.Fatal("tool, provider off:", err)
 	}
@@ -163,11 +164,7 @@ func linkTitles(row repository.TaskRepository) map[string]string {
 }
 
 func TestTodoRepositoryLinksThroughAProvider(t *testing.T) {
-	database, err := db.Open(t.Context(), newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer database.Close()
+	database := managerDB(t)
 	s, f, _ := acmeService(t, database)
 	repo := savedRepository(t, s, `{"url":"https://code.acme.test/team/app"}`)
 	f.asked()
@@ -252,11 +249,7 @@ func TestTodoRepositoryLinksThroughAProvider(t *testing.T) {
 }
 
 func TestTodoRepositoryLinkAddressesThroughAProvider(t *testing.T) {
-	database, err := db.Open(t.Context(), newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer database.Close()
+	database := managerDB(t)
 	s, f, _ := acmeService(t, database)
 	todo, err := s.createPlainTodo(t.Context(), "Reported work", "", db.TodoEdit{})
 	if err != nil {
@@ -314,17 +307,13 @@ func TestTodoRepositoryLinkAddressesThroughAProvider(t *testing.T) {
 }
 
 func TestTodoRepositoryLegacyImportNeverAsksAProvider(t *testing.T) {
-	database, err := db.Open(t.Context(), newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer database.Close()
+	database := managerDB(t)
 	s, _, _ := acmeService(t, database)
 	todo, err := s.createPlainTodo(t.Context(), "Historic work", "", db.TodoEdit{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := database.PutSetting(t.Context(), reportStagesKey, map[string]todoStage{todo.ID: {Stage: "review", PR: "https://code.acme.test/team/app/pull/30",
+	if err := database.PutSetting(t.Context(), stages.Key, map[string]stages.TodoStage{todo.ID: {Stage: "review", PR: "https://code.acme.test/team/app/pull/30",
 		PRs: []string{"https://github.com/example/web/pull/7"}}}); err != nil {
 		t.Fatal(err)
 	}
@@ -339,11 +328,7 @@ func TestTodoRepositoryLegacyImportNeverAsksAProvider(t *testing.T) {
 }
 
 func TestTodoRepositoryBuiltinLinksNeverAskAProvider(t *testing.T) {
-	database, err := db.Open(t.Context(), newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer database.Close()
+	database := managerDB(t)
 	s, f, _ := acmeService(t, database)
 	repo := savedRepository(t, s, `{"url":"https://github.com/example/web"}`)
 	f.asked()
@@ -374,11 +359,7 @@ func TestTodoRepositoryBuiltinLinksNeverAskAProvider(t *testing.T) {
 
 // A GitHub or GitLab repository saved by choice on a host a provider claims keeps the built-in rules, offline.
 func TestTodoRepositoryBuiltinRowOnAClaimedHost(t *testing.T) {
-	database, err := db.Open(t.Context(), newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer database.Close()
+	database := managerDB(t)
 	s, f, _ := acmeService(t, database)
 	repo := savedRepository(t, s, `{"url":"https://code.acme.test/team/web","provider":"gitlab"}`)
 	const web = "https://code.acme.test/team/web/-/merge_requests/"
@@ -420,18 +401,14 @@ func TestTodoRepositoryBuiltinRowOnAClaimedHost(t *testing.T) {
 
 // With its provider gone, a host the catalog's extension repositories use never gets a GitHub-style guess.
 func TestTodoRepositoryCatalogHostWithoutItsProvider(t *testing.T) {
-	database, err := db.Open(t.Context(), newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer database.Close()
+	database := managerDB(t)
 	s, f, _ := acmeService(t, database)
 	savedRepository(t, s, `{"url":"https://code.acme.test/team/app"}`)
 	todo, err := s.createPlainTodo(t.Context(), "Later work", "", db.TodoEdit{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := database.PutSetting(t.Context(), reportStagesKey, map[string]todoStage{todo.ID: {Stage: "review", PR: "https://code.acme.test/team/app/pull/5"}}); err != nil {
+	if err := database.PutSetting(t.Context(), stages.Key, map[string]stages.TodoStage{todo.ID: {Stage: "review", PR: "https://code.acme.test/team/app/pull/5"}}); err != nil {
 		t.Fatal(err)
 	}
 	s, f, _ = acmeService(t, database)
@@ -454,17 +431,13 @@ func TestTodoRepositoryCatalogHostWithoutItsProvider(t *testing.T) {
 
 // Right after a restart the providers are not listed yet: nothing on a host no built-in owns is guessed meanwhile.
 func TestTodoRepositoryLinksWaitForTheProviders(t *testing.T) {
-	database, err := db.Open(t.Context(), newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer database.Close()
+	database := managerDB(t)
 	s, _, _ := acmeService(t, database)
 	todo, err := s.createPlainTodo(t.Context(), "Historic work", "", db.TodoEdit{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := database.PutSetting(t.Context(), reportStagesKey, map[string]todoStage{todo.ID: {Stage: "review", PR: "https://code.acme.test/team/app/pull/30",
+	if err := database.PutSetting(t.Context(), stages.Key, map[string]stages.TodoStage{todo.ID: {Stage: "review", PR: "https://code.acme.test/team/app/pull/30",
 		PRs: []string{"https://github.com/example/web/pull/7"}}}); err != nil {
 		t.Fatal(err)
 	}
@@ -525,11 +498,7 @@ func (p slowAcme) RepositoryParse(ctx context.Context, provider, remote string) 
 
 // An agent's reply never waits on a provider, and asks it about an address once, the PR it names included.
 func TestReportedLinksNeverWaitOnAProvider(t *testing.T) {
-	database, err := db.Open(t.Context(), newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer database.Close()
+	database := managerDB(t)
 	s, f, _ := acmeService(t, database)
 	slow := slowAcme{f, make(chan struct{})}
 	s.repoExt = slow
@@ -589,11 +558,7 @@ func TestReportedLinkOwnershipIsRecheckedAfterProviderLookup(t *testing.T) {
 
 // A provider is sent only plain links on its own hosts: anything else is refused before any call.
 func TestProviderLinksSendOnlyPlainLinks(t *testing.T) {
-	database, err := db.Open(t.Context(), newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer database.Close()
+	database := managerDB(t)
 	s, f, _ := acmeService(t, database)
 	repo := savedRepository(t, s, `{"url":"https://code.acme.test/team/app"}`)
 	w := placeDo(s, "", "POST", "/api/v1/todos", fmt.Sprintf(`{"title":"Provider work","repository_bindings":{"catalog_revision":1,"repositories":[{"repo_id":%q,"links":[]}]}}`, repo.ID))
@@ -672,11 +637,7 @@ func (p renamedAcme) RepositoryParse(ctx context.Context, provider, remote strin
 // A repository saved before its extension was renamed stays one repository: the catalog does not save it twice, its
 // details stay editable under the provider's current id, and to-do links land on it.
 func TestRepositoriesSavedBeforeAnExtensionRename(t *testing.T) {
-	database, err := db.Open(t.Context(), newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer database.Close()
+	database := managerDB(t)
 	s, f, _ := acmeService(t, database)
 	repo := savedRepository(t, s, `{"url":"https://code.acme.test/team/app"}`)
 	s.repoExt = renamedAcme{f}
@@ -687,7 +648,7 @@ func TestRepositoriesSavedBeforeAnExtensionRename(t *testing.T) {
 	if got := f.asked(); !slices.Equal(got, []string{"parse"}) {
 		t.Fatal("checked again", got)
 	}
-	if _, err := s.toolRepositoryAdd(t.Context(), "server", "c1", json.RawMessage(`{"url":"https://code.acme.test/team/app/reviews/3"}`)); err == nil ||
+	if _, err := s.runTool(t.Context(), "server", "c1", "repository_add", json.RawMessage(`{"url":"https://code.acme.test/team/app/reviews/3"}`)); err == nil ||
 		!strings.HasPrefix(err.Error(), "repository_duplicate: ") || len(s.pendingQuestions()) != 0 {
 		t.Fatal("tool:", err)
 	}
@@ -752,11 +713,7 @@ func TestRepositoriesSavedBeforeAnExtensionRename(t *testing.T) {
 
 // A repository a to-do first gets through a provider's link is cloned from where the provider said.
 func TestProviderLinkedRowsKeepTheProvidersCloneAddress(t *testing.T) {
-	database, err := db.Open(t.Context(), newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer database.Close()
+	database := managerDB(t)
 	s, _, _ := acmeService(t, database)
 	todo, err := s.createPlainTodo(t.Context(), "Linked work", "", db.TodoEdit{})
 	if err != nil {
@@ -903,7 +860,7 @@ func TestRepositoryCatalogWaitsForTheProviders(t *testing.T) {
 			t.Errorf("%s %s: %d %s", req.method, req.body, w.Code, w.Body)
 		}
 	}
-	if _, err := s.toolRepositoryAdd(t.Context(), "server", "c1", json.RawMessage(`{"url":"https://code.acme.test/team/new"}`)); err == nil ||
+	if _, err := s.runTool(t.Context(), "server", "c1", "repository_add", json.RawMessage(`{"url":"https://code.acme.test/team/new"}`)); err == nil ||
 		!strings.HasPrefix(err.Error(), "repository_providers_starting: ") {
 		t.Fatal("tool:", err)
 	}
@@ -927,11 +884,7 @@ func TestRepositoryCatalogWaitsForTheProviders(t *testing.T) {
 
 // A to-do link that can't be placed yet says, in the asker's language, that the extensions are still starting.
 func TestTodoRepositoryLinksSayTheProvidersAreStarting(t *testing.T) {
-	database, err := db.Open(t.Context(), newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer database.Close()
+	database := managerDB(t)
 	s, f, _ := acmeService(t, database)
 	repo := savedRepository(t, s, `{"url":"https://code.acme.test/team/app"}`)
 	w := placeDo(s, "", "POST", "/api/v1/todos", fmt.Sprintf(`{"title":"Provider work","repository_bindings":{"catalog_revision":1,"repositories":[{"repo_id":%q,"links":[]}]}}`, repo.ID))
@@ -991,11 +944,7 @@ func (p *stuckAcme) RepositoryParse(ctx context.Context, provider, remote string
 // The links of one reply each get a provider budget of their own, and only a provider's answer stops a later reply
 // from asking again: a call out of time, or the providers still starting, does not.
 func TestReportedLinksEachGetTheirOwnBudget(t *testing.T) {
-	database, err := db.Open(t.Context(), newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer database.Close()
+	database := managerDB(t)
 	s, f, _ := acmeService(t, database)
 	p := &stuckAcme{acmeProvider: f, stuck: "/reviews/1"}
 	s.repoExt = p

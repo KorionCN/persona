@@ -34,6 +34,7 @@ export interface TocChapter {
 interface TocContextValue {
   mode: TocMode;
   autoGroupToc: boolean;
+  activeAnchor: string | null;
   chapters: readonly TocChapter[];
   activeId: string | null;
   register: (entry: TocChapter) => () => void;
@@ -43,6 +44,7 @@ interface TocContextValue {
 const NOOP_CONTEXT: TocContextValue = {
   mode: "none",
   autoGroupToc: false,
+  activeAnchor: null,
   chapters: [],
   activeId: null,
   register: () => () => {},
@@ -57,6 +59,9 @@ const PILLS_THRESHOLD_OFFSET = 88;
 const RAIL_SCROLL_OFFSET = 24;
 const PILLS_SCROLL_OFFSET = 56;
 const BOTTOM_FALLBACK_PX = 24;
+
+/** Local request from a TOC destination to reveal its collapsed settings group before measuring the scroll target. */
+export const SETTINGS_TOC_REVEAL_EVENT = "settings-toc-reveal";
 
 function compareDomOrder(a: TocChapter, b: TocChapter): number {
   if (a.element === b.element) return 0;
@@ -271,21 +276,28 @@ export function SettingsTocProvider({
 
     const scroller = scrollerRef.current;
     const behavior = scrollBehavior();
-    if (scroller && typeof scroller.scrollTo === "function") {
-      const offset = mode === "pills" ? PILLS_SCROLL_OFFSET : RAIL_SCROLL_OFFSET;
-      const top = Math.max(
-        0,
-        scroller.scrollTop + (target.element.getBoundingClientRect().top - scroller.getBoundingClientRect().top) - offset,
-      );
-      scroller.scrollTo({ top, behavior });
-    } else {
-      target.element.scrollIntoView?.({ block: "start", behavior });
-    }
+    const needsReveal = target.element.hasAttribute("data-settings-advanced") &&
+      target.element.querySelector('[data-group-title] button[aria-expanded="false"]') !== null;
+    target.element.dispatchEvent(new Event(SETTINGS_TOC_REVEAL_EVENT));
+    const scroll = () => {
+      if (scroller && typeof scroller.scrollTo === "function") {
+        const offset = mode === "pills" ? PILLS_SCROLL_OFFSET : RAIL_SCROLL_OFFSET;
+        const top = Math.max(
+          0,
+          scroller.scrollTop + (target.element.getBoundingClientRect().top - scroller.getBoundingClientRect().top) - offset,
+        );
+        scroller.scrollTo({ top, behavior });
+      } else {
+        target.element.scrollIntoView?.({ block: "start", behavior });
+      }
+    };
+    if (needsReveal) requestAnimationFrame(scroll);
+    else scroll();
   }, [mode, scrollerRef]);
 
   const value = useMemo<TocContextValue>(
-    () => ({ mode, autoGroupToc, chapters, activeId, register, scrollTo }),
-    [mode, autoGroupToc, chapters, activeId, register, scrollTo],
+    () => ({ mode, autoGroupToc, activeAnchor: activeAnchor ?? null, chapters, activeId, register, scrollTo }),
+    [mode, autoGroupToc, activeAnchor, chapters, activeId, register, scrollTo],
   );
 
   return <SettingsTocContext.Provider value={value}>{children}</SettingsTocContext.Provider>;
@@ -492,8 +504,8 @@ export function useTocItem(
   enabled: boolean,
   titleDep: unknown,
   explicitTitle?: string,
-): { mode: TocMode; autoGroupToc: boolean } {
-  const { mode, autoGroupToc, register } = useContext(SettingsTocContext);
+): { mode: TocMode; autoGroupToc: boolean; activeAnchor: string | null } {
+  const { mode, autoGroupToc, activeAnchor, register } = useContext(SettingsTocContext);
   const insideGroup = useContext(InsideTocGroupContext);
   const hiddenByContext = useContext(TocHiddenContext);
 
@@ -511,7 +523,7 @@ export function useTocItem(
     };
   }, [autoGroupToc, enabled, insideGroup, hiddenByContext, id, register, sectionRef, titleRef, titleDep, explicitTitle]);
 
-  return { mode, autoGroupToc };
+  return { mode, autoGroupToc, activeAnchor };
 }
 
 export function SettingsChapter({

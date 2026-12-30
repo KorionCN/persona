@@ -73,7 +73,9 @@ export interface PromptQR {
 export interface ConnectorPrompt {
   step?: string;
   fields?: PromptField[];
-  kind?: string; // "" | device_code | qr
+  state?: string;
+  expires_at?: string;
+  kind?: string; // "" | device_code | qr | oauth2
   url?: string;
   /** url's QR code for a qr step, filled in by the hub on its way to the page. */
   qr?: PromptQR;
@@ -350,12 +352,14 @@ export function canSendStep(p: ConnectorPrompt | null, values: Record<string, st
 /** How the page draws a sign-in step: fields to fill in, a device code, a QR code (or, without its modules, the
  * link it encodes), or a step this page cannot draw (a kind it does not know, a QR code with nothing to show, a form
  * with no fields) — said so, with what to do instead, rather than an empty form whose "Next" never lights up. */
-export type StepView = "fields" | "device_code" | "qr" | "qr_link" | "unsupported";
+export type StepView = "oauth2" | "fields" | "device_code" | "qr" | "qr_link" | "unsupported";
 
 export function stepView(p: ConnectorPrompt): StepView {
   switch (p.kind ?? "") {
     case "":
       return p.fields?.length ? "fields" : "unsupported";
+    case "oauth2":
+      return (p.url ?? "").startsWith("https://") && !!p.state ? "oauth2" : "unsupported";
     case "device_code":
       return p.user_code ? "device_code" : "unsupported";
     case "qr":
@@ -370,7 +374,7 @@ export function stepView(p: ConnectorPrompt): StepView {
 export function isPolledStep(p?: ConnectorPrompt | null): boolean {
   if (!p || p.done) return false;
   const v = stepView(p);
-  return v === "device_code" || v === "qr" || v === "qr_link";
+  return v === "oauth2" || v === "device_code" || v === "qr" || v === "qr_link";
 }
 
 /** What a field's input should be: digits for codes, a phone keypad, a password. */
@@ -487,6 +491,17 @@ export function connectorOf(list: HubConnector[], id: string, manager: string): 
 
 export function connectorLogin(id: string, step: string, values: Record<string, string>, client?: ScopedAssistantClient): Promise<ConnectorPrompt> {
   return (client?.request ?? api)<ConnectorPrompt>(`/connectors/${enc(id)}/login`, { method: "POST", json: { step, values } });
+}
+
+/** Allowlisted incremental scope for sending or replying in Lark as the signed-in user. */
+export const LARKCLI_SEND_AS_USER_SCOPE = "im:message:send_as_user";
+
+/** Initial login values for a connector start step; default stays empty (least privilege). */
+export function connectorLoginStartValues(id: string, includeSendAsUser = false): Record<string, string> {
+  if (id === "larkcli" && includeSendAsUser) {
+    return { extra_scopes: LARKCLI_SEND_AS_USER_SCOPE };
+  }
+  return {};
 }
 
 export function connectorLogout(id: string, client?: ScopedAssistantClient): Promise<unknown> {

@@ -1,6 +1,7 @@
 package prompts
 
 import (
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/kbwire"
@@ -19,11 +20,30 @@ type KBOwner struct {
 	Online       bool
 	PersonaSpoke bool // true when Persona itself spoke in the meeting (〔Persona〕 lines)
 	Merge        bool // set by RenderKBMinutesMerge: the merged minutes of a long meeting (kb/minutes_card's topic budget)
+
+	ProjectMetadataOnly bool // extract structured fields without rewriting summary or one_line
 }
 
 func RenderKBCompress(o KBOwner) string { return render("kb/compress", o) }
-func RenderKBProject(o KBOwner) string  { return render("kb/project", o) }
-func RenderKBItems(o KBOwner) string    { return render("kb/items", o) }
+func RenderKBProject(o KBOwner) string {
+	o.Owner = displayOwner(o.Language, o.Owner)
+	return render("kb/project", o)
+}
+func RenderKBItems(o KBOwner) string { return render("kb/items", o) }
+
+func displayOwner(language, owner string) string {
+	if owner = strings.TrimSpace(owner); owner != "" {
+		return owner
+	}
+	switch language {
+	case "English":
+		return "the owner"
+	case "日本語":
+		return "オーナー"
+	default:
+		return "档案主人"
+	}
+}
 
 // RenderKBRecording is the system prompt for summarizing a recording's transcript (kb/recording).
 func RenderKBRecording(o KBOwner) string { return render("kb/recording", o) }
@@ -68,8 +88,10 @@ type KBProjectChat struct {
 // KBProjectInput is a project's file, timeline, bounded direction memory and chats (kb/project_input).
 type KBProjectInput struct {
 	Language   string // Instruction language; source fields remain unchanged.
+	Owner      string
 	Pinned     string
 	Name, Kind string
+	Goal       string
 	Aliases    []string
 	Tags       []string
 	Summary    string
@@ -87,21 +109,21 @@ type KBProjectMemory struct {
 }
 
 type KBProjectMemoryOutcome struct {
-	ID, Text, When, Verification string
-	Links                        []string
-	Unaccepted                   bool
+	ID, Text, When, Verification, By string
+	Links                            []string
+	Unaccepted                       bool
 }
 
 // KBProjectMemoryDecision carries a result only when its durable record ID identifies an outcome in the bounded input.
 type KBProjectMemoryDecision struct {
 	ID, Question, Choice, Reason, Result string
-	When, Verification                   string
+	When, Verification, By               string
 	Unaccepted                           bool
 }
 
 type KBProjectMemoryPitfall struct {
-	Text, When, Verification string
-	Unaccepted               bool
+	Text, When, Verification, By string
+	Unaccepted                   bool
 }
 
 // KBMoment is a Moments post put before a model: who, when, how many comments, its text clipped, and (when judged
@@ -145,16 +167,22 @@ func RenderKBMomentsLinkInput(in KBMomentsLinkInput) string {
 	return render("kb/moments_link_input", in)
 }
 
-func RenderKBProjectInput(in KBProjectInput) string { return render("kb/project_input", in) }
+func RenderKBProjectInput(in KBProjectInput) string {
+	in.Owner = displayOwner(in.Language, in.Owner)
+	return render("kb/project_input", in)
+}
 
 // KBItem is one document, meeting or event to tag.
 type KBItem struct {
-	Pinned string
-	Key    string // kind/id
-	Kind   string // docs | meetings | events
-	Title  string
-	At     time.Time // local time; zero when unknown
-	Where  string
+	Pinned      string
+	Key         string // kind/id
+	Kind        string // docs | meetings | events
+	Title       string
+	At          time.Time // local time; zero when unknown
+	Where       string
+	Signals     []string // owner-related signals reported by the source
+	BodyBytes   int      // stored decoded body size; zero when unknown
+	BodyPreview string   // bounded opening text, quoted by the input template
 }
 
 // KBItemsInput is a batch of items to tag (kb/items_input).

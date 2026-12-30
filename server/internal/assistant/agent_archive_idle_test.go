@@ -14,6 +14,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	"github.com/nwverse/persona/server/internal/assistant/idleclose"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -316,12 +320,7 @@ func TestIdleArchiveHardRefusesProtectedAndBusySessions(t *testing.T) {
 
 	t.Run("live pending interaction even when row count stale", func(t *testing.T) {
 		ft, _, row := idleArchiveTestSetup(t, now, nil)
-		ft.s.fleet.mu.Lock()
-		if ft.s.fleet.interactions == nil {
-			ft.s.fleet.interactions = map[string]*pending{}
-		}
-		ft.s.fleet.interactions["ix_open"] = &pending{ix: proto.Interaction{ID: "ix_open", MachineID: "mac", SessionID: row.SessionID, Kind: proto.IxPermission}}
-		ft.s.fleet.mu.Unlock()
+		pendCard(ft.s, cardbooktest.Card{Ix: proto.Interaction{ID: "ix_open", MachineID: "mac", SessionID: row.SessionID, Kind: proto.IxPermission}})
 		expectIdleCode(t, postIdleArchive(ft.s, "mac", row.SessionID, roleExtension, "guardrail-ext", `{"idle_minutes":10}`), http.StatusConflict, idleArchiveCodeUnresolvedInteraction)
 	})
 
@@ -550,10 +549,7 @@ func TestIdleArchiveAdversarialReviewRegressions(t *testing.T) {
 	t.Run("P1-2 outside direction lead, open responsible todo, and offline desktop app refused", func(t *testing.T) {
 		// Outside direction lead
 		ft1, _, row1 := idleArchiveTestSetup(t, now, nil)
-		ft1.s.directions.mu.Lock()
-		ft1.s.directions.loaded = true
-		ft1.s.directions.m = map[string]*direction{"dir-outside": {Outside: &directionOutside{MachineID: "mac", SessionID: row1.SessionID}}}
-		ft1.s.directions.mu.Unlock()
+		setDirections(t, ft1.s, map[string]*directionowner.Direction{"dir-outside": {Outside: &directionowner.DirectionOutside{MachineID: "mac", SessionID: row1.SessionID}}})
 		expectIdleCode(t, postIdleArchive(ft1.s, "mac", row1.SessionID, roleExtension, "guardrail-ext", `{"idle_minutes":10}`), http.StatusConflict, idleArchiveCodeDirectionLead)
 
 		// Open-todo Responsible session
@@ -791,7 +787,7 @@ func TestIdleArchiveAdversarialReviewRegressions(t *testing.T) {
 		if !archivedIDs(t, ft2.s)[row2.SessionID] {
 			t.Fatal("refused close unexpectedly unarchived already-archived session")
 		}
-		key2 := runtimeListID("mac", archiveSessionOf(row2))
+		key2 := runtimeListID("mac", archiveread.SessionIDOf(row2))
 		ft2.s.agentArchives.lock(context.Background())
 		rec2 := ft2.s.agentArchives.records[key2]
 		ft2.s.agentArchives.unlock()
@@ -1100,9 +1096,7 @@ func TestIdleArchiveP1AuditReviewFixes(t *testing.T) {
 
 		// (d) Live session never observed on manager fails closed with idle_unverified.
 		ftUnobs, _, rowUnobs := idleArchiveTestSetup(t, now, nil)
-		ftUnobs.s.idleArchiveAudit.obsMu.Lock()
-		ftUnobs.s.idleArchiveAudit.liveObs = nil
-		ftUnobs.s.idleArchiveAudit.obsMu.Unlock()
+		ftUnobs.s.idleArchiveAudit.obs.ResetAll()
 		expectIdleCode(t, postIdleArchive(ftUnobs.s, "mac", rowUnobs.SessionID, roleExtension, "guardrail-ext", `{"idle_minutes":1}`), http.StatusConflict, idleArchiveCodeIdleUnverified)
 	})
 
@@ -1267,7 +1261,7 @@ func TestIdleArchiveAuditFinalizationRecoversAcrossServiceRestart(t *testing.T) 
 		if len(beforeEntries) != 1 || beforeEntries[0].Outcome != idleArchiveOutcomeCloseAttempted {
 			t.Fatalf("expected persisted close_attempted before restart, got %+v", beforeEntries)
 		}
-		var beforePending []idleArchivePendingAudit
+		var beforePending []idleclose.PendingAudit
 		if _, err := rec.Store.Setting(context.Background(), idleArchiveAuditPendingKey, &beforePending); err != nil {
 			t.Fatal(err)
 		}
@@ -1317,7 +1311,7 @@ func TestIdleArchiveAuditFinalizationRecoversAcrossServiceRestart(t *testing.T) 
 		if detail.AuditID != resp.AuditID || detail.Outcome != idleArchiveOutcomeArchivedAndClosed || detail.CloseOutcome != archiveCloseClosed {
 			t.Fatalf("mirrored plugin_audit detail = %+v", detail)
 		}
-		var afterPending []idleArchivePendingAudit
+		var afterPending []idleclose.PendingAudit
 		if _, err := rec.Store.Setting(context.Background(), idleArchiveAuditPendingKey, &afterPending); err != nil {
 			t.Fatal(err)
 		}
@@ -1347,7 +1341,7 @@ func TestIdleArchiveAuditFinalizationRecoversAcrossServiceRestart(t *testing.T) 
 		}
 		ft.s.stopIdleArchiveAuditRetry()
 
-		var beforePending []idleArchivePendingAudit
+		var beforePending []idleclose.PendingAudit
 		if _, err := rec.Store.Setting(context.Background(), idleArchiveAuditPendingKey, &beforePending); err != nil {
 			t.Fatal(err)
 		}

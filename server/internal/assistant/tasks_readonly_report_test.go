@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/db"
 	"testing"
 	"testing/synctest"
 
@@ -49,11 +48,8 @@ func TestReadonlyTaskReportDoesNotAskUser(t *testing.T) {
 				t.Fatalf("report must be allowed once without a permission grant or mode change: %+v", r)
 			}
 		default:
-			s.fleet.mu.Lock()
-			pending := s.fleet.interactions[ix.ID]
-			s.fleet.mu.Unlock()
-			if pending != nil {
-				t.Fatalf("current readonly report is waiting on a pending permission interaction: kind=%s tool=%s", pending.ix.Kind, pending.ix.ToolName)
+			if pending, ok := s.fleet.cards.View(ix.ID); ok {
+				t.Fatalf("current readonly report is waiting on a pending permission interaction: kind=%s tool=%s", pending.Ix().Kind, pending.Ix().ToolName)
 			}
 			t.Fatal("report did not return directly")
 		}
@@ -168,10 +164,7 @@ func TestReadonlyReportKeepsOtherApprovals(t *testing.T) {
 							t.Fatalf("unrelated approval returned directly: %+v", r)
 						default:
 						}
-						s.fleet.mu.Lock()
-						pending := s.fleet.interactions[ix.ID] != nil
-						s.fleet.mu.Unlock()
-						if !pending {
+						if !s.fleet.cards.Has(ix.ID) {
 							t.Fatal("unrelated approval card was not registered")
 						}
 						cancel()
@@ -212,11 +205,7 @@ func TestReadonlyWorkerReportReachesLeader(t *testing.T) {
 
 func TestReadonlyTaskReportAfterRestart(t *testing.T) {
 	ctx := context.Background()
-	database, err := db.Open(ctx, newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(database.Close)
+	database := managerDB(t)
 	for _, reuse := range []bool{false, true} {
 		t.Run(fmt.Sprintf("reuse=%v", reuse), func(t *testing.T) {
 			s, _ := newQuietServiceOn(t, database)
@@ -288,11 +277,7 @@ func TestReadonlyTaskReportAfterRestart(t *testing.T) {
 
 func TestReadonlyLeaderReportAfterRestart(t *testing.T) {
 	ctx := context.Background()
-	database, err := db.Open(ctx, newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(database.Close)
+	database := managerDB(t)
 	s, f := newQuietServiceOn(t, database)
 	startTaskLeader(t, s, f)
 	worker := planWorker(t, s, f, map[string]any{"readonly": true})

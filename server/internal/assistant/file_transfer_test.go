@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
@@ -91,7 +92,7 @@ func TestFileTransferAllowsLegacyWorkAndRefusesInboxTurns(t *testing.T) {
 		t.Fatalf("legacy work fetch: %q", resultText(r))
 	}
 	r := ft.s.mcpCallWithOrigin(context.Background(), "mac", "inbox-1", fileTransferTool,
-		json.RawMessage(`{"direction":"send","machine":"box","path":"~/a"}`), true, OriginInbox)
+		json.RawMessage(`{"direction":"send","machine":"box","path":"~/a"}`), true, conversationhistory.OriginInbox)
 	if !r.IsError || !strings.Contains(resultText(r), "Inbox conversations cannot call file_transfer") {
 		t.Fatalf("inbox turn: %q", resultText(r))
 	}
@@ -111,8 +112,8 @@ func TestFileTransferLogicalConversationNodeRequest(t *testing.T) {
 	}
 	st := &logicalRouteMemStore{fleetMem: ft.st, logical: newLogicalHistoryMemStore(conv), routes: map[string]*logicalRouteRecord{}}
 	ft.s.setStore(func() Store { return st })
-	ft.s.devs = &logicalDevices{s: ft.s, Devices: ft.d}
-	ft.s.originSet(t.Context(), "retired-root", "logical-chat", OriginUser, "", "")
+	ft.s.devs = logicalTestDevices(ft.d, ft.s)
+	ft.s.originSet(t.Context(), "retired-root", "logical-chat", conversationhistory.OriginUser, "", "")
 	ft.s.logicalChanged()
 	ft.f.devices = []Device{
 		{ID: "retired-root", Name: "Workstation", Online: true},
@@ -120,11 +121,7 @@ func TestFileTransferLogicalConversationNodeRequest(t *testing.T) {
 		{ID: "peer", Name: "PeerBox", Online: true},
 	}
 	nodeCall := func(args string) proto.ToolResult {
-		raw, _ := json.Marshal(map[string]any{"session_id": "active-seg", "name": fileTransferTool, "assistant": true, "args": json.RawMessage(args)})
-		out, handled, err := ft.s.NodeRequest(t.Context(), "mac", "mcp.call", raw)
-		if err != nil || !handled {
-			t.Fatalf("NodeRequest failed: handled=%v err=%v", handled, err)
-		}
+		out := privacyRequest(t, ft.s, "mac", "mcp.call", map[string]any{"session_id": "active-seg", "name": fileTransferTool, "assistant": true, "args": json.RawMessage(args)})
 		res, ok := out.(proto.ToolResult)
 		if !ok {
 			t.Fatalf("unexpected result %T", out)

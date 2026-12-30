@@ -13,6 +13,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/supervisepure"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -256,14 +258,8 @@ func TestScheduledTodoCheckLarkOptionReplyGoesToSupervisor(t *testing.T) {
 	for _, option := range []int{0, 1} {
 		t.Run([]string{"recommended", "alternative"}[option], func(t *testing.T) {
 			s, f, todo, _, _ := conclusionService(t, false)
-			s.todoAskAfter = time.Nanosecond
 			s.stopSuperviseTimers()
-			task := todoProgressTask(todo.ID)
-			setTasks(s, task)
-			assessTodoBaseline(t, s, task.ID)
-			assessTodoRun(t, s, task.ID, nil)
-			assessTodoRun(t, s, task.ID, nil)
-			a := askOf(s, todo.ID)
+			task, a := checkAskedTwice(t, s, todo.ID)
 			if a == nil || a.Check != task.ID || a.MessageID == "" || len(a.Options) != 2 {
 				t.Fatalf("expected a posted check decision, got %+v", a)
 			}
@@ -292,15 +288,9 @@ func TestScheduledTodoCheckDecisionGoesToSupervisor(t *testing.T) {
 		t.Run(pick, func(t *testing.T) {
 			s, f, todo := newSupervisedService(t)
 			ctx := context.Background()
-			s.todoAskAfter = time.Nanosecond
 			s.superviseTimes.gather = time.Hour
-			task := todoProgressTask(todo.ID)
-			setTasks(s, task)
-			assessTodoBaseline(t, s, task.ID)
-			assessTodoRun(t, s, task.ID, nil)
-			assessTodoRun(t, s, task.ID, nil)
-			a := askOf(s, todo.ID)
-			if a == nil || !decideAsk(a) || a.Check != task.ID || len(a.Options) != 2 {
+			task, a := checkAskedTwice(t, s, todo.ID)
+			if a == nil || !a.IsDecision() || a.Check != task.ID || len(a.Options) != 2 {
 				t.Fatalf("the check's decision is not marked as the check's: %+v", a)
 			}
 			agentAtWork(f, todo)
@@ -363,14 +353,8 @@ func TestScheduledTodoCheckDecisionToldGoesToSupervisor(t *testing.T) {
 		t.Run(pick, func(t *testing.T) {
 			s, f, todo := newSupervisedService(t)
 			ctx := context.Background()
-			s.todoAskAfter = time.Nanosecond
 			s.superviseTimes.gather = time.Hour
-			task := todoProgressTask(todo.ID)
-			setTasks(s, task)
-			assessTodoBaseline(t, s, task.ID)
-			assessTodoRun(t, s, task.ID, nil)
-			assessTodoRun(t, s, task.ID, nil)
-			a := askOf(s, todo.ID)
+			task, a := checkAskedTwice(t, s, todo.ID)
 			if a == nil || a.Check != task.ID || len(a.Options) != 2 {
 				t.Fatalf("the check's decision is not marked as the check's: %+v", a)
 			}
@@ -406,14 +390,8 @@ func TestScheduledTodoCheckDecisionAnsweredOffTheCard(t *testing.T) {
 			t.Run(route+"/"+pick, func(t *testing.T) {
 				s, f, todo := newSupervisedService(t)
 				ctx := context.Background()
-				s.todoAskAfter = time.Nanosecond
 				s.superviseTimes.gather = time.Hour
-				task := todoProgressTask(todo.ID)
-				setTasks(s, task)
-				assessTodoBaseline(t, s, task.ID)
-				assessTodoRun(t, s, task.ID, nil)
-				assessTodoRun(t, s, task.ID, nil)
-				a := askOf(s, todo.ID)
+				task, a := checkAskedTwice(t, s, todo.ID)
 				if a == nil || a.Check != task.ID || len(a.Options) != 2 {
 					t.Fatalf("the check's decision is not marked as the check's: %+v", a)
 				}
@@ -482,14 +460,8 @@ func TestScheduledTodoCheckDecisionTextGoesToSupervisor(t *testing.T) {
 			database := todoTestDB(t)
 			s, f, todo, _, _ := conclusionServiceOn(t, database, false)
 			ctx := t.Context()
-			s.todoAskAfter = time.Nanosecond
 			s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
-			task := todoProgressTask(todo.ID)
-			setTasks(s, task)
-			assessTodoBaseline(t, s, task.ID)
-			assessTodoRun(t, s, task.ID, nil)
-			assessTodoRun(t, s, task.ID, nil)
-			a := askOf(s, todo.ID)
+			task, a := checkAskedTwice(t, s, todo.ID)
 			if a == nil || a.Check != task.ID {
 				t.Fatalf("the check's decision is not marked as the check's: %+v", a)
 			}
@@ -509,7 +481,7 @@ func TestScheduledTodoCheckDecisionTextGoesToSupervisor(t *testing.T) {
 				if w.Code != http.StatusOK {
 					t.Fatalf("conversation answer: %d %s", w.Code, w.Body)
 				}
-				var response struct{ Item *FeedItem }
+				var response struct{ Item *assistantwire.FeedItem }
 				if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil || response.Item == nil || response.Item.ID != "" {
 					t.Errorf("an answer for the supervisor should have no routed feed item: %s (%v)", w.Body, err)
 				}
@@ -538,7 +510,7 @@ func TestScheduledTodoCheckDecisionTextGoesToSupervisor(t *testing.T) {
 			if !ok || g.Detail != words || g.Told || g.Decision == nil {
 				t.Errorf("the supervisor was not handed the owner's words: %+v", g)
 			}
-			if got := askOf(s, todo.ID); got == nil || got.AcceptedAt.IsZero() || got.Chosen != words || got.TextDelivery != decisionTextRecorded {
+			if got := askOf(s, todo.ID); got == nil || got.AcceptedAt.IsZero() || got.Chosen != words || got.TextDelivery != acceptance.TextRecorded {
 				t.Errorf("the answer was not closed as recorded for the supervisor: %+v", got)
 			}
 		})
@@ -549,14 +521,8 @@ func TestScheduledTodoCheckDecisionTextGoesToSupervisor(t *testing.T) {
 func TestScheduledTodoCheckDecisionIsRecorded(t *testing.T) {
 	database := todoTestDB(t)
 	s, f, todo := newSupervisedServiceOn(t, database)
-	s.todoAskAfter = time.Nanosecond
 	s.superviseTimes.gather = time.Hour
-	task := todoProgressTask(todo.ID)
-	setTasks(s, task)
-	assessTodoBaseline(t, s, task.ID)
-	assessTodoRun(t, s, task.ID, nil)
-	assessTodoRun(t, s, task.ID, nil)
-	a := askOf(s, todo.ID)
+	_, a := checkAskedTwice(t, s, todo.ID)
 	agentAtWork(f, todo)
 	sent := len(sentToAgent(f))
 	if result, err := s.acceptTry(context.Background(), todo.ID, ""); err != nil || !result.taken || result.undelivered != nil {

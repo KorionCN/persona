@@ -1,6 +1,6 @@
 {
   "name": "kb_update",
-  "description": "Write KB facts; dirs `machine:path`. Merge/unmerge alone; explicit tags win; remove_* unlinks ids. User-only: parent (\"\"=root), milestones, sources, mode; omit milestone id to add. Reference-only keeps pointers, full restores details. retire_memory (projects; main chat or bound lead only) tombstones kb_get memory ids out of snapshots; missing ids listed.",
+  "description": "dirs machine:path. Merge/unmerge alone. Tags win. remove_* unlinks. User-only: parent (\"\"=root), milestones, sources, mode, summary_policy off, refresh (rewrite now), republish_summary owner. retire_memory: kb_get IDs (main/bound lead).",
   "input_schema": {
     "type": "object",
     "required": [
@@ -57,7 +57,7 @@
       },
       "ack_timeline_through": {
         "type": "integer",
-        "description": "reviewed timeline_end; pair with ack_timeline_hash"
+        "description": "reviewed timeline_end; with ack_timeline_hash"
       },
       "ack_timeline_hash": {
         "type": "string"
@@ -66,6 +66,12 @@
         "type": "string"
       },
       "unmerge": {
+        "type": "boolean"
+      },
+      "refresh": {
+        "type": "boolean"
+      },
+      "republish_summary": {
         "type": "boolean"
       },
       "parent": {
@@ -112,6 +118,13 @@
         "enum": [
           "full",
           "reference-only"
+        ]
+      },
+      "summary_policy": {
+        "type": "string",
+        "enum": [
+          "auto",
+          "off"
         ]
       },
       "source_urls": {

@@ -6,8 +6,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/codexrewrite"
 	"github.com/nwverse/persona/server/internal/tokenuse"
+	"github.com/nwverse/persona/server/internal/tokenuse/usageparse"
+	"github.com/nwverse/persona/server/internal/usagemeter"
 )
 
 // UsageSource describes one agent's files. Each file gets its own parser.
@@ -28,7 +29,7 @@ func Sources(home string, scoped bool, projects, codexHomes func() []string, tra
 		Codex{traex: true, homes: func() []string { return []string{traexHome} }, recent: recent},
 		piUsageFiles{tokenuse.Pi, home, scoped},
 		piUsageFiles{tokenuse.Omp, home, scoped},
-		Agy{agyRoots, scoped},
+		Agy{roots: agyRoots, scoped: scoped, cache: newAgyParentCache()},
 	}
 }
 
@@ -38,7 +39,7 @@ type Claude struct{ projects func() []string }
 
 func (Claude) Agent() string                { return tokenuse.Claude }
 func (c Claude) Paths(_ time.Time) []string { return c.projects() }
-func (Claude) Parser() tokenuse.Parser      { return tokenuse.ClaudeParser() }
+func (Claude) Parser() tokenuse.Parser      { return usageparse.ClaudeParser() }
 func (Claude) Session(path string) string   { return claudeUsageSession(path) }
 
 // StartDir: the session's own transcript's first directory for a subagent's or a workflow agent's file too (theirs
@@ -83,7 +84,7 @@ func (c Codex) Agent() string {
 	}
 	return tokenuse.Codex
 }
-func (c Codex) Parser() tokenuse.Parser { return tokenuse.CodexParser(c.Agent()) }
+func (c Codex) Parser() tokenuse.Parser { return usageparse.CodexParser(c.Agent()) }
 
 // StartDir: the rollout's session_meta's cwd.
 func (Codex) StartDir(path string, headCwd func(string) string) string { return headCwd(path) }
@@ -118,7 +119,7 @@ func (c Codex) Paths(since time.Time) []string {
 
 // session is a rollout's thread: the id its name ends with, before a continued segment's own (rolloutID).
 func (Codex) Session(path string) string {
-	if id := codexrewrite.RolloutID(path); id != "" {
+	if id := usagemeter.CodexRolloutID(path); id != "" {
 		return id
 	}
 	return strings.TrimSuffix(strings.TrimSuffix(filepath.Base(path), ".zst"), ".jsonl")
@@ -133,7 +134,7 @@ type piUsageFiles struct {
 }
 
 func (p piUsageFiles) Agent() string           { return p.name }
-func (p piUsageFiles) Parser() tokenuse.Parser { return tokenuse.PiParser(p.name) }
+func (p piUsageFiles) Parser() tokenuse.Parser { return usageparse.PiParser(p.name) }
 
 // StartDir: the session header's cwd.
 func (piUsageFiles) StartDir(path string, headCwd func(string) string) string { return headCwd(path) }
@@ -175,10 +176,11 @@ const (
 type Agy struct {
 	roots  func() []string
 	scoped bool
+	cache  *agyParentCache
 }
 
 func (Agy) Agent() string           { return agyAgent }
-func (Agy) Parser() tokenuse.Parser { return tokenuse.NewAgyParser() }
+func (Agy) Parser() tokenuse.Parser { return usageparse.NewAgyParser() }
 
 // AgyRoots keeps the default, T3 profiles and learned roots in that order, once per real directory.
 func AgyRoots(def, t3Home string, extra []string, budget time.Duration, readable func(string, time.Time) (string, bool)) []string {
@@ -234,6 +236,7 @@ func (a Agy) Paths(_ time.Time) []string {
 	if a.scoped {
 		return nil
 	}
+	a.cache.reset()
 	var out []string
 	seen := map[string]bool{}
 	compactRel := filepath.FromSlash(AgyTranscriptPath)
@@ -283,20 +286,39 @@ func agyUsageConvDir(path string) string {
 	return convDir
 }
 
-// session returns the Persona session id ("agy-<conversation>") so launcher and start-dir state lookups match.
-func (Agy) Session(path string) string {
+// rootConvDir returns the owning root conversation directory for path: the parent or
+// Swarm coordinator's directory for built-in subagents and Swarm workers, or convDir itself.
+func (a Agy) rootConvDir(convDir string) string {
+	brainDir := filepath.Dir(convDir)
+	convID := filepath.Base(convDir)
+	rootID := agyResolveRootConvID(brainDir, convID, openRegularFile, a.cache)
+	if rootID == "" || rootID == convID {
+		return convDir
+	}
+	return filepath.Join(brainDir, rootID)
+}
+
+// Session returns the Persona session id ("agy-<conversation>") of the owning root
+// conversation so subagents and Swarm workers inherit their parent's launcher and start dir.
+func (a Agy) Session(path string) string {
 	convDir := agyUsageConvDir(path)
 	if convDir == "" {
 		return ""
 	}
-	return agyAgent + "-" + filepath.Base(convDir)
+	return agyAgent + "-" + filepath.Base(a.rootConvDir(convDir))
 }
 
-// StartDir reads the conversation's .persona-session.json cwd when present.
-func (Agy) StartDir(path string, headCwd func(string) string) string {
+// StartDir reads the owning root conversation's .persona-session.json cwd when present,
+// falling back to the conversation's own sidecar if the parent's is absent.
+func (a Agy) StartDir(path string, headCwd func(string) string) string {
 	convDir := agyUsageConvDir(path)
 	if convDir == "" {
 		return ""
+	}
+	if rootDir := a.rootConvDir(convDir); rootDir != convDir {
+		if cwd := headCwd(filepath.Join(rootDir, ".persona-session.json")); cwd != "" {
+			return cwd
+		}
 	}
 	return headCwd(filepath.Join(convDir, ".persona-session.json"))
 }

@@ -1,8 +1,11 @@
+//go:build !node_shard || node_host
+
 package node
 
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -11,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -137,7 +141,7 @@ func TestOrcaLauncherSwitchRestartsInTheSameTerminal(t *testing.T) {
 	writeClaudePID(t, home, oldPID, sidA)
 	o.SetTerminals(orcarttest.Terminal("term_1", "tab1", "leaf1", "repo::"+cwd, cwd, "refs/heads/main", "claude", "claude"))
 	o.SetWorktrees(orcarttest.Worktree("repo::"+cwd, cwd, "refs/heads/main", orcarttest.Agent("tab1:leaf1", "claude", "done")))
-	procs.set("tab1:leaf1", orcaProc{pid: oldPID, agent: "claude"})
+	procs.set("tab1:leaf1", orca.NewProc(oldPID, "claude", "", time.Time{}, ""))
 	o.SetScreen("term_1", orcaClaudeScreen(orcaManualFooter))
 	if m := byID(listSessions(t, n)); m[sidA].PaneID != "orca:tab1:leaf1" {
 		t.Fatalf("not listed: %v", m)
@@ -147,8 +151,7 @@ func TestOrcaLauncherSwitchRestartsInTheSameTerminal(t *testing.T) {
 	}
 	o.Reset()
 	var mu sync.Mutex
-	ctrlC := 0
-	var startLine string
+	ctrlC, startLine := 0, ""
 	o.Handle("terminal.send", func(p map[string]any) any {
 		text, _ := p["text"].(string)
 		mu.Lock()
@@ -156,6 +159,7 @@ func TestOrcaLauncherSwitchRestartsInTheSameTerminal(t *testing.T) {
 		switch {
 		case text == "\x03":
 			if ctrlC++; ctrlC == 2 { // claude quits to its shell
+				_ = os.Remove(filepath.Join(home, ".claude", "sessions", "4242.json"))
 				procs.set("tab1:leaf1")
 				o.SetProcess("term_1", orcarttest.ShellAtRest(orcaShellPID))
 				o.SetScreen("term_1", "% ")
@@ -167,7 +171,7 @@ func TestOrcaLauncherSwitchRestartsInTheSameTerminal(t *testing.T) {
 				startLine = cmd
 			}
 			writeClaudePID(t, home, newPID, sidA)
-			procs.set("tab1:leaf1", orcaProc{pid: newPID, agent: "claude"})
+			procs.set("tab1:leaf1", orca.NewProc(newPID, "claude", "", time.Time{}, ""))
 			o.SetProcess("term_1", orcarttest.Running("claude", orcaShellPID))
 			o.SetScreen("term_1", orcaClaudeScreen(orcaManualFooter))
 		}
@@ -185,8 +189,7 @@ func TestOrcaLauncherSwitchRestartsInTheSameTerminal(t *testing.T) {
 	if !strings.Contains(started, " launch work ") || !strings.Contains(started, "--resume "+sidA) {
 		t.Fatalf("started %q", started)
 	}
-	writes := orcaWrites(o, "term_1")
-	quit, start, prompt := -1, -1, -1
+	writes, quit, start, prompt := orcaWrites(o, "term_1"), -1, -1, -1
 	for i, w := range writes {
 		switch {
 		case w == "\x03" && quit < 0:

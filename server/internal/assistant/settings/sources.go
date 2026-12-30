@@ -30,15 +30,15 @@ type explanation struct {
 // DomainInputs is the immutable part of one merge used by non-task settings.
 // The bus owns the decoded launcher lists. No input points back into the file.
 type DomainInputs struct {
-	pin                                            batchPin
-	machines                                       []string
-	defaults                                       defaults
-	why                                            explanation
-	language                                       i18n.Lang
-	owner, name                                    string
-	standby, occurrences, kbOff, kbReadOnly        bool
-	autonomy, reversible, rewindOff, autoMemoryOff bool
-	launchers                                      map[string][]assistantwire.ConfiguredLauncher
+	pin                                                   batchPin
+	machines                                              []string
+	defaults                                              defaults
+	why                                                   explanation
+	language                                              i18n.Lang
+	owner, name                                           string
+	standby, drQuarantine, occurrences, kbOff, kbReadOnly bool
+	autonomy, reversible, rewindOff, autoMemoryOff        bool
+	launchers                                             map[string][]assistantwire.ConfiguredLauncher
 }
 
 // A zero-minute pin is distinct from leaving the saved interval in control.
@@ -62,10 +62,10 @@ func domainInputs(h assistantwire.Hello, own ownconfig.Config) DomainInputs {
 		machines: slices.Clone(p.Machines), launchers: h.Models.Launchers,
 		defaults: defaults{
 			machine: wireids.MachineID(p.MachineID), launcher: p.Launcher,
-			notes: strings.TrimSpace(h.OwnerNotes), voice: p.OutboundVoiceGate, dreaming: p.MemoryDreaming,
+			notes: strings.TrimSpace(h.OwnerNotes), voice: p.OutboundVoiceGate, dreaming: !p.MemoryDreamingOff,
 		},
 		language: i18n.Lang(h.Locale).Or(i18n.Default), owner: strings.TrimSpace(h.Owner), name: h.AssistantName,
-		standby: p.Standby, occurrences: h.NotifyOccurrences,
+		standby: p.Standby, drQuarantine: p.DRQuarantine, occurrences: h.NotifyOccurrences,
 		autonomy: p.InternalFleetAutonomy, reversible: p.AutoApproveReversibleSettings,
 		rewindOff: p.AssistantRewindOff, autoMemoryOff: p.AutoMemoryOff,
 	}
@@ -110,13 +110,13 @@ type SavedDefaults struct {
 	machine  wireids.MachineID
 	launcher string
 	notes    *string
-	voice    *proto.OutboundVoiceGateMode
+	voice    outboundvoice.Settings
 
 	dreaming     *bool
 	batchMinutes *int
 }
 
-func Saved(machine, launcher string, notes *string, voice *proto.OutboundVoiceGateMode) SavedDefaults {
+func Saved(machine, launcher string, notes *string, voice outboundvoice.Settings) SavedDefaults {
 	return SavedDefaults{machine: wireids.MachineID(machine), launcher: launcher, notes: notes, voice: voice}
 }
 
@@ -162,8 +162,8 @@ func (s SavedDefaults) resolve(in DomainInputs) (defaults, explanation) {
 	if s.notes != nil {
 		v.notes, why.notes = strings.TrimSpace(*s.notes), explicit
 	}
-	v.voice = outboundvoice.ResolveGateMode(s.voice, v.voice)
-	if s.voice != nil && s.voice.Valid() {
+	v.voice = s.voice.Mode(v.voice)
+	if s.voice.Usable() {
 		why.voice = explicit
 	} else if in.defaults.voice == "" {
 		why.voice = builtin
@@ -173,7 +173,7 @@ func (s SavedDefaults) resolve(in DomainInputs) (defaults, explanation) {
 
 // Placement uses the same resolution as a source change, without reading a file.
 func Placement(machine, launcher string, p assistantwire.Placement) (string, string) {
-	v, _ := Saved(machine, launcher, nil, nil).placement(DomainInputs{
+	v, _ := Saved(machine, launcher, nil, outboundvoice.Settings{}).placement(DomainInputs{
 		machines: p.Machines, defaults: defaults{machine: wireids.MachineID(p.MachineID), launcher: p.Launcher},
 	})
 	return v.machine.String(), v.launcher
@@ -202,7 +202,7 @@ func externalChanges(a, b DomainInputs) SourceChanges {
 	c := SourceChanges{pin: a.pin != b.pin, inventory: !slices.Equal(a.machines, b.machines), language: a.language != b.language,
 		knowledge: a.kbOff != b.kbOff || a.kbReadOnly != b.kbReadOnly}
 	c.extensions = c.inventory || c.knowledge || c.language || a.owner != b.owner ||
-		a.standby != b.standby || a.occurrences != b.occurrences
+		a.standby != b.standby || a.drQuarantine != b.drQuarantine || a.occurrences != b.occurrences
 	c.view = c.pin || c.inventory || c.knowledge || c.language || a.owner != b.owner || a.name != b.name ||
 		a.autonomy != b.autonomy || a.reversible != b.reversible || a.rewindOff != b.rewindOff || a.autoMemoryOff != b.autoMemoryOff
 	for id, list := range a.launchers {

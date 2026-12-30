@@ -5,10 +5,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../i18n";
 
 vi.mock("./HiddenAgentSessions", () => ({ HiddenAgentSessions: () => null }));
-vi.mock("./Sidebar", () => ({ AgentsList: () => null }));
+vi.mock("./shell/navigation/Sidebar", () => ({ AgentsList: () => null }));
 vi.mock("./agents/AgentsAdd", () => ({ AgentsAdd: () => null }));
 vi.mock("./ShellSwitch", () => ({ ShellHeaderSlots: ({ end }: { end?: React.ReactNode }) => <>{end}</> }));
-vi.mock("../lib/palette", () => ({ openPalette: () => {} }));
+vi.mock("../lib/palette-state", () => ({ openPalette: () => {} }));
 
 import { AgentsPage } from "./AgentsPage";
 

@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/externalsourcestore"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 // CheckTrustAfter verifies that the live tasks.trust set still equals expectedAfter.
@@ -168,4 +170,88 @@ func RollbackExternalSources(ctx context.Context, st ExternalSourceRollbackStore
 	default:
 		return ErrNotReversible
 	}
+}
+
+// RollbackSliceEntry removes the matching element from items after verifying its canonical digest matches expectedAfterDigest.
+func RollbackSliceEntry[T any](items *[]T, match func(T) bool, kind, id, expectedAfterDigest string) error {
+	idx := slices.IndexFunc(*items, match)
+	if idx < 0 {
+		return fmt.Errorf("%w: %s %s no longer exists", ErrRollbackConflict, kind, id)
+	}
+	got, err := MarshalCanonicalDigest((*items)[idx])
+	if err != nil || got != expectedAfterDigest {
+		return fmt.Errorf("%w: %s %s changed since audited action", ErrRollbackConflict, kind, id)
+	}
+	*items = slices.Delete(*items, idx, idx+1)
+	return nil
+}
+
+// ParseMaxReworkRounds parses and validates a max_rework_rounds JSON payload against hardMax.
+func ParseMaxReworkRounds(raw json.RawMessage, hardMax int) (int, error) {
+	var n *int
+	if err := json.Unmarshal(raw, &n); err != nil || n == nil || *n < 1 || *n > hardMax {
+		return 0, i18n.Err("assistant-profile.bad_max_rework_rounds", i18n.Args{"max": hardMax})
+	}
+	return *n, nil
+}
+
+// EffectiveMaxReworkRounds clamps n to [1, hardMax] using defaultRounds when n <= 0.
+func EffectiveMaxReworkRounds(n, defaultRounds, hardMax int) int {
+	if n <= 0 {
+		return defaultRounds
+	}
+	return min(n, hardMax)
+}
+
+// MaxReworkRoundsChange prepares validated metadata for changing assistant.max_rework_rounds.
+func MaxReworkRoundsChange(raw json.RawMessage, before, hardMax int, key string, hasStore bool) (next int, unchanged bool, savedMsg string, cardFn func(i18n.Lang) string, err error) {
+	next, err = ParseMaxReworkRounds(raw, hardMax)
+	if err != nil {
+		return 0, false, "", nil, err
+	}
+	if next == before {
+		return next, true, key + " is unchanged", nil, nil
+	}
+	if !hasStore {
+		return 0, false, "", nil, errors.New("no database on this manager")
+	}
+	savedMsg = fmt.Sprintf("%s is %d (hard safety cap %d) for subsequent task reviews", key, next, hardMax)
+	cardFn = func(l i18n.Lang) string {
+		return i18n.T(l, "assistant-settings_tool.change_max_rework_rounds", i18n.Args{"before": before, "after": next, "max": hardMax})
+	}
+	return next, false, savedMsg, cardFn, nil
+}
+
+// AllowWaitBacklogHint checks and updates per-task and per-direction wait-state backlog hint cooldown maps.
+func AllowWaitBacklogHint[T any](
+	byTask, byDir *map[string]T,
+	self, taskKey, verdict, digest string, active int, now time.Time,
+	taskCooldown, dirCooldown time.Duration, maxEntries int,
+	get func(T) (verdict, digest string, active int, at time.Time),
+	makeStamp func() T,
+) bool {
+	if prev, ok := (*byTask)[taskKey]; ok {
+		pv, pd, _, pat := get(prev)
+		if (pv == verdict && now.Sub(pat) < taskCooldown) || (pd == digest && now.Sub(pat) < dirCooldown) {
+			return false
+		}
+	}
+	if prev, ok := (*byDir)[self]; ok {
+		_, pd, pa, pat := get(prev)
+		if pd == digest && pa == active && now.Sub(pat) < dirCooldown {
+			return false
+		}
+	}
+	if *byTask == nil {
+		*byTask = map[string]T{}
+	}
+	if *byDir == nil {
+		*byDir = map[string]T{}
+	}
+	stampAt := func(v T) time.Time { _, _, _, at := get(v); return at }
+	PruneTimestampMap(*byTask, maxEntries, taskKey, now, taskCooldown, stampAt)
+	PruneTimestampMap(*byDir, maxEntries, self, now, dirCooldown, stampAt)
+	stamp := makeStamp()
+	(*byTask)[taskKey], (*byDir)[self] = stamp, stamp
+	return true
 }

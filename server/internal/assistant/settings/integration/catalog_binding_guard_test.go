@@ -11,6 +11,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/settings/modulevalues"
+	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/modapi"
 )
 
@@ -22,6 +24,7 @@ type catalogGuardHub struct {
 	*visualAnswersTestHub
 	mu    sync.Mutex
 	calls []string
+	owner w.UIPlacementOwnerRef
 }
 
 func newCatalogGuardHub() *catalogGuardHub {
@@ -29,7 +32,7 @@ func newCatalogGuardHub() *catalogGuardHub {
 }
 
 func (h *catalogGuardHub) Hello(context.Context) (assistant.Hello, error) {
-	return assistant.Hello{Owner: "owner", Locale: "en", Assistant: assistant.Placement{MachineID: "server"}}, nil
+	return assistant.Hello{UIPlacementsOwner: h.owner, Owner: "owner", Locale: "en", Assistant: assistant.Placement{MachineID: "server"}}, nil
 }
 
 func (h *catalogGuardHub) AppCall(_ context.Context, p assistant.AppCall) (json.RawMessage, error) {
@@ -61,7 +64,7 @@ func (h *catalogGuardHub) resetCalls() {
 // once the module is enabled the same binding lists and reads it. A new catalog key that should be tool-managed must
 // not be added here — bind it instead.
 var catalogListExemptWhenModulesOff = map[string]string{
-	settings.BriefingWaitsKey:         "briefing module off: bindModuleSetting hides it and get reports the module unavailable until enabled",
+	modulevalues.BriefingWaitsKey:     "briefing module off: bindModuleSetting hides it and get reports the module unavailable until enabled",
 	settings.WeeklyReviewKey:          "weekly review module off: ModuleValues.Hidden hides it until the weekly review module is enabled",
 	modapi.OwnerWordsProgressAwayKey:  "owner-words module off: its progress/away setting is module-gated and hidden until the module loads",
 	modapi.OwnerWordsTriageEnabledKey: "owner-words module off: triage enable is module-gated and hidden until the module loads",
@@ -74,6 +77,7 @@ var catalogListExemptWhenModulesOff = map[string]string{
 // gated behind a module are listed with a reason in catalogListExemptWhenModulesOff.
 func TestManagerCatalogKeysAreBoundToPersonaSettings(t *testing.T) {
 	hub := newCatalogGuardHub()
+	hub.owner = w.UIPlacementOwnerRef{Kind: w.UIPlacementOwnerKindHubPublic, HubScope: "example", ManagerID: w.AssistantID}
 	store := &platformtest.MemStore{}
 	s := assistant.New(assistant.Options{Hub: hub, Store: func() assistant.Store { return store }, Modules: []modapi.Module{}, Logf: t.Logf})
 	ctx := context.Background()

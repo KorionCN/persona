@@ -1,8 +1,14 @@
-import { parseAPIError } from "./api-errors";
-import { COMPACTED_TEXT, isCompaction } from "./compaction";
-import { activityOf } from "./format";
+import { api, errorText } from "./api";
+import { CONTEXT_STALLED_CODE, inlineMediaBudgetError, MEDIA_BUDGET_CODE, parseAPIError } from "./api-errors";
+import { canResendFailedTurn, failedTurnHasCompletedWork, failedTurnToResend, resolveFailedTurnPayload, type CompactResendMode, type FailedTurnCandidate, type OutgoingPayload } from "./compact-resend";
+import { COMPACTED_TEXT, compactBody, compactPath, isCompaction } from "./compaction";
+import { openPickerCommand } from "./composer-commands";
+import { startFreshSegmentRecovery } from "./conversation-switch";
+import { activityOf, uuid } from "./format";
 import { getSession, subscribe } from "./store";
-import type { Compaction, Item } from "./types";
+import type { ChatLine } from "./turns";
+import type { Compaction, Item, Session } from "./types";
+import { t } from "../i18n";
 
 function isBoundaryItem(it: Item): boolean {
   return isCompaction(it) || (it.kind === "notice" && !it.task && !it.wake && (it.text ?? "").trim() === COMPACTED_TEXT);
@@ -69,63 +75,84 @@ export function waitForAssistantCompaction(
   signal: AbortSignal,
   timeoutMs = DEFAULT_WAIT_MS,
 ): Promise<"done" | "failed" | "cancelled"> {
-  if (signal.aborted) return Promise.resolve("cancelled");
+  const watcher = watchAssistantCompaction(mid, sid, before, signal, timeoutMs);
+  watcher.markDelivered();
+  return watcher.promise;
+}
+
+/** Observe running during the POST, even if the final timestamps match the previous compaction. */
+export function watchAssistantCompaction(
+  mid: string,
+  sid: string,
+  before: Compaction | undefined,
+  signal: AbortSignal,
+  timeoutMs = DEFAULT_WAIT_MS,
+): CompactionWatcher {
+  let delivered = false;
+  let settled = false;
+  let timer = 0;
+  let unsub: (() => void) | undefined;
+  let resolvePromise!: (outcome: "done" | "failed" | "cancelled") => void;
+  const promise = new Promise<"done" | "failed" | "cancelled">((resolve) => {
+    resolvePromise = resolve;
+  });
+
+  const finish = (outcome: "done" | "failed" | "cancelled") => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    signal.removeEventListener("abort", onAbort);
+    unsub?.();
+    resolvePromise(outcome);
+  };
+  const onAbort = () => finish("cancelled");
   const prevSig = compactionSig(before);
   const prevStart = before?.started_at ?? "";
   const prevFinish = before?.finished_at ?? "";
   let sawRunning = false;
 
-  const inspect = (): "done" | "failed" | null => {
+  const check = () => {
+    if (settled) return;
     const c = getSession(mid, sid)?.compaction;
-    if (!c) return null;
+    if (!c) return;
     if (c.state === "running") {
       sawRunning = true;
-      return null;
+      return;
     }
+    if (!delivered) return;
     const fresh = sawRunning || compactionSig(c) !== prevSig || c.started_at !== prevStart || (c.finished_at ?? "") !== prevFinish;
-    if (!fresh) return null;
-    if (c.state === "done") return "done";
-    if (c.state === "failed") return "failed";
-    return null;
+    if (fresh && (c.state === "done" || c.state === "failed")) finish(c.state);
   };
 
-  const immediate = inspect();
-  if (immediate) return Promise.resolve(immediate);
-
-  return new Promise((resolve) => {
-    let settled = false;
-    let timer = 0;
-    let unsub: (() => void) | undefined;
-
-    const finish = (outcome: "done" | "failed" | "cancelled") => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      signal.removeEventListener("abort", onAbort);
-      unsub?.();
-      resolve(outcome);
-    };
-    const onAbort = () => finish("cancelled");
-    const check = () => {
-      const result = inspect();
-      if (result) finish(result);
-    };
-
+  if (signal.aborted) {
+    finish("cancelled");
+  } else {
     signal.addEventListener("abort", onAbort, { once: true });
     unsub = subscribe(check);
     timer = window.setTimeout(() => finish("cancelled"), timeoutMs);
     check();
-  });
+  }
+
+  return {
+    markDelivered: () => {
+      delivered = true;
+      check();
+    },
+    cancel: () => finish("cancelled"),
+    promise,
+  };
 }
 
-export interface TerminalCompactionWatcher {
-  /** Call once `/compact` has been delivered so idle settlement may finish. */
+export interface CompactionWatcher {
+  /** Call once the compaction request has been delivered. */
   markDelivered: () => void;
   /** Cancel and clean up subscriptions immediately (e.g. if `/compact` failed to send). */
   cancel: () => void;
   /** Resolves to `"done"`, `"failed"`, or `"cancelled"`. */
   promise: Promise<"done" | "failed" | "cancelled">;
 }
+
+export type TerminalCompactionWatcher = CompactionWatcher;
 
 /**
  * Starts watching for a terminal Claude Code `/compact` BEFORE `/compact` is sent, avoiding a race if the terminal
@@ -242,4 +269,132 @@ export function waitForTerminalCompaction(
   const watcher = watchTerminalCompaction(mid, sid, snapshot, getItems, subscribeItems, signal, timeoutMs, settleMs);
   watcher.markDelivered();
   return watcher.promise;
+}
+
+export interface CompactAndResendParams {
+  mid: string;
+  sid: string;
+  draftKey: string;
+  bannerErrorId: string;
+  bannerCompactKind: string | null;
+  mode: CompactResendMode;
+  session: Session;
+  hubSupportsAssistantSegments: boolean;
+  tailKey?: string;
+  signal: AbortSignal;
+  lines: readonly ChatLine[];
+  candidate?: FailedTurnCandidate | null;
+  internalCompactIds: Set<string>;
+  deliveredPayloads: ReadonlyMap<string, OutgoingPayload>;
+  getItems: () => readonly Item[];
+  subscribeItems: (fn: () => void) => () => void;
+  deliver: (payload: OutgoingPayload, id: string) => Promise<boolean>;
+  sendMessageNow: (payload: OutgoingPayload) => Promise<boolean>;
+  backToComposer: () => void;
+  setErrorRetried: (next: string | undefined | ((cur: string | undefined) => string | undefined)) => void;
+  notify: (message: string, kind: "ok" | "error") => void;
+}
+
+/** Runs the lazy "Compact and send again" recovery workflow so ChatView's first-screen chunk stays lean. */
+export async function runCompactAndResend(params: CompactAndResendParams): Promise<void> {
+  const {
+    mid, sid, draftKey, bannerErrorId, bannerCompactKind, mode, session, hubSupportsAssistantSegments,
+    tailKey: key, signal, lines, internalCompactIds, deliveredPayloads, getItems, subscribeItems,
+    deliver, sendMessageNow, backToComposer, setErrorRetried, notify,
+  } = params;
+  const candidate = params.candidate !== undefined
+    ? params.candidate
+    : failedTurnToResend(lines, bannerErrorId, { internalCompactIds, captured: deliveredPayloads });
+  const isFreshSegmentMode = mode === "assistant-fresh-segment";
+  const hasCompletedWork = failedTurnHasCompletedWork(lines, bannerErrorId, session);
+  if (!isFreshSegmentMode && !canResendFailedTurn(candidate)) return;
+  try {
+    // Capture/recover full original payload (raw text + contexts/files + image bytes) BEFORE compaction/rotation starts.
+    // When the failed turn already completed tool calls, do NOT resend the prompt so completed actions are never repeated.
+    let resendPayload: OutgoingPayload | null = null;
+    // A timeout leaves delivery unknown even if no tool output was exported.
+    if (bannerCompactKind !== CONTEXT_STALLED_CODE && !hasCompletedWork && canResendFailedTurn(candidate)) {
+      const resolved = await resolveFailedTurnPayload(candidate, mid, sid, undefined, signal);
+      if (signal.aborted) return;
+      if (!resolved.ok) {
+        if (!isFreshSegmentMode) {
+          notify(t("chat-lines.compact_resend_unrecoverable"), "error");
+          return;
+        }
+      } else {
+        resendPayload = resolved.payload;
+      }
+    }
+    if (isFreshSegmentMode) {
+      await startFreshSegmentRecovery(session, signal);
+      if (signal.aborted) return;
+      if (hasCompletedWork || !resendPayload) {
+        if (key) setErrorRetried(key);
+        backToComposer();
+        notify(t("chat-lines.clean_context_ready"), "ok");
+        return;
+      }
+    } else if (mode === "assistant") {
+      const before = getSession(mid, sid)?.compaction;
+      const watcher = watchAssistantCompaction(mid, sid, before, signal);
+      let outcome: "done" | "failed" | "cancelled";
+      try {
+        await api(compactPath(sid), { method: "POST", json: compactBody(mid), signal });
+        if (signal.aborted) return;
+        window.dispatchEvent(new CustomEvent("persona:compact-requested", { detail: { mid, sid } }));
+        watcher.markDelivered();
+        outcome = await watcher.promise;
+      } finally {
+        watcher.cancel();
+      }
+      if (signal.aborted) return;
+      if (outcome !== "done") {
+        const cur = getSession(mid, sid);
+        const compactHitMediaBudget =
+          inlineMediaBudgetError(cur?.compaction?.error) ||
+          inlineMediaBudgetError(cur?.turn_error) ||
+          cur?.turn_error_code === MEDIA_BUDGET_CODE;
+        if (!compactHitMediaBudget || !hubSupportsAssistantSegments) return;
+        await startFreshSegmentRecovery(cur ?? session, signal);
+        if (signal.aborted) return;
+        if (hasCompletedWork || !resendPayload) {
+          if (key) setErrorRetried(key);
+          backToComposer();
+          notify(t("chat-lines.clean_context_ready"), "ok");
+          return;
+        }
+      }
+    } else {
+      const compactId = uuid();
+      internalCompactIds.add(compactId);
+      const snapshot = snapshotTerminalCompaction(getItems(), compactId);
+      const watcher = watchTerminalCompaction(mid, sid, snapshot, getItems, subscribeItems, signal);
+      try {
+        const sent = await deliver({ text: "/compact", images: [] }, compactId);
+        if (!sent || signal.aborted) return;
+        watcher.markDelivered();
+        const outcome = await watcher.promise;
+        if (signal.aborted || outcome !== "done") return;
+      } finally {
+        watcher.cancel();
+      }
+    }
+    if (!resendPayload) {
+      if (key) setErrorRetried(key);
+      backToComposer();
+      notify(t("assistant-assistantchat.compacted"), "ok");
+      return;
+    }
+    // Local composer picker commands (/model, /permissions) open their picker without marking errorRetried or posting.
+    if (openPickerCommand(draftKey, resendPayload.text, resendPayload.images.length)) {
+      backToComposer();
+      return;
+    }
+    if (key) setErrorRetried(key);
+    backToComposer();
+    const went = await sendMessageNow(resendPayload);
+    if (!went && key) setErrorRetried((cur) => (cur === key ? undefined : cur));
+  } catch (error) {
+    if (!signal.aborted) notify(t("assistant-assistantchat.compact_start_failed", { error: errorText(error) }), "error");
+  }
 }

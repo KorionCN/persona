@@ -16,7 +16,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/hooks"
+	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -418,8 +419,7 @@ func TestUltracodeStateLoadsFromTheHub(t *testing.T) {
 // its stored observation is read in again: what is written next is the stored one, its Since, LostAt and
 // LostDismissed kept, not the empty one read in before.
 func TestUltracodeStoredObservationSurvivesALateLoad(t *testing.T) {
-	defer func(d []time.Duration) { hooks.ReplayRetryAfter = d }(hooks.ReplayRetryAfter)
-	hooks.ReplayRetryAfter = []time.Duration{10 * time.Millisecond}
+	defer hooks.OverrideReplayRetryAfterForTest(10 * time.Millisecond)()
 	old := time.Date(2026, 1, 1, 8, 0, 0, 0, time.UTC)
 	boundary := old.Add(time.Hour)
 	recent := time.Now().UTC().Add(-time.Minute).Format(time.RFC3339Nano)
@@ -742,8 +742,10 @@ func TestUltracodeRequestBackToTheCurrentValueCancelsTheQueue(t *testing.T) {
 // botmux takes messages only: the switch is refused at once, and a switch queued before (an older node) ends with a
 // note and a pause instead of being tried again on every list.
 func TestBotmuxRefusesUltracode(t *testing.T) {
-	n, f, _, home := bmxNode(t)
-	f.rows = []map[string]any{bmxRow(sidA, "claude-code", "alive", "idle", false, "a")}
+	n, stub, _, home := bmxBridgeNode(t)
+	stub.mu.Lock()
+	stub.agents = []host.Agent{bmxAgent(sidA, "claude", proto.StatusIdle)}
+	stub.mu.Unlock()
 	writeTranscript(t, home, bmxCwd, sidA, time.Now().Add(-time.Minute), `{"type":"user","message":{"role":"user","content":"hi"}}`)
 	s := byID(listSessions(t, n))[sidA]
 	if s.PaneID == "" {
@@ -765,13 +767,13 @@ func TestBotmuxRefusesUltracode(t *testing.T) {
 	if pending != nil || note != ultracodeScreenlessNote || !retry.After(time.Now()) {
 		t.Fatalf("pending %v note %q retry %v", pending, note, retry)
 	}
-	if got := f.sent(); len(got) != 0 {
-		t.Fatalf("sent to botmux: %v", got)
+	if got := stub.promptTexts(); len(got) != 0 {
+		t.Fatalf("sent to botmux before a send: %v", got)
 	}
 	if err := n.send(context.Background(), sidA, "继续", nil, sendOpts{}); err != nil {
 		t.Fatal(err)
 	}
-	if got := f.sent(); len(got) != 1 || got[0]["instruction"] != "继续" {
+	if got := stub.promptTexts(); len(got) != 1 || got[0] != "继续" {
 		t.Fatalf("sent: %v", got)
 	}
 }
@@ -1106,8 +1108,8 @@ func TestUltracodeRetryDecidesAgainOnceItHasTheInput(t *testing.T) {
 
 // Messages sent while a start runs in the background go in after its first prompt, in the order they were sent.
 func TestSendsDuringAnAsyncStartGoInInOrder(t *testing.T) {
-	withSubmitGrace(t, 50*time.Millisecond)
 	n, f, home := herdrNode(t)
+	n.claudeTiming.Grace = 50 * time.Millisecond
 	cwd := mkdir(t, filepath.Join(home, "project"))
 	startPane(t, f, screenFixture(t, "claude-2.1.312-empty-162.txt"), screenFixture(t, "claude-2.1.312-empty-162.ansi"))
 	f.after(func(c herdrCall) {
@@ -1158,5 +1160,38 @@ func TestSendsDuringAnAsyncStartGoInInOrder(t *testing.T) {
 	}
 	if !slices.Equal(texts, []string{"first task", "second task", "third task", "fourth task"}) {
 		t.Fatalf("order: %q", texts)
+	}
+}
+
+// When ultracode leaves the command in the box and holds the first prompt, the start echo
+// record handed to the start-echo defer must still carry empty text, not the held message.
+func TestUltracodeHoldLeavesStartEchoEmpty(t *testing.T) {
+	n, f, home := herdrNode(t)
+	var logs bytes.Buffer
+	n.logger = log.New(&logs, "", 0)
+	cwd := mkdir(t, filepath.Join(home, "project"))
+	plain, ansi := screenFixture(t, "claude-2.1.312-empty-162.txt"), screenFixture(t, "claude-2.1.312-empty-162.ansi")
+	typedTxt, typedANSI := screenFixture(t, "claude-2.1.312-typed-162.txt"), screenFixture(t, "claude-2.1.312-typed-162.ansi")
+	startPane(t, f, plain, ansi)
+	f.handle("agent.prompt", func(p map[string]any) any {
+		if str(p["text"]) != ultracodeCommand(true) {
+			return map[string]any{}
+		}
+		f.setScreens("w1:p2", typedTxt, typedANSI)
+		return herdrFail{Code: "timeout", Message: "no answer from the terminal"}
+	})
+	if _, err := request(t, n, "session.start", map[string]any{
+		"cwd": cwd, "workspace_id": "w1", "prompt": "fix the build", "ultracode": true,
+		"client_msg_id": "ultra-echo-held",
+	}); err != nil {
+		t.Fatalf("the start failed: %v", err)
+	}
+	n.firstWait.Wait()
+	rec, ok := n.echoes.record(startedID(f), "ultra-echo-held")
+	if !ok {
+		t.Fatal("start echo record missing after the ultracode hold")
+	}
+	if rec.Text != "" {
+		t.Fatalf("start echo text = %q, want empty after ultracode held the prompt", rec.Text)
 	}
 }

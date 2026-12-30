@@ -3,15 +3,16 @@ package assistant
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
-	"unicode"
 
-	"github.com/nwverse/persona/server/internal/assistant/convwork/convworkapply"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -36,13 +37,60 @@ func (s *Service) todosSessionsChanged(ctx context.Context, d DeviceSessions) {
 	if !s.todosLoaded() { // read with the first snapshot; not on every list while the store can't be read
 		return
 	}
-	if s.autoLinkTodos(d.MachineID, d.Sessions) {
+	s.moveSwitchedLinks(ctx, d.MachineID, d.Sessions)
+	if s.autoLinkTodos(d.MachineID, d.Sessions, ctx) {
 		s.linksChanged(ctx)
 		s.todosChanged(ctx)
 	}
 	s.updateTodoAgentSnapshots(ctx, d.MachineID, d.Sessions)
 	s.drainStoppedWorkspaceHolders(ctx, d.MachineID, d.Sessions)
 	s.syncTodoTokens(d.MachineID, d.Connected, tokenRows(d.Sessions))
+}
+
+// moveSwitchedLinks moves a to-do's link to the session its conversation runs in after a switch to the other engine
+// (taskapp.SwitchedLink, #34362): that session is linked with the source of the one it left, which is released into
+// the to-do's history. The new link is written first, so a failure in between leaves the to-do with its Agent, and
+// the next list releases what is left. Each write asks again with the write lock held: a link or a removal the user
+// made since the list was read stands, and the old link is then kept.
+func (s *Service) moveSwitchedLinks(ctx context.Context, machine string, sessions []proto.Session) {
+	for _, c := range sessions {
+		if len(c.EngineHistory()) == 0 {
+			continue
+		}
+		decide := func() (from, id string, link bool, old TodoAgent) {
+			row := func(id, sid string) (a TodoAgent) {
+				if t := s.todos.todos[id]; t != nil {
+					if i := slices.IndexFunc(t.Agents, func(a TodoAgent) bool { return a.MachineID == machine && a.SessionID == sid }); i >= 0 {
+						a = t.Agents[i]
+					}
+				}
+				return a
+			}
+			s.todos.mu.RLock()
+			defer s.todos.mu.RUnlock()
+			from, id, link = taskapp.SwitchedLink(c, sessions, func(sid string) string { return s.todos.activeBySession[[2]string{machine, sid}] },
+				func(id, sid string) (string, string, bool) {
+					a := row(id, sid)
+					return a.Source, a.Via, a.DismissedAt != nil
+				})
+			return from, id, link, row(id, from)
+		}
+		from, id, link, old := decide()
+		if from == "" {
+			continue
+		}
+		still := func(link bool) func() bool {
+			return func() bool { f, i, l, _ := decide(); return f == from && i == id && l == link }
+		}
+		var err error
+		if link {
+			err = s.linkTodoAgentMembership(ctx, id, machine, c.SessionID, taskapp.AgentTitle(c.Title), c.Cwd, c.Agent, "", old.Source, old.Via, todoAgentLinkMode{still: still(true)})
+		}
+		if err == nil {
+			err = s.releaseStoppedAgents(ctx, id, []TodoAgent{old}, still(false))
+		}
+		s.logf("todos: %s follows its conversation from %s to %s on %s after an engine switch (relinked=%v, err=%v)", id, from, c.SessionID, machine, link, err)
+	}
 }
 
 // pendingAutoLink is a link queued for the database.
@@ -167,7 +215,7 @@ func (s *Service) linkDelayedDoneCreation(machine string, c proto.Session, creat
 func (s *Service) writeDelayedDoneCreation(ctx context.Context, todoID, machine string, c proto.Session, startError string, linkedAt time.Time, run *db.TodoRun) (bool, error) {
 	st := s.todoDB()
 	if st == nil {
-		if err := s.writeTodoAgentLink(ctx, todoID, machine, c.SessionID, c.Title, c.Cwd, c.Agent, startError, "assistant_start", todoID, true); err != nil {
+		if err := s.writeTodoAgentMembership(ctx, todoID, machine, c.SessionID, c.Title, c.Cwd, c.Agent, startError, "assistant_start", todoID, todoAgentLinkMode{allowDone: true, recoverStartFailed: startError == ""}); err != nil {
 			return false, err
 		}
 		return true, nil
@@ -180,23 +228,23 @@ func (s *Service) writeDelayedDoneCreation(ctx context.Context, todoID, machine 
 	if err != nil || !inserted {
 		return false, err
 	}
+	recoveredFailed := false
 	s.todos.mu.Lock()
-	defer s.todos.mu.Unlock()
 	for _, oid := range released {
-		other := s.todos.todos[oid]
-		if other == nil {
-			continue
-		}
-		for i := range other.Agents {
-			a := &other.Agents[i]
-			if a.MachineID == machine && a.SessionID == c.SessionID && a.ReleasedAt == nil {
-				a.ReleasedAt = &linkedAt
-				other.UpdatedAt = linkedAt
+		if other := s.todos.todos[oid]; other != nil {
+			for i := range other.Agents {
+				if a := &other.Agents[i]; a.MachineID == machine && a.SessionID == c.SessionID && a.ReleasedAt == nil {
+					a.ReleasedAt, other.UpdatedAt = &linkedAt, linkedAt
+				}
 			}
 		}
 	}
-	target := s.todos.todos[todoID]
-	if target != nil {
+	if target := s.todos.todos[todoID]; target != nil {
+		if startError == "" && target.failedStart() {
+			recoveredFailed = true
+			s.todos.applyStartFailureLocked(target, nil, "", linkedAt, target.StateRevision+1)
+			s.todos.activeBySession[[2]string{machine, c.SessionID}] = todoID
+		}
 		// The guarded insert proved no target row existed. Keep that rule in memory too: no dismissed row is revived.
 		found := false
 		for _, a := range target.Agents {
@@ -208,15 +256,26 @@ func (s *Service) writeDelayedDoneCreation(ctx context.Context, todoID, machine 
 			target.UpdatedAt = linkedAt
 		}
 	}
+	s.todos.unlockMutated(append(released, todoID)...)
+	if recoveredFailed {
+		s.resolveCard(taskFailedCardID(todoID))
+	}
 	return true, nil
 }
 
 // autoLinkTodos links the online agents of machine that join a todo on their own: spawned by an agent of an open todo
 // (persona_from, the session's spawn_from), or in a workspace linked to one; never one that works for another todo
-// now, or that was ever on the todo (dismissed included). Open-todo links are memory first, so the report says them at
-// once, then go to the store and are undone when it fails; the delayed done-creation path above uses the direct durable
-// write shared with the immediate start confirmations. True when any was linked, so the caller publishes every change.
-func (s *Service) autoLinkTodos(machine string, sessions []proto.Session) bool {
+// now, or that was ever on the todo (dismissed included). When todos.soft_binding is enabled, external sessions that
+// declared free/unbound mode (such as free Orca /lead sessions) are not hijacked by automatic linking. Open-todo links
+// are memory first, so the report says them at once, then go to the store and are undone when it fails; the delayed
+// done-creation path above uses the direct durable write shared with the immediate start confirmations. True when any
+// was linked, so the caller publishes every change.
+func (s *Service) autoLinkTodos(machine string, sessions []proto.Session, contexts ...context.Context) bool {
+	ctx := context.Background()
+	if len(contexts) > 0 {
+		ctx = contexts[0]
+	}
+	softBinding := s.todosConfig(ctx).SoftBindingOn()
 	startErrors := s.startErrorsOf(machine, sessions)
 	doneCreations := map[[2]string]bool{}
 	creationRuns := map[[2]string]*db.TodoRun{}
@@ -227,7 +286,7 @@ func (s *Service) autoLinkTodos(machine string, sessions []proto.Session) bool {
 		}
 		if creationID := c.CreationID(); creationID != "" {
 			key := [2]string{machine, c.SessionID}
-			run, loaded := s.creationLinkRun(creationID)
+			run, loaded := s.stages().CreationRun(creationID)
 			if !loaded {
 				doneCreations[key] = true // retry this identity once its saved proof can be read
 				continue
@@ -266,6 +325,8 @@ func (s *Service) autoLinkTodos(machine string, sessions []proto.Session) bool {
 			Cwd: c.Cwd, Agent: c.Agent, StartError: startError, Source: source, Via: via})
 		s.todos.activeBySession[[2]string{machine, c.SessionID}] = target.ID
 		target.UpdatedAt = now
+		s.tasks.turns.rounds.Linked(target.ID, c, now, time.Time{}, source == "assistant_start") // a start's session has no turn before it
+		s.todos.touched(append(released, target.ID)...)
 		pending = append(pending, pendingAutoLink{todoID: target.ID, machineID: machine, sessionID: c.SessionID, title: c.Title,
 			cwd: c.Cwd, agent: c.Agent, startError: startError, source: source, via: via, linkedAt: now, run: run, released: released})
 	}
@@ -273,6 +334,9 @@ func (s *Service) autoLinkTodos(machine string, sessions []proto.Session) bool {
 	byChat := s.todos.chatTodos(now)
 	for _, c := range sessions {
 		if c.Status == proto.StatusOffline {
+			continue
+		}
+		if softBinding && isFreeExternalSession(c) {
 			continue
 		}
 		key := [2]string{machine, c.SessionID}
@@ -317,7 +381,7 @@ func (s *Service) autoLinkTodos(machine string, sessions []proto.Session) bool {
 
 		// 4. botmux chat: the todo most of the chat's other online agents work for, by twice the next one at least
 		if c.Chat != "" && s.todos.activeBySession[key] == "" {
-			if targetID := chatMajority(byChat[c.Chat], key); targetID != "" {
+			if targetID := taskapp.ChatMajority(byChat[c.Chat], key); targetID != "" {
 				if target, ok := s.todos.todos[targetID]; ok && target.DoneAt == nil {
 					link(c, target, "chat", c.Chat, nil)
 				}
@@ -353,7 +417,7 @@ func (s *Service) autoLinkTodos(machine string, sessions []proto.Session) bool {
 							if s.todos.undoAutoLink(item, time.Now().UTC()) {
 								undone = true
 							}
-							s.todos.mu.Unlock()
+							s.todos.unlockMutated(append(item.released, item.todoID)...)
 							s.todos.writing.Unlock()
 							continue // the move/unlink removed this pending link before it reached the store
 						}
@@ -362,6 +426,7 @@ func (s *Service) autoLinkTodos(machine string, sessions []proto.Session) bool {
 						item.agent, item.startError, item.source, item.via, item.linkedAt, item.run)
 					if err == nil && inserted {
 						s.todos.writing.Unlock()
+						s.markRound(ctx, item.todoID, time.Time{})
 						if item.source == "assistant_start" {
 							s.confirmPendingPlacement(ctx, item.todoID, item.machineID, item.sessionID)
 							s.retractStartUnknown(ctx, item.todoID)
@@ -374,7 +439,7 @@ func (s *Service) autoLinkTodos(machine string, sessions []proto.Session) bool {
 					if s.todos.undoAutoLink(item, time.Now().UTC()) {
 						undone = true
 					}
-					s.todos.mu.Unlock()
+					s.todos.unlockMutated(append(item.released, item.todoID)...)
 					s.todos.writing.Unlock()
 				}
 				if undone {
@@ -386,41 +451,73 @@ func (s *Service) autoLinkTodos(machine string, sessions []proto.Session) bool {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			for _, item := range pending {
-				if item.source == "assistant_start" {
+				if s.markRound(ctx, item.todoID, time.Time{}); item.source == "assistant_start" {
 					s.confirmPendingPlacement(ctx, item.todoID, item.machineID, item.sessionID)
 					s.retractStartUnknown(ctx, item.todoID)
 				}
 			}
 		}
 	}
+	if doneLinked || len(pending) > 0 {
+		// The automatic SpawnFrom/membership link changes card ownership exactly like the manual link: advance the
+		// generation so an in-flight gone-reviewer migration re-resolves instead of committing a stale route.
+		s.fleet.cards.ChangeOwnership()
+	}
 	return doneLinked || len(pending) > 0
 }
 
-func (s *Service) creationLinkRun(id string) (*db.TodoRun, bool) {
-	b := &s.reports
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !b.loaded {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if !s.loadStagesLocked(ctx) {
-			return nil, false
+// isFreeExternalSession reports whether c is an external session that declared free/unbound mode (e.g. an external
+// Orca /lead session not started by Persona and not explicitly spawned from a todo), which soft_binding leaves alone
+// during automatic linking. Explicit user-initiated space linking deliberately does not use this predicate.
+func isFreeExternalSession(c proto.Session) bool {
+	switch strings.ToLower(strings.TrimSpace(c.Origin)) {
+	case "free", "unbound", "standalone":
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(c.SpawnFrom)) {
+	case "none", "free", "unbound", "standalone":
+		return true
+	}
+	if c.StartedByPersona || strings.Contains(c.SpawnFrom, "@") || c.CreationID() != "" {
+		return false
+	}
+	if c.Host == host.Orca || c.SpaceKind == host.Orca || host.ParsePane(c.PaneID).Kind == host.Orca {
+		return true
+	}
+	for _, s := range []string{c.Title, c.SlotName, c.AgentName} {
+		if hasLeadSessionMarker(s) {
+			return true
 		}
 	}
-	return b.stages[id].CreationRun, true
+	return false
 }
 
-// todoAgentTitle is a session's title as a to-do's agent snapshot keeps it: without the status mark a terminal
-// title starts with while the agent works or waits (Claude Code's turning quarter circle or braille dot, ✳). Nodes
-// strip it from the panes they list (stripSpinner in internal/node), but an older node or another engine may not:
-// compared as sent, every frame of the animation was a new title, so a working agent rewrote its todo_agents row
-// and pushed {"type":"todos"} on every session list, and every app read the whole list again each time.
-func todoAgentTitle(title string) string {
-	r := []rune(strings.TrimSpace(title))
-	if len(r) >= 2 && r[1] == ' ' && r[0] > unicode.MaxASCII && !unicode.IsLetter(r[0]) && !unicode.IsDigit(r[0]) {
-		return strings.TrimSpace(string(r[2:]))
+// hasLeadSessionMarker recognizes a standalone /lead token or a [Lead] prefix. Matching only the prefix of
+// /leaderboard or /leads would treat ordinary sessions as free external lead sessions.
+func hasLeadSessionMarker(value string) bool {
+	s := strings.ToLower(strings.TrimSpace(value))
+	if strings.HasPrefix(s, "[lead]") {
+		return true
 	}
-	return string(r)
+	for start := 0; start < len(s); {
+		rel := strings.Index(s[start:], "/lead")
+		if rel < 0 {
+			return false
+		}
+		i := start + rel
+		end := i + len("/lead")
+		beforeOK := i == 0 || !isLeadWordByte(s[i-1])
+		afterOK := end == len(s) || !isLeadWordByte(s[end])
+		if beforeOK && afterOK {
+			return true
+		}
+		start = i + 1
+	}
+	return false
+}
+
+func isLeadWordByte(b byte) bool {
+	return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_'
 }
 
 // updateTodoAgentSnapshots keeps the title and start error of the agents that work for todos as their sessions now
@@ -441,7 +538,7 @@ func (s *Service) updateTodoAgentSnapshots(ctx context.Context, machine string, 
 		}
 		for _, a := range t.Agents {
 			if a.MachineID == machine && a.SessionID == c.SessionID && a.ReleasedAt == nil {
-				title := todoAgentTitle(c.Title)
+				title := taskapp.AgentTitle(c.Title)
 				titleChanged := title != "" && title != a.Title
 				if startError := startErrors.of(c); titleChanged || startError != a.StartError {
 					newTitle := a.Title
@@ -705,21 +802,7 @@ func (s *Service) expectedTodoTokens(machine string, list []tokenRow) map[string
 }
 
 func sameTokens(a, b map[string]map[string]string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for id, m1 := range a {
-		m2, ok := b[id]
-		if !ok || len(m1) != len(m2) {
-			return false
-		}
-		for k, v1 := range m1 {
-			if v2, ok := m2[k]; !ok || v1 != v2 {
-				return false
-			}
-		}
-	}
-	return true
+	return maps.EqualFunc(a, b, maps.Equal[map[string]string])
 }
 
 // ---- what the hub shows ----
@@ -733,39 +816,27 @@ func (s *Service) todoReport(ctx context.Context) *TodoReport {
 	if s.ensureTodosLoaded(ctx) != nil {
 		return nil
 	}
+	return s.loadedTodoReport()
+}
+
+// loadedTodoReport is todoReport without loading: nil while the to-dos are not loaded (the snapshot's, under a lock a
+// load's hooks would take again).
+func (s *Service) loadedTodoReport() *TodoReport {
 	now := time.Now()
+	origins := s.todos.workCache.TodoWorkCached(now, s.todos.gen.Load(), s.withTodoWorkSource) // before s.todos.mu (#39237)
 	s.todos.mu.RLock()
 	defer s.todos.mu.RUnlock()
-	supervisedTask := func(t *Todo) bool {
-		return t != nil && t.Origin != "" && t.Supervision != nil && t.Supervision.Supervisor != ""
+	if !s.todos.loaded {
+		return nil
 	}
-	linkedAtOf := func(t *Todo, mid, sid string) time.Time {
-		var latest time.Time
-		for _, a := range t.Agents {
-			if a.MachineID == mid && a.SessionID == sid && a.DismissedAt == nil {
-				if at := a.LinkedAt.UTC().Round(0); at.After(latest) {
-					latest = at
-				}
-			}
-		}
-		if latest.IsZero() && !t.CreatedAt.IsZero() {
-			latest = t.CreatedAt.UTC().Round(0)
-		}
-		return latest
-	}
-	r := &TodoReport{Links: []TodoLink{}}
-	r.Origins = convworkapply.TodoWork(now, todoWorkSource(s.todos.todos))
+	var b fleetinventory.TodoReportBuilder
 	for key, id := range s.todos.activeBySession {
 		if t := s.todos.todos[id]; t != nil && t.DoneAt == nil {
-			link := TodoLink{MachineID: key[0], SessionID: key[1], TodoID: t.ID, Title: t.Title, Task: t.Origin != ""}
-			if supervisedTask(t) {
-				link.Supervised = true
-				link.LinkedAt = linkedAtOf(t, key[0], key[1])
-			}
-			r.Links = append(r.Links, link)
+			link := todoLinkOf(t, key, true)
+			link.Task = t.Origin != ""
+			b.Open(link)
 		}
 	}
-	completed := map[[2]string]*Todo{}
 	for _, t := range s.todos.todos {
 		// A closed task still identifies its writable Agent conversation. The link carries the cancelled outcome.
 		if t.DoneAt == nil {
@@ -776,40 +847,35 @@ func (s *Service) todoReport(ctx context.Context) *TodoReport {
 			if a.DismissedAt != nil || s.todos.activeBySession[key] != "" {
 				continue
 			}
-			old := completed[key]
-			if old == nil || t.DoneAt.After(*old.DoneAt) || t.DoneAt.Equal(*old.DoneAt) && t.ID > old.ID {
-				completed[key] = t
+			link := todoLinkOf(t, key, now.Sub(*t.DoneAt) <= quietKeep)
+			link.Task, link.Cancelled = t.Origin != "", t.Cancelled()
+			b.Closed(link, *t.DoneAt)
+		}
+	}
+	return b.Report(origins, s.quietSessionsLocked(now))
+}
+
+// todoLinkOf is to-do t on session key; recent: it still says when it was put on a supervised task.
+func todoLinkOf(t *Todo, key [2]string, recent bool) TodoLink {
+	link := TodoLink{MachineID: key[0], SessionID: key[1], TodoID: t.ID, Title: t.Title, Dispatched: t.Origin != "" && slices.ContainsFunc(t.Agents, func(a TodoAgent) bool {
+		return a.MachineID == key[0] && a.SessionID == key[1] && a.DismissedAt == nil && fleetinventory.DispatchedSource(a.Source)
+	})}
+	if recent && t.Origin != "" && t.Supervision != nil && t.Supervision.Supervisor != "" {
+		link.Supervised = true
+		link.LinkedAt = fleetinventory.LinkedAt(func(yield func(time.Time) bool) {
+			for _, a := range t.Agents {
+				if a.MachineID == key[0] && a.SessionID == key[1] && a.DismissedAt == nil && !yield(a.LinkedAt) {
+					return
+				}
 			}
-		}
+		}, t.CreatedAt)
 	}
-	for key, t := range completed {
-		link := TodoLink{MachineID: key[0], SessionID: key[1], TodoID: t.ID, Title: t.Title, Cancelled: t.Cancelled()}
-		if supervisedTask(t) && t.DoneAt != nil && now.Sub(*t.DoneAt) <= quietKeep {
-			link.Supervised = true
-			link.LinkedAt = linkedAtOf(t, key[0], key[1])
-		}
-		r.Completed = append(r.Completed, link)
-	}
-	for key := range s.quietSessionsLocked(now) {
-		r.Quiet = append(r.Quiet, SessionRef{MachineID: key[0], SessionID: key[1]})
-	}
-	sort.Slice(r.Links, func(i, j int) bool {
-		return r.Links[i].MachineID+"/"+r.Links[i].SessionID < r.Links[j].MachineID+"/"+r.Links[j].SessionID
-	})
-	sort.Slice(r.Completed, func(i, j int) bool {
-		return r.Completed[i].MachineID+"/"+r.Completed[i].SessionID < r.Completed[j].MachineID+"/"+r.Completed[j].SessionID
-	})
-	sort.Slice(r.Quiet, func(i, j int) bool {
-		return r.Quiet[i].MachineID+"/"+r.Quiet[i].SessionID < r.Quiet[j].MachineID+"/"+r.Quiet[j].SessionID
-	})
-	return r
+	return link
 }
 
 // originWorkChanged reports whether the current todo-only conversation work differs from the last published report.
 func (s *Service) originWorkChanged() bool {
-	s.todos.mu.RLock()
-	next := convworkapply.TodoWork(time.Now(), todoWorkSource(s.todos.todos))
-	s.todos.mu.RUnlock()
+	next := s.todos.workCache.TodoWorkCached(time.Now(), s.todos.gen.Load(), s.withTodoWorkSource)
 	r := &s.fleet.rep
 	r.mu.RLock()
 	old := r.originWork
@@ -912,28 +978,6 @@ func (b *todoBook) chatTodos(now time.Time) map[string]map[[2]string]string {
 		}
 	}
 	return out
-}
-
-// chatMajority is the todo most of a chat's agents (but self) work for, when it has at least twice the agents of the
-// next one; "" when none does (a tie, or too close: an agent there may well be on either).
-func chatMajority(agents map[[2]string]string, self [2]string) string {
-	count := map[string]int{}
-	for key, id := range agents {
-		if key != self {
-			count[id]++
-		}
-	}
-	ids := make([]string, 0, len(count))
-	for id := range count {
-		ids = append(ids, id)
-	}
-	sort.Slice(ids, func(i, j int) bool {
-		return count[ids[i]] > count[ids[j]] || count[ids[i]] == count[ids[j]] && ids[i] < ids[j]
-	})
-	if len(ids) == 0 || len(ids) > 1 && count[ids[0]] < 2*count[ids[1]] {
-		return ""
-	}
-	return ids[0]
 }
 
 // byChat: the agent works for todo id because of its chat (source "chat") (b.mu held).

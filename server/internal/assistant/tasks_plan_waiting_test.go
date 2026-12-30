@@ -13,8 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -23,13 +24,13 @@ func TestCrossMachinePlanContinuationExecuteApproval(t *testing.T) {
 	const writableChoice = "授权在一号机可写落地并实测"
 	const researchChoice = "继续只读调研"
 	for _, tc := range []struct {
-		name, mode, requested, want              string
+		name, mode, requested, want, target      string
 		card, recommended, unbound, invalidScope bool
 		stale, superseded, manual, laterScope    bool
-		research, question                       bool
+		research, question, changed              bool
 	}{
 		{name: "no approval", mode: "execute", requested: "default"},
-		{name: "no approval inherits plan", mode: "execute", want: "plan"},
+		{name: "no approval inherits plan", mode: "execute", want: "assistant-tasks.readonly_reuse"},
 		{name: "unbound card grants nothing", mode: "execute", requested: "default", card: true, unbound: true},
 		{name: "manual note is not approval", mode: "execute", manual: true, invalidScope: true},
 		{name: "approval before predecessor", mode: "execute", stale: true, invalidScope: true},
@@ -40,19 +41,17 @@ func TestCrossMachinePlanContinuationExecuteApproval(t *testing.T) {
 		{name: "superseded after binding", mode: "execute", requested: "default", card: true, superseded: true},
 		{name: "later scope revision supersedes binding", mode: "execute", requested: "default", card: true, laterScope: true},
 		{name: "scope still research", mode: "research", requested: "default", card: true, unbound: true},
-		{name: "Chinese card permits inferred default", mode: "execute", want: "default", card: true},
-		{name: "Chinese recommended option permits explicit default", mode: "execute", requested: "default", want: "default", card: true, recommended: true},
-		{name: "acceptEdits refused", mode: "execute", requested: "acceptEdits", card: true},
-		{name: "auto refused", mode: "execute", requested: "auto", card: true},
-		{name: "bypassPermissions refused", mode: "execute", requested: "bypassPermissions", card: true},
+		{name: "Chinese card permits inferred default", mode: "execute", want: "default", target: "box", card: true},
+		{name: "Chinese recommended option permits explicit default", mode: "execute", requested: "default", want: "default", target: "box", card: true, recommended: true},
+		{name: "Chinese card grant stays on the offered computer", mode: "execute", requested: "default", card: true, recommended: true, changed: true},
+		{name: "acceptEdits refused", mode: "execute", requested: "acceptEdits", target: "box", card: true, changed: true},
+		{name: "auto refused", mode: "execute", requested: "auto", target: "box", card: true, changed: true},
+		{name: "bypassPermissions refused", mode: "execute", requested: "bypassPermissions", target: "box", card: true, changed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
-			database, err := db.Open(ctx, newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(database.Close)
+			database := managerDB(t)
+			var err error
 			e, todo, _ := setupHandoffFixture(t, database, "codex", "codex", "plan", proto.Session{
 				SessionID: "agent01", Status: proto.StatusIdle, State: proto.StateIdle,
 			})
@@ -70,8 +69,7 @@ func TestCrossMachinePlanContinuationExecuteApproval(t *testing.T) {
 				answerCrossMachineDecision(t, e, todo.ID, recommend, choice, writableChoice, researchChoice)
 				rows, err := database.ListTodoDecisions(ctx, todo.ID, false)
 				index := slices.IndexFunc(rows, func(row db.TodoDecisionRow) bool { return row.Choice == choice })
-				if err != nil || index < 0 || rows[index].Source != db.DecisionCard ||
-					rows[index].GrantsExecute != !tc.research || !strings.HasPrefix(rows[index].SourceMessage, askDecisionPrefix) {
+				if err != nil || index < 0 || rows[index].Source != db.DecisionCard || rows[index].GrantsExecute != !tc.research || !strings.HasPrefix(rows[index].SourceMessage, askDecisionPrefix) {
 					t.Fatalf("expected an owner-authored Chinese card decision: %+v (%v)", rows, err)
 				}
 				if !tc.unbound {
@@ -80,8 +78,7 @@ func TestCrossMachinePlanContinuationExecuteApproval(t *testing.T) {
 			}
 			if tc.question {
 				question := askQuestion("ix_scope", "agent01")
-				question.MachineID = "box"
-				question.TodoID = wireids.TodoID(todo.ID)
+				question.MachineID, question.TodoID = "box", wireids.TodoID(todo.ID)
 				e.s.cardDecisions(ctx, question, proto.Resolution{Answers: map[string]string{"用哪个分支？": writableChoice}}, "resolved")
 				rows, err := database.ListTodoDecisions(ctx, todo.ID, false)
 				index := slices.IndexFunc(rows, func(row db.TodoDecisionRow) bool { return row.SourceMessage == question.ID })
@@ -97,10 +94,8 @@ func TestCrossMachinePlanContinuationExecuteApproval(t *testing.T) {
 					at = todo.Agents[0].LinkedAt.Add(-time.Minute)
 					asked = at.Add(-time.Microsecond)
 				}
-				decision := db.TodoDecisionRow{ID: "dec_execute", TodoID: todo.ID, Source: db.DecisionCard,
-					Question: "Which work mode should the continuation use?", Choice: writableChoice,
-					SourceMachine: "box", SourceSession: "agent01", SourceMessage: askDecisionPrefix + asked.Format(time.RFC3339Nano),
-					GrantsExecute: true, CreatedAt: at}
+				decision := db.TodoDecisionRow{ID: "dec_execute", TodoID: todo.ID, Source: db.DecisionCard, Question: "Which work mode should the continuation use?",
+					Choice: writableChoice, SourceMachine: "box", SourceSession: "agent01", SourceMessage: askDecisionPrefix + asked.Format(time.RFC3339Nano), GrantsExecute: true, CreatedAt: at}
 				if tc.manual {
 					decision.Source = db.DecisionManual
 				}
@@ -112,21 +107,26 @@ func TestCrossMachinePlanContinuationExecuteApproval(t *testing.T) {
 			if tc.invalidScope && decisionID == "" {
 				other := e.create("a different task")
 				decisionID = "dec_other"
-				decision := db.TodoDecisionRow{ID: decisionID, TodoID: other.ID, Source: db.DecisionCard,
-					Question: "Which work mode?", Choice: writableChoice, SourceMachine: "box",
-					SourceSession: "agent01", SourceMessage: "ix_other", CreatedAt: time.Now().UTC()}
+				decision := db.TodoDecisionRow{ID: decisionID, TodoID: other.ID, Source: db.DecisionCard, Question: "Which work mode?",
+					Choice: writableChoice, SourceMachine: "box", SourceSession: "agent01", SourceMessage: "ix_other", CreatedAt: time.Now().UTC()}
 				if inserted, err := database.InsertTodoDecision(ctx, decision); err != nil || !inserted {
 					t.Fatalf("record decision for another to-do: inserted %v, error %v", inserted, err)
 				}
 			}
-			scope, _ := json.Marshal(map[string]any{"todo_id": todo.ID, "work_mode": tc.mode,
-				"decision_id": decisionID,
-				"change":      "Record the effective mode for the remaining tests.", "why": "Keep the handoff aligned with scope."})
+			scope, _ := json.Marshal(map[string]any{"todo_id": todo.ID, "work_mode": tc.mode, "decision_id": decisionID,
+				"change": "Record the effective mode for the remaining tests.", "why": "Keep the handoff aligned with scope."})
 			_, err = e.s.toolTaskScope(ctx, "server", "m1", scope)
 			if tc.invalidScope {
 				var blocked handoffBlockerError
 				if !errors.As(err, &blocked) || blocked.code != "permission_escalation" || !strings.Contains(err.Error(), "decision_id") {
 					t.Fatalf("invalid scope decision was accepted: %v", err)
+				}
+				if tc.question || tc.research {
+					for _, want := range []string{"not marked grants_execute: true", `task_review(verdict="needs_user")`, "distinct_from"} {
+						if !strings.Contains(err.Error(), want) {
+							t.Fatalf("missing recovery hint %q: %v", want, err)
+						}
+					}
 				}
 				if tc.requested == "" {
 					return
@@ -135,15 +135,14 @@ func TestCrossMachinePlanContinuationExecuteApproval(t *testing.T) {
 				t.Fatalf("record scope: %v", err)
 			}
 			if decisionID != "" && !tc.invalidScope {
-				brief, ok := e.s.briefOfTodo(todo.ID)
+				brief, ok := e.s.tbriefs.OfTodo(e.s, todo.ID)
 				event := brief.Log[len(brief.Log)-1]
-				if !ok || event.DecisionID != decisionID || !event.ScopeRevision.Equal(brief.scopeRevision()) {
+				if !ok || event.DecisionID != decisionID || !event.ScopeRevision.Equal(brief.ScopeRevision()) {
 					t.Fatalf("scope did not retain decision and revision: %+v", event)
 				}
 			}
 			if tc.superseded {
-				revoke := db.TodoDecisionRow{ID: "dec_revoke", TodoID: todo.ID, Source: db.DecisionManual,
-					Question: "Which work mode?", Choice: "继续只读排查", SupersedesID: decisionID, CreatedAt: time.Now().UTC()}
+				revoke := db.TodoDecisionRow{ID: "dec_revoke", TodoID: todo.ID, Source: db.DecisionManual, Question: "Which work mode?", Choice: "继续只读排查", SupersedesID: decisionID, CreatedAt: time.Now().UTC()}
 				if inserted, err := database.InsertTodoDecision(ctx, revoke); err != nil || !inserted {
 					t.Fatalf("supersede card decision: inserted %v, error %v", inserted, err)
 				}
@@ -155,19 +154,31 @@ func TestCrossMachinePlanContinuationExecuteApproval(t *testing.T) {
 				}
 			}
 			continuation := map[string]any{
-				"title": "Continue the work", "prompt": "Continue the remaining work.", "machine": "server",
-				"cwd": "/code/app", "launcher": "codex", "role": "worker", "readonly": false,
+				"title": "Continue the work", "prompt": "Continue the remaining work.", "machine": "server", "cwd": "/code/app", "launcher": "codex", "role": "worker", "readonly": false,
 				"continues": todo.ID, "continues_why": "Move to the other computer", "user_requested": true,
 			}
 			if tc.requested != "" {
 				continuation["permission"] = tc.requested
 			}
+			if tc.target != "" { // since #35900 the owner's grant is for the computer and runtime its card offered
+				continuation["machine"], continuation["launcher"] = tc.target, nil
+			}
 			raw, _ := json.Marshal(map[string]any{"tasks": []map[string]any{continuation}})
 			out, err := e.s.toolTaskPlan(ctx, "m1", raw)
-			if tc.want == "" {
+			if tc.want == "" { // a bound grant refuses any other target or mode as changed (#35900); without one it is an escalation
 				var blocked handoffBlockerError
-				if !errors.As(err, &blocked) || blocked.code != "permission_escalation" || len(taskStartMachines(e.f)) != 0 {
+				escalated := errors.As(err, &blocked) && blocked.code == "permission_escalation"
+				if (tc.changed && !errors.Is(err, permconfirm.ErrExecutionPermissionChanged)) || (!tc.changed && !escalated) || len(taskStartMachines(e.f)) != 0 {
 					t.Fatalf("expected permission refusal, got %q (%v)", out, err)
+				}
+				return
+			}
+			if tc.want == "assistant-tasks.readonly_reuse" {
+				var msg *i18n.Message
+				if !errors.As(err, &msg) || msg.Key != tc.want || planIDRe.FindString(out) != "" ||
+					len(taskStartMachines(e.f)) != 0 {
+					t.Fatalf("expected %s with no plan and no start, got err=%v out=%q starts=%d",
+						tc.want, err, out, len(taskStartMachines(e.f)))
 				}
 				return
 			}
@@ -181,7 +192,7 @@ func TestCrossMachinePlanContinuationExecuteApproval(t *testing.T) {
 			waitFor(t, "replacement agent started", func() bool {
 				return len(todoNow(e.s, todo.ID).Agents) == 2 && e.s.taskStarting.Load() == 0
 			})
-			if machines := taskStartMachines(e.f); len(machines) != 1 || machines[0] != "server" {
+			if machines := taskStartMachines(e.f); len(machines) != 1 || machines[0] != continuation["machine"] {
 				t.Fatalf("replacement did not land on the target: %v", machines)
 			}
 			e.f.mu.Lock()
@@ -214,10 +225,13 @@ func answerCrossMachineDecision(t *testing.T, e *threadEnv, todoID, recommend, c
 		t.Fatal(err)
 	}
 	path := "/api/v1/todos/" + todoID + "/asks/" + askDecisionPrefix + viewRound(t, e.s, todoID, askDecisionPrefix) + "/answer"
-	body, _ := json.Marshal(map[string]string{"option": choice})
+	answer := map[string]string{"option": choice}
+	if choice == writableChoice { // since #35900 the writable option takes the mode the owner picked for its offered target
+		answer["execution_mode"], answer["execution_revision"] = proto.ModeDefault, e.s.executionOffer(t.Context(), todoNow(e.s, todoID)).Revision
+	}
+	body, _ := json.Marshal(answer)
 	req := httptest.NewRequest("POST", path, strings.NewReader(string(body)))
-	req.Header.Set(RoleHeader, roleFull)
-	req.Header.Set(assistantwire.PersonHeader, "1")
+	ownerAppHeaders(req)
 	rec := httptest.NewRecorder()
 	e.s.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -241,7 +255,7 @@ func TestContinuationOwnerStepsRemainTyped(t *testing.T) {
 			e.s.mainPlansWait = false
 			raw, err := json.Marshal(map[string]any{"tasks": []map[string]any{{
 				"title": "Continue with owner step", "prompt": "Finish the authorized work.",
-				"machine": "box", "cwd": "/code/app", "launcher": "codex", "role": "worker",
+				"machine": "box", "cwd": "/code/app", "launcher": "profiles-ag", "role": "worker", // Codex cannot take the inherited default
 				"continues": todo.ID, "continues_why": "Switch launcher", "user_requested": true, "owner_step": step,
 			}}})
 			if err != nil {
@@ -340,7 +354,7 @@ func TestNonOwnerPlanWaitsDoNotPush(t *testing.T) {
 		e.sessions("server", proto.Session{SessionID: "m1", MachineID: "server", Assistant: true, Space: SpaceHealth, Status: proto.StatusIdle})
 		raw, err := json.Marshal(map[string]any{"tasks": []map[string]any{{
 			"title": "Continue private work", "prompt": "Continue the existing task.", "machine": "box", "cwd": "/code/app",
-			"launcher": "codex", "role": "worker", "continues": todo.ID, "continues_why": "Switch launcher",
+			"launcher": "profiles-ag", "role": "worker", "continues": todo.ID, "continues_why": "Switch launcher", // Codex cannot take the inherited default
 		}}})
 		if err != nil {
 			t.Fatal(err)

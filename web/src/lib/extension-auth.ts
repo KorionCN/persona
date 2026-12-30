@@ -92,7 +92,7 @@ export const authLogout = (id: string, client?: ScopedAssistantClient) =>
  *  the same id may be installed under several managers, docs/assistant/managers.md "Clients"). */
 export function onAuthChange(l: (id: string, auth: ExtensionAuth, manager: string) => void): () => void {
   return onHubEvent("extension_auth", (msg) => {
-    const id = extIdOf(msg as { extension?: unknown; plugin?: unknown });
+    const id = extIdOf(msg as { extension?: unknown });
     const auth = (msg as { auth?: unknown }).auth;
     if (id && auth && typeof auth === "object") l(id, auth as ExtensionAuth, messageManager(msg));
   });
@@ -216,7 +216,7 @@ export function safeLink(url?: string): string {
  * How the dialog draws a step: fields to fill in, a device code (its link, its code when there is one, its QR code), a
  * QR code (or, without its modules, the link it encodes), or one it cannot draw.
  */
-export type AuthStepView = "fields" | "device_code" | "qr" | "qr_link" | "loopback_oauth" | "unsupported";
+export type AuthStepView = "oauth2" | "fields" | "device_code" | "qr" | "qr_link" | "loopback_oauth" | "unsupported";
 
 export function authStepView(p: AuthPrompt): AuthStepView {
   switch (p.kind ?? "") {
@@ -227,6 +227,8 @@ export function authStepView(p: AuthPrompt): AuthStepView {
     case "qr":
       if (p.qr?.rows?.length) return "qr";
       return safeLink(p.url) ? "qr_link" : "unsupported";
+    case "oauth2":
+      return safeLink(p.url) && Boolean(p.state?.trim()) ? "oauth2" : "unsupported";
     case "loopback_oauth":
       return safeLink(p.url) && Boolean(p.state?.trim()) ? "loopback_oauth" : "unsupported";
     default:
@@ -238,7 +240,7 @@ export function authStepView(p: AuthPrompt): AuthStepView {
 export function isPolled(p?: AuthPrompt | null): boolean {
   if (!p || p.done) return false;
   const v = authStepView(p);
-  return v === "device_code" || v === "qr" || v === "qr_link";
+  return v === "oauth2" || v === "device_code" || v === "qr" || v === "qr_link";
 }
 
 /** How long to wait before asking a polled step again: its interval, else 3 s for a QR code and 5 s for a code. */

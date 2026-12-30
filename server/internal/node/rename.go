@@ -1,6 +1,7 @@
 package node
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -170,13 +171,7 @@ func (n *Node) renameSession(ctx context.Context, id string, tab, title *string)
 		return err
 	}
 	// Persona's carried title is also the fallback while the runtime's own title is catching up.
-	n.state.update(id, func(st *sessionState) bool {
-		if st.InheritedTitle == "" || st.InheritedTitle == t {
-			return false
-		}
-		st.InheritedTitle = t
-		return true
-	})
+	n.state.followRename(id, t)
 	return nil
 }
 
@@ -185,11 +180,32 @@ func (n *Node) renameNativeTitle(ctx context.Context, id, title string, a host.A
 		if server := n.codexArchiveServer(id, home); server != nil {
 			call, cancel := context.WithTimeout(ctx, 30*time.Second)
 			defer cancel()
-			return server.wire.call(call, "thread/name/set", map[string]any{"threadId": thread, "name": title}, nil)
+			return server.wire.Call(call, "thread/name/set", map[string]any{"threadId": thread, "name": title}, nil)
 		}
 		if !live {
 			return fmt.Errorf("%w: connect this Codex session before renaming it", host.ErrUnsupported)
 		}
+	}
+	if a.Agent == agyAgent {
+		conversation := n.agyConversation(id, a.PaneID)
+		rootDir := n.agyRootKnownFor(conversation)
+		h := n.runtimes.agyPaneRenameConn(conversation, rootDir, n.agyDataRoot())
+		if h == nil || h.peer == nil {
+			return fmt.Errorf("%w: Antigravity rename requires a linked conversation and companion", host.ErrUnsupported)
+		}
+		runtimeID := cmp.Or(n.agyPrefixForRoot(rootDir), agyAgent+"-") + conversation
+		callCtx, cancel := context.WithTimeout(ctx, runtimeCallTimeout)
+		defer cancel()
+		var out json.RawMessage
+		if err := h.peer.Call(callCtx, "session.rename", map[string]any{"session_id": runtimeID, "title": title}, &out); err != nil {
+			if !isRPCError(err) {
+				err = fmt.Errorf("%s: %w", h.label(), err)
+			}
+			return err
+		}
+		h.setSessionManualTitle(runtimeID, title)
+		n.publishSessionsSoon()
+		return nil
 	}
 	if live && !n.isAssistantSession(id) {
 		// As with other Persona commands, refuse to type /rename into a dialog or a draft (#19353, #17042).
@@ -255,29 +271,30 @@ var (
 func (n *Node) retitle(id, title string) error {
 	n.titleMu.Lock()
 	defer n.titleMu.Unlock()
-	n.mu.Lock()
-	_, waiting := n.titles[id]
+	s := n.switches()
+	s.mu.Lock()
+	_, waiting := s.titles[id]
 	if waiting {
-		n.titles[id] = title
+		s.titles[id] = title
 	}
-	proc := n.processes.Session(id)
-	n.mu.Unlock()
+	s.mu.Unlock()
 	if waiting {
 		return nil
 	}
 	if p := n.transcriptPath(id); p != "" {
 		return appendCustomTitle(p, id, title)
 	}
-	if proc == nil {
+	ref, ok := n.Assistants().Current(id)
+	if !ok {
 		return fmt.Errorf("transcript for session %s not found", id)
 	}
-	n.mu.Lock()
-	if n.titles == nil {
-		n.titles = map[string]string{}
+	s.mu.Lock()
+	if s.titles == nil {
+		s.titles = map[string]string{}
 	}
-	n.titles[id] = title
-	n.mu.Unlock()
-	go n.titleWhenWritten(id, proc.exited)
+	s.titles[id] = title
+	s.mu.Unlock()
+	go n.titleWhenWritten(id, ref.ExitSignal())
 	return nil
 }
 
@@ -288,13 +305,14 @@ func (n *Node) titleWhenWritten(id string, exited <-chan struct{}) {
 	defer tick.Stop()
 	giveUp := time.NewTimer(titleWait)
 	defer giveUp.Stop()
+	s := n.switches()
 	for last := false; ; {
 		if p := n.transcriptPath(id); p != "" {
 			n.titleMu.Lock()
-			n.mu.Lock()
-			title := n.titles[id]
-			delete(n.titles, id)
-			n.mu.Unlock()
+			s.mu.Lock()
+			title := s.titles[id]
+			delete(s.titles, id)
+			s.mu.Unlock()
 			if err := appendCustomTitle(p, id, title); err != nil {
 				n.logf("rename %s: %v", id, err)
 			}
@@ -302,9 +320,9 @@ func (n *Node) titleWhenWritten(id string, exited <-chan struct{}) {
 			return
 		}
 		if last {
-			n.mu.Lock()
-			delete(n.titles, id)
-			n.mu.Unlock()
+			s.mu.Lock()
+			delete(s.titles, id)
+			s.mu.Unlock()
 			n.logf("rename %s: no transcript appeared, the title is dropped", id)
 			return
 		}

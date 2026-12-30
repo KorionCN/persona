@@ -144,8 +144,7 @@ export default function wave55MegaE2ETests(): void {
         requiresProtocol2: true,
         extensionId: 'voice-ext',
         protocol: 2,
-        voiceStatus: 'voice_ready',
-        callsOfferPresent: true
+        voiceStatus: 'voice_ready'
       });
       expect(avail.kind).assertEqual('available');
       expect(avail.canStart).assertTrue();
@@ -201,7 +200,7 @@ export default function wave55MegaE2ETests(): void {
       const parsedTask = parseCoreTaskDetailResponse(detailRaw);
       expect(parsedTask?.task.role_pipeline !== undefined).assertTrue();
 
-      const pipeRaw = await repo.call('/api/v1/todos/demo-todo-release/pipeline', 'GET');
+      const pipeRaw = await repo.call('/api/v1/tasks/demo-todo-release/pipeline', 'GET');
       const doc = parseRolePipelineDocument(pipeRaw);
       expect(doc !== undefined).assertTrue();
       const rows = buildRolePipelineWorkflowRows(doc!, parsedTask?.task.role_pipeline);

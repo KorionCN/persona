@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -15,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -29,16 +31,13 @@ func limitRow(r *conversationSwitchTestRig, id string, change func(*proto.Sessio
 	r.f.mu.Lock()
 	defer r.f.mu.Unlock()
 	rows := r.f.sessions["server"]
-	for i := range rows {
-		if rows[i].SessionID == id {
-			change(&rows[i])
-			return
-		}
+	i := slices.IndexFunc(rows, func(row proto.Session) bool { return row.SessionID == id })
+	if i < 0 {
+		i = len(rows)
+		rows = append(rows, proto.Session{SessionID: id, MachineID: "server", Assistant: true, Rev: 100})
+		r.f.sessions["server"], r.f.known[id] = rows, true
 	}
-	row := proto.Session{SessionID: id, MachineID: "server", Assistant: true, Rev: 100}
-	change(&row)
-	r.f.sessions["server"] = append(rows, row)
-	r.f.known[id] = true
+	change(&rows[i])
 }
 
 func usageLimitTurn(reset time.Time) func(*proto.Session) {
@@ -67,13 +66,7 @@ type limitSends struct {
 func (l *limitSends) to(id string) []map[string]any {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	var out []map[string]any
-	for _, p := range l.sent {
-		if p["session_id"] == id {
-			out = append(out, p)
-		}
-	}
-	return out
+	return slices.DeleteFunc(slices.Clone(l.sent), func(p map[string]any) bool { return p["session_id"] != id })
 }
 
 func newLimitFallbackRig(t *testing.T) (*conversationSwitchTestRig, *limitSends) {
@@ -90,7 +83,7 @@ func newLimitFallbackRig(t *testing.T) (*conversationSwitchTestRig, *limitSends)
 		sends.mu.Unlock()
 		return map[string]any{"ok": true, "session_id": p["session_id"]}, nil
 	})
-	setSettings(t, r.s, func(cfg *Settings) { cfg.LimitFallbacks = []string{"sub", "backup"} })
+	setSettings(t, r.s, func(cfg *Settings) { cfg.Fallbacks.SetLaunchers([]string{"sub", "backup"}) })
 	return r, sends
 }
 
@@ -102,17 +95,17 @@ func limitFallbackState(t *testing.T, s *Service) convswitch.ConversationSwitchS
 }
 
 func setLimitHealth(s *Service, launcher string, reset time.Time) {
-	s.models().HealthState().Mu.Lock()
-	defer s.models().HealthState().Mu.Unlock()
+	health := s.models().HealthState()
+	health.Mu.Lock()
+	defer health.Mu.Unlock()
 	s.models().HealthLoadLocked(context.Background())
-	s.models().HealthState().Recs[models.HealthKey("server", launcher)] = &models.LauncherHealth{Machine: "server", Launcher: launcher, State: models.HealthFailing,
+	key := models.HealthKey("server", launcher)
+	if reset.IsZero() {
+		delete(health.Recs, key)
+		return
+	}
+	health.Recs[key] = &models.LauncherHealth{Machine: "server", Launcher: launcher, State: models.HealthFailing,
 		Kind: models.ErrKindUsageLimit, ResetsAt: &reset, CheckedAt: time.Now()}
-}
-
-func clearLimitHealth(s *Service, launcher string) {
-	s.models().HealthState().Mu.Lock()
-	defer s.models().HealthState().Mu.Unlock()
-	delete(s.models().HealthState().Recs, models.HealthKey("server", launcher))
 }
 
 // runDueLimitRestore moves the restore time into the past and runs one switch pass.
@@ -141,12 +134,92 @@ func limitFallbackBatches(state convswitch.ConversationSwitchState) (fallbacks, 
 	}
 	return fallbacks, restores
 }
-
+func wantLeaderDown(t *testing.T, s *Service, id string, want bool) {
+	if _, ok := s.supervise.pending[sigLeaderDown+"@server/"+id]; ok != want {
+		t.Fatalf("leader_down %s present=%v want %v", id, ok, want)
+	}
+}
+func TestLimitFallbackLeaderDownWiring(t *testing.T) {
+	ctx := context.Background()
+	reset := time.Now().Add(2 * time.Hour)
+	rig := func() *conversationSwitchTestRig { r, _ := newLimitFallbackRig(t); r.s.stopSuperviseTimers(); return r }
+	t.Run("off once and repeated settles collapse", func(t *testing.T) {
+		r := rig()
+		setSettings(t, r.s, func(c *Settings) { c.Fallbacks.SetLaunchers(nil) })
+		limitRow(r, "lead-chat", usageLimitTurn(reset))
+		for range 3 {
+			r.s.limitFallbackTurnSettled(ctx, "server", "lead-chat")
+		}
+		wantLeaderDown(t, r.s, "lead-chat", true)
+		flushSuperviseDigest(t, ctx, r.s) // deliver and mark the key sent
+		for range 3 {
+			r.s.limitFallbackTurnSettled(ctx, "server", "lead-chat") // same failed turn, no clean recovery
+		}
+		wantLeaderDown(t, r.s, "lead-chat", false)
+	})
+	t.Run("no eligible backup notifies", func(t *testing.T) {
+		r := rig()
+		setLimitHealth(r.s, "backup", time.Now().Add(time.Hour))
+		limitRow(r, "lead-chat", usageLimitTurn(reset))
+		r.s.limitFallbackTurnSettled(ctx, "server", "lead-chat")
+		wantLeaderDown(t, r.s, "lead-chat", true)
+	})
+	t.Run("backup takes over or also fails stays silent", func(t *testing.T) {
+		r := rig()
+		limitRow(r, "lead-chat", usageLimitTurn(reset))
+		r.s.limitFallbackTurnSettled(ctx, "server", "lead-chat")
+		bs, _ := limitFallbackBatches(limitFallbackState(t, r.s))
+		wantLeaderDown(t, r.s, "lead-chat", false)
+		conversationSwitchTestDrive(t, r.s, bs[0].ID, map[string]string{"lead-chat": convswitch.Switched})
+		limitRow(r, "lead-chat", func(row *proto.Session) { row.Launcher = "backup"; row.UpdatedAt = time.Now() })
+		r.s.limitFallbackTurnSettled(ctx, "server", "lead-chat")
+		wantLeaderDown(t, r.s, "lead-chat", false) // backup-also-down notice paused: no Session failure record id yet
+	})
+	t.Run("queued switch refused after submit notifies", func(t *testing.T) {
+		r := rig()
+		limitRow(r, "lead-chat", usageLimitTurn(reset))
+		limitRow(r, "lead-chat", func(row *proto.Session) { row.Background = []proto.BackgroundTask{{ID: "shell-1", Kind: "shell"}} })
+		r.s.limitFallbackTurnSettled(ctx, "server", "lead-chat")
+		setLimitHealth(r.s, "backup", time.Now().Add(time.Hour))
+		limitRow(r, "lead-chat", func(row *proto.Session) { row.Background = nil })
+		conversationSwitchTestStatus(t, r.s, limitFallbackState(t, r.s).Batches[0].ID)
+		for range 3 {
+			r.s.limitFallbackTurnSettled(ctx, "server", "lead-chat")
+		}
+		wantLeaderDown(t, r.s, "lead-chat", true)
+	})
+	t.Run("main chat is not a leader", func(t *testing.T) {
+		r := rig()
+		setSettings(t, r.s, func(c *Settings) { c.Fallbacks.SetLaunchers(nil) })
+		limitRow(r, "main-chat", usageLimitTurn(reset))
+		r.s.limitFallbackTurnSettled(ctx, "server", "main-chat")
+		wantLeaderDown(t, r.s, "main-chat", false)
+	})
+	t.Run("resetless 503 re-arms after clean recovery (Q2)", func(t *testing.T) {
+		r := rig()
+		setSettings(t, r.s, func(c *Settings) { c.Fallbacks.SetLaunchers(nil) })
+		r.s.superviseTimes = superviseTimings{gather: time.Nanosecond, every: time.Nanosecond, urgent: time.Nanosecond}
+		gw := func() {
+			limitRow(r, "lead-chat", gatewayFailureTurn(time.Now(), "503"))
+			row, _ := r.s.session(ctx, "server", "lead-chat")
+			r.s.tryGatewayFallback(ctx, "server", row)
+		}
+		gw()
+		r.s.sendDigest(ctx)
+		limitRow(r, "lead-chat", func(row *proto.Session) { row.TurnError = "" })
+		r.s.limitFallbackTurnSettled(ctx, "server", "lead-chat")
+		gw()
+		wantLeaderDown(t, r.s, "lead-chat", true)
+	})
+}
 func TestLimitFallbackMovesMainToABackupAndBack(t *testing.T) {
 	r, sends := newLimitFallbackRig(t)
 	ctx := context.Background()
 	reset := time.Now().Add(2 * time.Hour)
 	limitRow(r, "main-chat", usageLimitTurn(reset))
+	limitRow(r, "main-chat", func(row *proto.Session) { row.PermissionMode = "bypassPermissions" })
+	r.s.models().CacheLauncherModelRows(ctx, "server", "backup", []proto.AgentModel{{ID: "healthy", Default: true}})
+	r.s.models().RecordModelCapacityCooldown(ctx, "server", "backup", "", "old-model", "other", "503", time.Now())
 
 	r.s.limitFallbackTurnSettled(ctx, "server", "main-chat")
 	fallbacks, _ := limitFallbackBatches(limitFallbackState(t, r.s))
@@ -164,11 +237,8 @@ func TestLimitFallbackMovesMainToABackupAndBack(t *testing.T) {
 		t.Fatalf("restore time: %+v", forward.Fallback)
 	}
 	// The continuation waits in the switch's queue: nothing reached a node before the backup was ready.
-	if pending, err := r.d.ConversationInputPending(ctx, "server", "main-chat"); err != nil || !pending {
-		t.Fatalf("continuation not queued behind the switch: %v %v", pending, err)
-	}
-	if got := sends.to("main-chat"); len(got) != 0 {
-		t.Fatalf("continuation reached the stopped launcher: %+v", got)
+	if pending, err := r.d.ConversationInputPending(ctx, "server", "main-chat"); err != nil || !pending || len(sends.to("main-chat")) != 0 {
+		t.Fatalf("continuation pending=%v err=%v sends=%v", pending, err, sends.to("main-chat"))
 	}
 
 	conversationSwitchTestDrive(t, r.s, forward.ID, map[string]string{"main-chat": convswitch.Switched})
@@ -202,7 +272,7 @@ func TestLimitFallbackMovesMainToABackupAndBack(t *testing.T) {
 		t.Fatalf("restore: fallbacks %+v restores %+v", fallbacks, restores)
 	}
 	back := restores[0]
-	if back.Items[0].Target.Launcher != "sub" || back.Items[0].Target.Model != "old-model" || back.Items[0].Target.Effort != "high" {
+	if back.Items[0].Target != item.Before || item.Before.PermissionMode != "bypassPermissions" || item.Before.Effort != "high" {
 		t.Fatalf("restore target: %+v", back.Items[0])
 	}
 	// Activated with no input, it is not accepted idle: the summary of the backup's work waits for the next input.
@@ -222,9 +292,7 @@ func TestLimitFallbackMovesMainToABackupAndBack(t *testing.T) {
 		t.Fatalf("the restore sent something by itself: %+v", got)
 	}
 
-	if err := r.s.call(ctx, "server", DeviceSessionSend, map[string]any{"session_id": "main-chat", "text": "the owner's next message", "client_msg_id": "owner-1"}, nil); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, r.s.call(ctx, "server", DeviceSessionSend, map[string]any{"session_id": "main-chat", "text": "the owner's next message", "client_msg_id": "owner-1"}, nil))
 	conversationSwitchTestDrive(t, r.s, back.ID, map[string]string{"main-chat": convswitch.Switched})
 	next := sends.to("prepared-chat-2")
 	if len(next) != 1 || next[0]["client_msg_id"] != "owner-1" || !strings.Contains(fmt.Sprint(next[0]["text"]), "<persona-context") || !strings.Contains(fmt.Sprint(next[0]["text"]), "the owner's next message") {
@@ -243,14 +311,10 @@ func TestLimitFallbackMovesMainToABackupAndBack(t *testing.T) {
 	limitRow(r, "main-chat", usageLimitTurn(resetAgain))
 	r.s.limitFallbackTurnSettled(ctx, "server", "main-chat")
 	fallbacks, _ = limitFallbackBatches(limitFallbackState(t, r.s))
-	if len(fallbacks) != 2 {
-		t.Fatalf("did not fall back again after the accepted return: %+v", fallbacks)
+	if len(fallbacks) != 2 || fallbacks[1].Fallback.ReturnRepeats != 1 || !fallbacks[1].Fallback.RestoreAt.Equal(resetAgain.Add(time.Hour)) {
+		t.Fatalf("a quick repeated limit should defer the return an hour past reset: %+v", fallbacks)
 	}
 	repeat := fallbacks[1]
-	if repeat.Fallback.ReturnRepeats != 1 || !repeat.Fallback.RestoreAt.Equal(resetAgain.Add(time.Hour)) {
-		t.Fatalf("a quick repeated limit should defer the return an hour past reset: %+v", repeat.Fallback)
-	}
-
 	conversationSwitchTestDrive(t, r.s, repeat.ID, map[string]string{"main-chat": convswitch.Switched})
 	laterReset := time.Now().Add(3 * time.Hour)
 	setLimitHealth(r.s, "sub", laterReset)
@@ -260,13 +324,27 @@ func TestLimitFallbackMovesMainToABackupAndBack(t *testing.T) {
 	}
 }
 
+func TestLimitFallbackInheritsAgyModel(t *testing.T) {
+	s := newTestService(t, newFakeHub().withMachine())
+	ctx, now := t.Context(), time.Now()
+	source := convswitch.ConversationSwitchItem{Before: models.ConversationExecution{Machine: "server", Launcher: "agy@work", Model: "carbon"}}
+	intent := convswitch.LimitIntent(source, []string{"agy@spare"}, now, convswitch.ConversationSwitchFallback{})
+	s.models().RecordModelCapacityCooldown(ctx, "server", "agy@spare", "", "carbon", "other", "503", now)
+	err := s.convswitch().SubmitIntent(ctx, &convswitch.ConversationSwitchState{}, intent, func(to *models.ConversationExecution) error {
+		return s.models().CheckLimitFallbackTarget(ctx, *to, now)
+	})
+	if err == nil || !strings.Contains(err.Error(), "agy@spare: capacity_cooldown") {
+		t.Fatalf("missing cooldown on inherited model: %v", err)
+	}
+}
+
 func TestGatewayFallbackContinuesOnBackup(t *testing.T) {
 	for _, tc := range []struct {
 		name, errText string
-		unusable      bool
+		wantRetries   int
 	}{
-		{name: "retry budget exhausted", errText: "Request timed out"},
-		{name: "launcher becomes unusable before wake", errText: "upstream request failed", unusable: true},
+		{name: "retry budget exhausted", errText: "Request timed out", wantRetries: 1},
+		{name: "launcher becomes unusable before wake", errText: "upstream request failed", wantRetries: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r, sends := newLimitFallbackRig(t)
@@ -274,7 +352,7 @@ func TestGatewayFallbackContinuesOnBackup(t *testing.T) {
 			const id = "main-chat"
 			key := [2]string{"server", id}
 			r.f.setHello(func(h *Hello) { h.Agents.Triage.MaxRetries = 1 })
-			setSettings(t, r.s, func(cfg *Settings) { cfg.LimitFallbacks = []string{"sub", "unusable", "backup"} })
+			setSettings(t, r.s, func(cfg *Settings) { cfg.Fallbacks.SetLaunchers([]string{"sub", "unusable", "backup"}) })
 			setGatewayHealth(r.s, "server", "unusable")
 			at := time.Now().Add(-time.Minute)
 			limitRow(r, id, gatewayFailureTurn(at, tc.errText))
@@ -286,11 +364,11 @@ func TestGatewayFallbackContinuesOnBackup(t *testing.T) {
 			if fallbacks, _ := limitFallbackBatches(limitFallbackState(t, r.s)); len(fallbacks) != 0 {
 				t.Fatalf("first failure switched launchers before trying again: %+v", fallbacks)
 			}
-			if tc.unusable {
+			if tc.wantRetries == 0 {
 				setGatewayHealth(r.s, "server", "sub")
 			}
 			r.s.workTick(ctx, *pending.WakeAt)
-			if !tc.unusable {
+			if tc.wantRetries != 0 {
 				if got := r.f.sentToAgents(); len(got) != 1 {
 					t.Fatalf("first retry did not reach original launcher: %v", got)
 				}
@@ -317,11 +395,7 @@ func TestGatewayFallbackContinuesOnBackup(t *testing.T) {
 			}
 			requireAutoContinueSource(t, first[0])
 			r.s.workTick(ctx, time.Now().Add(time.Hour))
-			wantRetries := 1
-			if tc.unusable {
-				wantRetries = 0
-			}
-			if len(sends.to(id)) != 0 || len(r.f.sentToAgents()) != wantRetries {
+			if len(sends.to(id)) != 0 || len(r.f.sentToAgents()) != tc.wantRetries {
 				t.Fatalf("automatic retries continued on the original launcher: %v %v", sends.to(id), r.f.sentToAgents())
 			}
 			setGatewayHealth(r.s, "server", "sub")
@@ -336,7 +410,7 @@ func TestGatewayFallbackContinuesOnBackup(t *testing.T) {
 
 func TestLimitFallbackQueuedRevalidation(t *testing.T) {
 	for _, change := range []string{"working", "starting", "meeting", "resume", "lost scope", "expired", "expired while busy",
-		"reset replaced", "revoked", "unhealthy", "new model", "gateway resumed", "new gateway turn", "new model-route turn"} {
+		"reset replaced", "revoked", "unhealthy", "target cooling", "new model", "gateway resumed", "new gateway turn", "new model-route turn"} {
 		t.Run(change, func(t *testing.T) {
 			r, sends := newLimitFallbackRig(t)
 			ctx, at := t.Context(), time.Now().Add(-time.Minute)
@@ -355,7 +429,7 @@ func TestLimitFallbackQueuedRevalidation(t *testing.T) {
 				target, level = id, proto.SwitchResume
 				launchers := []proto.Launcher{{Name: "codex", Agent: "codex", Source: "builtin", Assistant: true}, {Name: "backup", Agent: "codex", Source: "path", Assistant: true}}
 				putRcLaunchers(t, r.s, map[string][]proto.Launcher{"server": launchers})
-				setSettings(t, r.s, func(v *Settings) { v.LimitFallbacks = []string{"backup"} })
+				setSettings(t, r.s, func(v *Settings) { v.Fallbacks.SetLaunchers([]string{"backup"}) })
 				limitRow(r, id, func(row *proto.Session) {
 					r.f.launcherList = launchers
 					row.Agent, row.Launcher, row.Model, row.RequestedModel = "codex", "codex", "gpt", nil
@@ -370,17 +444,20 @@ func TestLimitFallbackQueuedRevalidation(t *testing.T) {
 			b := state.Batches[0]
 			switch change {
 			case "meeting":
-				needsRecordingModule(t)
-				_, err := r.s.meetingTurnSent("server", id, "meeting", true)
+				startRecording(r.s)
+				_, err := r.s.meetingHooks().TurnSent(context.Background(), "server", id, "meeting", true)
 				mustDo(t, err)
-				r.s.meetingTurnStarted("server", id, true)
+				r.s.meetingHooks().TurnStarted("server", id, true)
 			case "expired", "expired while busy":
 				b.Fallback.ResetsAt = at
 				mustDo(t, r.d.PutSetting(ctx, convswitch.SwitchesKey, state))
 			case "revoked":
-				setSettings(t, r.s, func(v *Settings) { v.LimitFallbacks = []string{"third"} })
+				setSettings(t, r.s, func(v *Settings) { v.Fallbacks.SetLaunchers([]string{"third"}) })
 			case "unhealthy":
 				setLimitHealth(r.s, "backup", time.Now().Add(time.Hour))
+			case "target cooling":
+				r.s.models().CacheLauncherModelRows(ctx, "server", "backup", []proto.AgentModel{{ID: "busy", Default: true}})
+				r.s.models().RecordModelCapacityCooldown(ctx, "server", "backup", "", "busy", "other", "503", time.Now())
 			}
 			limitRow(r, id, func(row *proto.Session) {
 				if change != "expired while busy" {
@@ -413,7 +490,7 @@ func TestLimitFallbackQueuedRevalidation(t *testing.T) {
 				limitRow(r, id, func(row *proto.Session) {
 					row.Starting, row.Status, row.State = false, proto.StatusIdle, proto.StateIdle
 				})
-				r.s.meetingTurnUserSpoke("server", id)
+				r.s.meetingHooks().TurnUserSpoke("server", id)
 				final := conversationSwitchTestDrive(t, r.s, b.ID, map[string]string{id: convswitch.Switched})
 				if got := sends.to(target); final.Items[0].Level != level || len(got) != 1 || got[0]["client_msg_id"] != b.Fallback.ContinueID {
 					t.Fatalf("wanted one %s continuation, got %s: %+v", level, final.Items[0].Level, got)
@@ -425,7 +502,8 @@ func TestLimitFallbackQueuedRevalidation(t *testing.T) {
 			}
 			op, err := r.d.ConversationSwitch(ctx, "server", id, item.OperationID)
 			fb := limitFallbackState(t, r.s).Batches[0].Fallback
-			if err != nil || op != nil || !fb.Done || fb.ContinueTries != 0 || len(sends.to(id)) != 0 || len(conversationSwitchTestPreparations(r)) != 0 {
+			if err != nil || op != nil || !fb.Done || fb.Continued || fb.ContinueTries != 0 || len(sends.to(id)) != 0 || len(sends.to(target)) != 0 ||
+				len(conversationSwitchTestPreparations(r)) != 0 || item.Target != b.Items[0].Target || item.OperationID != b.Items[0].OperationID {
 				t.Fatalf("stale fallback acted: op=%+v err=%v fallback=%+v", op, err, fb)
 			}
 		})
@@ -485,83 +563,6 @@ func TestLimitFallbackOwnerInputWins(t *testing.T) {
 	}
 }
 
-type limitFallbackAcceptedStore struct {
-	logicalSwitchStore
-	operation *db.ConversationSwitch
-}
-
-func (s limitFallbackAcceptedStore) ConversationSwitch(context.Context, string, string, string) (*db.ConversationSwitch, error) {
-	return s.operation, nil
-}
-
-func TestLimitFallbackReturnCooldown(t *testing.T) {
-	ctx := context.Background()
-	accepted := time.Date(2026, time.January, 1, 10, 0, 0, 0, time.UTC)
-	current := models.ConversationExecution{Machine: "server", Launcher: "sub"}
-	restored := convswitch.ConversationSwitchItem{
-		Machine: "server", ConversationID: "main-chat", ExpectedEpoch: 5,
-		Target: current, OperationID: "return-operation", Outcome: convswitch.Switched,
-	}
-	next := convswitch.ConversationSwitchItem{Machine: "server", ConversationID: "main-chat", ExpectedEpoch: 6, Before: current}
-	for _, tc := range []struct {
-		name    string
-		prior   int
-		elapsed time.Duration
-		change  func(*convswitch.ConversationSwitchItem, *convswitch.ConversationSwitchBatch, *db.ConversationSwitch)
-		want    int
-		wait    time.Duration
-	}{
-		{name: "first repeat", elapsed: 3 * time.Minute, want: 1, wait: time.Hour},
-		{name: "second repeat after a restart", prior: 1, elapsed: time.Minute, want: 2, wait: 2 * time.Hour},
-		{name: "third repeat", prior: 2, elapsed: time.Minute, want: 3, wait: 4 * time.Hour},
-		{name: "six hour ceiling", prior: 4, elapsed: time.Minute, want: 4, wait: 6 * time.Hour},
-		{name: "hour on original launcher resets count", prior: 3, elapsed: time.Hour},
-		{name: "clock before the operation", prior: 3, elapsed: -time.Minute},
-		{name: "new owner choice retired that activation", prior: 1, elapsed: time.Minute, change: func(next *convswitch.ConversationSwitchItem, _ *convswitch.ConversationSwitchBatch, _ *db.ConversationSwitch) {
-			next.ExpectedEpoch++
-		}},
-		{name: "other launcher", prior: 1, elapsed: time.Minute, change: func(next *convswitch.ConversationSwitchItem, _ *convswitch.ConversationSwitchBatch, _ *db.ConversationSwitch) {
-			next.Before.Launcher = "another"
-		}},
-		{name: "manual restore", prior: 1, elapsed: time.Minute, change: func(_ *convswitch.ConversationSwitchItem, restore *convswitch.ConversationSwitchBatch, _ *db.ConversationSwitch) {
-			restore.FirstTurn = false
-		}},
-		{name: "without first delivery", prior: 1, elapsed: time.Minute, change: func(_ *convswitch.ConversationSwitchItem, _ *convswitch.ConversationSwitchBatch, op *db.ConversationSwitch) {
-			op.Phase = "active"
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			fallback := convswitch.ConversationSwitchBatch{ID: "fallback", Fallback: &convswitch.ConversationSwitchFallback{
-				Done: true, RestoreBatch: "restore", ReturnRepeats: tc.prior,
-			}}
-			restore := convswitch.ConversationSwitchBatch{ID: "restore", RestoreOf: fallback.ID, FirstTurn: true,
-				CreatedAt: accepted.Add(-90 * time.Minute), Items: []convswitch.ConversationSwitchItem{restored}}
-			item, operation := next, db.ConversationSwitch{Phase: "accepted", UpdatedAt: accepted}
-			if tc.change != nil {
-				tc.change(&item, &restore, &operation)
-			}
-			// Reload the same JSON the manager keeps in its settings through a restart.
-			raw, err := json.Marshal(convswitch.ConversationSwitchState{Batches: []convswitch.ConversationSwitchBatch{fallback, restore}})
-			mustDo(t, err)
-			var state convswitch.ConversationSwitchState
-			mustDo(t, json.Unmarshal(raw, &state))
-			now := accepted.Add(tc.elapsed)
-			got := limitFallbackReturnRepeats(ctx, limitFallbackAcceptedStore{operation: &operation}, state, item, now)
-			if got != tc.want {
-				t.Fatalf("repeats = %d, want %d", got, tc.want)
-			}
-			reset := now.Add(time.Hour)
-			wait := limitFallbackReturnAt(reset, now, got).Sub(reset)
-			if tc.wait != 0 && wait != tc.wait {
-				t.Fatalf("wait = %v, want %v", wait, tc.wait)
-			}
-			if tc.wait == 0 && (wait < limitContinueAfter || wait >= limitContinueAfter+limitContinueSpread) {
-				t.Fatalf("ordinary return wait = %v", wait)
-			}
-		})
-	}
-}
-
 func TestLimitFallbackLeavesWhatItShould(t *testing.T) {
 	ctx := context.Background()
 	for _, tc := range []struct {
@@ -571,7 +572,12 @@ func TestLimitFallbackLeavesWhatItShould(t *testing.T) {
 		row  func(*proto.Session)
 	}{
 		{name: "off", id: "main-chat", set: func(r *conversationSwitchTestRig) {
-			setSettings(t, r.s, func(cfg *Settings) { cfg.LimitFallbacks = nil })
+			setSettings(t, r.s, func(cfg *Settings) { cfg.Fallbacks = models.FallbackSettings{} })
+		}},
+		{name: "autonomous without a named backup", id: "main-chat", set: func(r *conversationSwitchTestRig) {
+			setSettings(t, r.s, func(cfg *Settings) {
+				cfg.Permissions, cfg.Fallbacks = savedtest.Autonomous(cfg.Permissions), models.FallbackSettings{}
+			})
 		}},
 		{name: "resets soon", id: "main-chat", row: usageLimitTurn(time.Now().Add(5 * time.Minute))},
 		{name: "no reset known", id: "main-chat", row: func(row *proto.Session) { row.TurnErrorResetsAt, row.TurnError = nil, "usage limit" }},
@@ -584,7 +590,7 @@ func TestLimitFallbackLeavesWhatItShould(t *testing.T) {
 			r.s.availability().AvailTurnEnded(ctx, "server", "side-chat", now)
 		}},
 		{name: "no backup but its own", id: "main-chat", set: func(r *conversationSwitchTestRig) {
-			setSettings(t, r.s, func(cfg *Settings) { cfg.LimitFallbacks = []string{"sub"} })
+			setSettings(t, r.s, func(cfg *Settings) { cfg.Fallbacks.SetLaunchers([]string{"sub"}) })
 		}},
 		{name: "its backup is limited too", id: "main-chat", set: func(r *conversationSwitchTestRig) {
 			setLimitHealth(r.s, "backup", time.Now().Add(3*time.Hour))
@@ -619,8 +625,11 @@ func TestLimitFallbackLeavesWhatItShould(t *testing.T) {
 func TestLimitFallbackSkipsALimitedBackupAndKeepsALaterChoice(t *testing.T) {
 	r, sends := newLimitFallbackRig(t)
 	ctx := context.Background()
-	setSettings(t, r.s, func(cfg *Settings) { cfg.LimitFallbacks = []string{"limited", "backup"} })
+	setSettings(t, r.s, func(cfg *Settings) { cfg.Fallbacks.SetLaunchers([]string{"limited", "cooling", "backup"}) })
 	setLimitHealth(r.s, "limited", time.Now().Add(3*time.Hour))
+	r.s.models().CacheLauncherModelRows(ctx, "server", "cooling", []proto.AgentModel{{ID: "busy", Default: true}})
+	r.s.models().RecordModelCapacityCooldown(ctx, "server", "cooling", "", "busy", "other", "503", time.Now())
+	r.s.models().RecordModelCapacityCooldown(ctx, "server", "backup", "", "old-model", "other", "503", time.Now())
 	limitRow(r, "main-chat", usageLimitTurn(time.Now().Add(2*time.Hour)))
 
 	r.s.limitFallbackTurnSettled(ctx, "server", "main-chat")
@@ -643,7 +652,7 @@ func TestLimitFallbackSkipsALimitedBackupAndKeepsALaterChoice(t *testing.T) {
 	}
 
 	// That limit is over too, but the conversation got a model of its own meanwhile: that choice stands.
-	clearLimitHealth(r.s, "sub")
+	setLimitHealth(r.s, "sub", time.Time{})
 	waitFor(t, "the conversation's own pick", func() bool {
 		c, err := r.d.LogicalConversation(ctx, "server", "main-chat")
 		mustDo(t, err)
@@ -758,9 +767,7 @@ func TestLimitFallbackRestoreReconnect(t *testing.T) {
 					op, err := r.d.ConversationSwitch(ctx, "server", id, item.OperationID)
 					return err == nil && op != nil && op.Phase == "active"
 				})
-				if err := r.s.call(ctx, "server", DeviceSessionSend, map[string]any{"session_id": id, "text": "continue", "client_msg_id": "owner-reconnected"}, nil); err != nil {
-					t.Fatal(err)
-				}
+				mustDo(t, r.s.call(ctx, "server", DeviceSessionSend, map[string]any{"session_id": id, "text": "continue", "client_msg_id": "owner-reconnected"}, nil))
 				conversationSwitchTestDrive(t, r.s, restore.ID, map[string]string{id: convswitch.Switched})
 			} else {
 				conversationSwitchTestDrive(t, r.s, restore.ID, map[string]string{id: convswitch.Refused})
@@ -809,68 +816,6 @@ func TestLimitFallbackTakesTheOwnersSideChat(t *testing.T) {
 	}
 }
 
-func TestLimitFallbackBookkeeping(t *testing.T) {
-	now := time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC)
-	item := func(outcome string) []convswitch.ConversationSwitchItem {
-		return []convswitch.ConversationSwitchItem{{Machine: "server", ConversationID: "main-chat", Outcome: outcome}}
-	}
-	fb := func(done, continued bool, restoreAt time.Time) *convswitch.ConversationSwitchFallback {
-		return &convswitch.ConversationSwitchFallback{ResetsAt: now.Add(time.Hour), RestoreAt: restoreAt, Done: done, Continued: continued}
-	}
-	t.Run("blocked", func(t *testing.T) {
-		var noFailedTurn time.Time
-		open := convswitch.ConversationSwitchState{Batches: []convswitch.ConversationSwitchBatch{{ID: "a", Items: item(convswitch.Switched), Fallback: fb(false, true, now.Add(time.Hour))}}}
-		if open.LimitFallbackBlocked("server", "main-chat", now, noFailedTurn) == "" || open.LimitFallbackBlocked("server", "other", now, noFailedTurn) != "" {
-			t.Fatal("an open fallback must block only its own conversation")
-		}
-		refused := convswitch.ConversationSwitchState{Batches: []convswitch.ConversationSwitchBatch{{ID: "a", Items: item(convswitch.Refused), Fallback: fb(true, false, now)}}}
-		if refused.LimitFallbackBlocked("server", "main-chat", now, noFailedTurn) == "" || refused.LimitFallbackBlocked("server", "main-chat", now.Add(2*time.Hour), noFailedTurn) != "" {
-			t.Fatal("a refused fallback blocks until its limit resets")
-		}
-		restored := convswitch.ConversationSwitchState{Batches: []convswitch.ConversationSwitchBatch{{ID: "a", Items: item(convswitch.Switched), Fallback: fb(true, true, now)}}}
-		if why := restored.LimitFallbackBlocked("server", "main-chat", now, noFailedTurn); why != "" {
-			t.Fatalf("a finished fallback blocks: %s", why)
-		}
-	})
-	t.Run("gateway refusal blocks the same failed turn", func(t *testing.T) {
-		failedAt := now.Add(-time.Minute)
-		state := convswitch.ConversationSwitchState{Batches: []convswitch.ConversationSwitchBatch{{ID: "g", Items: item(convswitch.Refused),
-			Fallback: &convswitch.ConversationSwitchFallback{Done: true, FailedTurnAt: failedAt}}}}
-		if state.LimitFallbackBlocked("server", "main-chat", now.Add(time.Hour), failedAt) == "" {
-			t.Fatal("the same failed turn can start another fallback after refusal")
-		}
-		if why := state.LimitFallbackBlocked("server", "main-chat", now, now); why != "" {
-			t.Fatalf("the old refusal blocked a new failed turn: %s", why)
-		}
-	})
-	t.Run("prune", func(t *testing.T) {
-		old := now.Add(-limitFallbackKeep - time.Hour)
-		state := convswitch.ConversationSwitchState{Batches: []convswitch.ConversationSwitchBatch{
-			{ID: "old", CreatedAt: old, Items: item(convswitch.Switched), Fallback: fb(true, true, old)},
-			{ID: "old-back", RestoreOf: "old", CreatedAt: old, Items: item(convswitch.Switched), FirstTurn: true},
-			{ID: "waiting", CreatedAt: old, Items: item(convswitch.Switched), Fallback: fb(true, true, old)},
-			{ID: "waiting-back", RestoreOf: "waiting", CreatedAt: now, Items: item(convswitch.Switching), FirstTurn: true},
-			{ID: "new", CreatedAt: now, Items: item(convswitch.Switched), Fallback: fb(true, true, now)},
-			{ID: "asked", CreatedAt: old, Items: item(convswitch.Switched)},
-		}}
-		if !pruneLimitFallbacks(&state, now) {
-			t.Fatal("nothing pruned")
-		}
-		var kept []string
-		for _, b := range state.Batches {
-			kept = append(kept, b.ID)
-		}
-		if got := strings.Join(kept, ","); got != "waiting,waiting-back,new,asked" {
-			t.Fatalf("kept %s", got)
-		}
-	})
-	t.Run("clean", func(t *testing.T) {
-		if got := models.CleanLimitFallbacks([]string{" opus ", "", "kimi", "opus"}); strings.Join(got, ",") != "opus,kimi" {
-			t.Fatalf("clean: %v", got)
-		}
-	})
-}
-
 func TestLimitFallbacksSetting(t *testing.T) {
 	ctx := context.Background()
 	s := assistantLauncherFixture(t)
@@ -886,10 +831,9 @@ func TestLimitFallbacksSetting(t *testing.T) {
 	if card := change.cardText("en"); !strings.Contains(card, "(none) → fast → codex") {
 		t.Fatalf("card: %s", card)
 	}
-	if _, err := change.apply(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if got := limitFallbacksOf(s.settings(ctx)); strings.Join(got, ",") != "fast,codex" {
+	_, err = change.apply(ctx)
+	mustDo(t, err)
+	if got := s.settings(ctx).Fallbacks.Launchers(); strings.Join(got, ",") != "fast,codex" {
 		t.Fatalf("saved: %v", got)
 	}
 	if change, err := s.setLimitFallbacks(ctx, json.RawMessage(`["fast","codex"]`)); err != nil || change.apply != nil || change.summary == "" {
@@ -903,10 +847,9 @@ func TestLimitFallbacksSetting(t *testing.T) {
 	if err != nil || change.apply == nil {
 		t.Fatalf("off: %+v %v", change, err)
 	}
-	if _, err := change.apply(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if got := limitFallbacksOf(s.settings(ctx)); len(got) != 0 {
+	_, err = change.apply(ctx)
+	mustDo(t, err)
+	if got := s.settings(ctx).Fallbacks.Launchers(); len(got) != 0 {
 		t.Fatalf("not off: %v", got)
 	}
 }

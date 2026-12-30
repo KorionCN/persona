@@ -3,14 +3,13 @@ package node
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/machineops/local/machinefile"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 func storageCall[R any](t *testing.T, n *Node, method string, params any) (R, error) {
@@ -28,15 +27,8 @@ func storageCall[R any](t *testing.T, n *Node, method string, params any) (R, er
 	return r, nil
 }
 
-func usageErrCode(err error) string {
-	var re *rpc.Error
-	if errors.As(err, &re) {
-		return re.Code
-	}
-	return ""
-}
-
-// The five methods reach the usage map, and refuse what is malformed before touching anything.
+// The five methods reach the usage map through Node RPC dispatch; the full
+// malformed-input validation matrix lives in server/internal/node/machineops/storage_usage_test.go.
 func TestStorageUsageDispatch(t *testing.T) {
 	n, home := writeNode(t)
 	makeFile(t, filepath.Join(home, "proj", "a.txt"), "a")
@@ -46,16 +38,13 @@ func TestStorageUsageDispatch(t *testing.T) {
 		code   string
 	}{
 		{proto.MethodMachineStorageUsage, map[string]any{"path": "relative"}, "bad_request"},
-		{proto.MethodMachineStorageTrash, map[string]any{"paths": []string{}}, "bad_request"},
 		{proto.MethodMachineStorageTrash, map[string]any{"paths": []string{"~/proj/a.txt"}}, proto.CodeConfirmationRequired},
-		{proto.MethodMachineStorageUntrash, map[string]any{"trash_ids": []string{}}, "bad_request"},
 		{proto.MethodMachineStorageUntrash, map[string]any{"trash_ids": []string{"not-an-id"}}, "bad_request"},
 		{proto.MethodMachineStoragePurge, map[string]any{"trash_ids": []string{"x"}}, proto.CodeConfirmationRequired},
 		{proto.MethodMachineStorageCheck, map[string]any{"paths": []string{"~/proj"}, "purpose": "delete"}, "bad_request"},
-		{proto.MethodMachineStorageCheck, map[string]any{"paths": make([]string, proto.StoragePathsMost+1), "purpose": "trash"}, "bad_request"},
 	} {
 		raw, _ := json.Marshal(c.params)
-		if _, err := n.handle(context.Background(), c.method, raw); usageErrCode(err) != c.code {
+		if _, err := n.handle(context.Background(), c.method, raw); refusalCode(err) != c.code {
 			t.Errorf("%s %s: %v, want %s", c.method, raw, err, c.code)
 		}
 	}
@@ -83,7 +72,6 @@ func TestStorageTrashUndoPurge(t *testing.T) {
 		t.Fatalf("usage %+v %v", r, err)
 	}
 	projBytes := r.Node.Bytes
-
 	paths := []string{"~/proj/big.bin", "~/.ssh", "~/proj/gone", "~/proj/old"}
 	preview, err := storageCall[proto.StorageTrashResult](t, n, proto.MethodMachineStorageTrash, proto.StorageTrashParams{Paths: paths, DryRun: true})
 	if err != nil || !preview.DryRun || preview.Items[0].Status != proto.StorageTrashPreview || preview.Items[0].Bytes <= 0 {
@@ -111,7 +99,6 @@ func TestStorageTrashUndoPurge(t *testing.T) {
 	if !r2.Cached || r2.Node.Bytes != projBytes-res.PendingBytes {
 		t.Errorf("after the trash: cached %v, %d bytes, want %d", r2.Cached, r2.Node.Bytes, projBytes-res.PendingBytes)
 	}
-
 	// Undo puts one back.
 	back, err := storageCall[proto.StorageUntrashResult](t, n, proto.MethodMachineStorageUntrash, proto.StorageUntrashParams{TrashIDs: []proto.StorageTrashID{res.Items[3].TrashID}})
 	if err != nil || len(back.Restored) != 1 {
@@ -120,11 +107,10 @@ func TestStorageTrashUndoPurge(t *testing.T) {
 	if _, err := os.Lstat(filepath.Join(home, "proj", "old", "x.bin")); err != nil {
 		t.Fatal("undo did not put the folder back")
 	}
-
 	// A made-up id, and one this flow did not issue, are never deleted.
-	files, _, _ := n.trashDirs()
+	files, _, _ := n.fileEditor().TrashDirs()
 	makeFile(t, filepath.Join(files, "someone-elses.txt"), "theirs")
-	forged := trashID{Name: "someone-elses.txt", Real: filepath.Join(home, "x"), Shown: "~/x"}.encode()
+	forged := machinefile.TrashID{Name: "someone-elses.txt", Real: filepath.Join(home, "x"), Shown: "~/x"}.Encode()
 	purge, err := storageCall[proto.StoragePurgeResult](t, n, proto.MethodMachineStoragePurge, proto.StoragePurgeParams{
 		TrashIDs: []proto.StorageTrashID{proto.StorageTrashID(forged), "garbage", res.Items[0].TrashID, res.Items[3].TrashID}, Confirm: true})
 	if err != nil {
@@ -141,7 +127,6 @@ func TestStorageTrashUndoPurge(t *testing.T) {
 	}
 	notThere(t, filepath.Join(files, "big.bin"))
 }
-
 func TestStorageTrashRefusesProtected(t *testing.T) {
 	skipOnRecycleBin(t)
 	n, home := writeNode(t)
@@ -170,5 +155,21 @@ func TestStorageTrashRefusesProtected(t *testing.T) {
 	}
 	if res.PendingBytes != 0 {
 		t.Errorf("pending %d", res.PendingBytes)
+	}
+}
+
+func TestStorageUsageServiceConcurrentOnce(t *testing.T) {
+	n := &Node{}
+	start := make(chan struct{})
+	got := make(chan any, 32)
+	for range 32 {
+		go func() { <-start; got <- n.usageService() }()
+	}
+	close(start)
+	first := <-got
+	for range 31 {
+		if svc := <-got; svc != first {
+			t.Fatal("concurrent first calls built distinct usage services")
+		}
 	}
 }

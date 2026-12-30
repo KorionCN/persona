@@ -10,6 +10,9 @@ import (
 	"testing"
 	"time"
 
+	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -162,7 +165,7 @@ func TestShadowDefaultEmptyPolicyUsesFixedLauncherHealth(t *testing.T) {
 	s, f := launcherHealthHubOn(t, newStorelessService)
 	ctx := context.Background()
 	s.models().HealthRound(ctx, true)
-	useAdmissionSettings(s, AdmissionSettings{Enabled: ptrBool(true), DynamicSlots: "shadow"})
+	useAdmissionSettings(t, s, AdmissionSettings{Enabled: ptrBool(true), DynamicSlots: "shadow"})
 	_, _, err := s.startTaskAgent(ctx, &PlanTask{Machine: "l4", Cwd: "/work", Launcher: "work"}, false)
 	if msg, ok := err.(*i18n.Message); !ok || msg.Key != "assistant-tasks.fixed_launcher_unhealthy" || len(taskStartMachines(f)) != 0 {
 		t.Fatalf("empty policy lost fixed launcher health: %v starts=%v", err, taskStartMachines(f))
@@ -187,7 +190,7 @@ func TestAdmissionDoesNotBlockAssistantConversation(t *testing.T) {
 	// Yet the assistant conversation starts through assistant.send (the assistant machine is not a fleet node here,
 	// so the hub fake records the send).
 	before := len(f.sends)
-	if _, err := s.startConversation(ctx, startParams{Text: "hello", Origin: OriginSpawned}); err != nil {
+	if _, err := s.startConversation(ctx, startParams{Text: "hello", Origin: conversationhistory.OriginSpawned}); err != nil {
 		t.Fatalf("assistant conversation blocked by the admission gate: %v", err)
 	}
 	if len(f.sends) != before+1 {
@@ -487,7 +490,7 @@ func TestAdmissionDirectionCountExcludesIdleAgents(t *testing.T) {
 	}))
 	// A finished task held short of live (merged, not deployed).
 	put(admissionDirTask("held", "dir-1", "busy", "sh", func(t *Todo) {
-		t.Delivery = &TodoDelivery{State: deliveryMerged}
+		t.Delivery = &stages.TodoDelivery{State: stages.DeliveryMerged}
 	}))
 	now := time.Now()
 	put(admissionDirTask("released", "dir-1", "busy", "sr", func(t *Todo) {
@@ -528,9 +531,9 @@ func TestAdmissionDirectionCapResolution(t *testing.T) {
 	// A direction name entry resolves through the displayed name of a current leader.
 	s.prefs.profile.Replace(new(storedSettings{}.With(Settings{Main: "main-conv", Leaders: []string{"dir-4"}})), time.Now())
 	s.currentLeaders(ctx, s.settings(ctx))
-	s.directions.mu.Lock()
-	s.directions.m["dir-4"] = &direction{By: directionByUser, Name: "Infra", At: time.Now()}
-	s.directions.mu.Unlock()
+	editDirections(t, s, func(m map[string]*directionowner.Direction) {
+		m["dir-4"] = &directionowner.Direction{By: directionowner.ByUser, Name: "Infra", At: time.Now()}
+	})
 	if got := s.directionCap(ctx, "dir-4", "", cfg); got != 3 {
 		t.Fatalf("direction name override must resolve, got %d", got)
 	}
@@ -545,8 +548,8 @@ func TestAdmissionDirectionCapDefaultAllowsMoreThanEight(t *testing.T) {
 	ctx := context.Background()
 	cfg := s.admissionSettings(ctx)
 	lim := s.limitsFor(ctx, "busy", "dir-default", "", cfg)
-	if lim.directionCap != 0 {
-		t.Fatalf("the default direction line must be unlimited, got %d", lim.directionCap)
+	if lim.DirectionCap != 0 {
+		t.Fatalf("the default direction line must be unlimited, got %d", lim.DirectionCap)
 	}
 	var releases []func()
 	t.Cleanup(func() {
@@ -627,7 +630,7 @@ func TestDynamicAdmissionShadowOrderEquivalence(t *testing.T) {
 			d.machines["busy"] = admissionMachine(8)
 			d.samples["busy"] = admissionSample(6.0, 32*gib, 12*gib, 1)
 			d.samples["idle"] = admissionSample(0.5, 32*gib, 17*gib, 6)
-			useAdmissionSettings(s, AdmissionSettings{Enabled: ptrBool(true), DynamicSlots: mode})
+			useAdmissionSettings(t, s, AdmissionSettings{Enabled: ptrBool(true), DynamicSlots: mode})
 			ctx := context.Background()
 			if got, ok := s.recommendMachine(ctx, "", nil); !ok || got.ID != "busy" {
 				t.Fatalf("recommendMachine = %q,%v, want busy by legacy ratio", got.ID, ok)
@@ -650,7 +653,7 @@ func TestDynamicAdmissionShadowOrderEquivalence(t *testing.T) {
 func TestDynamicSlotsRefuseAndKeepStartupReservation(t *testing.T) {
 	s, _, d := admissionHub(t)
 	healthyIdle(d)
-	useAdmissionSettings(s, AdmissionSettings{Enabled: ptrBool(true), DynamicSlots: "on"})
+	useAdmissionSettings(t, s, AdmissionSettings{Enabled: ptrBool(true), DynamicSlots: "on"})
 	ctx := context.Background()
 	var releases []func()
 	for i := 0; i < 3; i++ {
@@ -681,25 +684,34 @@ func TestOnRefusalSpillEligibilityAndIsolation(t *testing.T) {
 		d.machines["busy"] = admissionMachine(8) // managed but with no sample: the named target refuses
 		cfg.Enabled = ptrBool(true)
 		cfg.DynamicSlots, cfg.Spill = "on", "on_refusal"
-		useAdmissionSettings(s, cfg)
+		useAdmissionSettings(t, s, cfg)
 		return s, f, d
 	}
-	t.Run("unset policy moves", func(t *testing.T) {
-		s, _, _ := newSpillService(t, AdmissionSettings{})
-		task := admissionPlanTask("busy", "")
-		release, err := s.admitTaskStart(context.Background(), task)
-		if err != nil || task.Machine != "idle" {
-			t.Fatalf("spill = %v, machine %q", err, task.Machine)
+	for _, hubTarget := range []bool{false, true} {
+		name := "unset policy moves"
+		if hubTarget {
+			name = "unset policy moves to hub"
 		}
-		release()
-	})
-	for _, kind := range []string{"fixed", "in_pane", "resolved", "backend", "container", "space", "existing", "dedicated", "source_dedicated", "hub", "os", "launcher"} {
+		t.Run(name, func(t *testing.T) {
+			s, f, _ := newSpillService(t, AdmissionSettings{})
+			if hubTarget {
+				f.hello.Assistant.MachineID = "idle"
+			}
+			task := admissionPlanTask("busy", "")
+			release, err := s.admitTaskStart(context.Background(), task)
+			if err != nil || task.Machine != "idle" {
+				t.Fatalf("spill = %v, machine %q", err, task.Machine)
+			}
+			release()
+		})
+	}
+	for _, kind := range []string{"fixed", "in_pane", "resolved", "backend", "container", "space", "existing", "dedicated", "source_dedicated", "os", "launcher"} {
 		t.Run(kind+" stays", func(t *testing.T) {
 			cfg := AdmissionSettings{}
 			if kind == "dedicated" {
 				cfg.Machines = map[string]MachineAdmission{"idle": {DedicatedCapabilities: []string{"gpu"}}}
 			}
-			s, f, _ := newSpillService(t, cfg)
+			s, _, _ := newSpillService(t, cfg)
 			task := admissionPlanTask("busy", "")
 			switch kind {
 			case "fixed":
@@ -718,8 +730,6 @@ func TestOnRefusalSpillEligibilityAndIsolation(t *testing.T) {
 				task.Workspace = &TaskWorkspace{Mode: workspaceExisting}
 			case "source_dedicated":
 				s.admission.cached.Machines = map[string]MachineAdmission{"busy": {DedicatedCapabilities: []string{"gpu"}}}
-			case "hub":
-				f.hello.Assistant.MachineID = "idle"
 			case "os":
 				task.PlacementConstraints = &assistantwire.PlacementConstraints{OS: "darwin"}
 			case "launcher":
@@ -733,7 +743,7 @@ func TestOnRefusalSpillEligibilityAndIsolation(t *testing.T) {
 }
 
 func TestDynamicDispatchLimitCap(t *testing.T) {
-	s, _, d := admissionHub(t)
+	s, f, d := admissionHub(t)
 	healthyIdle(d)
 	ctx := context.Background()
 	if limit, basis := s.dispatchLimit(ctx); limit != 3 || basis != "configured" {
@@ -741,8 +751,12 @@ func TestDynamicDispatchLimitCap(t *testing.T) {
 	}
 	d.machines["idle"] = admissionMachine(64)
 	d.samples["idle"] = admissionSample(0.5, 128*gib, 8*gib, 0)
-	useAdmissionSettings(s, AdmissionSettings{Enabled: ptrBool(true), DynamicSlots: "on"})
+	useAdmissionSettings(t, s, AdmissionSettings{Enabled: ptrBool(true), DynamicSlots: "on"})
 	if limit, basis := s.dispatchLimit(ctx); limit != 12 || basis != "fleet_headroom" {
 		t.Fatalf("fleet dispatch limit = %d,%s, want 12,fleet_headroom", limit, basis)
+	}
+	f.hello.Assistant.MachineID = "idle"
+	if limit, basis := s.dispatchLimit(ctx); limit != 12 || basis != "fleet_headroom" {
+		t.Fatalf("fleet dispatch limit with hub = %d,%s, want 12,fleet_headroom", limit, basis)
 	}
 }

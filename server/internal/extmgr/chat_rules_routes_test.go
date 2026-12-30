@@ -81,8 +81,12 @@ func (e *chatRouteEnv) master() string { return e.h.cfg.Token }
 
 // rules is GET /chat-rules as the owner, the list as the app gets it.
 func (e *chatRouteEnv) rules(t *testing.T) []map[string]any {
+	return e.rulesAt(t, chatRulesPath)
+}
+
+func (e *chatRouteEnv) rulesAt(t *testing.T, path string) []map[string]any {
 	t.Helper()
-	code, out := call(t, e.mux, "GET", chatRulesPath, e.master(), "")
+	code, out := call(t, e.mux, "GET", path, e.master(), "")
 	if code != 200 {
 		t.Fatalf("list: %d %v", code, out)
 	}
@@ -520,7 +524,7 @@ func TestLedgerTellsWritesOfTheUsersRulesFromHandWrittenOnes(t *testing.T) {
 		t.Errorf("by the user's rule: %v", through)
 	}
 	chatWrite(t, h, gh, "github_comment", `{"repo":"example-org/hand","number":3,"body":"x"}`)
-	if through := last(); through["kind"] != "rule" || through["user_rule"] != nil || len(through) != 2 {
+	if through := last(); through["kind"] != "rule" || through["user_rule"] != nil || !hasValidSentEventID(through) || len(through) != 3 {
 		t.Errorf("by a hand-written rule: %v", through)
 	}
 	chatWrite(t, h, gh, "github_comment", chatIssue13)

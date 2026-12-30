@@ -4,34 +4,47 @@ import (
 	"encoding/json"
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
+	"regexp"
 	"slices"
+	"strings"
 	"sync"
 )
 
-// Both keys carry the same value on all hub/node/manager boundaries. Old peers
-// ignore the canonical key. Presence, not boolean truth, gives it precedence.
+// IsAgySignInRefusal accepts the code sent by older Antigravity nodes during rolling upgrades.
+func IsAgySignInRefusal(code string) bool {
+	return code == CodeAgyNotLoggedIn || code == "auth_required"
+}
+
+var signInLauncherName = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9@._-]{0,63}$`)
+})
+
+// SignInLauncher returns the first plain profile identifier, excluding paths and raw provider diagnostics.
+func SignInLauncher(names ...string) string {
+	for _, name := range names {
+		if name = strings.TrimSpace(name); name != "" && signInLauncherName().MatchString(name) {
+			return name
+		}
+	}
+	return ""
+}
+
+// sessionJSON avoids recursion into Session's custom codec.
 type sessionJSON Session
 
-// sessionWire is a Session as sent: its fields, its hierarchy's (SessionHierarchy, keys of the row itself), then the
-// legacy key. The session is embedded by pointer, so encoding one copies none of its ~1 KB of fields; a nil hierarchy
-// writes nothing.
+// Embed by pointer to avoid copying the row. A nil hierarchy writes nothing.
 type sessionWire struct {
 	*sessionJSON
 	*SessionHierarchy
 	// CurrentSummary is derived from the row while encoding: it is not stored on Session and costs the row no size.
 	CurrentSummary string `json:"current_summary,omitempty"`
-	LegacyStarted  bool   `json:"started_by_jarvis"`
 }
 
 // wireOf is s as sent (sessionWire).
 func wireOf(s *sessionJSON) *sessionWire {
 	return &sessionWire{sessionJSON: s, SessionHierarchy: s.Hierarchy,
-		CurrentSummary: currentSummary((*Session)(s)), LegacyStarted: s.StartedByPersona}
+		CurrentSummary: currentSummary((*Session)(s))}
 }
-
-// legacyStartedMember is sessionWire's legacy key as appendSession (session_wire.go) writes it: the literal stays in
-// this compatibility file.
-const legacyStartedMember = `"started_by_jarvis":`
 
 func (s Session) MarshalJSON() ([]byte, error) {
 	if b, ok := appendSession(make([]byte, 0, 1024), &s); ok {
@@ -78,19 +91,16 @@ func writesRawAsIs(o jsonv2.Options) bool {
 	return raw && !reorder && !ints && !floats && marshalers == nil
 }
 
-// sessionWireIn is a Session as received: its fields and its hierarchy's, with both started keys kept apart (the
-// session is embedded by pointer, so it is decoded in place; the hierarchy is decoded into a copy of its own, made
-// only when a key of it comes or the session had one). The canonical key, when present (null included), beats the
-// legacy one.
+// Keep the last occurrence of the source flag. A missing or null flag leaves
+// an existing row unchanged, even when it follows a boolean in the same object.
 type sessionWireIn struct {
 	*sessionJSON
 	*SessionHierarchy
-	LegacyStarted  startedKey `json:"started_by_jarvis"`
-	CurrentStarted startedKey `json:"started_by_persona"`
+	Started startedKey `json:"started_by_persona"`
 }
 
-// startedKey is one started key as received: kind is 0 when it was absent, else its value's first byte ('t', 'f',
-// 'n'). Any other value is kept as it came, so it fails, as a bool would, only if it is the key used.
+// Decode the last source value without allocating a pointer per session.
+// Keep malformed values only until we know whether a later key supersedes them.
 type startedKey struct {
 	kind  jsontext.Kind
 	other []byte
@@ -115,6 +125,23 @@ func (k *startedKey) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 // error names the field's whole path now).
 func (s *Session) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	was := *s
+	if p := s.SessionPending; p != nil {
+		// Decode into copies so merging a row cannot change another copy of it.
+		cp := *p
+		if p.PendingPermissionMode != nil {
+			mode := *p.PendingPermissionMode
+			cp.PendingPermissionMode = &mode
+		}
+		if p.PendingSwitch != nil {
+			sw := *p.PendingSwitch
+			cp.PendingSwitch = &sw
+		}
+		if p.PendingModel != nil {
+			model := *p.PendingModel
+			cp.PendingModel = &model
+		}
+		s.SessionPending = &cp
+	}
 	in := sessionWireIn{sessionJSON: (*sessionJSON)(s)}
 	if s.Hierarchy != nil {
 		h := s.hierarchy() // decoded into a copy: the one s holds is shared with its other copies
@@ -127,10 +154,10 @@ func (s *Session) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	if s.Hierarchy = in.SessionHierarchy; s.Hierarchy != nil && s.Hierarchy.empty() {
 		s.Hierarchy = nil
 	}
-	key := in.LegacyStarted
-	if in.CurrentStarted.kind != 0 {
-		key = in.CurrentStarted
+	if p := s.SessionPending; p != nil && *p == (SessionPending{}) {
+		s.SessionPending = nil
 	}
+	key := in.Started
 	switch key.kind {
 	case 0, 'n': // absent or null: left as it was
 	case 't', 'f':

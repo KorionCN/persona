@@ -97,76 +97,6 @@ func newContainerTestHarness(t *testing.T) *containerTestHarness {
 	return newWorkspaceTestHarness(t, newContainerWorkspaceMemStore())
 }
 
-func TestTaskWorkspaceContainerJSONValidation(t *testing.T) {
-	validCases := []struct {
-		name string
-		raw  string
-		mode string
-	}{
-		{"selected repos", `{"container":{"selected_repo_ids":["repo_web","repo_api"]}}`, workspaceContainer},
-		{"existing operation", `{"container":{"operation_id":"op_existing","host":"herdr"}}`, workspaceContainer},
-		{"repos plus operation", `{"container":{"selected_repo_ids":["repo_web"],"operation_id":"op_pin","host":"orca"}}`, workspaceContainer},
-		{"legacy new", `"new"`, workspaceNew},
-		{"legacy none", `"none"`, workspaceNone},
-		{"legacy existing", `{"existing":"/code/app"}`, workspaceExisting},
-		{"legacy new branch", `{"new":{"branch":"task/demo"}}`, workspaceNew},
-		{"legacy backend", `{"backend":{"operation_id":"op_saved","host":"herdr"}}`, workspaceBackend},
-	}
-	for _, tc := range validCases {
-		t.Run("valid/"+tc.name, func(t *testing.T) {
-			var w TaskWorkspace
-			if err := json.Unmarshal([]byte(tc.raw), &w); err != nil {
-				t.Fatalf("unmarshal %s: %v", tc.raw, err)
-			}
-			if w.Mode != tc.mode {
-				t.Fatalf("mode = %q, want %q", w.Mode, tc.mode)
-			}
-			encoded, err := json.Marshal(w)
-			if err != nil {
-				t.Fatalf("marshal %+v: %v", w, err)
-			}
-			var roundTrip TaskWorkspace
-			if err := json.Unmarshal(encoded, &roundTrip); err != nil {
-				t.Fatalf("round-trip %s: %v", encoded, err)
-			}
-			if roundTrip.Mode != tc.mode {
-				t.Fatalf("round-trip mode = %q, want %q", roundTrip.Mode, tc.mode)
-			}
-		})
-	}
-
-	invalidCases := []struct {
-		name string
-		raw  string
-	}{
-		{"empty container", `{"container":{}}`},
-		{"empty selected list", `{"container":{"selected_repo_ids":[]}}`},
-		{"blank repo id", `{"container":{"selected_repo_ids":["repo_web","  "]}}`},
-		{"duplicate repo id", `{"container":{"selected_repo_ids":["repo_web","repo_web"]}}`},
-		{"invalid operation id", `{"container":{"operation_id":"bad/op"}}`},
-		{"mixed with backend", `{"container":{"selected_repo_ids":["repo_web"]},"backend":{"operation_id":"op_1"}}`},
-		{"mixed with existing", `{"container":{"selected_repo_ids":["repo_web"]},"existing":"/code/app"}`},
-		{"mixed with new", `{"container":{"selected_repo_ids":["repo_web"]},"new":{"branch":"b"}}`},
-		{"unknown field inside container", `{"container":{"selected_repo_ids":["repo_web"],"bogus":true}}`},
-		{"too many repos", func() string {
-			ids := make([]string, repository.MaxTaskRepositories+1)
-			for i := range ids {
-				ids[i] = fmt.Sprintf("repo_%d", i)
-			}
-			b, _ := json.Marshal(map[string]any{"container": map[string]any{"selected_repo_ids": ids}})
-			return string(b)
-		}()},
-	}
-	for _, tc := range invalidCases {
-		t.Run("invalid/"+tc.name, func(t *testing.T) {
-			var w TaskWorkspace
-			if err := json.Unmarshal([]byte(tc.raw), &w); err == nil {
-				t.Fatalf("expected error for %s, got %+v", tc.raw, w)
-			}
-		})
-	}
-}
-
 func TestTaskPlanContainerMultiRepoPrepareLaunchAndRetry(t *testing.T) {
 	h := newContainerTestHarness(t)
 	ctx := context.Background()
@@ -263,23 +193,32 @@ func TestTaskPlanContainerMultiRepoPrepareLaunchAndRetry(t *testing.T) {
 		t.Fatalf("expected recorded start failure with workspace_error: %+v", failedPlan.Tasks[0])
 	}
 	firstOp := failedPlan.Tasks[0].WorkspaceResolved.OperationID
+	// The failed start had opened a session, which stopped since: the retry launches under an op id of its own.
+	h.f.answerNode(proto.MethodStartStatus, func(string, json.RawMessage) (any, error) {
+		return proto.StartStatus{State: proto.StartStatusStarted, SessionID: "stopped-agent"}, nil
+	})
+	h.f.setSessions("box", proto.Session{SessionID: "stopped-agent", Cwd: failedPlan.Tasks[0].Cwd, Agent: "claude",
+		Status: proto.StatusOffline, Capabilities: &proto.SessionCapabilities{Read: true, Terminal: true}})
 	h.mu.Lock()
-	prepBeforeRetry := h.prepareCalls
+	prepBeforeRetry, stoppedOp := h.prepareCalls, h.lastStart.opID
 	h.mu.Unlock()
 	if _, err := h.s.retryTask(ctx, failedPlan.Tasks[0].TodoID); err != nil {
 		t.Fatalf("retryTask: %v", err)
 	}
 	waitFor(t, "container retry agent link", func() bool {
 		todo, ok := h.s.todoNow(failedPlan.Tasks[0].TodoID)
-		return ok && len(todo.Agents) == 1
+		return ok && len(todo.Agents) == 1 && todo.Agents[0].SessionID != "stopped-agent"
 	})
 	retriedPlan, _ := h.s.loadPlan(ctx, p2.ID)
 	if retriedPlan.Tasks[0].Error != "" || retriedPlan.Tasks[0].WorkspaceResolved.OperationID != firstOp {
 		t.Fatalf("retry did not succeed on same op: %+v", retriedPlan.Tasks[0])
 	}
 	h.mu.Lock()
-	prepAfterRetry := h.prepareCalls
+	prepAfterRetry, retryOp := h.prepareCalls, h.lastStart.opID
 	h.mu.Unlock()
+	if stoppedOp == "" || retryOp == "" || retryOp == stoppedOp {
+		t.Fatalf("retry op id = %q after %q, want a fresh one", retryOp, stoppedOp)
+	}
 	if prepAfterRetry != prepBeforeRetry {
 		t.Fatalf("retry re-prepared an already-ready container workspace: before=%d after=%d", prepBeforeRetry, prepAfterRetry)
 	}
@@ -588,11 +527,7 @@ func TestTaskPlanContainerLegacyModesUnchanged(t *testing.T) {
 }
 
 func TestTaskPlanContainerWorkspaceRealPostgres(t *testing.T) {
-	database, err := db.Open(t.Context(), newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer database.Close()
+	database := managerDB(t)
 
 	f := newFakeHub()
 	f.sessions["box"] = nil
@@ -645,21 +580,10 @@ func TestTaskPlanContainerWorkspaceRealPostgres(t *testing.T) {
 	s, _ := repositoryService(t, database)
 	s.briefsOptional = true
 	setHub(s, f)
-	var webRepo, apiRepo struct{ Repository RepositoryBinding }
-	for _, item := range []struct {
-		url string
-		out *struct{ Repository RepositoryBinding }
-	}{
-		{"https://github.com/example/web", &webRepo},
-		{"https://github.com/example/api", &apiRepo},
-	} {
-		w := placeDo(s, "", "POST", repoBase, fmt.Sprintf(`{"url":%q}`, item.url))
-		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), item.out) != nil {
-			t.Fatal(w.Code, w.Body)
-		}
-	}
+	webRepo := savedRepository(t, s, `{"url":"https://github.com/example/web"}`)
+	apiRepo := savedRepository(t, s, `{"url":"https://github.com/example/api"}`)
 
-	args := fmt.Sprintf(`{"tasks":[{"title":"PG container","prompt":"Work across web and api","role":"worker","machine":"box","permission":"bypassPermissions","readonly":false,"user_requested":false,"why":"Integration","done_when":["Tests pass"],"workspace":{"container":{"selected_repo_ids":[%q,%q]}}}]}`, webRepo.Repository.ID, apiRepo.Repository.ID)
+	args := fmt.Sprintf(`{"tasks":[{"title":"PG container","prompt":"Work across web and api","role":"worker","machine":"box","permission":"bypassPermissions","readonly":false,"user_requested":false,"why":"Integration","done_when":["Tests pass"],"workspace":{"container":{"selected_repo_ids":[%q,%q]}}}]}`, webRepo.ID, apiRepo.ID)
 	if _, err := s.toolTaskPlan(t.Context(), "pg-chat", json.RawMessage(args)); err != nil {
 		t.Fatalf("task_plan: %v", err)
 	}

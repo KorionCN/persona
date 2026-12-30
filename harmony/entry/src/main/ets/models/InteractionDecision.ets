@@ -1,4 +1,10 @@
 import { Decision, DecisionField, Wire } from './Wire';
+import {
+  DRIVER_FAMILY_CLAUDE,
+  extractDriverDescriptor,
+  resolveDriver,
+  resolveDriverDisplayTitle
+} from '../core/DriverDescriptor';
 import type {
   VoiceAutoFixCode,
   VoiceLintEditReason,
@@ -44,7 +50,11 @@ import type {
   InteractionReansweredPayload,
   InteractionResolutionInfo
 } from '../core/DelegateDecisions';
+import { payloadRequiresReview } from '../core/QuickApprovalGuard';
+import { parseScreenNotice } from '../core/ScreenNotice';
+import type { ScreenNotice } from '../core/ScreenNotice';
 
+export type { ScreenNotice };
 export { outboundSenderErrorKey };
 
 export const SECRET_HANDOFF_TOOL: string = 'secret_handoff';
@@ -443,7 +453,26 @@ export function interactionSenderState(
   );
 }
 
-export function interactionRequiresCardInput(request: Decision): boolean {
+/** Whether either top-level `requires_review` or `card.requires_review` mandates full-card review (#44443). */
+export function interactionRequiresFullCardReview(request: Decision): boolean {
+  const outer = rawRecord(request);
+  if (payloadRequiresReview(outer)) return true;
+  const data = rawInteraction(request);
+  if (payloadRequiresReview(data)) return true;
+  const card = interactionCard(request);
+  return Boolean(card && payloadRequiresReview(card));
+}
+
+/** Whether the interaction requires filling in explicit input fields or secret credentials. */
+export function interactionRequiresFieldInput(request: Decision): boolean {
+  const data = rawInteraction(request);
+  const tool = Wire.text(data, 'tool_name');
+  if (tool === SECRET_HANDOFF_TOOL || tool === SECRET_RUN_TOOL || Wire.bool(data, 'requires_input')) return true;
+  return request.kind === 'permission' && request.fields.some((field: DecisionField) => field.required);
+}
+
+/** Whether card-only input/review rules other than `requires_review` block quick actions. */
+export function interactionRequiresNonReviewCardInput(request: Decision): boolean {
   const data = rawInteraction(request);
   const tool = Wire.text(data, 'tool_name');
   if (tool === SECRET_HANDOFF_TOOL || tool === SECRET_RUN_TOOL || Wire.bool(data, 'requires_input')) return true;
@@ -454,6 +483,11 @@ export function interactionRequiresCardInput(request: Decision): boolean {
   }
   if (request.kind === 'permission' && (interactionHasSenderOptions(request) || interactionHasEditableText(request) || interactionHasVoiceLintHardBlocks(request))) return true;
   return request.kind === 'permission' && request.fields.some((field: DecisionField) => field.required);
+}
+
+export function interactionRequiresCardInput(request: Decision): boolean {
+  if (interactionRequiresFullCardReview(request)) return true;
+  return interactionRequiresNonReviewCardInput(request);
 }
 
 export function interactionAlwaysLabel(request: Decision): string {
@@ -478,6 +512,16 @@ export function interactionScreenSecret(request: Decision): boolean {
 
 export function interactionHasScreenDialog(request: Decision): boolean {
   return Object.keys(screenDialog(request)).length > 0;
+}
+
+/** Parsed warning/risk/deadline notice for generic screen cards (#44307); `null` when absent or invalid. */
+export function interactionScreenNotice(request: Decision): ScreenNotice | null {
+  if (request.kind !== 'screen') return null;
+  const dialog = screenDialog(request);
+  const direct = parseScreenNotice(dialog);
+  if (direct) return direct;
+  const commandAsk = Wire.object(dialog, 'command_ask');
+  return Object.keys(commandAsk).length > 0 ? parseScreenNotice(commandAsk) : null;
 }
 
 export function interactionIsDelegated(request: Decision): boolean { return Wire.bool(rawInteraction(request),'delegating'); }
@@ -697,40 +741,57 @@ export function interactionQuestionHeading(
   const sessionLabel = Wire.text(session, 'agent_label').trim();
   const sessionLauncher = Wire.text(session, 'launcher').trim();
   const taskLabel = taskAgent ? (Wire.text(taskAgent, 'agent_label') || Wire.text(taskAgent, 'agent')).trim() : '';
+  const driver = extractDriverDescriptor(data) || extractDriverDescriptor(session);
 
   if (request.kind === 'question') {
     if (tool === 'ask_user' || tool.endsWith('__ask_user') || tool === 'persona_triage' ||
       tool === 'persona_tool_loop' || tool === SESSION_REVIEW_TOOL) {
       return { isClaude: false, isPersona: true, agentDisplay: 'Persona' };
     }
-    if (rawAgentLower === 'claude' || rawAgentLower === 'claude_code') {
+    if (tool === 'AskUserQuestion' && !rawAgent && !taskLabel && !driver) {
       return { isClaude: true, isPersona: false, agentDisplay: 'Claude' };
     }
-    if (rawAgentLower === 'codex') {
-      return { isClaude: false, isPersona: false, agentDisplay: 'Codex' };
-    }
-    if (tool === 'AskUserQuestion' && !rawAgent && !taskLabel) {
-      return { isClaude: true, isPersona: false, agentDisplay: 'Claude' };
-    }
-    if (!tool && !rawAgent && !rawLabel && !sessionLabel && !sessionLauncher && !taskLabel) {
+    if (!tool && !rawAgent && !rawLabel && !sessionLabel && !sessionLauncher && !taskLabel && !driver) {
       return { isClaude: false, isPersona: true, agentDisplay: 'Persona' };
     }
   }
   if (tool === 'ask_user' || tool.endsWith('__ask_user')) {
     return { isClaude: false, isPersona: true, agentDisplay: 'Persona' };
   }
-  if (rawAgentLower === 'claude' || rawAgentLower === 'claude_code') {
-    return { isClaude: true, isPersona: false, agentDisplay: 'Claude' };
-  }
-  if (rawAgentLower === 'codex') {
-    return { isClaude: false, isPersona: false, agentDisplay: 'Codex' };
-  }
   if (rawAgentLower === 'paseo' && (!rawLabel || rawLabel.toLowerCase() === 'paseo')) {
-    const resolved = sessionLabel || sessionLauncher || rawLabel || rawAgent;
-    return { isClaude: resolved.toLowerCase() === 'claude', isPersona: false, agentDisplay: resolved };
+    const resolvedName = resolveDriverDisplayTitle({
+      agent: rawAgent,
+      agentLabel: sessionLabel || rawLabel,
+      launcher: sessionLauncher,
+      driver
+    }, 'compact') || sessionLabel || sessionLauncher || rawLabel || rawAgent;
+    const isClaude = resolveDriver({ agent: resolvedName, driver }).family === DRIVER_FAMILY_CLAUDE;
+    return { isClaude, isPersona: false, agentDisplay: resolvedName };
+  }
+  if (rawAgent || driver) {
+    const resolved = resolveDriver({
+      agent: rawAgent,
+      agentLabel: rawLabel,
+      launcher: sessionLauncher,
+      driver
+    });
+    if (resolved.source === 'descriptor' && resolved.descriptor?.display_name) {
+      return {
+        isClaude: resolved.family === DRIVER_FAMILY_CLAUDE,
+        isPersona: false,
+        agentDisplay: resolved.descriptor.display_name
+      };
+    }
+    if (resolved.knownCore) {
+      return {
+        isClaude: resolved.family === DRIVER_FAMILY_CLAUDE,
+        isPersona: false,
+        agentDisplay: resolved.shortName
+      };
+    }
   }
   const fallback = rawLabel || taskLabel || rawAgent;
-  if (fallback.toLowerCase() === 'claude') {
+  if (fallback && resolveDriver(fallback).family === DRIVER_FAMILY_CLAUDE) {
     return { isClaude: true, isPersona: false, agentDisplay: 'Claude' };
   }
   return { isClaude: false, isPersona: !fallback, agentDisplay: fallback || 'Persona' };

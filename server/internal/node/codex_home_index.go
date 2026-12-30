@@ -1,6 +1,7 @@
 package node
 
 import (
+	"context"
 	"errors"
 	"os"
 	"sync"
@@ -8,41 +9,16 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/localpath"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // A discovered home can be on an offline mount or waiting for a folder permission.
 // The OS may leave its open pending indefinitely. Keep one scan per home and bound
 // the number of blocked filesystem workers across connections.
-var codexHomeScanSlots = make(chan struct{}, 16)
-
-// Stuck title reads cannot consume the slots used to verify home availability.
-var codexTitleWarmSlots = make(chan struct{}, cap(codexHomeScanSlots))
-
-const (
-	codexHomeScanWait = 100 * time.Millisecond
-	codexHomeListWait = 300 * time.Millisecond
-)
-
-// Give a slow scan of a large home time to finish while lists use the last completed rollout snapshot.
-// A filesystem block still makes the home unavailable within seconds (#21661).
-const rolloutRefreshGrace = 15 * time.Second
-
-const (
-	codexHomeCacheBusy         = "rollout_cache_busy"
-	codexHomeNoRolloutSnapshot = "no_rollout_snapshot"
-	codexHomeRefreshPastGrace  = "refresh_past_grace"
-	codexHomeNoIndexSnapshot   = "no_home_snapshot"
-	codexHomeSnapshotFailed    = "snapshot_failed"
-	codexHomeSnapshotAbsent    = "snapshot_absent"
-	codexHomeSnapshotExpired   = "snapshot_expired"
-	codexHomeProbeRunning      = "probe_running"
-	codexHomeStall             = "scan_or_probe_stalled"
-	codexHomeListBudgetSpent   = "list_budget_exhausted"
-	codexHomeWorkerSlotsBusy   = "worker_slots_busy"
-	codexHomeError             = "home_error"
-	codexHomeAbsent            = "home_absent"
-)
+var codexHomeScanSlots = make(chan struct{}, codexhome.ScanSlots)
 
 // Keep the runs and lock hold time observed by the rejecting check for the eventual log.
 type codexHomeFailure struct {
@@ -73,47 +49,34 @@ type codexHomeIndex struct {
 	mu           sync.Mutex
 	homes        map[string]*codexHomeScan
 	probes       map[string]*codexHomeRun
-	scanWait     time.Duration // 0 uses codexHomeScanWait
-	listWait     time.Duration // 0 uses codexHomeListWait
+	scanWait     time.Duration // 0 uses codexhome.DefaultScanWait
+	listWait     time.Duration // 0 uses codexhome.DefaultListWait
 	refreshGrace time.Duration // 0 uses rolloutRefreshGrace
 	logf         func(string, ...any)
 }
 
 func (i *codexHomeIndex) listBudget() time.Duration {
 	if i == nil {
-		return codexHomeListWait
+		return codexhome.DefaultListWait
 	}
 	i.mu.Lock()
 	d := i.listWait
 	i.mu.Unlock()
-	if d > 0 {
-		return d
-	}
-	return codexHomeListWait
+	return codexhome.Budget(d, codexhome.DefaultListWait)
 }
 
 func (n *Node) codexHomeListBudget() time.Duration {
 	if n == nil || n.codices == nil {
-		return codexHomeListWait
+		return codexhome.DefaultListWait
 	}
 	return n.codices.index.listBudget()
 }
 
+// Recheck the default home quickly (e.g. before first Codex use); back off
+// remembered non-default absent homes so vanished temporary directories do not
+// churn scan slots every second.
 func (n *Node) codexAbsentBackoff(home string, misses int) time.Duration {
-	// Recheck the default home quickly (e.g. before first Codex use); back off
-	// remembered non-default absent homes so vanished temporary directories do not
-	// churn scan slots every second.
-	if sameDir(home, n.codexHome()) || misses <= 1 {
-		return time.Second
-	}
-	switch misses {
-	case 2:
-		return 5 * time.Second
-	case 3:
-		return 15 * time.Second
-	default:
-		return 60 * time.Second
-	}
+	return codexhome.AbsentBackoff(sameDir(home, n.codexHome()), misses)
 }
 
 // indexCodexHome registers both the rollouts and the App's sidebar threads (including
@@ -150,35 +113,8 @@ func (n *Node) codexHomeStatusWithFailure(home string, deadline time.Time) (ok, 
 		n.registerCodexAppThreads(home, nil)
 		return time.Second, true, false
 	}, func() <-chan struct{} {
-		return rolloutCacheFor(home).titles.warm(home)
+		return rolloutCacheFor(home).titles.Warm(home)
 	})
-}
-
-// warm starts at most one title read per home without queueing behind a title reader.
-// Only the first attempt supplies a completion channel for the initial title lookup.
-func (c *threadTitleCache) warm(home string) <-chan struct{} {
-	if !c.mu.TryLock() {
-		return nil
-	}
-	select {
-	case codexTitleWarmSlots <- struct{}{}:
-	default:
-		c.mu.Unlock()
-		return nil
-	}
-	var first chan struct{}
-	if c.published.Load() == nil {
-		first = make(chan struct{})
-	}
-	go func() {
-		c.reloadLocked(home)
-		c.mu.Unlock()
-		<-codexTitleWarmSlots
-		if first != nil {
-			close(first)
-		}
-	}()
-	return first
 }
 
 // codexHomeReadable reports whether home completed bounded indexing and exists on disk.
@@ -192,7 +128,7 @@ func (n *Node) codexHomeReadable(home string, deadline time.Time) bool {
 // A list can use a previously verified home while a rollout refresh or home scan is within the grace period.
 // A confirmed absent home is a completed check (ok=true, absent=true). A live pane can still use its app-server.
 // App DB reads and other index work still go through the bounded home worker.
-func (n *Node) codexListHomeStatus(home string, deadline time.Time, pass *codexListPass) (ok, absent bool, failure codexHomeFailure) {
+func (n *Node) codexListHomeStatus(home string, deadline time.Time, pass *rolloutRound) (ok, absent bool, failure codexHomeFailure) {
 	if pass == nil || n == nil || n.codices == nil {
 		return n.codexHomeStatusWithFailure(home, deadline)
 	}
@@ -232,7 +168,7 @@ func (n *Node) codexListHomeStatus(home string, deadline time.Time, pass *codexL
 		failure.holder, failure.held = c.lockHolder()
 		return false, absent, failure
 	}
-	snapshot, titles := c.completed, c.titles.published.Load()
+	snapshot, titles := c.completed, c.titles.Published()
 	c.unlock()
 	if snapshot == nil || !n.codices.index.canUseRolloutSnapshotForScan(home, failure.scan) {
 		return false, absent, failure
@@ -247,8 +183,11 @@ func (i *codexHomeIndex) canUseRolloutSnapshotForScan(home string, run *codexHom
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	s := i.homes[home]
-	return i.hasVerifiedRolloutHomeLocked(home, s) && s.run == run &&
-		time.Since(run.started) < i.refreshGraceLocked()
+	if s == nil {
+		return false
+	}
+	return codexhome.CanUseSnapshotForScan(i.hasVerifiedRolloutHomeLocked(home, s), s.run == run,
+		time.Since(run.started), codexhome.Budget(i.refreshGrace, codexhome.DefaultGrace))
 }
 
 func (i *codexHomeIndex) canUseRolloutSnapshotForBusyCache(home string, held time.Duration) bool {
@@ -258,56 +197,52 @@ func (i *codexHomeIndex) canUseRolloutSnapshotForBusyCache(home string, held tim
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	s := i.homes[home]
-	grace := i.refreshGraceLocked()
+	grace := codexhome.Budget(i.refreshGrace, codexhome.DefaultGrace)
 	// Brief cache contention cannot mask a home index run that has already exceeded its own grace.
-	return i.hasVerifiedRolloutHomeLocked(home, s) && held < grace &&
-		(s.run == nil || time.Since(s.run.started) < grace)
+	var runAge time.Duration
+	hasRun := s != nil && s.run != nil
+	if hasRun {
+		runAge = time.Since(s.run.started)
+	}
+	return codexhome.CanUseSnapshotForBusyCache(i.hasVerifiedRolloutHomeLocked(home, s), held, runAge, grace, hasRun)
 }
 
 func (i *codexHomeIndex) hasVerifiedRolloutHomeLocked(home string, s *codexHomeScan) bool {
-	return s != nil && s.ok && !s.absent && i.probes[home] == nil
-}
-
-func (i *codexHomeIndex) refreshGraceLocked() time.Duration {
-	if i.refreshGrace > 0 {
-		return i.refreshGrace
-	}
-	return rolloutRefreshGrace
+	return codexhome.VerifiedHome(s != nil && s.ok, s != nil && s.absent, i.probes[home] != nil)
 }
 
 func (i *codexHomeIndex) rolloutSnapshotFailure(home string, refresh *rolloutRefresh) codexHomeFailure {
 	failure := codexHomeFailure{refresh: refresh}
+	if refresh.previous == nil {
+		failure.reason = codexhome.EvaluateRefreshSnapshot(false, codexhome.SnapshotFacts{})
+		return failure
+	}
 	if i == nil {
-		failure.reason = codexHomeNoIndexSnapshot
+		failure.reason = codexhome.ReasonNoIndexSnapshot
 		return failure
 	}
 	i.mu.Lock()
-	defer i.mu.Unlock()
 	now := time.Now()
 	s := i.homes[home]
 	failure.probe = i.probes[home]
 	if s != nil {
 		failure.scan = s.run
 	}
-	switch {
-	case now.Sub(refresh.started) >= i.refreshGraceLocked():
-		failure.reason = codexHomeRefreshPastGrace
-	case s == nil:
-		failure.reason = codexHomeNoIndexSnapshot
-	case !s.ok:
-		failure.reason = codexHomeSnapshotFailed
-	case s.absent:
-		failure.reason = codexHomeSnapshotAbsent
-	case failure.probe != nil:
-		failure.reason = codexHomeProbeRunning
-	case s.run == nil:
-		if !now.Before(s.fresh) {
-			failure.reason = codexHomeSnapshotExpired
-		}
-	// The index doing this rollout work can use its snapshot even after the caller's scan wait is over.
-	case s.run != refresh.indexRun && now.Sub(s.run.started) >= i.scanBudgetLocked():
-		failure.reason = codexHomeStall
+	var freshUntil time.Time
+	var runStart time.Time
+	hasRun := s != nil && s.run != nil
+	if s != nil {
+		freshUntil = s.fresh
 	}
+	if hasRun {
+		runStart = s.run.started
+	}
+	facts := codexhome.NewSnapshotFacts(
+		now, refresh.started, codexhome.Budget(i.refreshGrace, codexhome.DefaultGrace), codexhome.Budget(i.scanWait, codexhome.DefaultScanWait),
+		s != nil, s != nil && s.ok, s != nil && s.absent, freshUntil,
+		failure.probe != nil, hasRun, runStart, hasRun && s.run == refresh.indexRun)
+	i.mu.Unlock()
+	failure.reason = codexhome.EvaluateRefreshSnapshot(true, facts)
 	return failure
 }
 
@@ -316,16 +251,11 @@ func (i *codexHomeIndex) logUnavailable(home string, failure codexHomeFailure) {
 		return
 	}
 	c := rolloutCacheFor(home)
-	c.unavailableLog.Lock()
 	now := time.Now()
-	if now.Sub(c.unavailableLog.last) < time.Minute {
-		c.unavailableLog.suppressed++
-		c.unavailableLog.Unlock()
+	allowed, suppressed := c.unavailableLog.Allow(now, time.Minute)
+	if !allowed {
 		return
 	}
-	suppressed := c.unavailableLog.suppressed
-	c.unavailableLog.last, c.unavailableLog.suppressed = now, 0
-	c.unavailableLog.Unlock()
 
 	i.mu.Lock()
 	if s := i.homes[home]; failure.scan == nil && s != nil {
@@ -343,9 +273,9 @@ func (i *codexHomeIndex) logUnavailable(home string, failure codexHomeFailure) {
 	if failure.refresh == nil {
 		failure.refresh = c.refresh.Load()
 	}
-	var refreshMS int64
+	var refreshStarted time.Time
 	if refresh := failure.refresh; refresh != nil {
-		refreshMS = max(0, now.Sub(refresh.started).Milliseconds())
+		refreshStarted = refresh.started
 		if failure.scan == nil {
 			failure.scan = refresh.indexRun
 		}
@@ -354,24 +284,23 @@ func (i *codexHomeIndex) logUnavailable(home string, failure codexHomeFailure) {
 			rows = len(refresh.previous.rollouts)
 		}
 	}
-	var scanMS, probeMS int64
+	var scanStarted, probeStarted time.Time
 	if failure.scan != nil {
-		scanMS = max(0, now.Sub(failure.scan.started).Milliseconds())
+		scanStarted = failure.scan.started
 	}
 	if failure.probe != nil {
-		probeMS = max(0, now.Sub(failure.probe.started).Milliseconds())
+		probeStarted = failure.probe.started
 	}
-	i.logf("codex home unavailable home=%q reason=%s snapshot_rows=%d scan_ms=%d probe_ms=%d refresh_ms=%d suppressed=%d holder=%s held_ms=%d",
-		home, failure.reason, rows, scanMS, probeMS, refreshMS, suppressed, firstNonEmpty(failure.holder, "-"), failure.held.Milliseconds())
+	i.logf("%s", codexhome.UnavailableLogLine(codexhome.NewUnavailableLogInfo(
+		home, failure.reason, failure.holder, failure.held, rows, suppressed, now,
+		scanStarted, probeStarted, refreshStarted,
+	)))
 }
 
 // codexHomeStalled reports whether home already has a scan or probe that overran its wait
 // budget and has not completed yet.
 func (n *Node) codexHomeStalled(home string) bool {
-	if n == nil || n.codices == nil || home == "" {
-		return false
-	}
-	return n.codices.index.stalled(home)
+	return n != nil && n.codices != nil && home != "" && n.codices.index.stalled(home)
 }
 
 // codexHomeKnownAbsent reports whether a fresh bounded scan already confirmed home does not exist.
@@ -388,16 +317,14 @@ func (n *Node) codexHomeKnownAbsent(home string) bool {
 
 // codexHomeOf returns the registered home for id, falling back to the node's default Codex home.
 func (n *Node) codexHomeOf(id string) string {
-	if src, ok := n.codexSource(id); ok && src.home != "" {
-		return src.home
-	}
-	return n.codexHome()
+	src, _ := n.codexSource(id)
+	return firstNonEmpty(src.home, n.codexHome())
 }
 
 // A live pane is decorated before the history rows, sometimes between host refreshes.
 // Do not re-enter a filesystem read that is stalled or held by an unverified reader.
 // A usable rollout snapshot defers pane decoration while keeping history available.
-func (n *Node) liveCodexHomeReady(id string, deadline time.Time, pass *codexListPass) bool {
+func (n *Node) liveCodexHomeReady(id string, deadline time.Time, pass *rolloutRound) bool {
 	src, ok := n.codexSource(id)
 	if !ok {
 		// A pane can already have its own transcript before its home is in
@@ -494,11 +421,11 @@ func (i *codexHomeIndex) scan(home string, deadline time.Time, fn func(*codexHom
 		i.homes[home] = s
 	}
 	now := time.Now()
-	scanWait := i.scanBudgetLocked()
+	scanWait := codexhome.Budget(i.scanWait, codexhome.DefaultScanWait)
 	if p := i.probes[home]; p != nil {
-		reason := codexHomeProbeRunning
+		reason := codexhome.ReasonProbeRunning
 		if now.Sub(p.started) >= scanWait {
-			reason = codexHomeStall
+			reason = codexhome.ReasonStall
 		}
 		i.mu.Unlock()
 		return false, false, codexHomeFailure{reason: reason, probe: p}
@@ -506,7 +433,7 @@ func (i *codexHomeIndex) scan(home string, deadline time.Time, fn func(*codexHom
 	if now.Before(s.fresh) {
 		ok, absent := s.ok, s.absent
 		i.mu.Unlock()
-		return ok, absent, codexCompletedHomeFailure(ok)
+		return ok, absent, codexHomeFailure{reason: codexhome.CompletedReason(ok)}
 	}
 	var firstTitles <-chan struct{}
 	if s.run == nil {
@@ -514,7 +441,7 @@ func (i *codexHomeIndex) scan(home string, deadline time.Time, fn func(*codexHom
 		case codexHomeScanSlots <- struct{}{}:
 		default:
 			i.mu.Unlock()
-			return false, false, codexHomeFailure{reason: codexHomeWorkerSlotsBusy}
+			return false, false, codexHomeFailure{reason: codexhome.ReasonWorkerSlotsBusy}
 		}
 		prevMisses := s.misses
 		run := &codexHomeRun{done: make(chan struct{}), started: now}
@@ -528,18 +455,10 @@ func (i *codexHomeIndex) scan(home string, deadline time.Time, fn func(*codexHom
 			run.ok = ok
 			run.absent = absent
 			i.mu.Lock()
-			if ok && freshFor > 0 {
-				if absent {
-					s.misses = prevMisses + 1
-				} else {
-					s.misses = 0
-				}
-				s.fresh = time.Now().Add(freshFor)
-			} else {
-				// Never cache failed scans as fresh: a transient error must recover on the next bounded scan.
-				s.fresh = time.Time{}
-				s.misses = 0
-			}
+			// The cache-transition rule lives in codexhome (W9-A5a).
+			completion := codexhome.ApplyScanResult(ok, absent, freshFor, prevMisses, time.Now())
+			s.fresh = completion.FreshUntil
+			s.misses = completion.Misses
 			s.ok = ok
 			s.absent = absent
 			if s.run == run {
@@ -552,46 +471,25 @@ func (i *codexHomeIndex) scan(home string, deadline time.Time, fn func(*codexHom
 	run := s.run
 	i.mu.Unlock()
 	if !localpath.WaitWithin(run.done, run.started, deadline, scanWait) {
-		return false, false, codexHomeFailure{reason: codexHomeWaitFailure(run, deadline, scanWait), scan: run}
+		return false, false, codexHomeFailure{reason: codexhome.WaitReason(run.started, deadline, scanWait), scan: run}
 	}
 	// The caller that started a cold scan can see its initial title within the same
 	// budget. This wait never changes the verified home result.
 	if firstTitles != nil {
 		localpath.WaitWithin(firstTitles, run.started, deadline, scanWait)
 	}
-	return run.ok, run.absent, codexCompletedHomeFailure(run.ok)
-}
-
-func codexCompletedHomeFailure(ok bool) codexHomeFailure {
-	if !ok {
-		return codexHomeFailure{reason: codexHomeError}
-	}
-	return codexHomeFailure{}
-}
-
-func codexHomeWaitFailure(run *codexHomeRun, deadline time.Time, scanWait time.Duration) string {
-	if deadline.Before(run.started.Add(scanWait)) {
-		return codexHomeListBudgetSpent
-	}
-	return codexHomeStall
-}
-
-func (i *codexHomeIndex) scanBudgetLocked() time.Duration {
-	if i.scanWait > 0 {
-		return i.scanWait
-	}
-	return codexHomeScanWait
+	return run.ok, run.absent, codexHomeFailure{reason: codexhome.CompletedReason(run.ok)}
 }
 
 func (i *codexHomeIndex) stalled(home string) bool {
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	scanWait := i.scanBudgetLocked()
+	scanWait := codexhome.Budget(i.scanWait, codexhome.DefaultScanWait)
 	now := time.Now()
-	if s := i.homes[home]; s != nil && s.run != nil && now.Sub(s.run.started) >= scanWait {
+	if s := i.homes[home]; s != nil && s.run != nil && codexhome.Overdue(s.run.started, now, scanWait) {
 		return true
 	}
-	if p := i.probes[home]; p != nil && now.Sub(p.started) >= scanWait {
+	if p := i.probes[home]; p != nil && codexhome.Overdue(p.started, now, scanWait) {
 		return true
 	}
 	return false
@@ -607,15 +505,15 @@ func (i *codexHomeIndex) probe(home string, deadline time.Time, fn func() []stri
 
 func (i *codexHomeIndex) probeWithFailure(home string, deadline time.Time, fn func() []string) ([]string, codexHomeFailure) {
 	i.mu.Lock()
-	scanWait := i.scanBudgetLocked()
+	scanWait := codexhome.Budget(i.scanWait, codexhome.DefaultScanWait)
 	if s := i.homes[home]; s != nil && s.run != nil {
 		run := s.run
 		i.mu.Unlock()
 		if !localpath.WaitWithin(run.done, run.started, deadline, scanWait) {
-			return nil, codexHomeFailure{reason: codexHomeWaitFailure(run, deadline, scanWait), scan: run}
+			return nil, codexHomeFailure{reason: codexhome.WaitReason(run.started, deadline, scanWait), scan: run}
 		}
 		if !run.ok {
-			return nil, codexHomeFailure{reason: codexHomeError}
+			return nil, codexHomeFailure{reason: codexhome.ReasonError}
 		}
 		i.mu.Lock()
 	}
@@ -623,9 +521,9 @@ func (i *codexHomeIndex) probeWithFailure(home string, deadline time.Time, fn fu
 		i.probes = make(map[string]*codexHomeRun)
 	}
 	if p := i.probes[home]; p != nil {
-		reason := codexHomeProbeRunning
+		reason := codexhome.ReasonProbeRunning
 		if time.Since(p.started) >= scanWait {
-			reason = codexHomeStall
+			reason = codexhome.ReasonStall
 		}
 		i.mu.Unlock()
 		return nil, codexHomeFailure{reason: reason, probe: p}
@@ -634,7 +532,7 @@ func (i *codexHomeIndex) probeWithFailure(home string, deadline time.Time, fn fu
 	case codexHomeScanSlots <- struct{}{}:
 	default:
 		i.mu.Unlock()
-		return nil, codexHomeFailure{reason: codexHomeWorkerSlotsBusy}
+		return nil, codexHomeFailure{reason: codexhome.ReasonWorkerSlotsBusy}
 	}
 	run := &codexHomeRun{done: make(chan struct{}), started: time.Now()}
 	i.probes[home] = run
@@ -651,82 +549,175 @@ func (i *codexHomeIndex) probeWithFailure(home string, deadline time.Time, fn fu
 		i.mu.Unlock()
 	}()
 	if !localpath.WaitWithin(run.done, run.started, deadline, scanWait) {
-		return nil, codexHomeFailure{reason: codexHomeWaitFailure(run, deadline, scanWait), probe: run}
+		return nil, codexHomeFailure{reason: codexhome.WaitReason(run.started, deadline, scanWait), probe: run}
 	}
 	return out, codexHomeFailure{}
-}
-
-func waitCodexScan(done <-chan struct{}, started, deadline time.Time) bool {
-	return localpath.WaitWithin(done, started, deadline, codexHomeScanWait)
 }
 
 // A home which is slow to scan retains the identity and context the node last confirmed.
 // Historical display data stays separate from current ownership and operation authority.
 func (n *Node) unavailableCodexRow(s proto.Session) proto.Session {
-	row := proto.Session{
-		SessionID: s.SessionID, Agent: s.Agent, AgentName: s.AgentName, AgentSurface: s.AgentSurface,
-		Title: s.Title, Cwd: s.Cwd, WorkspaceCwd: s.WorkspaceCwd, RepoRoot: s.RepoRoot, Worktree: s.Worktree,
-		Branch: s.Branch, Model: s.Model, Effort: s.Effort, UpdatedAt: s.UpdatedAt, Rev: s.Rev,
-		ContextTokens: s.ContextTokens, ContextWindow: s.ContextWindow,
-		// A scan gap is not consumption; keep the last confirmed native queue for reloads.
-		Queued: s.Queued, QueuedRelayed: s.QueuedRelayed,
-		SourceKind: s.SourceKind, SourceInstanceID: s.SourceInstanceID, SourceThreadID: s.SourceThreadID,
-		ParentThreadID: s.ParentThreadID, ParentSessionID: s.ParentSessionID, RootSessionID: s.RootSessionID,
-		IsSubagent: s.IsSubagent, Status: proto.StatusUnknown, Capabilities: &proto.SessionCapabilities{},
-	}
-	if withdrawn := n.withdrawnQueuedIDs(s.SessionID); len(withdrawn) > 0 {
-		row.SetWithdrawnQueuedIDs(withdrawn)
-	} else if len(s.WithdrawnQueuedIDs()) > 0 {
-		row.SetWithdrawnQueuedIDs(s.WithdrawnQueuedIDs())
-	}
-	// A history gap does not remove a live native pane. Only a healthy row for the
-	// same pane can retain its controls; a failed revalidation removes that evidence.
-	if agent, live := n.agent(s.SessionID); live && agent.Agent == "codex" && s.PaneID != "" && s.PaneID == agent.PaneID {
-		kind := host.ParsePane(agent.PaneID).Kind
-		if kind == host.Herdr || kind == host.HerdrCore {
-			row.PaneID, row.TabID, row.WorkspaceID = agent.PaneID, agent.TabID, agent.WorkspaceID
-			row.Status = s.Status
-			if agent.AgentStatus != "" {
-				row.Status = agent.AgentStatus
+	var ownerThread remoteThread
+	row := codexhome.UnavailableRow(s, codexhome.NewRowPorts(
+		func(id string) (codexhome.AgentSnapshot, bool) {
+			agent, live := n.agent(id)
+			return codexhome.NewAgentSnapshot(agent.Agent, agent.PaneID, agent.TabID, agent.WorkspaceID, agent.AgentStatus), live
+		},
+		func(id string) (codexhome.OwnerSnapshot, bool) {
+			owner, thread, err := n.codexOwner(id)
+			if err != nil {
+				return codexhome.OwnerSnapshot{}, false
 			}
-			row.Capabilities = nativeCodexPaneCapabilities()
-		}
-	}
-	// History I/O and a live turn are separate sources. A unique connected owner
-	// still knows the current turn even when its rollout directory cannot be read.
-	// Operation authority comes from that owner, never from the cached capabilities.
-	if owner, thread, err := n.codexOwner(s.SessionID); err == nil {
-		row.SourceKind, row.SourceInstanceID, row.Status, row.Attached = "codex_app_server", owner.spec.ID, thread.status, thread.joined
-		row.Capabilities = &proto.SessionCapabilities{Read: true,
-			Send: thread.parent == "", Attach: thread.parent == "",
-			Approve: thread.joined, Interrupt: thread.turn != "" && thread.parent == ""}
-		row.Capabilities.QueueEdit, row.Capabilities.QueueSendNow = ownerQueueControls(owner, thread)
-		if agent, pane := n.agent(s.SessionID); thread.parent == "" && (!pane || agent.Agent != "codex" || thread.joined) {
-			row.Capabilities.Model = proto.Bool(true)
-		}
-		if thread.title != "" {
-			row.Title = thread.title
-		}
-		if thread.cwd != "" {
-			row.Cwd = thread.cwd
-		}
-		if thread.model != "" {
-			row.Model = thread.model
-		}
-		if thread.effort != "" {
-			row.Effort = thread.effort
-		}
-		row.ParentThreadID = firstNonEmpty(thread.parent, row.ParentThreadID)
-	}
-	// Preserve explicit queue denials without restoring cached operation authority.
-	// A missing flag enables legacy client defaults; current owner flags take precedence.
-	if s.Capabilities != nil {
-		if row.Capabilities.QueueEdit == nil && s.Capabilities.QueueEdit != nil && !*s.Capabilities.QueueEdit {
-			row.Capabilities.QueueEdit = s.Capabilities.QueueEdit
-		}
-		if row.Capabilities.QueueSendNow == nil && s.Capabilities.QueueSendNow != nil && !*s.Capabilities.QueueSendNow {
-			row.Capabilities.QueueSendNow = s.Capabilities.QueueSendNow
-		}
-	}
+			ownerThread = thread
+			edit, sendNow := ownerQueueControls(owner, thread)
+			return codexhome.NewOwnerSnapshot(owner.spec.ID, thread.status, thread.parent, thread.turn,
+				thread.title, thread.cwd, thread.model, thread.effort, thread.joined, edit, sendNow), true
+		},
+		n.withdrawnQueuedIDs,
+		nativeCodexPaneCapabilities,
+	))
+	row.Plan = s.Plan
+	ownerThread.checklist.Apply(&row, time.Time{})
 	return row
+}
+
+// codexCLI is Codex in a terminal. Its own threads and app-servers are listed by codexSessionsIn.
+type codexCLI struct{ plainCLI }
+
+func (c codexCLI) owner(m paneSend) paneOwner {
+	return codexSend{paneSend: m, waitsForPaste: c.n.codexPaste.Waits}
+}
+func (codexCLI) live(r *listedPane) liveRow                 { return &codexPaneRow{listedPane: r} }
+func (codexCLI) resumable() bool                            { return true }
+func (codexCLI) restored(s *proto.Session, st sessionState) { showReadonlyAsPlan(s, st) }
+func (c codexCLI) toolLoop(s *proto.Session, pass *listRound) {
+	s.ToolLoop = c.n.toolLoopOfIn(s.SessionID, pass)
+}
+
+func (c codexCLI) contextSources(s *proto.Session, detail bool) (profile, transcriptPath string, tools, deferred []string) {
+	if detail {
+		transcriptPath = c.n.transcriptPath(s.SessionID)
+	}
+	return c.n.codexHomeOf(s.SessionID), transcriptPath, nil, nil
+}
+
+// codexPaneRow is the row of a live Codex pane, of the thread in home.
+type codexPaneRow struct {
+	*listedPane
+	home string
+}
+
+// status waits for the home first: a turn may start meanwhile.
+func (r *codexPaneRow) status() bool {
+	if r.n.codices != nil && !isCodexWaitID(r.id) {
+		r.home = r.n.codexHomeOf(r.id)
+	}
+	if r.home != "" && (r.pane.Kind == host.Herdr || r.pane.Kind == host.HerdrCore) && !r.n.liveCodexHomeReady(r.id, r.deadline, r.pass.rolloutFacts()) {
+		return r.lastKnown()
+	}
+	return r.listedPane.status()
+}
+
+func (r *codexPaneRow) identify() bool {
+	n, s := r.n, &r.s
+	if isCodexWaitID(r.id) { // opened with no first message: no thread, no transcript yet (codex_waiting.go)
+		n.placeIn(s, r.a)
+		codexWaitRow(s, r.a)
+		if w := n.panes.View().WaitByID(r.id); w != nil {
+			s.UpdatedAt = w.Began().UTC()
+			if w.Manual() && s.HerdrTabName() != "" {
+				s.Title = s.HerdrTabName()
+			}
+		}
+		n.decorateIn(s, r.pass)
+		return false
+	}
+	title, ok := n.codexTitleIn(r.id, r.pass.rolloutFacts())
+	if !ok {
+		return r.lastKnown()
+	}
+	if r.pane.Kind != host.Botmux {
+		s.Title = title                                     // the terminal title is "dots | codex | Ready"
+		s.CodexRoute, s.CodexRouteNote = n.codexRoute(r.id) // codex_daemon.go
+	} else if title != "" {
+		s.Title = title
+	}
+	return true
+}
+
+func (r *codexPaneRow) placed() bool {
+	if r.s.Status == proto.StatusWorking && r.n.codexTurnOverIn(r.id, time.Now(), r.pass) {
+		r.s.Status = proto.StatusDone
+	}
+	return r.readable()
+}
+
+func (r *codexPaneRow) readable() bool {
+	if r.home != "" && r.pass.rolloutFacts().homeUnavailable(r.home) {
+		return r.lastKnown()
+	}
+	return true
+}
+
+// lastKnown makes the row what the node last knew of the thread: its home cannot be read in this rebuild.
+func (r *codexPaneRow) lastKnown() (more bool) {
+	last, ok := r.n.lastCodexRow(r.id)
+	if !ok {
+		last = proto.Session{SessionID: r.id, Agent: r.a.Agent, Cwd: r.s.Cwd, Title: r.a.Title}
+	}
+	r.s = r.n.unavailableCodexRow(last)
+	r.pass.codexFacts().markRowUnavailable(r.id)
+	return false
+}
+
+func (r *codexPaneRow) dialog(string) string {
+	if !codexask.RestingPane(r.pane, r.s.Status) {
+		return ""
+	}
+	r.watched = true
+	return r.n.restingDialogOn(r.id, r.a.PaneID, true)
+}
+
+// settled shows what the thread's app-server suggests to send next.
+func (r *codexPaneRow) settled() {
+	if s := &r.s; nodeassistant.CodexAppServerSuggestionEligible(s.Suggestion, s.CodexRoute, codexRouteAppServer, s.Status) {
+		if s.Suggestion = r.n.suggests.Text(r.id); s.Suggestion == "" && r.n.suggests.Pending(r.id) {
+			s.SetNativeSuggestionPending(true)
+		}
+	}
+}
+
+func (r *codexPaneRow) said(m quickMeta) (title, model string) { return "", m.model }
+func (r *codexPaneRow) modes()                                 {} // merge puts them, with the owner's
+
+func (r *codexPaneRow) workingOverBlocked(ctx context.Context, since time.Time) bool {
+	return r.n.codexRolloutWorkingOverBlocked(ctx, r.id, r.a.PaneID, r.path, r.meta, since, r.now)
+}
+
+func (r *codexPaneRow) merge() {
+	if o := r.n.codexHook(r.id); o.pane == r.a.PaneID && r.pane.Kind != host.Botmux {
+		if _, _, err := r.n.codexOwner(r.id); err == errCodexNoOwner {
+			o.apply(&r.s, r.meta)
+		}
+	}
+	r.n.codexPaneControls(&r.s, r.meta)
+	r.introducedAs(r.id)
+}
+
+func (r *codexPaneRow) archived() bool {
+	facts := r.pass.codexFacts()
+	return !facts.rowUnavailable(r.id) && r.n.codexSessionArchived(r.id, facts)
+}
+
+func (r *codexPaneRow) decorated() {
+	// A node restart loses in-memory picks. Only a native model change in this
+	// terminal's rollout can supersede its launch choice, never a reply's model.
+	if s, at := &r.s, r.meta.codexModelSwitchAt; s.CodexRoute == codexRouteTerminal && s.RequestedModel != nil &&
+		!at.IsZero() && s.Model == r.meta.model && s.Model != *s.RequestedModel {
+		if st, ok := r.n.state.personaStart(r.id); ok && !at.Before(st.StartedAt) {
+			model := r.meta.model
+			s.RequestedModel = &model
+		}
+	}
+	r.pass.codexFacts().keepLiveRow(r.s)
 }

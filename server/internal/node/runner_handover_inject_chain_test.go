@@ -22,7 +22,7 @@ import (
 // generation back with TakeBack (which does not run the Verify hook), the runner and conversation are fully
 // recovered, and a new turn reaches the same CLI. All data is synthetic and local.
 func TestVerifyInjectionRollsBackAndRecovers(t *testing.T) {
-	t.Setenv(handoverVerifyFaultEnv, "1")
+	t.Setenv(handover.VerifyFaultEnv, "1")
 	resetRunnerHandover(t)
 	dir, err := os.MkdirTemp("", "handover-")
 	if err != nil {
@@ -39,20 +39,20 @@ func TestVerifyInjectionRollsBackAndRecovers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p.runner == nil {
+	if p.RunnerProc() == nil {
 		t.Fatal("the synthetic conversation is not runner-hosted")
 	}
 	a.n.mu.Lock()
 	a.n.processes.Register(id, "", p)
 	a.n.mu.Unlock()
-	if err := p.control(ctx, map[string]any{"subtype": "set_permission_mode", "mode": "default"}); err != nil {
+	if err := p.Control(ctx, map[string]any{"subtype": "set_permission_mode", "mode": "default"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := p.stdin.Write([]byte(`{"type":"user"}` + "\n")); err != nil {
+	if _, err := nowOf(p).Stdin.Write([]byte(`{"type":"user"}` + "\n")); err != nil {
 		t.Fatal(err)
 	}
 	cliWait(t, "first turn answered on the old image", func() bool { return deltaHellos(a) >= 1 })
-	meta := p.runner.meta
+	meta := p.RunnerProc().Meta()
 
 	runnerHandover.Lock()
 	runnerHandover.dataDir = dir
@@ -60,7 +60,7 @@ func TestVerifyInjectionRollsBackAndRecovers(t *testing.T) {
 	if err := recordHotCommit(dir, "u-fault", "v2", "v1"); err != nil {
 		t.Fatal(err)
 	}
-	recordRunnersOnce(a.n.keeper)
+	recordRunnersOnce(a.n.keeper())
 	exitHot(t, a, "u-fault")
 
 	store := handover.NewStore(runnerHandoverStoreDir(dir))
@@ -86,7 +86,7 @@ func TestVerifyInjectionRollsBackAndRecovers(t *testing.T) {
 	if br == nil || br.Outcome != sessionhost.OutcomeRolledBack || br.FailedStage != sessionhost.StageVerify {
 		t.Fatalf("the injected mismatch must roll the Resume back at Verify: %+v", br)
 	}
-	if !strings.Contains(br.Cause, handoverVerifyFaultEnv) {
+	if !strings.Contains(br.Cause, handover.VerifyFaultEnv) {
 		t.Fatalf("the rollback cause %q does not name the injection switch", br.Cause)
 	}
 	if err := runnerHandoverConfirmable("v2"); !errors.Is(err, errRunnerHandoverIncomplete) {
@@ -100,9 +100,9 @@ func TestVerifyInjectionRollsBackAndRecovers(t *testing.T) {
 	c := residentFixture(t, dir, "v1")
 	adoptOrReclaimRunnersIn(ctx, dir, "v1", func(string, ...any) {})
 	c.n.installRunnerAdoptions()
-	again := c.n.keeper.adopt(c.n)
+	again := c.n.keeper().adopt(c.n)
 	c.n.resumeAssistants(again)
-	if len(again) != 1 || again[0].id != id {
+	if len(again) != 1 || again[0].ID() != id {
 		t.Fatalf("the restored image adopted %v, want the synthetic conversation %s", again, id)
 	}
 	cr := c.n.handoverReport()
@@ -114,14 +114,14 @@ func TestVerifyInjectionRollsBackAndRecovers(t *testing.T) {
 		t.Fatalf("the TakeBack must commit generation 1 after recovery: %d", committed)
 	}
 	q := again[0]
-	if _, err := q.stdin.Write([]byte(`{"type":"user"}` + "\n")); err != nil {
+	if _, err := nowOf(q).Stdin.Write([]byte(`{"type":"user"}` + "\n")); err != nil {
 		t.Fatal(err)
 	}
 	cliWait(t, "a turn through the restored image", func() bool { return deltaHellos(c) >= 1 })
 
-	q.stop()
+	q.Stop()
 	select {
-	case <-q.exited:
+	case <-q.Exited():
 	case <-ctx.Done():
 		t.Fatal("the recovered conversation did not stop")
 	}

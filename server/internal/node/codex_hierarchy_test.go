@@ -1,66 +1,18 @@
+//go:build !node_shard || node_codex
+
 package node
 
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
-	"syscall"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func TestCodexProjectRootRealWorktrees(t *testing.T) {
-	base := t.TempDir()
-	repo := filepath.Join(base, "one", "project")
-	if err := os.MkdirAll(repo, 0700); err != nil {
-		t.Fatal(err)
-	}
-	run := func(dir string, args ...string) {
-		t.Helper()
-		if out, err := git(context.Background(), dir, args...); err != nil {
-			t.Fatalf("git %v: %s %v", args, out, err)
-		}
-	}
-	run(repo, "init")
-	run(repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "Initial")
-	cache := map[string]string{}
-	for _, name := range []string{"tree-one", "tree-two"} {
-		tree := filepath.Join(base, name)
-		run(repo, "worktree", "add", "--detach", tree)
-		nested := filepath.Join(tree, "src")
-		if err := os.Mkdir(nested, 0700); err != nil {
-			t.Fatal(err)
-		}
-		if got := codexProjectRoot(nested, cache); got != realPath(repo) {
-			t.Fatalf("%s root=%s", tree, got)
-		}
-	}
-	other := filepath.Join(base, "two", "project")
-	if err := os.MkdirAll(other, 0700); err != nil {
-		t.Fatal(err)
-	}
-	run(other, "init")
-	if got := codexProjectRoot(other, cache); got == codexProjectRoot(repo, cache) {
-		t.Fatal("same basename merged independent repositories")
-	}
-	t.Run("symlink", func(t *testing.T) {
-		alias := filepath.Join(base, "alias")
-		if err := os.Symlink(repo, alias); err != nil {
-			if runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(1314)) {
-				t.Skip("Windows symlink creation requires Developer Mode or the symlink privilege")
-			}
-			t.Fatal(err)
-		}
-		if codexProjectRoot(alias, cache) != realPath(repo) {
-			t.Fatal("symlink did not resolve")
-		}
-	})
-}
 
 func TestCodexHistoricalHierarchyWithoutDesktop(t *testing.T) {
 	n := remoteTestNode(t)
@@ -109,7 +61,7 @@ func TestCodexHistoricalHierarchyWithoutDesktop(t *testing.T) {
 	}
 	otherHome := canonicalCodexHome(t.TempDir(), n.home)
 	s := proto.Session{Capabilities: &proto.SessionCapabilities{}, ParentThreadID: ids[0]}
-	n.decorateCodexSession(&s, codexSource{home: otherHome}, n.codexInventory().LegacyHome, map[string]string{})
+	n.decorateCodexSessionIn(&s, codexSource{home: otherHome}, n.codexInventory().LegacyHome, map[string]string{}, nil)
 	if s.ParentSessionID == root.SessionID {
 		t.Fatal("cross-home parent collision")
 	}
@@ -145,10 +97,10 @@ func TestCodexListLeavesOutGuardianReviews(t *testing.T) {
 				}
 				n.registerCodex(home, id, path)
 			}
-			if o := readCodexOrigin(filepath.Join(home, review+".jsonl")); !o.guardian || !o.sub {
+			if o := readCodexOriginIn(filepath.Join(home, review+".jsonl"), nil); !o.guardian || !o.sub {
 				t.Fatalf("guardian origin = %+v", o)
 			}
-			if o := readCodexOrigin(filepath.Join(home, spawned+".jsonl")); o.guardian || o.parent != chat {
+			if o := readCodexOriginIn(filepath.Join(home, spawned+".jsonl"), nil); o.guardian || o.parent != chat {
 				t.Fatalf("thread_spawn origin = %+v", o)
 			}
 			list := n.codexSessions(map[string]bool{})
@@ -166,42 +118,15 @@ func TestCodexListLeavesOutGuardianReviews(t *testing.T) {
 	}
 }
 
-func TestCodexHierarchyCycleTerminates(t *testing.T) {
-	list := []proto.Session{{SessionID: "a", ParentSessionID: "b", IsSubagent: true}, {SessionID: "b", ParentSessionID: "a", IsSubagent: true}}
-	resolveCodexHierarchy(list)
-	for _, s := range list {
-		if s.RootSessionID != "" {
-			t.Fatalf("cycle has root: %+v", s)
-		}
-	}
-}
-
 // A sub-Agent takes its root's whole place: a Codex CLI's sub-Agent (no pane, no place of its own) under a root in a
 // home space tab says it is in the home space, and one placed elsewhere loses its own role and parent with its space.
-func TestCodexSubagentTakesItsRootsSpaceRole(t *testing.T) {
-	list := []proto.Session{
-		{SessionID: "root", SpaceKind: "herdr", SpaceID: "w3", SpaceName: homeSpaceLabel, SpaceIndex: 3, SpaceRole: proto.SessionSpaceHome},
-		{SessionID: "sub", ParentSessionID: "root", IsSubagent: true},
-		{SessionID: "other", SpaceKind: "orca", SpaceID: "child", SpaceName: "child", ParentSpaceID: "parent"},
-		{SessionID: "placed", ParentSessionID: "other", IsSubagent: true, SpaceKind: "herdr", SpaceID: "w3",
-			SpaceName: homeSpaceLabel, SpaceRole: proto.SessionSpaceHome, ParentSpaceID: "w0"},
-	}
-	resolveCodexHierarchy(list)
-	if s := list[1]; s.SpaceID != "w3" || s.SpaceName != homeSpaceLabel || s.SpaceRole != proto.SessionSpaceHome {
-		t.Errorf("sub-Agent of a root in the home space: %q %q role %q", s.SpaceID, s.SpaceName, s.SpaceRole.PaneSpaceRole())
-	}
-	if s := list[3]; s.SpaceID != "child" || s.SpaceRole != proto.SessionSpaceOrdinary || s.ParentSpaceID != "parent" {
-		t.Errorf("sub-Agent of a root elsewhere: %q under %q role %q", s.SpaceID, s.ParentSpaceID, s.SpaceRole.PaneSpaceRole())
-	}
-}
-
 func TestCodexDesktopProjectsSharingDirectoryKeepTheirAssignments(t *testing.T) {
 	n := &Node{}
 	home := t.TempDir()
 	root := t.TempDir()
 	state := map[string]any{
 		"thread-project-assignments": map[string]any{"a": map[string]string{"projectId": "p1"}, "b": map[string]string{"projectId": "p2"}},
-		"local-projects":             map[string]any{"p1": codexAppProject{Name: "One", RootPaths: []string{root}}, "p2": codexAppProject{Name: "Two", RootPaths: []string{root}}},
+		"local-projects":             map[string]any{"p1": appdb.NewCodexAppProject("One", []string{root}), "p2": appdb.NewCodexAppProject("Two", []string{root})},
 	}
 	raw, err := json.Marshal(state)
 	if err != nil {
@@ -217,8 +142,8 @@ func TestCodexDesktopProjectsSharingDirectoryKeepTheirAssignments(t *testing.T) 
 	a := proto.Session{Capabilities: &proto.SessionCapabilities{}}
 	b := proto.Session{Capabilities: &proto.SessionCapabilities{}}
 	cache := map[string]string{}
-	n.decorateCodexSession(&a, codexSource{home: home, thread: "a", path: path}, home, cache)
-	n.decorateCodexSession(&b, codexSource{home: home, thread: "b", path: path}, home, cache)
+	n.decorateCodexSessionIn(&a, codexSource{home: home, thread: "a", path: path}, home, cache, nil)
+	n.decorateCodexSessionIn(&b, codexSource{home: home, thread: "b", path: path}, home, cache, nil)
 	if a.SpaceID != codexDesktopProjectID(home, "p1") || b.SpaceID != codexDesktopProjectID(home, "p2") ||
 		a.RepoRoot != realPath(root) || b.RepoRoot != a.RepoRoot || a.SpaceName != "One" || b.SpaceName != "Two" {
 		t.Fatalf("duplicate projects: %+v %+v", a, b)
@@ -233,7 +158,7 @@ func TestCodexRootMetadataSurvivesMissingIntermediate(t *testing.T) {
 	}
 	n := &Node{}
 	child := proto.Session{SessionID: "child", Capabilities: &proto.SessionCapabilities{}}
-	n.decorateCodexSession(&child, codexSource{home: home, thread: "child", path: path}, home, map[string]string{})
+	n.decorateCodexSessionIn(&child, codexSource{home: home, thread: "child", path: path}, home, map[string]string{}, nil)
 	list := []proto.Session{{SessionID: "root", SpaceID: "project", RepoRoot: "/work/project"}, child}
 	resolveCodexHierarchy(list)
 	if !list[1].IsSubagent || list[1].RootSessionID != "root" || list[1].ParentSessionID != "missing" || list[1].SpaceID != "project" {
@@ -303,7 +228,7 @@ func TestCodexAppChatInNoProjectIsUnderCodexChats(t *testing.T) {
 	state := map[string]any{
 		"projectless-thread-ids":     []string{"chat"},
 		"thread-project-assignments": map[string]any{"assigned": map[string]string{"projectId": "p1"}},
-		"local-projects":             map[string]any{"p1": codexAppProject{Name: "One", RootPaths: []string{root}}},
+		"local-projects":             map[string]any{"p1": appdb.NewCodexAppProject("One", []string{root})},
 	}
 	raw, _ := json.Marshal(state)
 	if err := os.WriteFile(filepath.Join(home, ".codex-global-state.json"), raw, 0o600); err != nil {
@@ -321,7 +246,7 @@ func TestCodexAppChatInNoProjectIsUnderCodexChats(t *testing.T) {
 	assignedPath := meta("assigned", `{"originator":"Codex Desktop","source":"vscode"}`)
 	place := func(thread, path, cwd string) proto.Session {
 		s := proto.Session{SessionID: thread, Cwd: cwd, Capabilities: &proto.SessionCapabilities{}}
-		n.decorateCodexSession(&s, codexSource{home: home, thread: thread, path: path}, home, map[string]string{})
+		n.decorateCodexSessionIn(&s, codexSource{home: home, thread: thread, path: path}, home, map[string]string{}, nil)
 		return s
 	}
 	for _, s := range []proto.Session{place("chat", chatPath, scratch), place("sub", subPath, scratch)} {
@@ -355,11 +280,11 @@ func TestCodexAppProjectsGoByTheAppsNames(t *testing.T) {
 			"renamed": assign("p1"), "chatgpt": assign("p2"), "first": assign("p3"), "second": assign("p4"), "loose": assign("p5"),
 		},
 		"local-projects": map[string]any{
-			"p1": codexAppProject{Name: "Website", RootPaths: []string{renamed}},
-			"p2": codexAppProject{Name: "GenImageX", RootPaths: []string{chatgpt}},
-			"p3": codexAppProject{Name: "Beta", RootPaths: []string{shared}},
-			"p4": codexAppProject{Name: "Alpha", RootPaths: []string{shared + "/"}},
-			"p5": codexAppProject{Name: " ", RootPaths: []string{unnamed}},
+			"p1": appdb.NewCodexAppProject("Website", []string{renamed}),
+			"p2": appdb.NewCodexAppProject("GenImageX", []string{chatgpt}),
+			"p3": appdb.NewCodexAppProject("Beta", []string{shared}),
+			"p4": appdb.NewCodexAppProject("Alpha", []string{shared + "/"}),
+			"p5": appdb.NewCodexAppProject(" ", []string{unnamed}),
 		},
 	}
 	raw, _ := json.Marshal(state)
@@ -378,7 +303,7 @@ func TestCodexAppProjectsGoByTheAppsNames(t *testing.T) {
 			t.Fatal(err)
 		}
 		s := proto.Session{SessionID: c.thread, Cwd: c.cwd, Capabilities: &proto.SessionCapabilities{}}
-		n.decorateCodexSession(&s, codexSource{home: home, thread: c.thread, path: path}, home, map[string]string{})
+		n.decorateCodexSessionIn(&s, codexSource{home: home, thread: c.thread, path: path}, home, map[string]string{}, nil)
 		if s.SpaceID != codexDesktopProjectID(home, c.project) || s.SpaceName != c.want {
 			t.Errorf("%s placed in %q %q, want %q", c.thread, s.SpaceID, s.SpaceName, c.want)
 		}
@@ -406,11 +331,11 @@ func TestCodexAppProjectsAreNumberedInTheAppsOrder(t *testing.T) {
 			"site": assign("p1"), "tools": assign("p2"), "shared": assign("p3"), "chatgpt": assign("p5"),
 		},
 		"local-projects": map[string]any{
-			"p1": codexAppProject{Name: "Site", RootPaths: []string{site}},
-			"p2": codexAppProject{Name: "Tools", RootPaths: []string{tools}},
-			"p3": codexAppProject{Name: "Shared", RootPaths: []string{shared}},
-			"p4": codexAppProject{Name: "Shared too", RootPaths: []string{shared}},
-			"p5": codexAppProject{Name: "GenImageX", RootPaths: []string{chatgpt}},
+			"p1": appdb.NewCodexAppProject("Site", []string{site}),
+			"p2": appdb.NewCodexAppProject("Tools", []string{tools}),
+			"p3": appdb.NewCodexAppProject("Shared", []string{shared}),
+			"p4": appdb.NewCodexAppProject("Shared too", []string{shared}),
+			"p5": appdb.NewCodexAppProject("GenImageX", []string{chatgpt}),
 		},
 		"project-order": []string{"p2", "p1", "gone", "p4", "p3", "p2"},
 	}
@@ -433,7 +358,7 @@ func TestCodexAppProjectsAreNumberedInTheAppsOrder(t *testing.T) {
 			t.Fatal(err)
 		}
 		s := proto.Session{SessionID: c.thread, Cwd: c.cwd, Capabilities: &proto.SessionCapabilities{}}
-		n.decorateCodexSession(&s, codexSource{home: home, thread: c.thread, path: path}, home, map[string]string{})
+		n.decorateCodexSessionIn(&s, codexSource{home: home, thread: c.thread, path: path}, home, map[string]string{}, nil)
 		if s.SpaceIndex != c.want {
 			t.Errorf("%s (%s) numbered %d, want %d", c.thread, s.SpaceName, s.SpaceIndex, c.want)
 		}

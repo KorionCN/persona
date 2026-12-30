@@ -123,7 +123,7 @@ func (b *spaceBackfill) takeLocked(ids []string, far map[string]string) bool {
 			continue
 		}
 		if _, _, leader := parseLeaderRef(id); leader {
-			continue // a task leader's agent: told by its run's directory (leaderSpace), never noted
+			continue // a task leader's agent: told by its links' and run's directories (leaderSpaces), never noted
 		}
 		if b.state == nil {
 			b.state = map[string]fillState{}
@@ -152,18 +152,10 @@ func (b *spaceBackfill) machinesLocked(base []string, id string) []string {
 
 func (s *Service) originMachines(ctx context.Context, ids []string) map[string]string {
 	out := map[string]string{}
-	b := &s.origins
-	b.mu.Lock()
-	if s.originsLocked(ctx) {
-		for _, id := range ids {
-			if o := b.m[id]; o != nil && o.By == originByStart && o.MachineID != "" {
-				out[id] = o.MachineID
-			}
+	for id, o := range s.origins().OfEach(ctx, ids) {
+		if o.ByStart() && o.Machine() != "" {
+			out[id] = s.canonical(o.Machine())
 		}
-	}
-	b.mu.Unlock()
-	for id, m := range out {
-		out[id] = s.canonical(m)
 	}
 	return out
 }

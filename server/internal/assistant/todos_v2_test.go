@@ -13,10 +13,25 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
+	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
+
+// getTodosList is a successful GET /api/v1/todos.
+func getTodosList(t *testing.T, s *Service) *httptest.ResponseRecorder {
+	t.Helper()
+	r := httptest.NewRequest("GET", "/api/v1/todos", nil)
+	r.Header.Set(RoleHeader, "full")
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/todos: code=%d body=%s", w.Code, w.Body.String())
+	}
+	return w
+}
 
 func TestTodosV2SettingsLifecycle(t *testing.T) {
 	s, _, _ := briefService(t, "Prepare the release checklist")
@@ -321,13 +336,7 @@ func TestTodosV2CriticalPathRanking(t *testing.T) {
 
 	getViews := func() map[string]assistantwire.TodoSummary {
 		t.Helper()
-		r := httptest.NewRequest("GET", "/api/v1/todos", nil)
-		r.Header.Set(RoleHeader, "full")
-		w := httptest.NewRecorder()
-		s.ServeHTTP(w, r)
-		if w.Code != http.StatusOK {
-			t.Fatalf("GET /api/v1/todos: code=%d body=%s", w.Code, w.Body.String())
-		}
+		w := getTodosList(t, s)
 		var resp struct {
 			Todos []struct {
 				ID   string                     `json:"id"`
@@ -400,7 +409,7 @@ func TestTodosV2SharedBlockers(t *testing.T) {
 		URL: "https://GitHub.com/Acme/Core/pull/88/?w=1#discussion",
 	})
 	s.todos.todos[prB.ID].PRURL = "https://github.com/acme/core/pull/88/"
-	s.todos.todos[prB.ID].PRStatus = &TodoPRStatus{
+	s.todos.todos[prB.ID].PRStatus = &stages.TodoPRStatus{
 		URL:   "https://github.com/acme/core/pull/88/",
 		State: "open", CheckedAt: now,
 	}
@@ -421,13 +430,7 @@ func TestTodosV2SharedBlockers(t *testing.T) {
 
 	getRawList := func() map[string]json.RawMessage {
 		t.Helper()
-		r := httptest.NewRequest("GET", "/api/v1/todos", nil)
-		r.Header.Set(RoleHeader, "full")
-		w := httptest.NewRecorder()
-		s.ServeHTTP(w, r)
-		if w.Code != http.StatusOK {
-			t.Fatalf("GET /api/v1/todos: code=%d body=%s", w.Code, w.Body.String())
-		}
+		w := getTodosList(t, s)
 		var raw map[string]json.RawMessage
 		if err := json.Unmarshal(w.Body.Bytes(), &raw); err != nil {
 			t.Fatal(err)
@@ -771,11 +774,11 @@ func TestTodosV2RepoGateHTTP(t *testing.T) {
 			ID: blockedID, Title: "Cross-repo feature with CI failure", CreatedAt: now.Add(-4 * time.Minute),
 			UpdatedAt: now.Add(-4 * time.Minute),
 			PRURL:     "https://github.com/org/backend/pull/101",
-			PRStatus: &TodoPRStatus{
+			PRStatus: &stages.TodoPRStatus{
 				URL:   "https://github.com/org/backend/pull/101",
 				State: "open", Review: "approved", Checks: "failure", CheckedAt: now.Add(-time.Minute),
 			},
-			OtherPRs: []TodoPRStatus{
+			OtherPRs: []stages.TodoPRStatus{
 				{
 					URL:   "https://github.com/org/frontend/pull/202",
 					State: "merged", CheckedAt: now,
@@ -790,11 +793,11 @@ func TestTodosV2RepoGateHTTP(t *testing.T) {
 			ID: readyID, Title: "Cross-repo feature all targets ready", CreatedAt: now.Add(-3 * time.Minute),
 			UpdatedAt: now.Add(-3 * time.Minute),
 			PRURL:     "https://github.com/org/api/pull/11",
-			PRStatus: &TodoPRStatus{
+			PRStatus: &stages.TodoPRStatus{
 				URL:   "https://github.com/org/api/pull/11",
 				State: "merged", CheckedAt: now,
 			},
-			OtherPRs: []TodoPRStatus{
+			OtherPRs: []stages.TodoPRStatus{
 				{
 					URL:   "https://github.com/org/web/pull/22",
 					State: "open", Review: "approved", Checks: "success", CheckedAt: now,
@@ -809,7 +812,7 @@ func TestTodosV2RepoGateHTTP(t *testing.T) {
 			ID: refOnlyID, Title: "Research task with reference repo only", CreatedAt: now.Add(-2 * time.Minute),
 			UpdatedAt: now.Add(-2 * time.Minute),
 			PRURL:     "https://github.com/org/upstream-ref/pull/77",
-			PRStatus: &TodoPRStatus{
+			PRStatus: &stages.TodoPRStatus{
 				URL:   "https://github.com/org/upstream-ref/pull/77",
 				State: "open", Checks: "failure", CheckedAt: now,
 			},
@@ -852,13 +855,7 @@ func TestTodosV2RepoGateHTTP(t *testing.T) {
 
 	getTodosRaw := func() map[string]map[string]any {
 		t.Helper()
-		r := httptest.NewRequest("GET", "/api/v1/todos", nil)
-		r.Header.Set(RoleHeader, "full")
-		w := httptest.NewRecorder()
-		s.ServeHTTP(w, r)
-		if w.Code != http.StatusOK {
-			t.Fatalf("GET /api/v1/todos: code=%d body=%s", w.Code, w.Body.String())
-		}
+		w := getTodosList(t, s)
 		var payload struct {
 			Todos []map[string]any `json:"todos"`
 		}
@@ -961,7 +958,7 @@ func TestTodosV2RepoGateHTTP(t *testing.T) {
 			t.Fatalf("bound gate did not keep its structured waiting evidence: %+v", wait)
 		}
 		if len(recheck.waits) != 1 || !reflect.DeepEqual(recheck.waits[0], wait) ||
-			todoClassOf(recheck.views[0]) != todoClassOf(full.views[i]) {
+			projection.ClassOf(recheck.views[0]) != projection.ClassOf(full.views[i]) {
 			t.Fatalf("recheck diverged from the bound gate in the list: %+v", recheck)
 		}
 	}
@@ -1015,7 +1012,7 @@ func TestTodosV2RepoGateUnlinkedTargetNeedsExplicitPR(t *testing.T) {
 		todoID: {
 			ID: todoID, Title: "Target repo bound without explicit links", CreatedAt: now, UpdatedAt: now,
 			PRURL: "https://github.com/org/core/pull/5",
-			PRStatus: &TodoPRStatus{
+			PRStatus: &stages.TodoPRStatus{
 				URL:   "https://github.com/org/core/pull/5",
 				State: "open", Checks: "failure", CheckedAt: now.Add(-time.Hour),
 			},

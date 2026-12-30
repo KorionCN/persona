@@ -50,7 +50,7 @@ func TestCodedPrefersThePlanTasksCode(t *testing.T) {
 
 // Retry is offered for a failed start from a conversation whose code a plain retry can get past.
 func TestRetryHelpsOnlyWhereItCan(t *testing.T) {
-	for _, code := range []string{DirectoryMissing, proto.CodeClaudeNotLoggedIn, proto.CodeCodexNotLoggedIn, proto.CodeLauncherMissing} {
+	for _, code := range []string{DirectoryMissing, proto.CodeDirectoryUnavailable, proto.CodeDirectoryUntypable, proto.CodeClaudeNotLoggedIn, proto.CodeCodexNotLoggedIn, proto.CodeLauncherMissing} {
 		if RetryHelps(true, true, code) {
 			t.Errorf("%s offers Retry", code)
 		}
@@ -111,6 +111,10 @@ func TestTextWordsTheCode(t *testing.T) {
 func TestReadsPassing(t *testing.T) {
 	if !ReadsPassing("rpc: connection reset by peer") || ReadsPassing("directory /x does not exist") || ReadsPassing("the disk is full") {
 		t.Fatal("passing / definite words read wrong")
+	}
+	if !ReadsPermanent("open /usr/local/bin/codex: no such file or directory: connection reset by peer") ||
+		ReadsPermanent("rpc: connection reset by peer") {
+		t.Fatal("permanent words read wrong")
 	}
 }
 
@@ -207,5 +211,53 @@ func TestSignedInAgainOffersRetry(t *testing.T) {
 	}
 	if got := (*Failure)(nil).SignedInAgain(t.Context(), after, "m1", &failedAt); got != nil {
 		t.Fatalf("no start failure: %+v", got)
+	}
+}
+
+func TestAdmissionQueueClaimRecoverableAndExpiry(t *testing.T) {
+	// Ordinary and budget-paused queue claims (special=false, noReplay=false) recover cleanly across restarts.
+	if !AdmissionQueueClaimRecoverable(true, false, false) {
+		t.Fatal("claimed non-special replayable queue entry must be recoverable after restart")
+	}
+	if AdmissionQueueClaimRecoverable(false, false, false) {
+		t.Fatal("unclaimed entry must not be reported as stale claim")
+	}
+	if AdmissionQueueClaimRecoverable(true, true, false) {
+		t.Fatal("specialized queue claim must remain untouched")
+	}
+	if AdmissionQueueClaimRecoverable(true, false, true) {
+		t.Fatal("no-replay queue claim must remain untouched")
+	}
+}
+
+func TestIndependentRetryLeavesPromptsAndSignInToOwner(t *testing.T) {
+	for _, code := range []string{proto.CodeAgentStartStalled, proto.CodeShellWaiting, proto.CodeLauncherMissing, proto.CodeCodexNotLoggedIn, proto.CodeAgyNotLoggedIn,
+		proto.CodeCodexInvalidConfigModel, proto.CodeModelNotOffered, proto.CodeLauncherIncompatible, proto.TurnErrorModelRoute, "readonly_unsupported", "bad_request", "cancelled", "newer_peer_refusal", ""} {
+		if ReviewerCanRetry(code, nil) {
+			t.Errorf("reviewer may repeat %q", code)
+		}
+	}
+	if ReviewerCanRetry("temporarily_unavailable", map[string]string{"reason": "hooks_review"}) || !ReviewerCanRetry("temporarily_unavailable", nil) || !ReviewerCanRetry(proto.TurnErrorUpstreamUnavailable, nil) {
+		t.Fatal("the review boundary lost the distinction between a prompt and a transient failure")
+	}
+}
+
+func TestPlanWaitReceiptFooter(t *testing.T) {
+	ordinary := PlanWaitReceiptFooter("plan_abc123", true)
+	for _, want := range []string{
+		"After the user taps Start, check the task cards or context snapshot for the outcome.",
+		"Ordinary conversations outside Main and direction leaders cannot auto-start writable plans",
+		`task_plan_withdraw(plan_id="plan_abc123", reason=...)`,
+	} {
+		if !strings.Contains(ordinary, want) {
+			t.Fatalf("ordinary footer missing %q:\n%s", want, ordinary)
+		}
+	}
+	privileged := PlanWaitReceiptFooter("plan_xyz789", false)
+	if strings.Contains(privileged, "Ordinary conversations outside Main") {
+		t.Fatalf("non-ordinary footer unexpectedly included ordinary notice:\n%s", privileged)
+	}
+	if !strings.Contains(privileged, `task_plan_withdraw(plan_id="plan_xyz789", reason=...)`) {
+		t.Fatalf("non-ordinary footer missing withdrawal hint:\n%s", privileged)
 	}
 }

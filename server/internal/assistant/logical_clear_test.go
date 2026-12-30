@@ -8,9 +8,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/testkit"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,6 +20,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -47,7 +50,7 @@ func clearTestFixture(t *testing.T, status string, announced bool) (*Service, *d
 		{SessionID: "side-chat", Assistant: true, Cwd: "/home/u/.persona/assistant", Agent: "codex", Launcher: "codex", Status: proto.StatusIdle},
 		{SessionID: "empty-chat", Assistant: true, Cwd: "/home/u/.persona/assistant", Agent: "codex", Launcher: "codex", Model: "test-model", Status: proto.StatusIdle},
 	})
-	s.devs = &logicalDevices{Devices: devices, s: s}
+	s.devs = logicalTestDevices(devices, s)
 	node.call = func(method string, raw json.RawMessage) (any, error) {
 		var p struct {
 			Session string `json:"session_id"`
@@ -698,21 +701,14 @@ func TestDirectionClearFirstContext(t *testing.T) {
 	if status, out := clearTestPost(t, s, "lead-chat", ""); status != http.StatusOK {
 		t.Fatalf("clear HTTP %d: %v", status, out)
 	}
-	s.directions.mu.Lock()
-	if !s.directionsLocked(ctx) {
-		s.directions.mu.Unlock()
-		t.Fatal("direction settings unavailable")
-	}
-	s.directions.m["lead-chat"] = &direction{Notes: "Latest direction instruction"}
-	s.directions.mu.Unlock()
+	editDirections(t, s, func(m map[string]*directionowner.Direction) {
+		m["lead-chat"] = &directionowner.Direction{Notes: "Latest direction instruction"}
+	})
 	s.memoryEntries = &memEntrySource{entries: []proto.AssistantEntry{
 		{Type: "decision", By: "user", Trust: "user_verbatim", Status: "active", Text: "Respect the current decision", At: time.Now(), Scope: proto.AssistantEntryScope{Executor: "assistant", Personal: true}},
 		{Type: "decision", By: "user", Trust: "user_verbatim", Status: "active", Text: "Other project decision", At: time.Now(), Scope: proto.AssistantEntryScope{Executor: "assistant", Project: []string{"other-project"}, Personal: true}},
 	}}
-	s.live.mu.Lock()
-	s.live.snap = &prompts.Snapshot{Tasks: []prompts.SnapshotTask{{Title: "Old cached direction work", Owner: prompts.SnapshotOwner{Origin: "lead-chat"}}}}
-	s.live.at = time.Now()
-	s.live.mu.Unlock()
+	s.live.cache.Publish(&prompts.Snapshot{Tasks: []prompts.SnapshotTask{{Title: "Old cached direction work", Owner: prompts.SnapshotOwner{Origin: "lead-chat"}}}}, nil, false, 0, time.Now())
 	answer, ok, err := s.NodeAnswer(ctx, "server", "assistant.context", json.RawMessage(`{"session_id":"empty-chat","recovery_id":"previous-context"}`))
 	if err != nil || !ok {
 		t.Fatalf("first context: %+v %t %v", answer, ok, err)
@@ -956,7 +952,7 @@ func TestDirectionClearManagedProfileScenario(t *testing.T) {
 func TestPerMessageLauncherStaysInTheManagedProfile(t *testing.T) {
 	ctx := t.Context()
 	r := newProfileRig(t, "side-nopick:gw-key", "side-withpick:gw-key", "lark-chat:gw-key")
-	r.s.originSet(ctx, "server", "lark-chat", OriginLarkAgent, "lark-ext", "lark-ext")
+	r.s.originSet(ctx, "server", "lark-chat", conversationhistory.OriginLarkAgent, "lark-ext", "lark-ext")
 	if res := putPick(t, r.s, "side-withpick", `{"launcher":"gw-key","effort":"high"}`); res.Code != http.StatusOK {
 		t.Fatalf("a pick on gw-key: %d %s", res.Code, res.Body.String())
 	}
@@ -979,8 +975,8 @@ func TestPerMessageLauncherStaysInTheManagedProfile(t *testing.T) {
 func TestLarkConversationKeepsItsManagedProfile(t *testing.T) {
 	ctx := t.Context()
 	r := newProfileRig(t, "lark-orig:gw-key", "larkx-chat:gw-key")
-	r.s.originSet(ctx, "server", "lark-orig", OriginLarkAgent, "lark-ext", "lark-ext")
-	r.s.originSet(ctx, "server", "larkx-chat", OriginChannel, "larkx", "larkx")
+	r.s.originSet(ctx, "server", "lark-orig", conversationhistory.OriginLarkAgent, "lark-ext", "lark-ext")
+	r.s.originSet(ctx, "server", "larkx-chat", conversationhistory.OriginChannel, "larkx", "larkx")
 	setModel(t, r.s, models.PurposeLarkAgent, ModelBinding{Provider: "launcher.claude"})
 	for _, sid := range []string{"lark-orig", "larkx-chat"} {
 		if p, err := r.deliver(t, sid, map[string]any{"client_msg_id": sid}); err != nil || p["launcher"] != "gw-key" {
@@ -989,6 +985,101 @@ func TestLarkConversationKeepsItsManagedProfile(t *testing.T) {
 		if code, out := r.clear(t, sid, "clear-"+sid, i18n.En); code != http.StatusConflict || out["code"] != "segment_clear_ineligible" {
 			t.Fatalf("%s: clear HTTP %d %v, want none for a Lark conversation", sid, code, out)
 		}
+	}
+}
+
+// chatPool is execution pool "chat": its candidate is native claude, or gw-b for the one read after moving is set.
+type chatPool struct{ moving atomic.Bool }
+
+func (*chatPool) LookupNodePool(context.Context, string) (proto.ExecutionPoolID, error) {
+	return "chat", nil
+}
+
+func (p *chatPool) ResolvePurposePool(context.Context, string, string) (proto.ExecutionPoolResolveResult, error) {
+	return proto.ExecutionPoolResolveResult{PoolID: "chat", Kind: proto.ExecutionPoolNode, Machine: "server",
+		Launcher: map[bool]string{false: "claude", true: "gw-b"}[p.moving.Swap(false)], Verdict: proto.CombinationVerdict{Level: proto.CombinationAllowed}}, nil
+}
+
+// What the hub relays to a never-switched main chat or background supervisor on gw-key, and what the owner types to it,
+// keeps gw-key when the default leaves its managed profile: the default, the main chat's pool (also one that moves out
+// after the owner's check) or the supervisor's role fallback while gw-key is unhealthy; a relay with no hub row, too.
+func TestRelaysKeepTheManagedProfile(t *testing.T) {
+	for _, leave := range []string{"default", "pool", "pool moves", "role fallback", "no row"} {
+		t.Run(leave, func(t *testing.T) {
+			ctx, pool, want := t.Context(), &chatPool{}, map[bool]any{false: "gw-key", true: "gw-b"}[leave == "pool moves"]
+			r := newProfileRig(t, "main-chat:gw-key", "bg-sup:gw-key")
+			setSettings(t, r.s, func(cfg *Settings) { cfg.Main, cfg.BackgroundSupervisor = "main-chat", "bg-sup" })
+			switch chat := proto.ExecutionPoolID("chat"); leave {
+			case "pool", "pool moves":
+				r.s.models().SetPoolPort(pool)
+				if err := r.s.models().WriteModelRecord(ctx, models.PurposeMain, modelRecordOf(t, r.s, models.PurposeMain).Revision, ModelBinding{Provider: "launcher.gw-key"}, nil, false, &chat); err != nil {
+					t.Fatal(err)
+				}
+			case "role fallback":
+				setCollaborationRoles(t, r.s, true)
+				var roles struct{ Revision int64 }
+				if g := request(r.s, http.MethodGet, "/api/v1/model-roles", ""); json.Unmarshal(g.Body.Bytes(), &roles) != nil {
+					t.Fatalf("GET the roles: HTTP %d %s", g.Code, g.Body.String())
+				}
+				body := fmt.Sprintf(`{"revision":%d,"candidates":[{"launcher":"gw-key"},{"launcher":"claude"}]}`, roles.Revision)
+				if w := request(r.s, http.MethodPut, "/api/v1/model-roles/supervise", body); w.Code != http.StatusOK {
+					t.Fatalf("PUT the supervisor's role: HTTP %d %s", w.Code, w.Body.String())
+				}
+				r.s.models().RecordHealth(ctx, "server", "gw-key", models.HealthResult{Agent: "claude", Err: "upstream 503", Kind: models.ErrKindOther})
+			default:
+				setModel(t, r.s, "assistant", ModelBinding{Provider: "launcher.claude"})
+			}
+			if leave == "no row" {
+				r.devices.setSessions("server", nil)
+			}
+			for _, sid := range []string{"main-chat", "bg-sup"} {
+				if wake := map[string]any{"text": "wake"}; r.s.a2aHop.A2AAssistantWakeModel(ctx, "server", sid, wake) != nil || wake["launcher"] != nil && wake["launcher"] != "gw-key" {
+					t.Errorf("%s's wake runs on %v, want what it ran", sid, wake["launcher"])
+				}
+				if _, _, err := r.s.sendRelay(ctx, "server", sid, relayMsg{Tool: noticeTool, Text: "Task completed", At: time.Now()}); err != nil {
+					t.Errorf("a notice relayed to %s: %s", sid, rpcCode(err))
+				}
+				if leave == "no row" {
+					continue
+				}
+				pool.moving.Store(leave == "pool moves") // its check reads gw-b, and any later read claude
+				if p, err := r.deliver(t, sid, map[string]any{"client_msg_id": "owner-" + sid}); err != nil || p["launcher"] != want {
+					t.Errorf("the owner's message to %s runs on %v (%v), want %v", sid, p["launcher"], err, want)
+				}
+			}
+		})
+	}
+}
+
+// A conversation on gw-key, which can't run here, passes over a recovery substitute that would leave its managed profile
+// (claude) for the next one configured (gw-b), named in the note; with only claude configured nothing is sent (R3-2).
+func TestRecoverySubstituteKeepsTheManagedProfile(t *testing.T) {
+	r := newProfileRig(t, "side-chat:gw-key", "larkx-chat:gw-key")
+	r.s.originSet(t.Context(), "server", "larkx-chat", conversationhistory.OriginChannel, "larkx", "larkx")
+	putLaunchers(t, r.s, models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw-key", Agent: "claude", BaseURL: "https://gw-key.example", APIKey: profileSecretKey, OwnService: proto.OwnServiceSkip}},
+		models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw-b", Agent: "claude", BaseURL: "https://gw-b.example", APIKey: "example-key"}})
+	f := r.s.hub.(*fakeHub)
+	recovery := func(fallbacks ...string) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.ownServices = map[string]proto.OwnServiceState{"server/claude": {Agent: "claude", Known: true, Own: true}} // gw-key skips it
+		f.hello.Models.LauncherRecovery = map[string]LauncherRecovery{"server": {WaitSeconds: 1, Fallbacks: map[string][]string{"gw-key": fallbacks}}}
+	}
+	recovery("claude", "gw-b")
+	for _, sid := range []string{"side-chat", "larkx-chat"} {
+		ctx, note := models.WithLauncherNote(t.Context())
+		p, err := r.s.SendParams(ctx, SendParams{MachineID: "server", SessionID: sid, Lang: "en", Params: map[string]any{"text": "hi"}})
+		if err != nil || p["launcher"] != "gw-b" || !strings.Contains(*note, "gw-b") || strings.Contains(*note, "claude") {
+			t.Fatalf("%s: runs on %v, note %q (%v), want gw-b", sid, p["launcher"], *note, err)
+		}
+		if p["session_id"] = sid; r.s.call(ctx, "server", DeviceAssistantSend, p, &json.RawMessage{}) != nil || r.refused != 0 {
+			t.Fatalf("%s: the node refused gw-b", sid)
+		}
+	}
+	recovery("claude")
+	_, err := r.s.SendParams(t.Context(), SendParams{MachineID: "server", SessionID: "side-chat", Lang: "en", Params: map[string]any{"text": "hi"}})
+	if want := i18n.T(i18n.En, "assistant-start.launcher_substitute_leaves_profile", i18n.Args{"launcher": "gw-key", "machine": "server", "to": "claude"}); err == nil || err.Error() != want {
+		t.Fatalf("with only claude configured: %v, want %q", err, want)
 	}
 }
 
@@ -1033,7 +1124,7 @@ func TestManagedProfileBoundaryMatrix(t *testing.T) {
 	r := newProfileRig(t, "main-chat:gw-key", "lead-chat:gw-key", "task-chat:gw-key", "side-chat:gw-key", "native-main:claude", "oauth-side:gw-oauth", "switched-side:gw-key")
 	s := r.s
 	setSettings(t, s, func(v *Settings) { v.Main = "main-chat" })
-	s.originSet(ctx, "server", "task-chat", OriginTask, "task-1", "")
+	s.originSet(ctx, "server", "task-chat", conversationhistory.OriginTask, "task-1", "")
 	setModel(t, s, "assistant", ModelBinding{Provider: "launcher.claude"})
 	for _, sid := range []string{"main-chat", "lead-chat", "task-chat"} {
 		if p, err := r.deliver(t, sid, map[string]any{"client_msg_id": "default-" + sid}); err != nil || p["launcher"] != "gw-key" {
@@ -1149,8 +1240,28 @@ func TestDirectionClearFallbackNoticeLanguagesAndSecrets(t *testing.T) {
 		}
 		c, _ := r.d.LogicalConversation(ctx, "server", "lead-chat")
 		op := &db.ConversationSwitch{OperationID: "lost-intent", Phase: "rejected", Error: clearNotLoggedIn, Request: json.RawMessage(`{}`)}
-		if out, err := r.s.directionClearReceipt(ctx, r.d, c, op, assistantwire.DirectionClearResponse{OperationID: "lost-intent"}); err != nil || out.Code != clearNotLoggedIn || out.Launcher != "" {
+		if out, err := r.s.logicalHistory().DirectionClearReceipt(ctx, r.d, c, op, assistantwire.DirectionClearResponse{OperationID: "lost-intent"}); err != nil || out.Code != clearNotLoggedIn || out.Launcher != "" {
 			t.Fatalf("receipt of a refusal without its intent: %+v %v", out, err)
 		}
+	})
+}
+
+// A cleared context starts a new segment, whose row has no refused turn: what waited goes in there.
+func TestDirectionClearOpensRefusedConversation(t *testing.T) {
+	s, _, devices := clearTestFixture(t, proto.StatusIdle, true)
+	rows, _ := s.devs.Sessions("server")
+	rows[slices.IndexFunc(rows, func(c proto.Session) bool { return c.SessionID == "lead-chat" })].TurnError = "The model's safeguards flagged this request."
+	devices.setSessions("server", rows)
+	reply, err := s.toolConversationSend(t.Context(), "side-chat", json.RawMessage(`{"id":"lead-chat","text":"Waits for the clear"}`))
+	if err != nil || !strings.Contains(reply, "queued") || len(devices.callsTo("server", DeviceAssistantSend)) != 0 {
+		t.Fatalf("%q %v", reply, err)
+	}
+	clearTestPost(t, s, "lead-chat", "")
+	waitFor(t, "the message to go into the new segment", func() bool {
+		s.logicalSweep(t.Context())
+		list, _ := s.devs.Sessions("server")
+		s.drainRelays("server", list)
+		calls := devices.callsTo("server", DeviceAssistantSend)
+		return len(calls) == 1 && strings.Contains(string(calls[0]), "Waits for the clear")
 	})
 }

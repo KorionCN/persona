@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/task/gates"
 	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -40,8 +41,7 @@ func (s *Service) todoBlockersRoutes() {
 		}
 		ctx := r.Context()
 		core := taskItemRequest(r)
-		if err := s.ensureTodosLoaded(ctx); err != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
+		if !s.todosReadable(ctx, w) {
 			return
 		}
 		todoID := strings.TrimSpace(r.PathValue("id"))
@@ -81,7 +81,7 @@ func (s *Service) todoBlockersRoutes() {
 			return
 		}
 		if core {
-			apierr.WriteJSON(w, assistantwire.TaskGateReply{Gate: taskGateRecord(*row)})
+			apierr.WriteJSON(w, assistantwire.TaskGateReply{Gate: gates.Record(*row)})
 			return
 		}
 		s.todosChanged(ctx)
@@ -136,8 +136,7 @@ func (s *Service) finishTodoBlockerRoute(manual bool) http.HandlerFunc {
 		}
 		ctx := r.Context()
 		core := taskItemRequest(r)
-		if err := s.ensureTodosLoaded(ctx); err != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
+		if !s.todosReadable(ctx, w) {
 			return
 		}
 		id, blocker := strings.TrimSpace(r.PathValue("id")), strings.TrimSpace(r.PathValue("blockerId"))
@@ -187,8 +186,8 @@ func (s *Service) getTaskGates(w http.ResponseWriter, r *http.Request) {
 
 func (s *Service) finishExplicitBlocker(ctx context.Context, todoID, blockerID string, manual bool) (*db.TodoBlockerRow, error) {
 	var settled *db.TodoBlockerRow
-	_, err := s.writeTodoTopology(ctx, nil, func(w *todoTopologyWrite) error {
-		if _, ok := s.todoNow(todoID); !ok {
+	_, err := s.writeTodoTopology(ctx, []string{todoID}, nil, func(w *todoTopologyWrite) error {
+		if _, ok := s.todos.resident(todoID); !ok {
 			return db.ErrTodoNotFound
 		}
 		if err := w.lockTodos(ctx, []string{todoID}); err != nil {

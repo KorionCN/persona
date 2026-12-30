@@ -1,3 +1,5 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
@@ -9,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -50,12 +53,7 @@ func TestSegmentRestoreActivePassesWhileSendAndLifeHeld(t *testing.T) {
 	// Start the first send so assistantSend holds n.execution().Writes().Take(sid) across the runtime RPC.
 	firstDone := make(chan error, 1)
 	go func() {
-		_, err := nodeCall(t, n, "session.send", map[string]any{
-			"session_id":    sid,
-			"text":          "first",
-			"client_msg_id": "active-send-1",
-			"segment_epoch": 2,
-		})
+		_, err := nodeCall(t, n, "session.send", map[string]any{"session_id": sid, "text": "first", "client_msg_id": "active-send-1", "segment_epoch": 2})
 		firstDone <- err
 	}()
 	<-firstInFlight
@@ -86,10 +84,7 @@ func TestSegmentRestoreActivePassesWhileSendAndLifeHeld(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			_, err := nodeCall(t, n, "assistant.segment.restore", map[string]any{
-				"session_id":    sid,
-				"segment_epoch": 2,
-			})
+			_, err := nodeCall(t, n, "assistant.segment.restore", map[string]any{"session_id": sid, "segment_epoch": 2})
 			restoreErrs <- err
 		}()
 	}
@@ -115,12 +110,7 @@ func TestSegmentRestoreActivePassesWhileSendAndLifeHeld(t *testing.T) {
 			secondDone <- fmt.Errorf("restore before queued send: %w", err)
 			return
 		}
-		_, err := nodeCall(t, n, "session.send", map[string]any{
-			"session_id":    sid,
-			"text":          "second",
-			"client_msg_id": "active-send-2",
-			"segment_epoch": 2,
-		})
+		_, err := nodeCall(t, n, "session.send", map[string]any{"session_id": sid, "text": "second", "client_msg_id": "active-send-2", "segment_epoch": 2})
 		secondDone <- err
 	}()
 	waitFor(t, "second send queued behind typing lock", func() bool {
@@ -158,39 +148,23 @@ func TestSegmentRestoreActivePassesWhileSendAndLifeHeld(t *testing.T) {
 }
 
 func TestSegmentRestoreRefusedDuringConcurrentRetireProbe(t *testing.T) {
-	n, c, _ := clearSegmentCodex(t)
-	codexEvent(t, c, "turn/completed", map[string]any{
-		"threadId": testThread,
-		"turn":     map[string]string{"id": "turn-1", "status": "completed"},
-	})
-	waitFor(t, "completion inventory", func() bool {
-		c.p.mu.Lock()
-		defer c.p.mu.Unlock()
-		return c.p.tasksObserved
-	})
-	// Seed a stale task so retire runs refreshIdleCodexTasks -> thread/backgroundTerminals/list.
-	c.p.mu.Lock()
-	c.p.tasks = []string{"finished background task"}
-	c.p.mu.Unlock()
+	n, c, f := clearSegmentCodex(t)
+	// The stale task has retire run refreshIdleCodexTasks -> thread/backgroundTerminals/list.
+	endTurnLeavingAStaleTask(t, n, c, f)
 
 	inProbe := make(chan struct{})
 	releaseProbe := make(chan struct{})
 	var probeOnce sync.Once
-	c.writeMessage = func(raw []byte) error {
-		var call codexMessage
-		if json.Unmarshal(raw, &call) == nil && call.Method == "thread/backgroundTerminals/list" {
+	f.beforeAnswer(func(call agentexec.CodexMessage) {
+		if call.Method == "thread/backgroundTerminals/list" {
 			probeOnce.Do(func() { close(inProbe) })
 			<-releaseProbe
 		}
-		return c.p.write(raw)
-	}
+	})
 
 	retireDone := make(chan error, 1)
 	go func() {
-		_, err := nodeCall(t, n, "assistant.segment.retire", map[string]any{
-			"session_id":    testThread,
-			"segment_epoch": 4,
-		})
+		_, err := nodeCall(t, n, "assistant.segment.retire", map[string]any{"session_id": testThread, "segment_epoch": 4})
 		retireDone <- err
 	}()
 	<-inProbe
@@ -243,38 +217,22 @@ func TestSegmentSealAtomicAgainstConcurrentRetireAndRestore(t *testing.T) {
 	}
 
 	t.Run("seal during retire probe", func(t *testing.T) {
-		n, c, _ := clearSegmentCodex(t)
-		codexEvent(t, c, "turn/completed", map[string]any{
-			"threadId": testThread,
-			"turn":     map[string]string{"id": "turn-1", "status": "completed"},
-		})
-		waitFor(t, "completion inventory", func() bool {
-			c.p.mu.Lock()
-			defer c.p.mu.Unlock()
-			return c.p.tasksObserved
-		})
-		c.p.mu.Lock()
-		c.p.tasks = []string{"finished background task"}
-		c.p.mu.Unlock()
+		n, c, f := clearSegmentCodex(t)
+		endTurnLeavingAStaleTask(t, n, c, f)
 
 		inProbe := make(chan struct{})
 		releaseProbe := make(chan struct{})
 		var probeOnce sync.Once
-		c.writeMessage = func(raw []byte) error {
-			var call codexMessage
-			if json.Unmarshal(raw, &call) == nil && call.Method == "thread/backgroundTerminals/list" {
+		f.beforeAnswer(func(call agentexec.CodexMessage) {
+			if call.Method == "thread/backgroundTerminals/list" {
 				probeOnce.Do(func() { close(inProbe) })
 				<-releaseProbe
 			}
-			return c.p.write(raw)
-		}
+		})
 
 		retireDone := make(chan error, 1)
 		go func() {
-			_, err := nodeCall(t, n, "assistant.segment.retire", map[string]any{
-				"session_id":    testThread,
-				"segment_epoch": 4,
-			})
+			_, err := nodeCall(t, n, "assistant.segment.retire", map[string]any{"session_id": testThread, "segment_epoch": 4})
 			retireDone <- err
 		}()
 		<-inProbe
@@ -325,19 +283,12 @@ func TestSegmentSealAtomicAgainstConcurrentRetireAndRestore(t *testing.T) {
 			sealCh := make(chan error, 1)
 			go func() {
 				<-start
-				_, err := nodeCall(t, n, "assistant.segment.restore", map[string]any{
-					"session_id":    sid,
-					"segment_epoch": 4,
-				})
+				_, err := nodeCall(t, n, "assistant.segment.restore", map[string]any{"session_id": sid, "segment_epoch": 4})
 				restoreCh <- err
 			}()
 			go func() {
 				<-start
-				_, err := nodeCall(t, n, "assistant.segment.retire", map[string]any{
-					"session_id":          sid,
-					"segment_epoch":       5,
-					"superseded_at_epoch": 5,
-				})
+				_, err := nodeCall(t, n, "assistant.segment.retire", map[string]any{"session_id": sid, "segment_epoch": 5, "superseded_at_epoch": 5})
 				sealCh <- err
 			}()
 			close(start)

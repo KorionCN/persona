@@ -2,8 +2,8 @@
 
 Status for #3465. H1 shipped in #3494, #3519 and #3530, H2 in #3561 (`docs/assistant/todos.md` "Concerns"), and P1 in #3609.
 The H3 New agent and progress work shipped in #3608 and #3679. The New chat offer strip proposed below never shipped,
-and #11700 removed its background classifier from #3607. The owner makes a chat a direction explicitly; pinning
-does not give it a leadership role (#31269). See `docs/assistant/unified-entry.md` "Ordinary pins and directions",
+and #11700 removed its background classifier from #3607. Pinning and resident direction membership were later unified
+in #44826 (superseding #31269's separate roles). See `docs/assistant/unified-entry.md` "Unified pins and directions",
 "New agent goes under a leader" and "Names and progress".
 The proposal covers the hub, prompts, web, iOS, Mac and Android plus a contract with work-log extensions.
 
@@ -155,7 +155,7 @@ Only done inside the PRs of section 4, never on their own.
 
 | # | Where | Fix |
 | --- | --- | --- |
-| U1 | New chat, all clients | The compose icon at the right of the Persona chats title, always (on web today it shows only while folded); web drops the `j:new` row (`web/src/views/Sidebar.tsx`), iOS drops the action row in `phoneActions` (`apple/Persona/Views/Assistant/AssistantSidebar.swift`), Android moves `JSidebarNewChat` into a `JSectionHeader` action |
+| U1 | New chat, all clients | The compose icon at the right of the Persona chats title, always (on web today it shows only while folded); web drops the `j:new` row (`web/src/views/shell/navigation/Sidebar.tsx`), iOS drops the action row in `phoneActions` (`apple/Persona/Views/Assistant/AssistantSidebar.swift`), Android moves `JSidebarNewChat` into a `JSectionHeader` action |
 | U2 | Web chat rows | Show waiting on you and unread like iOS, not only working (`showState={false}` today) |
 | U3 | Web recent chats | A Recent heading with ⋯ (All chats, Archived) and 30 rows + Show all, as iOS; today 5 |
 | U4 | Web auto chats | Right under the heading as on iOS, so a waiting one stays in view |

@@ -377,6 +377,9 @@ func (ps *extensions) keepAuthAt(p *extension.Extension, epoch uint64, st authSt
 // forgetAuth drops what is known of id's sign-in (its program stopped, it was removed) and tells the apps.
 func (ps *extensions) forgetAuth(id string) {
 	ps.loopback.dropExtension(id)
+	if ps.h != nil {
+		ps.h.connectorOAuth.cancel("extension:" + id)
+	}
 	if !ps.auth.drop(id) {
 		return
 	}
@@ -505,6 +508,22 @@ func (h *Manager) authRoutes(api *http.ServeMux, full func(f func(w http.Respons
 			writeExtensionResponseError(w, r, http.StatusConflict, "not_running", i18n.Err("hub-extension_auth.not_running"))
 			return
 		}
+		epoch := ps().auth.epochOf(p.Record.ID)
+		sessionID := "extension:" + p.Record.ID
+		if in.Step == "" {
+			h.connectorOAuth.cancel(sessionID)
+		}
+		if in.Step != "" && len(in.Values) == 0 {
+			if pending, ok := h.connectorOAuth.poll(sessionID, actor(r), in.Step); ok {
+				writeExtensionJSON(w, r, pending)
+				return
+			}
+		}
+		if in.CallbackURL == "" {
+			if origin, ok := extwire.OAuthOrigin(r.Header.Get(extwire.HeaderOAuthOrigin)); ok {
+				in.CallbackURL = origin + extwire.OAuthCallbackPath
+			}
+		}
 		ctx, cancel := context.WithTimeout(r.Context(), authStepWait)
 		defer cancel()
 		wp, err := buswire.Call(ctx, proc, extwire.AuthStepMethod, wire.AuthStepParams{
@@ -521,6 +540,59 @@ func (h *Manager) authRoutes(api *http.ServeMux, full func(f func(w http.Respons
 			writeExtensionResponseErr(w, r, http.StatusBadGateway, err)
 			return
 		}
+		if wp.Kind == wire.AuthPromptKindOauth2 {
+			if in.CallbackURL == "" || len(wp.State) < 43 || !extwire.ValidLoopbackToken(string(wp.State)) || (!strings.HasPrefix(strings.ToLower(wp.URL), "https://") || !extwire.IsSafeAuthWebURL(wp.URL)) {
+				writeExtensionResponseError(w, r, http.StatusBadGateway, "invalid_prompt", i18n.Err("hub-extension_auth.loopback_invalid_prompt"))
+				return
+			}
+			prompt := pr.Prompt
+			prompt.State = string(wp.State)
+			prompt.ExpiresAt = time.Now().Add(3 * time.Minute)
+			if !wp.ExpiresAt.IsZero() && wp.ExpiresAt.Before(prompt.ExpiresAt) {
+				prompt.ExpiresAt = wp.ExpiresAt
+			}
+			if prompt.Interval <= 0 {
+				prompt.Interval = 2
+			}
+			prompt.Link = in.CallbackURL
+			if err := withQR(&prompt); err != nil {
+				writeExtensionResponseErr(w, r, http.StatusBadGateway, err)
+				return
+			}
+			id, step, callback := p.Record.ID, wp.Step, in.CallbackURL
+			live := ps().reg.Snapshot(id)
+			if live == nil || live.Full == nil || live.Full.Auth == nil || ps().authProc(live) != proc || ps().auth.epochOf(id) != epoch {
+				writeExtensionResponseError(w, r, http.StatusConflict, "not_running", i18n.Err("hub-extension_auth.not_running"))
+				return
+			}
+			err := h.connectorOAuth.register(&connectorOAuthSession{lang: i18n.From(r.Context()), id: sessionID, actor: actor(r), state: string(wp.State), callback: callback, step: step, expires: prompt.ExpiresAt, prompt: prompt,
+				complete: func(ctx context.Context, values map[string]string) (connector.Prompt, error) {
+					live := ps().reg.Snapshot(id)
+					if live == nil || live.Full == nil || live.Full.Auth == nil || ps().authProc(live) != proc || ps().auth.epochOf(id) != epoch {
+						return connector.Prompt{}, i18n.Err("hub-extension_auth.not_running")
+					}
+					result, err := buswire.Call(ctx, proc, extwire.AuthStepMethod, wire.AuthStepParams{Step: step, Values: values, CallbackURL: callback})
+					if err != nil {
+						return connector.Prompt{}, err
+					}
+					converted := authPromptFromWire(result)
+					out := converted.Prompt
+					out.State = string(result.State)
+					out.ExpiresAt = result.ExpiresAt
+					if out.Done {
+						if cur := ps().reg.Snapshot(id); cur != nil && ps().authProc(cur) == proc && ps().auth.epochOf(id) == epoch {
+							_, _ = ps().askAuth(context.WithoutCancel(ctx), id)
+						}
+					}
+					return out, nil
+				}})
+			if err != nil {
+				writeExtensionResponseErr(w, r, http.StatusTooManyRequests, err)
+				return
+			}
+			writeExtensionJSON(w, r, prompt)
+			return
+		}
 		if in.Step == "" {
 			ps().reg.Audit(r.Context(), p.Record.ID, "auth_start", actor(r), nil)
 		}
@@ -533,6 +605,7 @@ func (h *Manager) authRoutes(api *http.ServeMux, full func(f func(w http.Respons
 		writeExtensionJSON(w, r, pr)
 	}))
 	api.HandleFunc("POST /api/v1/extensions/{id}/-/auth/logout", full(func(w http.ResponseWriter, r *http.Request, p *extension.Extension) {
+		h.connectorOAuth.cancel("extension:" + p.Record.ID)
 		proc := running(w, r, p)
 		if proc == nil {
 			return
@@ -570,6 +643,9 @@ func (h *Manager) authRoutes(api *http.ServeMux, full func(f func(w http.Respons
 func (ps *extensions) authChanged(id string, _ json.RawMessage) {
 	go ps.refreshAuth(context.Background(), id)
 }
+
+// Overridden in tests to exercise TTY secret prompting without a real terminal.
+var authIsTerminal, authReadPassword = term.IsTerminal, term.ReadPassword
 
 // extensionAuthCommand is `personad extension auth <id> [login|logout]` (extension_cli.go).
 func extensionAuthCommand(ctx context.Context, c *extensionClient, args []string, stdin io.Reader, stdout io.Writer) error {
@@ -662,23 +738,20 @@ func extensionAuthCommand(ctx context.Context, c *extensionClient, args []string
 			}
 			for _, f := range p.Fields {
 				fmt.Fprint(stdout, i18n.T(l, "extmgr-cli.field_prompt", i18n.Args{"label": f.Label})+" ")
-				var line string
-				if f.Secret {
-					if file, ok := stdin.(*os.File); ok && term.IsTerminal(int(file.Fd())) {
-						b, err := term.ReadPassword(int(file.Fd()))
-						fmt.Fprintln(stdout)
-						if err != nil {
-							return err
-						}
-						line = string(b)
-					}
-				}
-				if line == "" {
-					read, err := in.ReadString('\n')
-					if err != nil && read == "" {
+				line, readSecret := "", false
+				if file, ok := stdin.(*os.File); f.Secret && ok && authIsTerminal(int(file.Fd())) {
+					b, err := authReadPassword(int(file.Fd()))
+					fmt.Fprintln(stdout)
+					if err != nil {
 						return err
 					}
-					line = read
+					line, readSecret = string(b), true
+				}
+				if !readSecret {
+					var err error
+					if line, err = in.ReadString('\n'); err != nil && line == "" {
+						return err
+					}
 				}
 				values[f.Name] = strings.TrimSpace(line)
 			}

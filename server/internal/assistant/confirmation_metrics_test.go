@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -80,7 +81,7 @@ func TestConfirmationMetricsDatabase(t *testing.T) {
 	if got := countIn(t, dsn, `SELECT count(*) FROM interactions WHERE id = 'automatic' AND authorization_id = 'grant-merge'`); got != 1 {
 		t.Fatal("first grant attribution was overwritten")
 	}
-	setSettings(t, s, func(v *Settings) { v.Timezone = "Asia/Tokyo" })
+	setSettings(t, s, func(v *Settings) { v.Zone = timezone.Named("Asia/Tokyo") })
 	if !s.briefingOn() {
 		return
 	}
@@ -138,11 +139,7 @@ func TestGoldenConfirmationBriefFacts(t *testing.T) {
 
 func TestConfirmationMetricsDeliveryBoundary(t *testing.T) {
 	ctx := context.Background()
-	database, err := db.Open(ctx, newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(database.Close)
+	database := managerDB(t)
 	s, _ := newQuietServiceOn(t, database)
 	ix := proto.Interaction{ID: "delivery-boundary", MachineID: "computer", SessionID: "builder", Kind: proto.IxPermission, CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour)}
 	s.record(ix)

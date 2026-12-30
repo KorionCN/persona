@@ -11,7 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/dialogwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -19,54 +21,43 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// ---- kb_* ----
-
-func TestKBProjectNoteRoundTrip(t *testing.T) {
-	s := newKBService(t, newFakeHub())
-	out, err := runTool(s, "c1", "kb_update", map[string]any{
-		"kind": "projects", "id": "Project note", "note": "  First line\n second line  ",
-		"project_kind": "invalid", "status": "invalid", "projects": []string{"other"},
-		"importance": "invalid", "relevance": 101,
-		"chats": []string{"missing"},
-	})
-	// A project does not use projects: said, not dropped silently. Invalid values of fields it does use are still
-	// dropped as before (projectUpdate).
-	if err != nil || out != "Saved projects/project-note.\nNot saved: projects (projects entries do not use projects)." {
-		t.Fatalf("update: %q %v", out, err)
-	}
-	out, err = runTool(s, "c1", "kb_get", map[string]any{"kind": "projects", "id": "Project note"})
-	if err != nil || !strings.Contains(out, `"note": "First line second line"`) {
-		t.Fatalf("get note: %q %v", out, err)
-	}
-	if !strings.Contains(out, "\"locked_fields\": [\n    \"note\"\n  ]") || strings.Contains(out, `"locked": true`) {
-		t.Fatalf("get locks: %q", out)
-	}
-}
-
-// kb_update takes a wrong person or chat off a project for good, and only that link: the lists stay open to the
-// pipeline, which no longer brings the removed ones back (#10333).
-func TestKBUpdateRemovesOneLink(t *testing.T) {
-	s := newKBService(t, newFakeHub())
+// TestRetireCallerFactsWiring drives the real Service.Tool kb_update entry, which installs the toolCaller (tools.go)
+// and builds facts from live settings/directions (tools_apps.go). It kills the isMain mutant, the wrong leader-bound
+// mutant and the removed withToolCaller-install mutant; the authorize matrix is covered in kbtools.
+func TestRetireCallerFactsWiring(t *testing.T) {
+	s, f := notesEnv(t) // conv_lead is bound to the committed 天气-app fixture project
+	f.setSessions("server",
+		proto.Session{SessionID: "conv_main", Title: "Main", Assistant: true},
+		proto.Session{SessionID: "conv_lead", Title: "Weather", Assistant: true})
+	setSettings(t, s, func(v *Settings) { v.MachineID, v.Main = "server", "conv_main" })
 	e := kbEng(t, s)
-	_ = e.Store.PutPerson(&kb.Person{ID: "alice", Name: "alice", Projects: []string{"billing-migration"}})
-	_ = e.Store.PutChat(&kb.Chat{ID: "team-chat", Name: "team-chat", Kind: "group", Projects: []string{"billing-migration"}})
-	_ = e.Store.PutProject(&kb.Project{Slug: "billing-migration", Name: "billing-migration", Status: "active",
-		People: []string{"alice"}, Chats: []string{"team-chat"}})
-	out, err := runTool(s, "c1", "kb_update", map[string]any{"kind": "projects", "id": "billing-migration",
-		"remove_people": []string{"alice"}, "remove_chats": []string{"team-chat"}})
-	if err != nil || out != "Saved projects/billing-migration." {
-		t.Fatalf("update: %q %v", out, err)
+	const bound = "天气-app"
+	for _, id := range []string{"w-m", "w-l", "w-o"} {
+		if err := e.AppendProjectMemory(bound, kb.ProjectMemoryRecord{ID: id, Type: kb.ProjectMemoryPitfall, Conclusion: "x"}); err != nil {
+			t.Fatal(err)
+		}
 	}
-	p, _ := e.Store.Project("billing-migration")
-	if len(p.People)+len(p.Chats)+len(p.LockedFields) != 0 || len(p.Excluded["people"]) != 1 || len(p.Excluded["chats"]) != 1 {
-		t.Fatalf("project after the removal: people %v, chats %v, locked %v, excluded %v", p.People, p.Chats, p.LockedFields, p.Excluded)
+	call := func(session, id string) (string, bool) {
+		args := `{"kind":"projects","id":"` + bound + `","retire_memory":[{"id":"` + id + `"}]}`
+		r := s.Tool(context.Background(), ToolCall{Name: "kb_update", MachineID: "server", SessionID: session, Arguments: json.RawMessage(args)})
+		var b strings.Builder
+		for _, c := range r.Content {
+			b.WriteString(c.Text)
+		}
+		return b.String(), r.IsError
 	}
-	p.People, p.Chats = []string{"alice", "bob"}, []string{"team-chat", "new-chat"}
-	_ = e.Store.PutProject(p)
-	if p, _ = e.Store.Project("billing-migration"); strings.Join(p.People, ",") != "bob" || strings.Join(p.Chats, ",") != "new-chat" {
-		t.Fatalf("pipeline after the removal: people %v, chats %v", p.People, p.Chats)
+	if out, isErr := call("conv_main", "w-m"); isErr || !strings.Contains(out, "Retired 1") {
+		t.Fatalf("real main entry: isErr=%v out=%q", isErr, out)
+	}
+	if out, isErr := call("conv_lead", "w-l"); isErr || !strings.Contains(out, "Retired 1") {
+		t.Fatalf("real bound-lead entry: isErr=%v out=%q", isErr, out)
+	}
+	if out, isErr := call("conv_other", "w-o"); !isErr || !strings.Contains(out, "only in the main conversation") {
+		t.Fatalf("unbound lead must be denied at the real entry: isErr=%v out=%q", isErr, out)
 	}
 }
+
+// ---- kb_* ----
 
 // The app's PUT takes lock_lists and allow_*: a removal that does not lock, the detail naming what was removed, and
 // allowing it again; an allow_* list the kind has no list for is said, not applied.
@@ -103,7 +94,7 @@ func TestKBRouteRemovesOneLinkAndAllowsItAgain(t *testing.T) {
 func TestKBToolsFormatTheData(t *testing.T) {
 	f := newFakeHub()
 	s := newKBService(t, f)
-	setSettings(t, s, func(v *Settings) { v.Timezone = "Asia/Shanghai" })
+	setSettings(t, s, func(v *Settings) { v.Zone = timezone.Named("Asia/Shanghai") })
 	e := kbEng(t, s)
 	dir := e.Store.Dir
 	c := &kb.Chat{ID: kb.ChatID("lark", "f1"), Source: "lark", SourceID: "f1", Kind: "group", Name: "发布群", Created: time.Now()}
@@ -421,13 +412,13 @@ func TestInboxDraftRules(t *testing.T) {
 	old := inboxDraftWait
 	inboxDraftWait = 50 * time.Millisecond
 	t.Cleanup(func() { inboxDraftWait = old })
-	doc := &InboxItem{ID: "doc:1", Source: "lark", Kind: KindDoc, Last: "1", UpdatedAt: time.Now(),
+	doc := &record.InboxItem{ID: "doc:1", Source: "lark", Kind: KindDoc, Last: "1", UpdatedAt: time.Now(),
 		Doc:   &InboxDoc{NoticeID: "n1", Rows: []DocRow{{Ref: "r1", Status: []DocStatus{{Field: "状态", Options: []DocOption{{Name: "完成"}}}}}}},
-		Agent: &InboxAgent{State: AgentRunning, SessionID: "s1"}}
+		Agent: &record.InboxAgent{State: record.AgentRunning, SessionID: "s1"}}
 	h.Service.inboxReady(context.Background())
-	h.Service.inbox.mu.Lock()
-	h.Service.inbox.items[doc.ID] = doc
-	h.Service.inbox.mu.Unlock()
+	h.Service.inbox.Hold()
+	h.Service.inbox.look().Items()[doc.ID] = doc
+	h.Service.inbox.Release()
 	s := h.Service
 
 	for _, args := range []map[string]any{{"text": "  "}, {"note": "n"}, {"text": "hi", "changes": "x"}} {
@@ -440,7 +431,7 @@ func TestInboxDraftRules(t *testing.T) {
 			t.Fatalf("%q: %v", text, err)
 		}
 	}
-	if doc.Agent.State != AgentRunning || doc.Agent.Draft != "" {
+	if doc.Agent.State != record.AgentRunning || doc.Agent.Draft != "" {
 		t.Fatalf("a refused draft went to the inbox: %+v", doc.Agent)
 	}
 	if draftPlaceholder("【通知】 不算吗") == "" || draftPlaceholder("周五前给你") != "" {
@@ -453,7 +444,7 @@ func TestInboxDraftRules(t *testing.T) {
 	if err != nil || out != "The draft is in the user's inbox; they will send it. You're done." {
 		t.Fatalf("draft: %q %v", out, err)
 	}
-	if a := doc.Agent; a.State != AgentDrafted || a.Draft != "合了，MR 已经进主干" || a.Note != strings.Repeat("查", 600)+"…" ||
+	if a := doc.Agent; a.State != record.AgentDrafted || a.Draft != "合了，MR 已经进主干" || a.Note != strings.Repeat("查", 600)+"…" ||
 		len(a.Changes) != 1 || a.Changes[0].Ref != "r1" {
 		t.Fatalf("the draft on the item: %+v", a)
 	}

@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  canSendStep, chatHeadline, connectorBrand, connectorNeedsRecheck, connectorOpenTitle, connectorReportsSignedOut, connectorState,
+  canSendStep, chatHeadline, connectorBrand, connectorLoginStartValues, connectorNeedsRecheck, connectorOpenTitle, connectorReportsSignedOut, connectorState,
   connectorSummary, connectorTone, deletedLine, feedsFooter, fieldInput, githubInboxFooter, githubMachineLine,
-  githubOptions, githubScopeAdvice, deleteIMessageData, imessageAIFooter, hasBoundAccount, hasSignedOutContradiction, setIMessageAI,
+  githubOptions, githubScopeAdvice, deleteIMessageData, imessageAIFooter, hasBoundAccount, hasSignedOutContradiction, LARKCLI_SEND_AS_USER_SCOPE, setIMessageAI,
   isPolledStep, isSignedIn, isStarting, labelColor, listConnectors, logoutMessage, mediaLine, mergeNewest, mergeOlder, mutableRepo,
   otherConnectors, reachMessage, setGitHubAuth, signInFooter, signsInHere, needsSignIn, startsGroup, stepView, storesData, switchFooter, switchLabel, undescribed,
   type HubConnector, type ThreadMessage, type ThreadPage,
@@ -226,6 +226,9 @@ describe("分步登录", () => {
     const rows = ["101", "010", "101"];
     expect(stepView({ step: "credentials", fields: [{ name: "phone", label: "手机号" }] })).toBe("fields");
     expect(stepView({ kind: "device_code", user_code: "ABCD-1234" })).toBe("device_code");
+    expect(stepView({ kind: "oauth2", url: "https://example.com/authorize", state: "synthetic-state" })).toBe("oauth2");
+    expect(isPolledStep({ kind: "oauth2", url: "https://example.com/authorize", state: "synthetic-state" })).toBe(true);
+    expect(stepView({ kind: "oauth2", url: "https://example.com/authorize" })).toBe("unsupported");
     expect(stepView({ kind: "qr", url: "https://example.com/q", qr: { size: 3, rows } })).toBe("qr");
     expect(stepView({ kind: "qr", url: "https://example.com/q" })).toBe("qr_link");
     expect(stepView({ kind: "qr", qr: { size: 0, rows: [] } })).toBe("unsupported");
@@ -250,6 +253,14 @@ describe("分步登录", () => {
     expect(fieldInput({ name: "password", label: "", secret: true }).type).toBe("password");
     expect(fieldInput({ name: "phone", label: "" }).inputMode).toBe("tel");
     expect(fieldInput({ name: "code", label: "" }).inputMode).toBe("numeric");
+  });
+
+  it("builds larkcli incremental send-as-user start values only when explicitly opted in", () => {
+    expect(LARKCLI_SEND_AS_USER_SCOPE).toBe("im:message:send_as_user");
+    expect(connectorLoginStartValues("larkcli")).toEqual({});
+    expect(connectorLoginStartValues("larkcli", false)).toEqual({});
+    expect(connectorLoginStartValues("larkcli", true)).toEqual({ extra_scopes: "im:message:send_as_user" });
+    expect(connectorLoginStartValues("github", true)).toEqual({});
   });
 });
 

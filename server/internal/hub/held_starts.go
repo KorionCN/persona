@@ -169,7 +169,7 @@ func (h *Hub) busReplayHeldStart(ctx context.Context, c *busConn, req devicewire
 	if req.Call.Caller != nil && req.Call.Caller.CredentialID != "" {
 		credID = string(req.Call.Caller.CredentialID)
 	}
-	if credID != "" && h.isDeviceRevoked(credID) {
+	if credID != "" && h.devtok.devices.Revoked(credID) {
 		return devicewire.ReplayHeldStartReply{Outcome: devicewire.ReplayOutcomeSignedOut}, nil
 	}
 
@@ -267,6 +267,7 @@ func (h *Hub) finalizeReconciledHeldStart(ctx context.Context, mid, sid string, 
 		Cwd:       cwd,
 		Agent:     agent,
 		Prompt:    nameFrom,
+		Started:   p.ResumeSessionID == "",
 	}); err != nil {
 		h.logf("held start reconcile: link todo %s for %s/%s failed: %v", p.TodoID, m.cfg.ID, sid, err)
 	}

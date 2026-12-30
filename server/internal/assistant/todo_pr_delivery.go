@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strconv"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -44,6 +46,11 @@ func (s *Service) routePREvent(ctx context.Context, t Todo, ev prRoutedEvent, he
 	e, found, err := box.Lookup(ctx, key)
 	if err != nil {
 		return prRouteAnswer{}, err
+	}
+	if found && ev.Kind == prEventKindCIFailure && e.Transport().Kind() == todoruntime.Worker() {
+		// Only replay reconciles an in-flight transport. A duplicate observation
+		// must never make a second send while its receipt is uncertain.
+		return prRouteAnswer{}, nil
 	}
 	if !found {
 		d := prEventDelivery{Event: ev}
@@ -85,14 +92,15 @@ func (s *Service) dispatchPREvent(ctx context.Context, box todoruntime.Outbox, e
 	if d.Signal != nil {
 		return prRouteAnswer{}, nil
 	}
-	if d.Failure != "" {
-		if d.Event.isFeedback() {
-			if _, valid, err := s.prEventTarget(ctx, d); err != nil || !valid {
-				if err != nil {
-					return prRouteAnswer{}, err
-				}
-				return prRouteAnswer{}, box.Discard(ctx, e)
-			}
+	if d.Failure != "" { // a failed delivery falls back to the supervisor only for a PR the task still delivers
+		valid, err := s.stageDelivery(ctx, d.Event.TodoID, d.Event.PRURL)
+		if valid && d.Event.isFeedback() {
+			_, valid, err = s.prEventTarget(ctx, d)
+		}
+		if err != nil {
+			return prRouteAnswer{}, err
+		} else if !valid {
+			return prRouteAnswer{}, box.Discard(ctx, e)
 		}
 		return prRouteAnswer{fallback: e.Key(), cause: errors.New(d.Failure)}, nil
 	}
@@ -112,6 +120,12 @@ func (s *Service) dispatchPREvent(ctx context.Context, box todoruntime.Outbox, e
 			if c, ok := s.session(ctx, e.Transport().Machine(), e.Transport().Session()); ok && c.Status == proto.StatusWorking {
 				return prRouteAnswer{}, nil // a node-owned input may still be behind its current turn
 			}
+		}
+	}
+	if valid && d.Event.Inbox && d.Event.Kind == prEventKindCIFailure {
+		valid, err = s.verifyInboxCI(ctx, box, d.Event, prFacts(t, d.Event.PRURL).FailureEpisodeAt)
+		if err != nil {
+			return prRouteAnswer{}, err
 		}
 	}
 	if !valid {
@@ -183,7 +197,7 @@ func (s *Service) todoHasDeliveryAgent(t Todo, machine, session string) bool {
 func (s *Service) prEventTarget(ctx context.Context, d prEventDelivery) (Todo, bool, error) {
 	ev := d.Event
 	t, ok := s.todoNow(ev.TodoID)
-	if !ok || !taskOpen(t) || ev.ParkAt.IsZero() && !s.prEventsRouteToAgentOn(ctx) {
+	if !ok || !taskOpen(t) || ev.ParkAt.IsZero() && !ev.Inbox && !s.prEventsRouteToAgentOn(ctx) {
 		return t, false, nil
 	}
 	if !ev.ParkAt.IsZero() {
@@ -195,20 +209,20 @@ func (s *Service) prEventTarget(ctx context.Context, d prEventDelivery) (Todo, b
 	if d.Round != "" && (!needsUserWakeEligible(t) || s.needsUserRoundKey(t) != d.Round) {
 		return t, false, nil
 	}
-	if !d.ParkAt.IsZero() {
+	// Only a PR the task delivers takes an event to its Agent: a PR it only waits on wakes the park instead.
+	if delivers, err := s.stageDelivery(ctx, t.ID, ev.PRURL); !delivers {
+		return t, false, err
+	}
+	if !d.ParkAt.IsZero() && ev.Kind != prEventKindCIFailure {
 		p := todoParking(t)
 		if p != nil && p.At.Equal(d.ParkAt) && externalParkPRURL(p) == triageNormalizePRURL(ev.PRURL) {
 			f := p.ExternalPR
 			return t, f == nil || ev.CheckedAt.After(f.CheckedAt) || f.State == "open" && f.HeadOID == ev.HeadSHA, nil
 		}
 	}
-	excluded, err := s.stagePRExclusions(ctx, t.ID)
-	if err != nil || excluded[normalizePRKey(ev.PRURL)] {
-		return t, false, err
-	}
 	if !ev.ParkAt.IsZero() {
 		p := prFacts(t, ev.PRURL)
-		if p == nil || !s.stageFollows(t.ID, ev.PRURL) || p.HeadOID != ev.HeadSHA {
+		if p == nil || p.HeadOID != ev.HeadSHA {
 			return t, false, nil
 		}
 		switch ev.Kind {
@@ -225,14 +239,14 @@ func (s *Service) prEventTarget(ctx context.Context, d prEventDelivery) (Todo, b
 		return t, p != nil && (ev.followsPRDiscussion() || p.HeadOID == ev.HeadSHA), nil
 	}
 	p := prFacts(t, ev.PRURL)
-	if p == nil || !s.stageFollows(t.ID, ev.PRURL) || p.State != "open" || p.HeadOID != ev.HeadSHA {
+	if p == nil || p.State != "open" || p.HeadOID != ev.HeadSHA {
 		return t, false, nil
 	}
 	switch ev.Kind {
 	case prEventKindConflict:
 		return t, p.Conflicts, nil
 	case prEventKindCIFailure:
-		return t, p.Checks == "failure", nil
+		return t, p.Checks == "failure" && !p.FailureEpisodeAt.After(ev.CheckedAt), nil
 	case prEventKindReview:
 		return t, p.Review == "changes_requested", nil
 	}
@@ -251,6 +265,10 @@ func (s *Service) queuePRFallback(ctx context.Context, t Todo, ev prRoutedEvent,
 	if t.Supervision == nil {
 		return answer.cause
 	}
+	// Register the PR-channel announcement with the shared window so a concurrent Inbox parked fallback for the
+	// same head collapses onto this wake instead of raising a second supervision round (#34981). The durable wake
+	// below stays authoritative; the window only coordinates the redundant cross-channel announcement.
+	s.prCoalesceVerdict(ev, !ev.ParkAt.IsZero())
 	g := prEventFallbackSignal(t.ID, ev, answer.cause)
 	if ev.Kind == prEventKindConflict {
 		g = prConflictSignal(t.ID, ev.PRURL, ev.HeadSHA)
@@ -306,7 +324,7 @@ type prStatusRoutes struct {
 	conflictFallback, reviewFallback, terminalFallback todoruntime.Key
 }
 
-func (s *Service) routePREvents(ctx context.Context, t Todo, cur todoStage, held *TaskReview, status TodoPRStatus) (prStatusRoutes, error) {
+func (s *Service) routePREvents(ctx context.Context, t Todo, cur stages.TodoStage, held *TaskReview, status stages.TodoPRStatus) (prStatusRoutes, error) {
 	var routes prStatusRoutes
 	if held != nil && held.AgentWait != nil && held.AgentWait.Outcome == "" {
 		// wait_until owns the exact worker and requested event subset. The generic PR router must not send a
@@ -329,7 +347,7 @@ func (s *Service) routePREvents(ctx context.Context, t Todo, cur todoStage, held
 			}
 		case ev.Kind == prEventKindConflict:
 			routes.conflict, routes.conflictFallback = answer.cause == nil, answer.fallback
-		case ev.Kind == prEventKindReview && (parkReviewChangeRequested(held, status) || externalParkPRURL(held) != "" && status.submittedReview.ID > 0 && parkPREvent(held) == prEventTerminalOrReview):
+		case ev.Kind == prEventKindReview && (parkReviewChangeRequested(held, status) || externalParkPRURL(held) != "" && status.SubmittedReview.ID > 0 && parkPREvent(held) == prEventTerminalOrReview):
 			routes.review, routes.reviewFallback = answer.cause == nil, answer.fallback
 		case answer.cause != nil:
 			if err := s.queuePRFallback(ctx, t, ev, answer); err != nil {
@@ -364,4 +382,29 @@ func (s *Service) replayPREvent(ctx context.Context, box todoruntime.Outbox, obs
 		return box.Discard(ctx, e)
 	}
 	return s.queuePRFallback(ctx, t, d.Event, answer)
+}
+
+func (s *Service) readInboxCI(ctx context.Context, match []string) (stages.TodoPRStatus, error) {
+	forge, ok := s.forge().(prStatusForge)
+	if !ok {
+		return stages.TodoPRStatus{}, errors.New("CI verification unavailable")
+	}
+	number, _ := strconv.Atoi(match[2])
+	return forge.PRStatus(ctx, match[1], number)
+}
+
+func (s *Service) verifyInboxCI(ctx context.Context, box todoruntime.Outbox, ev prRoutedEvent, episode time.Time) (bool, error) {
+	match := ciPRURL.FindStringSubmatch(ev.PRURL)
+	if match == nil {
+		return true, nil
+	}
+	latest, err := s.readInboxCI(ctx, match)
+	if err != nil || latest.HeadOID != ev.HeadSHA {
+		return false, err
+	}
+	if latest.Checks == "success" && ev.ActivityKey != "" {
+		return false, box.ResolveActivity(ctx, ev.ActivityKey, ev.CheckedAt)
+	}
+	latest.FailureEpisodeAt = episode
+	return latest.State == "open" && latest.Checks == "failure" && prFailureEvent(latest, ev.TodoID, false, nil).EventID == ev.EventID, nil
 }

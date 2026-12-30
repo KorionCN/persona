@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -61,15 +63,15 @@ type directionEndedTaskView struct {
 }
 
 type directionReadAnswer struct {
-	ID         string                   `json:"id"`
-	Name       string                   `json:"name"`
-	EndedAt    *time.Time               `json:"ended_at"`
-	Notes      string                   `json:"notes"`
-	NotesAt    *time.Time               `json:"notes_at"`
-	Progress   *leaderProgress          `json:"progress"`
-	Sessions   []directionSessionView   `json:"sessions"`
-	EndedTasks []directionEndedTaskView `json:"ended_tasks"`
-	More       bool                     `json:"more"`
+	ID         string                                `json:"id"`
+	Name       string                                `json:"name"`
+	EndedAt    *time.Time                            `json:"ended_at"`
+	Notes      string                                `json:"notes"`
+	NotesAt    *time.Time                            `json:"notes_at"`
+	Progress   *assistantwire.LeaderProgressSnapshot `json:"progress"`
+	Sessions   []directionSessionView                `json:"sessions"`
+	EndedTasks []directionEndedTaskView              `json:"ended_tasks"`
+	More       bool                                  `json:"more"`
 	// SessionsUnavailable (#11458): what places sessions could not be read; the ended tasks are still there.
 	SessionsUnavailable bool `json:"sessions_unavailable"`
 }
@@ -267,7 +269,7 @@ func TestDirectionFilingPersistsMovesOnOwnAndUndoAcrossRestart(t *testing.T) {
 		t.Fatalf("on its own: %+v", onOwn)
 	}
 	// Make the on-own choice observable: without that record this recorded origin would put the chat under A.
-	ft.s.originSet(context.Background(), "mac", "chat-a", OriginSpawned, "conv_lead_a", "")
+	ft.s.originSet(context.Background(), "mac", "chat-a", conversationhistory.OriginSpawned, "conv_lead_a", "")
 	ft = directionFilingFleetEnv(t, st)
 	if got := directionMustRead(t, ft.s, "", "conv_lead_a"); slices.Contains(directionSessionIDs(got.Sessions), "chat-a") {
 		t.Fatalf("on-own did not survive restart and override origin: %+v", got.Sessions)
@@ -489,7 +491,7 @@ func TestDirectionFilingHasNoModelSendOrWakeSideEffects(t *testing.T) {
 func TestDirectionFilingPreviousIgnoresNonDirectionOrigin(t *testing.T) {
 	e := directionFilingEnv(t, nil)
 	// conversation_new records any opener, not only a direction. An ordinary opener was not a direction placement.
-	e.s.originSet(context.Background(), "server", "chat-opened", OriginSpawned, "chat-b", "")
+	e.s.originSet(context.Background(), "server", "chat-opened", conversationhistory.OriginSpawned, "chat-b", "")
 	filed := directionFilingMustPut(t, e.s, "server", "chat-opened", "conv_lead_a")
 	if filed.Previous != nil {
 		t.Fatalf("ordinary opener became a previous direction: %s", filed.Raw)
@@ -519,7 +521,7 @@ func directionBookHas(t *testing.T, s *Service, machine, session string) bool {
 func TestDirectionFilingAddsNoMCPToolAndSessionsChangeDoesNotFile(t *testing.T) {
 	e := directionFilingEnv(t, nil, taskWorkspaceID)
 	for _, tool := range append(e.s.Tools(context.Background()), e.s.AgentTools()...) {
-		if strings.Contains(tool.Name, "direction") && tool.Name != "direction_name" && tool.Name != "leader_progress" {
+		if strings.Contains(tool.Name, "direction") && tool.Name != "direction_name" && tool.Name != "direction_get" {
 			t.Fatalf("filing gained an MCP tool or prompt: %s", tool.Name)
 		}
 	}
@@ -666,11 +668,7 @@ func TestDirectionFileNodeRequest(t *testing.T) {
 	)
 
 	// Omitting machine_id uses the calling node's canonical machine id, bypasses logical caller validation, and makes zero model calls.
-	reply, handled, err := ft.s.NodeRequest(context.Background(), "old-mac", "direction.file", json.RawMessage(`{"session_id":"ext-term-1","direction":"conv_lead_a"}`))
-	if !handled || err != nil {
-		t.Fatalf("file dispatch: handled=%v err=%v", handled, err)
-	}
-	m := reply.(map[string]any)
+	m := privacyRequest(t, ft.s, "old-mac", "direction.file", json.RawMessage(`{"session_id":"ext-term-1","direction":"conv_lead_a"}`)).(map[string]any)
 	if m["status"] != "ok" || directionValue(m["direction"].(*string)) != "conv_lead_a" || m["previous"].(*string) != nil || m["changed"] != true {
 		t.Fatalf("file reply: %+v", m)
 	}
@@ -682,21 +680,13 @@ func TestDirectionFileNodeRequest(t *testing.T) {
 	}
 
 	// Mark on own.
-	ownReply, handled, err := ft.s.NodeRequest(context.Background(), "mac", "direction.file", json.RawMessage(`{"machine_id":"old-mac","session_id":"ext-term-1","direction":""}`))
-	if !handled || err != nil {
-		t.Fatalf("own dispatch: handled=%v err=%v", handled, err)
-	}
-	om := ownReply.(map[string]any)
+	om := privacyRequest(t, ft.s, "mac", "direction.file", json.RawMessage(`{"machine_id":"old-mac","session_id":"ext-term-1","direction":""}`)).(map[string]any)
 	if om["status"] != "ok" || directionValue(om["direction"].(*string)) != "" || directionValue(om["previous"].(*string)) != "conv_lead_a" || om["changed"] != true {
 		t.Fatalf("own reply: %+v", om)
 	}
 
 	// Remove filing.
-	rmReply, handled, err := ft.s.NodeRequest(context.Background(), "mac", "direction.file", json.RawMessage(`{"session_id":"ext-term-1","direction":null}`))
-	if !handled || err != nil {
-		t.Fatalf("remove dispatch: handled=%v err=%v", handled, err)
-	}
-	rm := rmReply.(map[string]any)
+	rm := privacyRequest(t, ft.s, "mac", "direction.file", json.RawMessage(`{"session_id":"ext-term-1","direction":null}`)).(map[string]any)
 	if rm["status"] != "ok" || rm["direction"].(*string) != nil || directionValue(rm["previous"].(*string)) != "" || rm["changed"] != true {
 		t.Fatalf("remove reply: %+v", rm)
 	}
@@ -706,11 +696,7 @@ func TestDirectionFileNodeRequest(t *testing.T) {
 	if !handled || err != nil || inv.(map[string]any)["status"] != "invalid" {
 		t.Fatalf("missing direction reply: handled=%v reply=%+v err=%v", handled, inv, err)
 	}
-	fail, handled, err := ft.s.NodeRequest(context.Background(), "mac", "direction.file", json.RawMessage(`{"session_id":"ext-term-1","direction":"dir_missing"}`))
-	if !handled || err != nil {
-		t.Fatalf("unknown direction dispatch: handled=%v err=%v", handled, err)
-	}
-	fm := fail.(map[string]any)
+	fm := privacyRequest(t, ft.s, "mac", "direction.file", json.RawMessage(`{"session_id":"ext-term-1","direction":"dir_missing"}`)).(map[string]any)
 	if fm["status"] != "failed" || fm["code"] != "direction_not_found" || fm["error"] == "" {
 		t.Fatalf("unknown direction reply: %+v", fm)
 	}

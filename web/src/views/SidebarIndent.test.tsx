@@ -78,8 +78,8 @@ vi.mock("../lib/store", async (original) => {
 
 import { initI18n } from "../i18n";
 import { normalizeTree, type DirectionTree } from "../lib/direction-tree";
-import { Sidebar } from "./Sidebar";
-import { SidebarDerived } from "./SidebarDerived";
+import { Sidebar } from "./shell/navigation/Sidebar";
+import { SidebarDerived } from "./shell/navigation/SidebarDerived";
 import {
   DEFAULT_SIDEBAR_CONVERSATION_INDENT,
   NAV_CONVERSATION_DIRECTION_TODOS,
@@ -113,9 +113,9 @@ function indentChoices(scope: "web:regular" | "web:compact"): UIPlacementIndentC
 }
 
 function makePlacements(overrides: UIPlacementBucket[] = [], choices?: UIPlacementIndentChoices[]): PublicPlacements {
-  const entries = Object.keys(sidebarConversationsPlacementBinding.entries).map((id) => ({
+  const entries = Object.entries(sidebarConversationsPlacementBinding.entries).map(([id, entry]) => ({
     id: uIPlacementID(id),
-    visibility: "pinned" as const,
+    visibility: entry.defaultVisibility,
     binding: { hosts: ["web"] },
   }));
   const baseBucket: UIPlacementBucket = { scope: GLOBAL, region_id: CONV_REGION, limit: 5, entries };
@@ -135,12 +135,12 @@ function makePlacements(overrides: UIPlacementBucket[] = [], choices?: UIPlaceme
 }
 
 describe("projectSidebarConversations scoped indentation (#28869 Phase 13-3B)", () => {
-  it("returns default 3u / 6u / disclosure when placements or indent override are absent", () => {
+  it("returns default 0u / 0u / disclosure when placements or indent override are absent", () => {
     expect(projectSidebarConversations(undefined, "regular").indent).toBe(DEFAULT_SIDEBAR_CONVERSATION_INDENT);
     const snap = makePlacements();
     expect(projectSidebarConversations(snap, "regular").indent).toEqual({
-      heading_units: 3,
-      row_units: 6,
+      heading_units: 0,
+      row_units: 0,
       anchor: "disclosure",
     });
   });
@@ -184,7 +184,7 @@ describe("projectSidebarConversations scoped indentation (#28869 Phase 13-3B)", 
     });
     expect(projectSidebarConversations(snap, "compact").indent).toEqual({
       heading_units: 2,
-      row_units: 6,
+      row_units: 0,
       anchor: "dot",
     });
   });
@@ -235,7 +235,7 @@ describe("Sidebar real conversation indent grid DOM & CSS contract", () => {
     state.directionTree = null;
   });
 
-  it("applies default 3u / 6u / disclosure CSS variables and preserves .sidebar-indent containers", () => {
+  it("applies default 0u / 0u / disclosure CSS variables and preserves .sidebar-indent containers", () => {
     state.placements = makePlacements();
     act(() => {
       root.render(<Sidebar route={{ name: "persona" }} onSearch={() => {}} onNewAgent={() => {}} />);
@@ -244,8 +244,8 @@ describe("Sidebar real conversation indent grid DOM & CSS contract", () => {
     const container = host.querySelector<HTMLElement>("[data-conv-indent]")!;
     expect(container).not.toBeNull();
     expect(container.dataset.convIndent).toBe("disclosure");
-    expect(container.style.getPropertyValue("--conv-heading-u")).toBe("3");
-    expect(container.style.getPropertyValue("--conv-row-u")).toBe("6");
+    expect(container.style.getPropertyValue("--conv-heading-u")).toBe("0");
+    expect(container.style.getPropertyValue("--conv-row-u")).toBe("0");
     expect(container.classList.contains("sidebar-indent")).toBe(true);
     expect(container.querySelectorAll("[data-conv-heading]").length).toBeGreaterThanOrEqual(3);
     expect(container.querySelectorAll("[data-conv-rows]").length).toBeGreaterThanOrEqual(3);
@@ -441,8 +441,108 @@ describe("Sidebar real conversation indent grid DOM & CSS contract", () => {
     const css = readFileSync(resolve(__dirname, "../styles.css"), "utf8");
     expect(css).toContain("--space-indent-unit: 4px;");
     expect(css).toContain("--sidebar-indent: calc(var(--space-indent-unit) * 3);");
-    expect(css).toContain('[data-conv-indent="dot"] { --conv-row-indent: max(var(--sidebar-indent), calc(var(--space-indent-unit) * var(--conv-row-u, 6))); }');
+    expect(css).toContain('[data-conv-rows] { padding-inline-start: var(--conv-row-indent, 0px); }');
+    expect(css).toContain('[data-conv-indent="dot"] { --conv-row-indent: max(var(--sidebar-indent), calc(var(--space-indent-unit) * var(--conv-row-u, 0))); }');
     expect(css).toContain('[data-conv-indent="dot"] [data-conv-leading] { width: auto; margin-inline-start: calc(var(--sidebar-indent) * -1); }');
+    expect(css).toContain('[data-conv-indent="dot"] [data-conv-leading] > span > :is(a, div) { padding-inline-start: --spacing(2); }');
     expect(css).toContain('[data-conv-indent="dot"] .sidebar-conversation-children');
+    expect(css).toContain('[data-conv-indent="dot"] .sidebar-direction-children');
+    expect(css).toContain('[data-conv-indent="dot"] .sidebar-direction-children::before');
+  });
+
+  it("aligns tag-group rows in disclosure and dot anchor modes and drops spacer slots when showDirectionTodos is hidden", async () => {
+    state.assistant = {
+      machine_id: "m1",
+      main: "main-chat",
+      leaders: ["dir-group", "dir-group-empty"],
+      conversation_pins_orthogonal: true,
+      conversation_groups_conditional: true,
+      conversation_groups: [{ tag: "persona", color: "blue" }],
+      conversations: [
+        { machine_id: "m1", session_id: "main-chat", title: "Main", status: "idle", state: "idle", assistant: true, updated_at: "2026-12-13T10:00:00Z" },
+        { machine_id: "m1", session_id: "dir-group", title: "Leader With Task", tags: ["persona"], status: "idle", state: "idle", assistant: true, updated_at: "2026-12-13T09:50:00Z" },
+        { machine_id: "m1", session_id: "dir-group-empty", title: "Leader Without Task", tags: ["persona"], status: "idle", state: "idle", assistant: true, updated_at: "2026-12-13T09:45:00Z" },
+        { machine_id: "m1", session_id: "plain-group", title: "Plain Grouped Chat", tags: ["persona"], status: "idle", state: "idle", assistant: true, updated_at: "2026-12-13T09:40:00Z" },
+      ],
+    };
+    state.directionTree = normalizeTree({
+      directions: [
+        {
+          id: "dir-group",
+          name: "Leader With Task",
+          running: true,
+          counts: { working: 1, needs_you: 0, stuck: 0, review: 0 },
+          tasks: [{ id: "t-1", title: "Do work", state: "working", agents: [] }],
+        },
+        {
+          id: "dir-group-empty",
+          name: "Leader Without Task",
+          running: false,
+          counts: { working: 0, needs_you: 0, stuck: 0, review: 0 },
+          tasks: [],
+        },
+      ],
+    });
+
+    for (const derived of [false, true]) {
+      localStorage.setItem("persona.sidebarPrimaryTab", "chats");
+      for (const anchor of ["disclosure", "dot"] as const) {
+        state.placements = makePlacements([
+          {
+            scope: WEB_REGULAR,
+            region_id: CONV_REGION,
+            indent: { heading_units: 0, row_units: 0, anchor },
+          },
+        ]);
+        act(() => {
+          root.render(derived
+            ? <SidebarDerived route={{ name: "persona" }} onSearch={() => {}} onNewAgent={() => {}} />
+            : <Sidebar route={{ name: "persona" }} onSearch={() => {}} onNewAgent={() => {}} />);
+        });
+        await act(async () => { await vi.dynamicImportSettled(); });
+
+        const group = host.querySelector<HTMLElement>('[data-tag-group="persona"]')!;
+        expect(group).not.toBeNull();
+        const rowsBox = group.querySelector<HTMLElement>("[data-conv-rows]")!;
+        const bar = group.querySelector<HTMLElement>("[data-tag-group-bar]")!;
+        expect(rowsBox.style.getPropertyValue("--group-row-inset")).toContain(
+          anchor === "dot" ? "var(--sidebar-indent)" : "var(--conv-row-indent, 0px)",
+        );
+        expect(bar.style.left).toContain(anchor === "dot" ? "var(--sidebar-indent)" : "var(--conv-row-indent, 0px)");
+        for (const id of ["dir-group", "dir-group-empty", "plain-group"]) {
+          const row = group.querySelector<HTMLElement>(`[data-row-key="j:${id}"]`)!;
+          expect(row.hasAttribute("data-conv-leading")).toBe(true);
+          expect(row.classList.contains("w-full")).toBe(false);
+        }
+        expect(group.querySelector('[data-row-key="j:dir-group-empty"] [data-conversation-slot="spacer"]')).not.toBeNull();
+        expect(group.querySelector('[data-row-key="j:plain-group"] [data-conversation-slot="spacer"]')).not.toBeNull();
+      }
+
+      // When NAV_CONVERSATION_DIRECTION_TODOS is hidden (showDirectionTodos=false), no disclosure or spacer is rendered
+      // and dot anchor does not hang the group bar.
+      state.placements = makePlacements([
+        {
+          scope: WEB_REGULAR,
+          region_id: CONV_REGION,
+          indent: { heading_units: 0, row_units: 0, anchor: "dot" },
+          entries: [{ id: uIPlacementID(NAV_CONVERSATION_DIRECTION_TODOS), visibility: "hidden" }],
+        },
+      ]);
+      act(() => {
+        root.render(derived
+          ? <SidebarDerived route={{ name: "persona" }} onSearch={() => {}} onNewAgent={() => {}} />
+          : <Sidebar route={{ name: "persona" }} onSearch={() => {}} onNewAgent={() => {}} />);
+      });
+      await act(async () => { await vi.dynamicImportSettled(); });
+
+      const group = host.querySelector<HTMLElement>('[data-tag-group="persona"]')!;
+      const rowsBox = group.querySelector<HTMLElement>("[data-conv-rows]")!;
+      expect(rowsBox.style.getPropertyValue("--group-row-inset")).not.toContain("var(--sidebar-indent)");
+      expect(group.querySelector('[data-conversation-slot]')).toBeNull();
+      for (const id of ["dir-group", "dir-group-empty", "plain-group"]) {
+        expect(group.querySelector<HTMLElement>(`[data-row-key="j:${id}"]`)!.hasAttribute("data-conv-leading")).toBe(false);
+      }
+    }
+    localStorage.clear();
   });
 });

@@ -9,6 +9,8 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/subscriptions"
 )
 
@@ -102,31 +104,30 @@ func TestInboxVisibilityUnsupportedSourceStopsSubscriptionRunner(t *testing.T) {
 	if err := h.addConnector(f); err != nil {
 		t.Fatal(err)
 	}
-	h.subs = subscriptions.New(h.subscriptionOptions(subscriptions.NewMemStore()))
-	h.subsLive.Store(h.subs)
+	h.subs.Use(subscriptions.New(h.subscriptionOptions(subscriptions.NewMemStore())))
 	recipe := subscriptions.Recipe{Mode: wire.ConnectorSubscriptionModeThings, Tool: subscriptions.InboxThingsTool,
 		ItemsPath: "$.things", Kind: "sub_message", GroupBy: "thread"}
-	sub, err := h.subs.Migrate(context.Background(), subscriptions.Migration{Connector: "example", Source: "example", Label: "Synthetic", Recipe: recipe}, true, subscriptions.Actor{})
+	sub, err := h.Subscriptions().Migrate(context.Background(), subscriptions.Migration{Connector: "example", Source: "example", Label: "Synthetic", Recipe: recipe}, true, subscriptions.Actor{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.subs.RunNow(context.Background(), sub.ID, subscriptions.Actor{}); err != nil {
+	if _, err := h.Subscriptions().RunNow(context.Background(), sub.ID, subscriptions.Actor{}); err != nil {
 		t.Fatal(err)
 	}
-	h.subs.RunDue(context.Background())
+	h.Subscriptions().RunDue(context.Background())
 	if f.collects == 0 {
 		t.Fatal("subscription fixture did not exercise the runner's direct Collect path")
 	}
 
 	h.cfg.Inbox.Visibility = &assistantwire.InboxVisibilityConfig{Sources: []string{"example"}, DirectChats: true}
 	before := f.collects
-	if info, ok := (subscriptionConnectors{h}).Find(context.Background(), "example"); !ok || info.Enabled {
+	if info, ok := h.sources().Connectors().Find(context.Background(), "example"); !ok || info.Enabled {
 		t.Fatalf("unsupported source remained ready to its subscription runner: %+v", info)
 	}
-	if _, err := h.subs.RunNow(context.Background(), sub.ID, subscriptions.Actor{}); err != nil {
+	if _, err := h.Subscriptions().RunNow(context.Background(), sub.ID, subscriptions.Actor{}); err != nil {
 		t.Fatal(err)
 	}
-	h.subs.RunDue(context.Background())
+	h.Subscriptions().RunDue(context.Background())
 	if f.collects != before {
 		t.Fatalf("blocked subscription runner made %d direct Collect calls", f.collects-before)
 	}
@@ -154,5 +155,20 @@ func TestInboxVisibilitySelectedIMessageCannotEnableAI(t *testing.T) {
 	code, out := call(t, h.routes(), "PUT", "/api/v1/imessage/settings", h.cfg.Token, `{"ai":true}`)
 	if code != http.StatusConflict || h.imessageSurface().AI() {
 		t.Fatalf("selected unsupported iMessage enablement: code=%d AI=%v response=%v", code, h.imessageSurface().AI(), out)
+	}
+}
+
+func TestExtensionDisplayName(t *testing.T) {
+	h := newTestManager(t)
+	h.extensions = &extensions{h: h, reg: extension.NewRegistry(t.TempDir(), nil, nil, 0)}
+	dir := agentSkillsPackage(t, "work-context-helper")
+	if _, err := h.extensions.reg.AddDev(dir, nil, nil); err != nil {
+		t.Fatalf("AddDev: %v", err)
+	}
+	if got := h.ExtensionDisplayName("work-context-helper", i18n.En); got == "" {
+		t.Fatalf("ExtensionDisplayName(installed) = %q, want non-empty manifest name", got)
+	}
+	if got := h.ExtensionDisplayName("nonexistent-ext", i18n.En); got != "" {
+		t.Fatalf("ExtensionDisplayName(unknown) = %q, want empty", got)
 	}
 }

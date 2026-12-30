@@ -3,7 +3,6 @@ package extmgr
 import (
 	"context"
 	"encoding/json"
-	"io"
 	"sync"
 	"testing"
 	"time"
@@ -17,13 +16,9 @@ import (
 // older node), counting the questions.
 func desktopNode(t *testing.T, h *Manager, id, goos string, answer *proto.Desktop) (*Machine, func() int) {
 	t.Helper()
-	ctx, cancel := context.WithCancel(context.Background())
-	h2nR, h2nW := io.Pipe()
-	n2hR, n2hW := io.Pipe()
-	hubSide, nodeSide := rpc.New("h", h2nW), rpc.New("n", n2hW)
 	var mu sync.Mutex
 	asked := 0
-	nodeSide.OnRequest = func(_ context.Context, method string, _ json.RawMessage) (any, error) {
+	m := attachFakeNode(t, h, id, proto.NodeInfo{OS: goos}, func(_ context.Context, method string, _ json.RawMessage) (any, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		if method == "desktop.status" && answer != nil {
@@ -31,15 +26,7 @@ func desktopNode(t *testing.T, h *Manager, id, goos string, answer *proto.Deskto
 			return *answer, nil
 		}
 		return nil, &rpc.Error{Message: "unknown method " + method}
-	}
-	go func() { _ = hubSide.Serve(ctx, n2hR) }()
-	go func() { _ = nodeSide.Serve(ctx, h2nR) }()
-	t.Cleanup(func() { cancel(); _ = h2nW.Close(); _ = n2hW.Close() })
-	m := newMachine(h, MachineConfig{ID: id, Name: id})
-	m.peer, m.online, m.info = hubSide, true, proto.NodeInfo{OS: goos}
-	h.fleetMu.Lock()
-	h.machines, h.byID[id] = append(h.machines, m), m
-	h.fleetMu.Unlock()
+	})
 	return m, func() int {
 		mu.Lock()
 		defer mu.Unlock()
@@ -172,5 +159,39 @@ func TestKeepDesktopKeepsTheNewest(t *testing.T) {
 	}
 	if h.keepDesktop(m, proto.Desktop{VNC: true}, late.Add(time.Second)) {
 		t.Fatal("the same again is no change")
+	}
+}
+
+// A Windows computer is reported the same way: its node probes its own loopback, and a VNC server that greets there
+// (TightVNC, TigerVNC or UltraVNC on 5900, offering VNC Authentication) opens the screen port with no plugin on. A Mac
+// keeps its live screen on the plugins (the "mac" case above).
+func TestWindowsDesktopVNCProjection(t *testing.T) {
+	ctx := context.Background()
+	h := newTestManager(t)
+	tight := proto.Desktop{
+		VNC: true, Port: 5900, Version: "RFB 003.008", SecurityTypes: []int{2},
+		ScreenVideo: &proto.ScreenVideo{Version: 1, Codecs: []string{"h264"}, Permission: "granted"},
+		Checked:     time.Now(),
+	}
+	box, asked := desktopNode(t, h, "win", "windows", &tight)
+	if d, port := shownDesktop(t, h, box); d == nil || d.VNC || port {
+		t.Fatalf("before the node is asked: a Desktop without VNC, the port shut: %+v %v", d, port)
+	}
+	d := h.refreshDesktop(ctx, box)
+	if d == nil || !d.VNC || d.Port != 5900 || d.Version != "RFB 003.008" || len(d.SecurityTypes) != 1 || d.SecurityTypes[0] != 2 || asked() != 1 {
+		t.Fatalf("the node's handshake: %+v (asked %d)", d, asked())
+	}
+	got, port := shownDesktop(t, h, box)
+	if got == nil || !got.VNC || got.Port != 5900 || !port {
+		t.Fatalf("the report carries it and opens the screen port: %+v %v", got, port)
+	}
+	if got.ScreenVideo == nil || got.ScreenVideo.Version != 1 || got.ScreenVideo.Permission != "granted" {
+		t.Fatalf("the report carries the hardware video channel the node advertises: %+v", got.ScreenVideo)
+	}
+	if shownComputer(t, h, box) != nil || shownBrowser(t, h, box) != nil {
+		t.Fatal("nothing Mac-specific comes with it")
+	}
+	if h.portAllowed(box, screenPort) {
+		t.Fatal("the Mac-only extras behind portAllowed (clipboard, Phone Screen) stay shut")
 	}
 }

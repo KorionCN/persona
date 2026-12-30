@@ -465,7 +465,10 @@ private fun resourceOf(key: CoreText.Key): Int = when (key) {
     CoreText.Key.HubTooOld -> R.string.designsystem_core_hub_too_old
     CoreText.Key.HubUpdating -> R.string.designsystem_core_hub_updating
     CoreText.Key.HubAutoOn -> R.string.designsystem_core_hub_auto_on
+    CoreText.Key.HubUpgradeBlocked -> R.string.designsystem_core_hub_upgrade_blocked
     CoreText.Key.HubAutoPaused -> R.string.designsystem_core_hub_auto_paused
+    CoreText.Key.HubClientCompatWarning -> R.string.designsystem_core_hub_client_compat_warning
+    CoreText.Key.HubClientCompatWarningCount -> -R.plurals.designsystem_core_hub_client_compat_warning_count
     CoreText.Key.HubAvailable -> R.string.designsystem_core_hub_available
     CoreText.Key.HubNewImage -> R.string.designsystem_core_hub_new_image
     CoreText.Key.NotMeasured -> R.string.designsystem_core_not_measured
@@ -586,5 +589,12 @@ private fun resourceOf(key: CoreText.Key): Int = when (key) {
     CoreText.Key.ArchivedBadge -> R.string.designsystem_core_archived_badge
     CoreText.Key.ArchiveRestore -> R.string.designsystem_core_archive_restore
     CoreText.Key.ArchiveRestored -> R.string.designsystem_core_archive_restored
+    CoreText.Key.OutboundPreviewTruncated -> R.string.designsystem_core_outbound_preview_truncated
+    CoreText.Key.OutboundPreviewTruncatedCount -> R.string.designsystem_core_outbound_preview_truncated_count
+    CoreText.Key.OutboundPreviewTruncatedGeneric -> R.string.designsystem_core_outbound_preview_truncated_generic
+    CoreText.Key.OutboundPreviewTruncationTransportCap -> R.string.designsystem_core_outbound_preview_truncation_transport_cap
+    CoreText.Key.OutboundPreviewTruncationPreviewCap -> R.string.designsystem_core_outbound_preview_truncation_preview_cap
+    CoreText.Key.OutboundPreviewTruncationSummaryCap -> R.string.designsystem_core_outbound_preview_truncation_summary_cap
+    CoreText.Key.OutboundPreviewTruncationCardCap -> R.string.designsystem_core_outbound_preview_truncation_card_cap
     CoreText.Key.Verbatim, CoreText.Key.Joined -> error("no resource")
 }

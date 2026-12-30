@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/sdk/go/wire"
@@ -73,6 +74,11 @@ func checkMCPTool(t MCPToolItem) error {
 	if t.Access != wire.MCPToolAccessRead && t.Audience == wire.VisibleWriteAudienceReadOnly {
 		return fmt.Errorf("mcp_tools %s: write tool cannot declare audience read_only", id)
 	}
+	// external_data says what a call returns is third-party content, so the hub taints the calling turn once it
+	// returns; a write-only tool returns no data to taint with.
+	if t.ExternalData && t.Access == wire.MCPToolAccessWrite {
+		return fmt.Errorf("mcp_tools %s: external_data is for read and mixed tools", id)
+	}
 	if len(t.VisibleTextFields) > 0 {
 		if t.Audience == wire.VisibleWriteAudienceReadOnly {
 			return fmt.Errorf("mcp_tools %s: read_only tool cannot declare visible_text_fields", id)
@@ -108,14 +114,75 @@ func checkMCPTool(t MCPToolItem) error {
 	return nil
 }
 
-// MCPTools are the manifest's contributions to mcp_tools.
+// MCPTools are the manifest's contributions to mcp_tools, a copy the caller may change. Every discovery pass reads
+// them (extmgr's ReadTool), mostly of a manifest it read before: the decoded tools are kept by the exact bytes of the
+// declaration, so an unchanged manifest is not parsed again and a changed one (a new version, a switched
+// contribution) is a new key (#34657).
 func (m *Manifest) MCPTools() []MCPToolItem {
 	if m == nil {
 		return nil
 	}
-	var out []MCPToolItem
-	_ = json.Unmarshal(m.Contributes["mcp_tools"], &out)
+	raw := m.Contributes["mcp_tools"]
+	tools, ok := mcpToolsDecoded.get(raw)
+	if !ok {
+		_ = json.Unmarshal(raw, &tools)
+		mcpToolsDecoded.put(raw, tools)
+	}
+	return cloneMCPTools(tools)
+}
+
+// mcpToolsDecodedMost bounds the kept declarations: one per installed extension's manifest, all dropped once it is
+// reached.
+const mcpToolsDecodedMost = 64
+
+// mcpToolsBook is the decoded mcp_tools declarations by their bytes. What it keeps is never handed out: each read
+// answers a copy (cloneMCPTools).
+type mcpToolsBook struct {
+	mu sync.Mutex
+	m  map[string][]MCPToolItem
+}
+
+var mcpToolsDecoded mcpToolsBook
+
+func (b *mcpToolsBook) get(raw []byte) ([]MCPToolItem, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	tools, ok := b.m[string(raw)]
+	return tools, ok
+}
+
+func (b *mcpToolsBook) put(raw []byte, tools []MCPToolItem) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.m == nil || len(b.m) >= mcpToolsDecodedMost {
+		b.m = make(map[string][]MCPToolItem, mcpToolsDecodedMost)
+	}
+	b.m[string(raw)] = cloneMCPTools(tools)
+}
+
+// cloneMCPTools copies tools down to their schemas and field lists, so no caller shares bytes with the book.
+func cloneMCPTools(tools []MCPToolItem) []MCPToolItem {
+	out := slices.Clone(tools)
+	for i := range out {
+		out[i].InputSchema = slices.Clone(out[i].InputSchema)
+		out[i].VisibleTextFields = slices.Clone(out[i].VisibleTextFields)
+	}
 	return out
+}
+
+// HostMCPToolEnabled mirrors the effective manifest for a host-managed offer: a contribution switched off in the
+// extension details must remove its host offer too, even though the host declaration is not read from that manifest.
+// A stored disable key applies only while the installed full manifest still declares the item; a key left behind by an
+// upgrade that removed the item has no effect (docs/extensions/extensions.md "Turning contributions on and off").
+func (p *Extension) HostMCPToolEnabled(name string) bool {
+	if p == nil {
+		return false
+	}
+	if p.Full == nil || !slices.Contains(p.Full.Items("mcp_tools"), name) {
+		return true
+	}
+	return !slices.Contains(p.Record.DisabledContributions,
+		ContributionKey("mcp_tools", name))
 }
 
 // MCPToolPrefix is what each of an extension id's tools' names starts with: the id without '-' and then '_'
@@ -138,7 +205,7 @@ func (m *Manifest) checkMCPTools() []error {
 		switch {
 		case !ok || rest == "":
 			errs = append(errs, fmt.Errorf("contributes.mcp_tools: %s: the tool's name must start with the extension prefix %s and have at least one more character", name, prefix))
-		case compat.MCPToolIdentity(name) != name || compat.Tool(name) != name || compat.LegacyTool(name) != name:
+		case compat.MCPToolIdentity(name) != name || name == "persona_settings" || name == "ask_persona":
 			errs = append(errs, fmt.Errorf("contributes.mcp_tools: %s is the name of one of the hub's tools or an older name", name))
 		}
 	}
@@ -268,15 +335,28 @@ func MCPToolFamily(name string) string {
 	return name + "_"
 }
 
+// hostClaims reports whether the composition allows m to declare a reserved contribution id under point, for a
+// verified successor or a host-managed offer. A nil callback denies every reserved declaration, preserving the
+// hub-ownership rule for ordinary packages.
+func (r *Registry) hostClaims(m *Manifest, source Source, official bool, point, id string) bool {
+	return r.HostClaim != nil && r.HostClaim(m, source, official, point, id)
+}
+
 // mcpToolFamilyClashes refuses every mcp_tools id whose family is the family of a name the hub reserved under
 // mcp_tools (the hub's own prompts.ToolNames and explicit reservations): an extension id kb declaring kb_newthing when
 // the hub has kb_search, or an extension id ask declaring ask_more beside ask_user. The exact-name reservation in
 // conflictsCandidates already refuses the name itself; this catches the family. Callers hold r.mu, as the
 // surrounding reserved-id check does.
-func (r *Registry) mcpToolFamilyClashes(m *Manifest) []error {
+func (r *Registry) mcpToolFamilyClashes(m *Manifest, source Source, official bool) []error {
 	reserved := r.reserved["mcp_tools"]
 	var errs []error
 	for _, id := range m.Items("mcp_tools") {
+		// The host-managed owner may declare its own reserved tool names for older
+		// managers; the offer seam deduplicates them and other extensions still
+		// cannot claim the family.
+		if r.hostClaims(m, source, official, "mcp_tools", id) {
+			continue
+		}
 		family := MCPToolFamily(id)
 		clash := ""
 		for name := range reserved {

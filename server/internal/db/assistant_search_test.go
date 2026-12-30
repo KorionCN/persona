@@ -289,6 +289,22 @@ func TestAssistantSearchIncrementalAndStagedRebuild(t *testing.T) {
 	if got[0].Checksum != SearchRowChecksum(1, "i1#0", "user", "alpha 1", "alpha 1") {
 		t.Fatalf("stored checksum mismatch: %+v", got[0])
 	}
+	// The last row at or before a seq, of this conversation and generation only.
+	if r, ok, err := d.SearchLastRowThrough(ctx, false, "server", "trip", 3); err != nil || !ok || r.Seq != 3 || r.ItemID != "i3#0" || r.PrefixHash != got[2].PrefixHash {
+		t.Fatalf("last row through 3: %+v %v %v", r, ok, err)
+	}
+	if r, ok, err := d.SearchLastRowThrough(ctx, false, "server", "trip", 99); err != nil || !ok || r.Seq != 5 {
+		t.Fatalf("last row through 99: %+v %v %v", r, ok, err)
+	}
+	for _, none := range []struct {
+		staging bool
+		session string
+		seq     int
+	}{{false, "trip", 0}, {true, "trip", 3}, {false, "other", 3}} {
+		if r, ok, err := d.SearchLastRowThrough(ctx, none.staging, "server", none.session, none.seq); err != nil || ok {
+			t.Fatalf("last row of %+v: %+v %v %v", none, r, ok, err)
+		}
+	}
 	// Tail revision: prune seq >= 4, keep the verified prefix and its prefix hash.
 	if err := d.PruneSearchTail(ctx, "server", "trip", "h2", 4, got[2].PrefixHash); err != nil {
 		t.Fatal(err)
@@ -332,11 +348,11 @@ func TestAssistantSearchIncrementalAndStagedRebuild(t *testing.T) {
 	if err != nil || !ok || rb.TargetReset != 1 || rb.Generation != "reset-1" {
 		t.Fatalf("rebuild state %+v ok=%v err=%v", rb, ok, err)
 	}
-	if err := d.PutSearchStagePage(ctx, "server", "trip", "h3", 1, "stageprefix", []SearchItemRow{{Seq: 1, ItemID: "s1", Role: "user", Body: "delta", Folded: "delta", Checksum: SearchRowChecksum(1, "s1", "user", "delta", "delta"), PrefixHash: "stageprefix"}}); err != nil {
+	if err := d.PutSearchStagePage(ctx, rb.Generation, "server", "trip", "h3", 1, "stageprefix", []SearchItemRow{{Seq: 1, ItemID: "s1", Role: "user", Body: "delta", Folded: "delta", Checksum: SearchRowChecksum(1, "s1", "user", "delta", "delta"), PrefixHash: "stageprefix"}}); err != nil {
 		t.Fatal(err)
 	}
 	// A partial stage read of a conversation that is not caught up must not replace its complete live generation.
-	if err := d.PutSearchStagePage(ctx, "server", "partial", "h2", 1, "newpartialprefix", []SearchItemRow{{Seq: 1, ItemID: "np1", Role: "user", Body: "partialnew", Folded: "partialnew"}}); err != nil {
+	if err := d.PutSearchStagePage(ctx, rb.Generation, "server", "partial", "h2", 1, "newpartialprefix", []SearchItemRow{{Seq: 1, ItemID: "np1", Role: "user", Body: "partialnew", Folded: "partialnew"}}); err != nil {
 		t.Fatal(err)
 	}
 	if hits, _ := d.SearchAssistantItems(ctx, []string{"server"}, []string{"trip"}, []string{"delta"}, 5); len(hits) != 0 {
@@ -345,7 +361,7 @@ func TestAssistantSearchIncrementalAndStagedRebuild(t *testing.T) {
 	if hits, _ := d.SearchAssistantItems(ctx, []string{"server"}, []string{"trip"}, []string{"beta"}, 5); len(hits) != 1 {
 		t.Fatalf("live row lost during rebuild: %+v", hits)
 	}
-	if err := d.PutSearchStagePage(ctx, "server", "gone", "h1", 1, "goneStage", []SearchItemRow{{Seq: 1, ItemID: "gs1", Role: "user", Body: "gamma", Folded: "gamma"}}); err != nil {
+	if err := d.PutSearchStagePage(ctx, rb.Generation, "server", "gone", "h1", 1, "goneStage", []SearchItemRow{{Seq: 1, ItemID: "gs1", Role: "user", Body: "gamma", Folded: "gamma"}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := d.DropSearchConversation(ctx, "server", "gone"); err != nil {
@@ -358,7 +374,7 @@ func TestAssistantSearchIncrementalAndStagedRebuild(t *testing.T) {
 		t.Fatalf("deletion left live rows: %+v", rows)
 	}
 	// Complete the stage with a caught-up cursor, then swap atomically.
-	if err := d.PutSearchStagePage(ctx, "server", "trip", "h3", 2, "stageprefix2", nil); err != nil {
+	if err := d.PutSearchStagePage(ctx, rb.Generation, "server", "trip", "h3", 2, "stageprefix2", nil); err != nil {
 		t.Fatal(err)
 	}
 	// A staged conversation deleted in the ledger must not be resurrected by the swap.
@@ -411,9 +427,6 @@ func TestAssistantSearchIncrementalAndStagedRebuild(t *testing.T) {
 
 	// A second reset creates a newer generation; a swap attempted for the first is stale and leaves the new
 	// generation's stage and record untouched, then the new generation swaps normally.
-	if err := d.PutSearchStagePage(ctx, "server", "trip", "h4", 1, "epsilonprefix", []SearchItemRow{{Seq: 1, ItemID: "e1", Role: "user", Body: "epsilon", Folded: "epsilon", Checksum: SearchRowChecksum(1, "e1", "user", "epsilon", "epsilon"), PrefixHash: "epsilonprefix"}}); err != nil {
-		t.Fatal(err)
-	}
 	if err := d.ResetSearch(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -421,7 +434,7 @@ func TestAssistantSearchIncrementalAndStagedRebuild(t *testing.T) {
 	if err != nil || !ok || rb2.TargetReset != 2 || rb2.Generation != "reset-2" {
 		t.Fatalf("second rebuild state %+v ok=%v err=%v", rb2, ok, err)
 	}
-	if err := d.PutSearchStagePage(ctx, "server", "trip", "h4", 1, "epsilonprefix", []SearchItemRow{{Seq: 1, ItemID: "e1", Role: "user", Body: "epsilon", Folded: "epsilon", Checksum: SearchRowChecksum(1, "e1", "user", "epsilon", "epsilon"), PrefixHash: "epsilonprefix"}}); err != nil {
+	if err := d.PutSearchStagePage(ctx, rb2.Generation, "server", "trip", "h4", 1, "epsilonprefix", []SearchItemRow{{Seq: 1, ItemID: "e1", Role: "user", Body: "epsilon", Folded: "epsilon", Checksum: SearchRowChecksum(1, "e1", "user", "epsilon", "epsilon"), PrefixHash: "epsilonprefix"}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := d.SwapSearchStage(ctx, rb.Generation, rb.TargetReset, caught); !errors.Is(err, ErrSearchRebuildStale) {
@@ -480,7 +493,10 @@ func TestAssistantSearchCursorPrefixSelfHeal(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The staged generation self-heals the same way.
-	if err := d.PutSearchStagePage(ctx, "server", "staged", "h1", 3, chain, rows); err != nil {
+	if err := d.BeginSearchRebuild(ctx, "selfheal", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.PutSearchStagePage(ctx, "selfheal", "server", "staged", "h1", 3, chain, rows); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := d.pool.Exec(ctx, `UPDATE assistant_search_stage_cursors SET after_seq = 2, prefix_hash = $1 WHERE machine_id = 'server' AND session_id = 'staged'`, prefixes[2]); err != nil {
@@ -506,5 +522,81 @@ func TestAssistantSearchCursorPrefixSelfHeal(t *testing.T) {
 	}
 	if len(stage) != 1 || stage[0].SessionID != "staged" || stage[0].AfterSeq != 2 || stage[0].PrefixHash != prefixes[1] {
 		t.Fatalf("staged cursor after self-heal %+v, want prefix %s", stage, prefixes[1])
+	}
+}
+
+func TestSearchAssistantItemsAny(t *testing.T) {
+	ctx := context.Background()
+	d, err := Open(ctx, freshDatabase(t), ManagerSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	t0 := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+	mk := func(seq int, role, body string) SearchItemRow {
+		return SearchItemRow{Seq: seq, ItemID: fmt.Sprintf("m%d#0", seq), Role: role, TS: t0.Add(time.Duration(seq) * time.Minute), Body: body, Folded: body}
+	}
+	// chat-both has one older message matching 2 terms and one newer message matching 1 term;
+	// SearchAssistantItemsAny must rank the 2-term hit ahead of the newer 1-term hit.
+	if err := d.PutSearchItems(ctx, "server", "chat-both", "h1", 2, []SearchItemRow{
+		mk(1, "user", "fallback provider degradation chain"),
+		mk(2, "assistant", "routine provider status"),
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+	// chat-cjk matches CJK bigrams split across wording ("可信披露的协议").
+	if err := d.PutSearchItems(ctx, "server", "chat-cjk", "h1", 1, []SearchItemRow{
+		mk(1, "user", "讨论可信披露的协议与边界"),
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+	// chat-other matches only 1 term.
+	if err := d.PutSearchItems(ctx, "server", "chat-other", "h1", 1, []SearchItemRow{
+		mk(1, "assistant", "only provider mentioned here"),
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Strict AND fails on "fallback" + "provider" for chat-other, and fails on "可信披露协议" for chat-cjk,
+	// whereas SearchAssistantItemsAny recalls and ranks by distinct term count DESC.
+	rows, err := d.SearchAssistantItemsAny(ctx,
+		[]string{"server", "server", "server"},
+		[]string{"chat-both", "chat-other", "chat-cjk"},
+		[]string{"fallback", "provider", "fallback", ""},
+		1,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("SearchAssistantItemsAny len = %d, want 2: %+v", len(rows), rows)
+	}
+	if rows[0].SessionID != "chat-both" || rows[0].Seq != 1 || rows[0].Hits != 2 {
+		t.Fatalf("top hit = %+v, want chat-both seq=1 hits=2", rows[0])
+	}
+	if rows[1].SessionID != "chat-other" || rows[1].Seq != 1 {
+		t.Fatalf("second hit = %+v, want chat-other seq=1", rows[1])
+	}
+
+	// CJK bigram recall finds "可信披露的协议" when searching non-overlapping bigrams.
+	cjkRows, err := d.SearchAssistantItemsAny(ctx,
+		[]string{"server", "server"},
+		[]string{"chat-both", "chat-cjk"},
+		[]string{"可信", "披露", "协议"},
+		1,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cjkRows) != 1 || cjkRows[0].SessionID != "chat-cjk" {
+		t.Fatalf("CJK OR recall = %+v, want chat-cjk", cjkRows)
+	}
+
+	// Edge guards: empty inputs or non-positive perConversation return nil without error.
+	if got, err := d.SearchAssistantItemsAny(ctx, []string{"server"}, []string{"chat-both"}, []string{""}, 1); err != nil || len(got) != 0 {
+		t.Fatalf("empty terms = (%+v, %v), want nil, nil", got, err)
+	}
+	if got, err := d.SearchAssistantItemsAny(ctx, []string{"server"}, []string{"chat-both"}, []string{"fallback"}, 0); err != nil || len(got) != 0 {
+		t.Fatalf("perConversation=0 = (%+v, %v), want nil, nil", got, err)
 	}
 }

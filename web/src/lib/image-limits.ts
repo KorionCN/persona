@@ -13,7 +13,7 @@ export interface ImageLimits {
   per_message: number;
 }
 
-export const DEFAULT_IMAGE_LIMITS: ImageLimits = { request_bytes: 32 * 1024 * 1024, image_bytes: 3_750_000, max_side: 1600, per_message: 20 };
+export const DEFAULT_IMAGE_LIMITS: ImageLimits = { request_bytes: 32 * 1024 * 1024, image_bytes: 3_750_000, max_side: 2000, per_message: 20 };
 
 /** Room a message keeps beside its pictures, for its words, quotes, contexts and other fields. */
 const BODY_ROOM = 1024 * 1024;
@@ -49,4 +49,10 @@ export function imageLimitsFor(agent?: string): ImageLimits {
 export function pictureRoom(held: readonly number[], size: number, l: ImageLimits): "ok" | "count" | "bytes" {
   if (held.length >= l.per_message) return "count";
   return held.reduce((a, b) => a + b, 0) + size > l.request_bytes - BODY_ROOM ? "bytes" : "ok";
+}
+
+/** The room left beside the pictures held (their base64 lengths), as pictureRoom counts it: how many more pictures, and
+ *  how many more base64 characters. A long picture's slices are fitted to it (lib/image-slices.ts, #35106). */
+export function pictureBudget(held: readonly number[], l: ImageLimits): { count: number; bytes: number } {
+  return { count: l.per_message - held.length, bytes: l.request_bytes - BODY_ROOM - held.reduce((a, b) => a + b, 0) };
 }

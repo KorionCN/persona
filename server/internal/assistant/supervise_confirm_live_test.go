@@ -293,17 +293,7 @@ func TestQueuedSupervisionConfirmBypassesStaleHistoryCache(t *testing.T) {
 }
 
 func TestDirectSupervisionConfirmWaitsBrieflyForAsyncTranscriptFlush(t *testing.T) {
-	store := &memStore{}
-	s, f := newQuietServiceOn(t, store)
-	t.Cleanup(func() { stopRelayTimer(s, "conv2") })
-	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
-	ctx := context.Background()
-
-	conv2 := proto.Session{SessionID: "conv2", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
-	f.setSessions("server",
-		proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
-		conv2,
-	)
+	_, s, f, ctx, _ := conv2RelayHub(t)
 
 	// Simulate an async transcript writer (or coalesced pre-send snapshot) where
 	// assistant.send succeeds, the first two session.items reads miss, and the
@@ -365,17 +355,7 @@ func TestDirectSupervisionConfirmWaitsBrieflyForAsyncTranscriptFlush(t *testing.
 
 func TestDirectSupervisionConfirmRealFailurePreservesQueueAndRetryInvariants(t *testing.T) {
 	t.Run("silent_loss_keeps_looks_1_and_retries_under_same_once_id", func(t *testing.T) {
-		store := &memStore{}
-		s, f := newQuietServiceOn(t, store)
-		t.Cleanup(func() { stopRelayTimer(s, "conv2") })
-		s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
-		ctx := context.Background()
-
-		conv2 := proto.Session{SessionID: "conv2", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
-		f.setSessions("server",
-			proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
-			conv2,
-		)
+		store, s, f, ctx, conv2 := conv2RelayHub(t)
 		_, g := directSupervisionTask(t, s, f, "conv2", "Real silent drop task")
 		tries := relayTries(f, "conv2")
 		f.mu.Lock()
@@ -414,17 +394,7 @@ func TestDirectSupervisionConfirmRealFailurePreservesQueueAndRetryInvariants(t *
 	})
 
 	t.Run("read_error_stops_immediately_without_settle_spin", func(t *testing.T) {
-		store := &memStore{}
-		s, f := newQuietServiceOn(t, store)
-		t.Cleanup(func() { stopRelayTimer(s, "conv2") })
-		s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
-		ctx := context.Background()
-
-		conv2 := proto.Session{SessionID: "conv2", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
-		f.setSessions("server",
-			proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
-			conv2,
-		)
+		store, s, f, ctx, _ := conv2RelayHub(t)
 		_, g := directSupervisionTask(t, s, f, "conv2", "Unreadable transcript stop check")
 		f.mu.Lock()
 		f.itemsFail = 1
@@ -438,8 +408,8 @@ func TestDirectSupervisionConfirmRealFailurePreservesQueueAndRetryInvariants(t *
 		f.mu.Unlock()
 		failSupervisionIf(t, reads != 1, "transcript reads on error = %d, want 1 (no settle spin on read error)", reads)
 		msg := savedRelay(t, store, "conv2")
-		if msg.Looks != 1 || s.queuedFor("conv2") != 1 {
-			t.Fatalf("persisted relay on read error = %+v queued=%d, want Looks=1 queued=1", msg, s.queuedFor("conv2"))
+		if msg.Looks != 0 || msg.ReadFailures != 1 || s.queuedFor("conv2") != 1 {
+			t.Fatalf("persisted relay on read error = %+v queued=%d, want zero misses and one pending read failure", msg, s.queuedFor("conv2"))
 		}
 	})
 }

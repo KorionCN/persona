@@ -18,20 +18,62 @@ struct TaskRouteMigrationTests {
         return hub
     }
 
-    @Test func readFallbackOnlyForAMissingRouteOrContract() {
-        #expect(TaskRouteFallback.isUnavailable(APIError(status: 405, message: "method not allowed")))
-        #expect(TaskRouteFallback.isUnavailable(APIError(status: 404, message: "Not Found", fields: ["code": "not_found"])))
-        #expect(TaskRouteFallback.isUnavailable(APIError(status: 404, message: "no route")))
-        #expect(TaskRouteFallback.isUnavailable(APIError(status: 501, message: "not implemented")))
+    @Test func readFallbackOnlyForAPreHandlerMissingRouteOrContract() {
+        #expect(TaskRouteFallback.isUnavailable(APIError(status: 405, message: "Method Not Allowed",
+                                                         fields: ["code": "method_not_allowed", "error": "Method Not Allowed"])))
+        #expect(TaskRouteFallback.isUnavailable(APIError(status: 404, message: "The requested resource was not found.",
+                                                         fields: ["code": "not_found",
+                                                                  "error": "The requested resource was not found."])))
         #expect(TaskRouteFallback.isUnavailable(APIError(status: 409, message: "unavailable",
                                                          fields: ["code": "tasks_contracts_unavailable"])))
+        // Broad statuses and handler wording are not a missing route: no replay.
+        #expect(!TaskRouteFallback.isUnavailable(APIError(status: 405, message: "method not allowed")))
+        #expect(!TaskRouteFallback.isUnavailable(APIError(status: 404, message: "no route")))
+        #expect(!TaskRouteFallback.isUnavailable(APIError(status: 501, message: "not implemented")))
         #expect(!TaskRouteFallback.isUnavailable(APIError(status: 404, message: "gone", fields: ["code": "task_not_found"])))
         #expect(!TaskRouteFallback.isUnavailable(APIError(status: 404, message: "gone", fields: ["code": "todo_not_found"])))
         #expect(!TaskRouteFallback.isUnavailable(APIError(status: 404, message: "gone", fields: ["code": "ask_not_found"])))
+        #expect(!TaskRouteFallback.isUnavailable(APIError(status: 404, message: "space not found",
+                                                          fields: ["code": "not_found", "error": "space not found"])))
         #expect(!TaskRouteFallback.isUnavailable(APIError(status: 409, message: "changed", fields: ["code": "ask_stale"])))
         #expect(!TaskRouteFallback.isUnavailable(APIError(status: 500, message: "boom")))
         #expect(!TaskRouteFallback.isUnavailable(APIError(status: 403, message: "forbidden")))
         #expect(!TaskRouteFallback.isUnavailable(URLError(.notConnectedToInternet)))
+    }
+
+    /// Only the router's and pre-handler refusal signatures count as a missing twin; handler business 404/405 and a
+    /// 501 never permit a write replay. Covers the plain ServeMux text and the localized `apierr` JSON forms.
+    @Test func preHandlerRouteMissingSignaturesAreStrict() {
+        let plain404 = APIError(status: 404, message: "not found")
+        var plain404Body = plain404
+        plain404Body.rawBody = Data("404 page not found\n".utf8)
+        #expect(TaskRouteFallback.isPreHandlerRouteMissing(plain404Body))
+        #expect(TaskRouteFallback.isPreHandlerRouteMissing(APIError(status: 404, message: "Not Found",
+                                                                     fields: ["error": "Not Found", "code": "not_found"])))
+        for text in ["The requested resource was not found.", "找不到请求的内容。", "要求された内容が見つかりません。"] {
+            #expect(TaskRouteFallback.isPreHandlerRouteMissing(APIError(status: 404, message: text,
+                                                                         fields: ["error": text, "code": "not_found"])))
+        }
+        var plain405 = APIError(status: 405, message: "Method Not Allowed")
+        plain405.rawBody = Data("Method Not Allowed".utf8)
+        #expect(TaskRouteFallback.isPreHandlerRouteMissing(plain405))
+        for text in ["This operation is not supported.", "当前操作不受支持。", "この操作はサポートされていません。"] {
+            #expect(TaskRouteFallback.isPreHandlerRouteMissing(APIError(status: 405, message: text,
+                                                                         fields: ["error": text, "code": "method_not_allowed"])))
+        }
+        #expect(TaskRouteFallback.isPreHandlerRouteMissing(APIError(status: 404, message: "route missing",
+                                                                     fields: ["code": "route_not_found"])))
+
+        // Handler business refusals carry a domain code or sentence and must never match.
+        #expect(!TaskRouteFallback.isPreHandlerRouteMissing(APIError(status: 404, message: "todo not found",
+                                                                      fields: ["code": "todo_not_found"])))
+        #expect(!TaskRouteFallback.isPreHandlerRouteMissing(APIError(status: 404, message: "todo not found",
+                                                                      fields: ["code": "not_found", "error": "todo not found"])))
+        #expect(!TaskRouteFallback.isPreHandlerRouteMissing(APIError(status: 405, message: "retry is not allowed",
+                                                                      fields: ["code": "method_not_allowed",
+                                                                               "error": "retry is not allowed"])))
+        #expect(!TaskRouteFallback.isPreHandlerRouteMissing(APIError(status: 501, message: "not implemented")))
+        #expect(!TaskRouteFallback.isPreHandlerRouteMissing(APIError(status: 404, message: "something else")))
     }
 
     @Test func taskWritesUseTheCanonicalRoutesWithTheCapability() async throws {
@@ -188,17 +230,177 @@ struct TaskRouteMigrationTests {
         #expect(old.sent("GET", "/api/v1/todos/t1/decisions").count == 1)
     }
 
-    /// Wave 0-only write twins have no released-Hub capability yet, so they stay on their legacy route.
-    @Test func wave0OnlyWritesStayLegacy() async throws {
+    /// Seen, Accept all and space links use their `/tasks` twins when the target Manager advertises writes, preserving
+    /// that Manager's selector and choosing the route before sending (#34278).
+    @Test func writeTwinsUseTaskRoutesWithCapabilityAndManager() async throws {
         let hub = capableHub([write])
-        hub.on("POST", "/api/v1/todos/accept-verifications", json: #"{"results":[],"accepted":1,"handled":0,"skipped":0,"failed":0}"#)
+        hub.taskRouteManagers = ["work": TaskRouteFeatures([write])]
+        hub.taskRouteDefaultManager = "work"
+        hub.on("POST", "/api/v1/tasks/accept-verifications",
+               json: #"{"results":[{"todo_id":"t1","result":"accepted"}],"accepted":1,"handled":0,"skipped":0,"failed":0}"#)
+        hub.on("PUT", "/api/v1/tasks/t1/spaces/m/p", json: #"{"ok":true,"linked":1}"#)
+        hub.on("DELETE", "/api/v1/tasks/t1/spaces/m/p", json: #"{"ok":true}"#)
+        hub.on("PUT", "/api/v1/tasks/t1/seen",
+               json: #"{"task":{"id":"t1","manager":"work","title":"Seen","notes":"","created_at":"2026-11-10T08:00:00Z","updated_at":"2026-11-10T08:00:00Z","done_at":"2026-11-10T09:00:00Z","seen_at":"2026-11-10T10:00:00Z"}}"#)
+        hub.on("DELETE", "/api/v1/tasks/t1/seen",
+               json: #"{"task":{"id":"t1","manager":"work","title":"Seen","notes":"","created_at":"2026-11-10T08:00:00Z","updated_at":"2026-11-10T08:00:00Z","done_at":"2026-11-10T09:00:00Z"}}"#)
+
+        let api = hub.client.manager("work")
+        _ = try await api.acceptVerifications(conversation: "main", items: [.init(todoID: "t1", askedAt: nil)])
+        try await api.linkTodoSpace(todoID: "t1", machineID: "m", space: "p")
+        try await api.unlinkTodoSpace(todoID: "t1", machineID: "m", space: "p")
+        let seen = try await api.setTodoSeen(id: "t1", seen: true)
+        let unseen = try await api.setTodoSeen(id: "t1", seen: false)
+
+        #expect(seen.seenAt == ISO8601DateFormatter().date(from: "2026-11-10T10:00:00Z"))
+        #expect(unseen.seenAt == nil)
+        for (method, path) in [
+            ("POST", "/api/v1/tasks/accept-verifications"),
+            ("PUT", "/api/v1/tasks/t1/spaces/m/p"),
+            ("DELETE", "/api/v1/tasks/t1/spaces/m/p"),
+            ("PUT", "/api/v1/tasks/t1/seen"),
+            ("DELETE", "/api/v1/tasks/t1/seen"),
+        ] {
+            let sent = try #require(hub.sent(method, path).first)
+            #expect(sent.headers[APIClient.managerHeader] == "work", "\(method) \(path) keeps the target manager")
+        }
+        #expect(hub.requests.filter { $0.path.hasPrefix("/api/v1/todos") }.isEmpty)
+    }
+
+    /// Without the capability, the migrated writes stay on their legacy routes and never probe `/tasks`.
+    @Test func writeTwinsWithoutCapabilityUseLegacyDirectly() async throws {
+        let hub = FakeHub()
+        hub.on("POST", "/api/v1/todos/accept-verifications",
+               json: #"{"results":[],"accepted":1,"handled":0,"skipped":0,"failed":0}"#)
         hub.on("PUT", "/api/v1/todos/t1/spaces/m/p", json: #"{"ok":true}"#)
         hub.on("DELETE", "/api/v1/todos/t1/spaces/m/p", json: #"{"ok":true}"#)
+        hub.on("PUT", "/api/v1/todos/t1/seen",
+               json: #"{"todo":{"id":"t1","title":"Seen","done_at":"2026-11-10T09:00:00Z","seen_at":"2026-11-10T10:00:00Z"}}"#)
+        hub.on("DELETE", "/api/v1/todos/t1/seen", json: #"{"todo":{"id":"t1","title":"Seen"}}"#)
         let api = hub.client
         _ = try await api.acceptVerifications(conversation: "main", items: [.init(todoID: "t1", askedAt: nil)])
         try await api.linkTodoSpace(todoID: "t1", machineID: "m", space: "p")
         try await api.unlinkTodoSpace(todoID: "t1", machineID: "m", space: "p")
+        _ = try await api.setTodoSeen(id: "t1", seen: true)
+        _ = try await api.setTodoSeen(id: "t1", seen: false)
+        #expect(hub.sent("POST", "/api/v1/todos/accept-verifications").count == 1)
+        #expect(hub.sent("PUT", "/api/v1/todos/t1/spaces/m/p").count == 1)
+        #expect(hub.sent("DELETE", "/api/v1/todos/t1/spaces/m/p").count == 1)
+        #expect(hub.sent("PUT", "/api/v1/todos/t1/seen").count == 1)
+        #expect(hub.sent("DELETE", "/api/v1/todos/t1/seen").count == 1)
         #expect(hub.requests.filter { $0.path.hasPrefix("/api/v1/tasks") }.isEmpty)
+    }
+
+    /// An N-1 Hub with the write capability but without a Wave 0 twin answers with a provable router 404/405; the
+    /// write retries the identical legacy call once, keeping the Manager selector. The plain ServeMux 404 and the
+    /// localized router 405 are both covered (#34278).
+    @Test func preHandlerRouterMissOnWriteFallsBackOnceToLegacy() async throws {
+        var withRaw = APIError(status: 404, message: "not found")
+        withRaw.rawBody = Data("404 page not found\n".utf8)
+        var plain405 = APIError(status: 405, message: "method not allowed")
+        plain405.rawBody = Data("Method Not Allowed".utf8)
+        let router405 = APIError(status: 405, message: "This operation is not supported.",
+                                 fields: ["error": "This operation is not supported.", "code": "method_not_allowed"])
+        let router404 = APIError(status: 404, message: "Not Found",
+                                 fields: ["error": "Not Found", "code": "not_found"])
+        for (error, method, taskPath, legacyPath) in [
+            (withRaw, "PUT", "/api/v1/tasks/t1/spaces/m/p", "/api/v1/todos/t1/spaces/m/p"),
+            (router404, "DELETE", "/api/v1/tasks/t1/spaces/m/p", "/api/v1/todos/t1/spaces/m/p"),
+            (plain405, "POST", "/api/v1/tasks/accept-verifications", "/api/v1/todos/accept-verifications"),
+            (router405, "POST", "/api/v1/tasks/accept-verifications", "/api/v1/todos/accept-verifications"),
+            (router405, "PUT", "/api/v1/tasks/t1/seen", "/api/v1/todos/t1/seen"),
+        ] {
+            let hub = capableHub([write])
+            hub.taskRouteManagers = ["work": TaskRouteFeatures([write])]
+            hub.taskRouteDefaultManager = "work"
+            hub.on(method, taskPath) { _ in throw error }
+            if method == "POST" {
+                hub.on(method, legacyPath, json: #"{"results":[],"accepted":1,"handled":0,"skipped":0,"failed":0}"#)
+            } else if legacyPath.hasSuffix("/seen") {
+                hub.on(method, legacyPath, json: #"{"todo":{"id":"t1","title":"Seen"}}"#)
+            } else {
+                hub.on(method, legacyPath, json: #"{"ok":true}"#)
+            }
+            let api = hub.client.manager("work")
+            if method == "POST" {
+                _ = try await api.acceptVerifications(conversation: "main", items: [.init(todoID: "t1", askedAt: nil)])
+            } else if legacyPath.hasSuffix("/seen") {
+                _ = try await api.setTodoSeen(id: "t1", seen: true)
+            } else if method == "PUT" {
+                try await api.linkTodoSpace(todoID: "t1", machineID: "m", space: "p")
+            } else {
+                try await api.unlinkTodoSpace(todoID: "t1", machineID: "m", space: "p")
+            }
+            #expect(hub.sent(method, taskPath).count == 1)
+            let fallback = try #require(hub.sent(method, legacyPath).first)
+            #expect(fallback.headers[APIClient.managerHeader] == "work", "\(method) fallback keeps manager")
+            #expect(hub.requests.count == 2)
+        }
+    }
+
+    /// The Task Kernel's pre-handler `409 tasks_contracts_unavailable` gate is safe to retry once; a handler business
+    /// 404/405/501 is a real refusal and must never replay the write (#34278).
+    @Test func handlerRefusalOnWriteTwinsNeverReplaysLegacy() async throws {
+        let contractGate = APIError(status: 409, message: "task contracts unavailable",
+                                    fields: ["code": "tasks_contracts_unavailable"])
+        let gateHub = capableHub([write])
+        gateHub.on("PUT", "/api/v1/tasks/t1/spaces/m/p") { _ in throw contractGate }
+        gateHub.on("PUT", "/api/v1/todos/t1/spaces/m/p", json: #"{"ok":true}"#)
+        try await gateHub.client.linkTodoSpace(todoID: "t1", machineID: "m", space: "p")
+        #expect(gateHub.sent("PUT", "/api/v1/tasks/t1/spaces/m/p").count == 1)
+        #expect(gateHub.sent("PUT", "/api/v1/todos/t1/spaces/m/p").count == 1)
+
+        let refusals = [
+            APIError(status: 404, message: "todo not found", fields: ["code": "todo_not_found"]),
+            APIError(status: 404, message: "todo not found", fields: ["code": "not_found", "error": "todo not found"]),
+            APIError(status: 404, message: "space not found", fields: ["code": "not_found", "error": "space not found"]),
+            APIError(status: 404, message: "the task is gone", fields: ["code": "not_found", "error": "the task is gone"]),
+            APIError(status: 405, message: "todo not found", fields: ["code": "not_found", "error": "todo not found"]),
+            APIError(status: 405, message: "accept verifications are disabled",
+                     fields: ["code": "method_not_allowed", "error": "accept verifications are disabled"]),
+            APIError(status: 405, message: "retry is not allowed in this task state",
+                     fields: ["code": "method_not_allowed", "error": "retry is not allowed in this task state"]),
+            APIError(status: 501, message: "not implemented", fields: ["code": "not_implemented"]),
+        ]
+        for error in refusals {
+            for kind in ["link", "seen", "accept"] {
+                let hub = capableHub([write])
+                let method = kind == "accept" ? "POST" : "PUT"
+                let taskPath: String
+                let legacyPath: String
+                switch kind {
+                case "link":
+                    taskPath = "/api/v1/tasks/t1/spaces/m/p"
+                    legacyPath = "/api/v1/todos/t1/spaces/m/p"
+                    hub.on(method, taskPath) { _ in throw error }
+                    hub.on(method, legacyPath, json: #"{"ok":true}"#)
+                case "seen":
+                    taskPath = "/api/v1/tasks/t1/seen"
+                    legacyPath = "/api/v1/todos/t1/seen"
+                    hub.on(method, taskPath) { _ in throw error }
+                    hub.on(method, legacyPath, json: #"{"todo":{"id":"t1","title":"Seen"}}"#)
+                default:
+                    taskPath = "/api/v1/tasks/accept-verifications"
+                    legacyPath = "/api/v1/todos/accept-verifications"
+                    hub.on(method, taskPath) { _ in throw error }
+                    hub.on(method, legacyPath, json: #"{"results":[],"accepted":1,"handled":0,"skipped":0,"failed":0}"#)
+                }
+                await #expect(throws: APIError.self) {
+                    switch kind {
+                    case "link":
+                        try await hub.client.linkTodoSpace(todoID: "t1", machineID: "m", space: "p")
+                    case "seen":
+                        _ = try await hub.client.setTodoSeen(id: "t1", seen: true)
+                    default:
+                        _ = try await hub.client.acceptVerifications(conversation: "main",
+                                                                    items: [.init(todoID: "t1", askedAt: nil)])
+                    }
+                }
+                #expect(hub.sent(method, taskPath).count == 1, "\(kind) sends the refusal once to /tasks")
+                #expect(hub.sent(method, legacyPath).isEmpty,
+                        "\(kind) must not replay a handler refusal on /todos (\(error.status) \(error.code ?? ""))")
+            }
+        }
     }
 
     /// Module writes choose the module route only when its capability is advertised.
@@ -241,11 +443,593 @@ struct TaskRouteMigrationTests {
     /// Decision rows name the task's manager on the task route, where the legacy route found it by the to-do id.
     @Test func decisionAnswerNamesTheTasksManager() async throws {
         let hub = capableHub([write])
+        hub.taskRouteManagers = ["assistant": TaskRouteFeatures(), "work": TaskRouteFeatures([write])]
+        hub.taskRouteDefaultManager = "assistant"
         hub.on("POST", "/api/v1/tasks/t1/accept", json: #"{"ok":true}"#)
         let answers = DecisionAnswers(api: { _ in hub.client }, failed: { _ in }, taken: {})
         let ask = TodoAsk(outcome: "decide", askedAt: round, options: [.init(label: "A"), .init(label: "B")])
         await answers.choose(0, of: ask, todo: "t1", group: "", manager: "work")
         let sent = try #require(hub.sent("POST", "/api/v1/tasks/t1/accept").first)
         #expect(sent.headers[APIClient.managerHeader] == "work")
+    }
+
+    private func twoHubModel(_ hub: FakeHub) throws -> (model: AppModel, home: String, work: String) {
+        let home = "home-" + UUID().uuidString
+        let work = "work-" + UUID().uuidString
+        let defaults = UserDefaults(suiteName: "TaskRouteMigrationTests." + UUID().uuidString) ?? .standard
+        let model = AppModel(stateFolder: FileManager.default.temporaryDirectory.appending(path: "task-route-multi-" + UUID().uuidString),
+                             hubSelectionDefaults: defaults)
+        model.linkHooksForTests = (transport: try #require(hub.client.transport), socket: { SyncSocket() })
+        model.registry = HubRegistry(hubs: [
+            PairedHub(id: "home", config: ServerConfig(url: URL(string: "https://home.invalid")!, token: "t-home"), group: home, hubID: "home"),
+            PairedHub(id: "work", config: ServerConfig(url: URL(string: "https://work.invalid")!, token: "t-work"), group: work, hubID: "work"),
+        ])
+        model.buildLinks()
+        return (model, home, work)
+    }
+
+    private func singleManagerRoster(writes: Bool) throws -> ManagerRoster {
+        try roster([(id: "assistant", write: writes, modules: nil)])
+    }
+
+    /// Roster freshness is per hub group, not the selected hub's: with the selected Home hub fresh, a Work hub still
+    /// showing its kept snapshot must not accept that stale snapshot's write capability (a Work Manager that lost
+    /// `tasks_write_routes_v1` stays on the legacy route instead of hitting `/tasks` and a 409). Switching hubs does
+    /// not change either group's answer (#34278).
+    @Test func keptRosterOnAnotherHubNeverUsesSelectedHubsFreshness() async throws {
+        let hub = FakeHub()
+        let (model, home, work) = try twoHubModel(hub)
+        defer {
+            for link in model.links { link.live.disconnect() }
+            UserDefaults.standard.removeObject(forKey: "hubTaskRouteFeatures." + home)
+            UserDefaults.standard.removeObject(forKey: "hubTaskRouteFeatures." + work)
+        }
+        model.selectHub(home)
+        model.managerRosters[home] = try singleManagerRoster(writes: true)
+        model.managerRosters[work] = try singleManagerRoster(writes: true)
+        model.rostersKept = [work]
+        // Home's hello advertises writes, Work's Manager has since lost them.
+        model.link(home)?.received(HubHello(features: [write]))
+        model.link(work)?.received(HubHello(features: []))
+        hub.on("POST", "/api/v1/tasks/t1/accept", json: #"{"ok":true}"#)
+        hub.on("POST", "/api/v1/todos/t1/accept", json: #"{"ok":true}"#)
+
+        #expect(model.rosterAsked)
+        #expect(model.api(home)?.taskWriteRoutes == true)
+        #expect(model.api(work)?.taskWriteRoutes == false, "Work's kept roster is not fresh, so its hello governs")
+        _ = try await model.api(home)?.acceptTodo("t1", askedAt: round)
+        _ = try await model.api(work)?.acceptTodo("t1", askedAt: round)
+        #expect(hub.sent("POST", "/api/v1/tasks/t1/accept").count == 1)
+        #expect(hub.sent("POST", "/api/v1/todos/t1/accept").count == 1)
+
+        model.selectHub(work)
+        #expect(model.api(home)?.taskWriteRoutes == true, "Home's fresh roster stays usable after switching away")
+        #expect(model.api(work)?.taskWriteRoutes == false)
+        _ = try await model.api(home)?.acceptTodo("t1", askedAt: round)
+        _ = try await model.api(work)?.acceptTodo("t1", askedAt: round)
+        #expect(hub.sent("POST", "/api/v1/tasks/t1/accept").count == 2)
+        #expect(hub.sent("POST", "/api/v1/todos/t1/accept").count == 2)
+    }
+
+    /// Roster freshness is per hub group, not the selected hub's: when the selected Home hub has no roster yet, a
+    /// fresh roster on the Work hub still gates Work's writes; switching hubs does not change either group's answer
+    /// (#34278).
+    @Test func freshRosterOnAnotherHubIsUsedWhileSelectedHubHasNone() async throws {
+        let hub = FakeHub()
+        let (model, home, work) = try twoHubModel(hub)
+        defer {
+            for link in model.links { link.live.disconnect() }
+            UserDefaults.standard.removeObject(forKey: "hubTaskRouteFeatures." + home)
+            UserDefaults.standard.removeObject(forKey: "hubTaskRouteFeatures." + work)
+        }
+        model.selectHub(home)
+        model.managerRosters[home] = nil
+        model.managerRosters[work] = try singleManagerRoster(writes: true)
+        model.rostersKept = []
+        model.link(home)?.received(HubHello(features: []))
+        model.link(work)?.received(HubHello(features: []))
+        hub.on("POST", "/api/v1/tasks/t1/accept", json: #"{"ok":true}"#)
+        hub.on("POST", "/api/v1/todos/t1/accept", json: #"{"ok":true}"#)
+
+        #expect(!model.rosterAsked, "the selected Home hub has not answered its roster")
+        #expect(model.api(home)?.taskWriteRoutes == false)
+        #expect(model.api(work)?.taskWriteRoutes == true, "Work answered its roster in this run, so it governs Work")
+        _ = try await model.api(home)?.acceptTodo("t1", askedAt: round)
+        _ = try await model.api(work)?.acceptTodo("t1", askedAt: round)
+        #expect(hub.sent("POST", "/api/v1/todos/t1/accept").count == 1)
+        #expect(hub.sent("POST", "/api/v1/tasks/t1/accept").count == 1)
+
+        model.selectHub(work)
+        #expect(model.rosterAsked)
+        #expect(model.api(home)?.taskWriteRoutes == false)
+        #expect(model.api(work)?.taskWriteRoutes == true)
+        _ = try await model.api(home)?.acceptTodo("t1", askedAt: round)
+        _ = try await model.api(work)?.acceptTodo("t1", askedAt: round)
+        #expect(hub.sent("POST", "/api/v1/todos/t1/accept").count == 2)
+        #expect(hub.sent("POST", "/api/v1/tasks/t1/accept").count == 2)
+    }
+
+    private func roster(_ managers: [(id: String, write: Bool?, modules: [String]?)],
+                        summaryV2: [String: Bool] = [:], writeAckV2: [String: Bool] = [:]) throws -> ManagerRoster {
+        let rows: [[String: Any]] = managers.map { m in
+            var row: [String: Any] = ["id": m.id, "name": m.id, "online": true]
+            if let write = m.write { row["tasks_write_routes_v1"] = write }
+            if let value = summaryV2[m.id] { row["tasks_summary_v2"] = value }
+            if let value = writeAckV2[m.id] { row["tasks_write_ack_v2"] = value }
+            if let modules = m.modules { row["module_features"] = ["modules"] + modules }
+            return row
+        }
+        let object: [String: Any] = ["managers": rows, "default": managers.first?.id ?? "assistant"]
+        let data = try JSONSerialization.data(withJSONObject: object)
+        return ManagerRoster(try JSON.decoder.decode(APIClient.ManagerList.self, from: data))
+    }
+
+    /// A request targeting a Manager is gated by that Manager's roster capability, not the hub hello aggregate, in
+    /// both mismatch directions. An explicit Manager without a roster entry is unknown: it tries `/tasks` first and
+    /// falls back only on a provable pre-handler miss (#34278).
+    @Test func targetManagerCapabilityOverridesHelloAggregate() async throws {
+        // Hello advertises writes and modules, but only the default Manager does.
+        let hub = capableHub([write, personal])
+        let r = try roster([
+            (id: "home", write: true, modules: ["module.personal-todos"]),
+            (id: "work", write: false, modules: []),
+        ])
+        let mapped = r.taskRouteFeatures(hello: TaskRouteFeatures(hub.taskRouteFeatures))
+        hub.taskRouteManagers = mapped.managers
+        hub.taskRouteDefaultManager = mapped.defaultManager
+        hub.on("POST", "/api/v1/tasks/t1/accept", json: #"{"ok":true}"#)
+        hub.on("POST", "/api/v1/todos/t1/accept", json: #"{"ok":true}"#)
+
+        _ = try await hub.client.acceptTodo("t1", askedAt: round)
+        _ = try await hub.client.manager("home").acceptTodo("t1", askedAt: round)
+        _ = try await hub.client.manager("work").acceptTodo("t1", askedAt: round)
+        _ = try await hub.client.manager("ghost").acceptTodo("t1", askedAt: round)
+        #expect(hub.sent("POST", "/api/v1/tasks/t1/accept").count == 3,
+                "the known home Manager and the unknown ghost try /tasks first")
+        #expect(hub.sent("POST", "/api/v1/todos/t1/accept").count == 1,
+                "only the Manager explicitly without write routes uses /todos directly")
+        #expect(hub.client.taskWriteRoutes && hub.client.manager("home").taskWriteRoutes)
+        #expect(!hub.client.manager("work").taskWriteRoutes && !hub.client.manager("ghost").taskWriteRoutes)
+        #expect(hub.client.manager("ghost").taskWriteCanonical, "unknown targets still try the canonical route")
+        #expect(hub.client.personalTodosModule && hub.client.manager("home").personalTodosModule)
+        #expect(!hub.client.manager("work").personalTodosModule)
+
+        // Hello advertises nothing, but the non-default Manager advertises writes and modules: its requests use them.
+        let oldHello = FakeHub()
+        let r2 = try roster([
+            (id: "home", write: false, modules: []),
+            (id: "work", write: true, modules: ["module.personal-todos"]),
+        ])
+        let mapped2 = r2.taskRouteFeatures(hello: TaskRouteFeatures(oldHello.taskRouteFeatures))
+        oldHello.taskRouteManagers = mapped2.managers
+        oldHello.taskRouteDefaultManager = mapped2.defaultManager
+        oldHello.on("POST", "/api/v1/tasks/t1/accept", json: #"{"ok":true}"#)
+        oldHello.on("POST", "/api/v1/todos/t1/accept", json: #"{"ok":true}"#)
+        _ = try await oldHello.client.acceptTodo("t1", askedAt: round)
+        _ = try await oldHello.client.manager("work").acceptTodo("t1", askedAt: round)
+        #expect(oldHello.sent("POST", "/api/v1/todos/t1/accept").count == 1)
+        #expect(oldHello.sent("POST", "/api/v1/tasks/t1/accept").count == 1)
+        #expect(oldHello.client.manager("work").personalTodosModule)
+        #expect(!oldHello.client.personalTodosModule)
+    }
+
+    /// A missing roster entry for an explicit Manager is unknown, not old: writes try `/tasks` first, and a provable
+    /// pre-handler router miss replays the identical write once on `/todos` with the same operation id (#34278).
+    @Test func unknownManagerWriteFallsBackOnceOnRouterMissWithSameOpID() async throws {
+        let hub = capableHub([write])
+        hub.taskRouteManagers = ["home": TaskRouteFeatures([write])]
+        hub.taskRouteDefaultManager = "home"
+        hub.on("POST", "/api/v1/todos/t1/accept", json: #"{"ok":true}"#)
+
+        let api = hub.client.manager("ghost")
+        #expect(!api.taskWriteRoutes)
+        #expect(api.taskWriteCanonical)
+        _ = try await api.acceptTodo("t1", askedAt: round)
+        #expect(hub.sent("POST", "/api/v1/tasks/t1/accept").count == 1)
+        #expect(hub.sent("POST", "/api/v1/todos/t1/accept").count == 1)
+
+        // An ask answer carries an operation id: the single legacy retry must carry the same one, never create twice.
+        let opID = UUID()
+        hub.on("POST", "/api/v1/todos/t1/asks/ask%2F1/answer",
+               json: #"{"ask":"ask/1","outcome":"answered"}"#)
+        _ = try await api.answerAsk(todo: "t1", ask: "ask/1",
+                                    TodoAskAnswer(option: "Yes"), opID: opID)
+        let taskAsk = try #require(hub.sent("POST", "/api/v1/tasks/t1/asks/ask%2F1/answer").first)
+        let legacyAsk = try #require(hub.sent("POST", "/api/v1/todos/t1/asks/ask%2F1/answer").first)
+        #expect(taskAsk.headers["X-Persona-Op-Id"] == opID.uuidString)
+        #expect(legacyAsk.headers["X-Persona-Op-Id"] == opID.uuidString)
+    }
+
+    /// A handler business refusal on an unknown Manager target is never replayed under the legacy route.
+    @Test func unknownManagerBusinessRefusalDoesNotFallback() async throws {
+        let hub = capableHub([write])
+        hub.taskRouteManagers = ["home": TaskRouteFeatures([write])]
+        hub.taskRouteDefaultManager = "home"
+        hub.on("POST", "/api/v1/tasks/t1/accept") { _ in
+            throw APIError(status: 404, message: "todo not found", fields: ["code": "todo_not_found"])
+        }
+        hub.on("POST", "/api/v1/todos/t1/accept", json: #"{"ok":true}"#)
+        await #expect(throws: APIError.self) {
+            _ = try await hub.client.manager("ghost").acceptTodo("t1", askedAt: round)
+        }
+        #expect(hub.sent("POST", "/api/v1/tasks/t1/accept").count == 1)
+        #expect(hub.sent("POST", "/api/v1/todos/t1/accept").isEmpty)
+    }
+
+    /// An unknown explicit Manager's personal to-do create tries the module route first; only a router miss falls
+    /// back once to the legacy create, so an old hub still writes without duplicating the request.
+    @Test func unknownManagerPersonalCreateTriesModuleFirstThenLegacyOnce() async throws {
+        let hub = FakeHub()
+        hub.taskRouteManagers = ["home": TaskRouteFeatures()]
+        hub.taskRouteDefaultManager = "home"
+        hub.on("POST", "/api/v1/todos",
+               json: #"{"todo":{"id":"todo_old","title":"Milk","agents":[]}}"#)
+
+        let created = try await hub.client.manager("ghost").createPersonalTodo(title: "Milk", notes: nil)
+        #expect(created.id == "todo_old")
+        #expect(hub.sent("POST", "/api/v1/modules/personal-todos/items").count == 1)
+        #expect(hub.sent("POST", "/api/v1/todos").count == 1)
+    }
+
+    /// Direct write without a domain on an unknown target reads the task detail first, then patches the task route
+    /// exactly once instead of guessing Personal and losing the tick to a module 404.
+    @Test func unknownTargetUnknownOwnershipTaskTickResolvesOnce() async throws {
+        let hub = FakeHub()
+        hub.taskRouteManagers = ["home": TaskRouteFeatures([write])]
+        hub.taskRouteDefaultManager = "home"
+        hub.on("GET", "/api/v1/tasks/t1",
+               json: #"{"task":{"id":"t1","title":"Ship","phase":"idle","created_at":"2026-12-20T08:00:00Z","updated_at":"2026-12-22T08:00:00Z"}}"#)
+        hub.on("PATCH", "/api/v1/tasks/t1",
+               json: #"{"task":{"id":"t1","title":"Ship","phase":"done","done_at":"2026-12-22T08:00:00Z","created_at":"2026-12-20T08:00:00Z","updated_at":"2026-12-22T08:00:00Z"}}"#)
+
+        let api = hub.client.manager("ghost")
+        let reply = try await api.setTodoDoneReply(id: "t1", done: true, opID: UUID(), domain: nil)
+        #expect(reply.todo.id == "t1")
+        #expect(hub.sent("GET", "/api/v1/tasks/t1").count == 1)
+        #expect(hub.sent("PATCH", "/api/v1/tasks/t1").count == 1)
+        #expect(hub.requests.filter { $0.path.hasPrefix("/api/v1/modules") }.isEmpty)
+        #expect(hub.requests.filter { $0.path.hasPrefix("/api/v1/todos") }.isEmpty)
+    }
+
+    /// The outbox write path for a row the list no longer classifies (unknown target) also resolves ownership via the
+    /// detail read, so the tick is applied once on the task route.
+    @Test func storeWriteForMissingRowResolvesDomainOnUnknownTarget() async throws {
+        let hub = FakeHub()
+        hub.taskRouteManagers = ["home": TaskRouteFeatures([write])]
+        hub.taskRouteDefaultManager = "home"
+        hub.on("GET", "/api/v1/tasks/t1",
+               json: #"{"task":{"id":"t1","title":"Ship","phase":"idle","created_at":"2026-12-20T08:00:00Z","updated_at":"2026-12-22T08:00:00Z"}}"#)
+        hub.on("PATCH", "/api/v1/tasks/t1",
+               json: #"{"task":{"id":"t1","title":"Ship","phase":"done","done_at":"2026-12-22T08:00:00Z","created_at":"2026-12-20T08:00:00Z","updated_at":"2026-12-22T08:00:00Z"}}"#)
+        let api = hub.client.manager("ghost")
+
+        let store = TodoStore(cachedTodos: [], cacheWriter: nil, hubListChanged: {},
+                              read: { _, _ in TodosPage(list: []) },
+                              v1: .on(features: TodoFeatures()), pushes: .immediate)
+        defer { store.forget() }
+        _ = try await store.write(.done(true), todo: "t1", manager: nil, opID: UUID(), api: api)
+
+        #expect(hub.sent("GET", "/api/v1/tasks/t1").count == 1)
+        #expect(hub.sent("PATCH", "/api/v1/tasks/t1").count == 1)
+        #expect(hub.requests.filter { $0.path.hasPrefix("/api/v1/modules") }.isEmpty)
+        #expect(hub.requests.filter { $0.path.hasPrefix("/api/v1/todos") }.isEmpty)
+    }
+
+    /// A detail read failure before the write is sent must not guess Personal and turn into a module 404 "done":
+    /// the error carries the nothing-delivered convention, the outbox classifies it `.notSent`, and a later retry
+    /// after detail succeeds PATCHes the task route once.
+    @Test func missingRowDetailFailureIsNotSentThenRetryWritesOnce() async throws {
+        let hub = FakeHub()
+        hub.taskRouteManagers = ["home": TaskRouteFeatures([write])]
+        hub.taskRouteDefaultManager = "home"
+        var detailCalls = 0
+        hub.on("GET", "/api/v1/tasks/t1") { _ in
+            detailCalls += 1
+            if detailCalls == 1 {
+                throw APIError(status: 503, message: "assistant offline")
+            }
+            return Data(#"{"task":{"id":"t1","title":"Ship","phase":"idle","created_at":"2026-12-20T08:00:00Z","updated_at":"2026-12-22T08:00:00Z"}}"#.utf8)
+        }
+        hub.on("PATCH", "/api/v1/tasks/t1",
+               json: #"{"task":{"id":"t1","title":"Ship","phase":"done","done_at":"2026-12-22T08:00:00Z","created_at":"2026-12-20T08:00:00Z","updated_at":"2026-12-22T08:00:00Z"}}"#)
+        let api = hub.client.manager("ghost")
+
+        let store = TodoStore(cachedTodos: [], cacheWriter: nil, hubListChanged: {},
+                              read: { _, _ in TodosPage(list: []) },
+                              v1: .on(features: TodoFeatures()), pushes: .immediate)
+        defer { store.forget() }
+        let write = TodoOutbox.Write.done(true)
+
+        do {
+            _ = try await store.write(write, todo: "t1", manager: nil, opID: UUID(), api: api)
+            Issue.record("the 503 detail read should fail the write before any PATCH")
+        } catch {
+            #expect(TodoOutbox.outcome(error, of: write) == .notSent)
+        }
+        #expect(hub.sent("PATCH", "/api/v1/tasks/t1").isEmpty)
+
+        _ = try await store.write(write, todo: "t1", manager: nil, opID: UUID(), api: api)
+        #expect(hub.sent("GET", "/api/v1/tasks/t1").count == 2)
+        #expect(hub.sent("PATCH", "/api/v1/tasks/t1").count == 1)
+    }
+
+    /// A decision answer is routed by its own ask/accept path and must not trigger the domain detail probe: even a
+    /// 503 detail on an unknown target must not stop the answer from being POSTed exactly once.
+    @Test func answerWriteSkipsDomainProbeAndPostsOnce() async throws {
+        let hub = FakeHub()
+        hub.taskRouteManagers = ["home": TaskRouteFeatures([write])]
+        hub.taskRouteDefaultManager = "home"
+        hub.on("POST", "/api/v1/tasks/t1/accept", json: #"{"ok":true}"#)
+        hub.on("GET", "/api/v1/tasks/t1") { _ in
+            throw APIError(status: 503, message: "busy")
+        }
+        let api = hub.client.manager("ghost")
+
+        let store = TodoStore(cachedTodos: [], cacheWriter: nil, hubListChanged: {},
+                              read: { _, _ in TodosPage(list: []) },
+                              v1: .on(features: TodoFeatures()), pushes: .immediate)
+        defer { store.forget() }
+        let answer = TodoOutbox.AskAnswer(ask: "", kind: "decision",
+                                         round: "2026-11-12T01:02:03Z", option: "Yes", response: nil, label: "Yes")
+        try await store.write(.answer(answer), todo: "t1", manager: nil, opID: UUID(), api: api)
+
+        #expect(hub.sent("GET", "/api/v1/tasks/t1").isEmpty)
+        #expect(hub.sent("POST", "/api/v1/tasks/t1/accept").count == 1)
+    }
+
+    /// On an unknown target resolved to a task, a plan carrying remind_at (always sent by the UI, even as null) is
+    /// rejected with a non-replayable 400 by /tasks: keep that edit on the legacy route.
+    @Test func unknownTaskReminderPlanStaysOnLegacyRoute() async throws {
+        let hub = FakeHub()
+        hub.taskRouteManagers = ["home": TaskRouteFeatures([write])]
+        hub.taskRouteDefaultManager = "home"
+        hub.on("PATCH", "/api/v1/todos/t1",
+               json: #"{"todo":{"id":"t1","title":"Ship","remind_at":null}}"#)
+        hub.on("PATCH", "/api/v1/tasks/t1",
+               json: #"{"task":{"id":"t1","title":"Ship"}}"#)
+        let api = hub.client.manager("ghost")
+        let change = APIClient.TodoPlanChange(remindAt: Date(timeIntervalSince1970: 1_900_000_000))
+        _ = try await api.updateTodoPlan(id: "t1", change, domain: .task)
+        #expect(hub.sent("PATCH", "/api/v1/todos/t1").count == 1)
+        #expect(hub.sent("PATCH", "/api/v1/tasks/t1").isEmpty)
+    }
+
+    /// Due-day edits carry due_date (rejected by /tasks too); a priority-only edit still uses the task route.
+    @Test func unknownTaskDueDayPlanStaysLegacyPriorityUsesTasks() async throws {
+        let hub = FakeHub()
+        hub.taskRouteManagers = ["home": TaskRouteFeatures([write])]
+        hub.taskRouteDefaultManager = "home"
+        hub.on("PATCH", "/api/v1/todos/t1",
+               json: #"{"todo":{"id":"t1","title":"Ship"}}"#)
+        hub.on("PATCH", "/api/v1/tasks/t1",
+               json: #"{"task":{"id":"t1","title":"Ship","priority":"high"}}"#)
+        let api = hub.client.manager("ghost")
+
+        let due = APIClient.TodoPlanChange(due: .day("2026-12-24"))
+        _ = try await api.updateTodoPlan(id: "t1", due, domain: .task)
+        #expect(hub.sent("PATCH", "/api/v1/todos/t1").count == 1)
+        #expect(hub.sent("PATCH", "/api/v1/tasks/t1").isEmpty)
+
+        let priority = APIClient.TodoPlanChange(priority: "high")
+        _ = try await api.updateTodoPlan(id: "t1", priority, domain: .task)
+        #expect(hub.sent("PATCH", "/api/v1/tasks/t1").count == 1)
+        #expect(hub.sent("PATCH", "/api/v1/todos/t1").count == 1)
+    }
+
+    /// A date-bearing task create on an unknown target stays on /todos; a date-free create still tries /tasks.
+    @Test func unknownTaskCreateWithDateStaysLegacy() async throws {
+        let hub = FakeHub()
+        hub.taskRouteManagers = ["home": TaskRouteFeatures([write])]
+        hub.taskRouteDefaultManager = "home"
+        hub.on("POST", "/api/v1/todos",
+               json: #"{"todo":{"id":"t1","title":"Ship"}}"#)
+        hub.on("POST", "/api/v1/tasks",
+               json: #"{"task":{"id":"t2","title":"Ship"}}"#)
+        let api = hub.client.manager("ghost")
+
+        let dated = try await api.createTodo(title: "Ship", notes: nil, dueDate: "2026-12-24",
+                                             opID: UUID(), domain: .task)
+        #expect(dated.id == "t1")
+        #expect(hub.sent("POST", "/api/v1/todos").count == 1)
+        #expect(hub.sent("POST", "/api/v1/tasks").isEmpty)
+
+        let plain = try await api.createTodo(title: "Ship", notes: nil, opID: UUID(), domain: .task)
+        #expect(plain.id == "t2")
+        #expect(hub.sent("POST", "/api/v1/tasks").count == 1)
+        #expect(hub.sent("POST", "/api/v1/todos").count == 1)
+    }
+
+    /// Intents and notification actions restore capabilities from a previous hello. Stale or empty memory must not be
+    /// read as proof of an old hub: the module route is tried first, and a real old hub falls back once.
+    @Test func rememberedCapabilitiesStayUnknownAndTryModuleFirst() async throws {
+        let name = "TaskRouteMigrationTests.remembered." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let group = "remembered"
+
+        // A previous hello that only listed write routes (an older client-facing memory) lacks the module flag.
+        TaskRouteCapabilities.remember(hello: [write], group: group, in: defaults)
+        let hub = FakeHub()
+        hub.on("POST", "/api/v1/modules/personal-todos/items",
+               json: #"{"item":{"id":"todo_new","title":"Milk"}}"#)
+        var client = hub.client
+        TaskRouteCapabilities.applyRemembered(TaskRouteCapabilities.remembered(group, in: defaults), to: &client)
+        #expect(client.taskRouteFeatures.personalTodosRoute == .unknown)
+        let fresh = try await AddTodoFlow.add(client, title: "Milk", notes: nil)
+        #expect(fresh.id == "todo_new")
+        #expect(hub.sent("POST", "/api/v1/modules/personal-todos/items").count == 1)
+        #expect(hub.sent("POST", "/api/v1/todos").isEmpty)
+
+        // Never heard a hello: unknown memory likewise tries the module, and an old hub's router miss falls back once.
+        let oldHub = FakeHub()
+        oldHub.on("POST", "/api/v1/todos",
+                  json: #"{"todo":{"id":"todo_old","title":"Milk","agents":[]}}"#)
+        var oldClient = oldHub.client
+        TaskRouteCapabilities.applyRemembered(TaskRouteCapabilities.remembered(group + "-none", in: defaults),
+                                              to: &oldClient)
+        let oldTodo = try await AddTodoFlow.add(oldClient, title: "Milk", notes: nil)
+        #expect(oldTodo.id == "todo_old")
+        #expect(oldHub.sent("POST", "/api/v1/modules/personal-todos/items").count == 1)
+        #expect(oldHub.sent("POST", "/api/v1/todos").count == 1)
+
+        // A remembered "modules" marker without the personal-todos flag keeps the fact that the hub is not old:
+        // the route is tried once (the module may have been re-enabled), but the route itself is absent/off.
+        TaskRouteCapabilities.remember(hello: [TaskRouteCapabilities.modulesMarker], group: "remembered-off", in: defaults)
+        let offHub = FakeHub()
+        offHub.on("POST", "/api/v1/modules/personal-todos/items",
+                  json: #"{"item":{"id":"todo_on","title":"Milk"}}"#)
+        var offClient = offHub.client
+        TaskRouteCapabilities.applyRemembered(
+            TaskRouteCapabilities.remembered("remembered-off", in: defaults), to: &offClient)
+        #expect(offClient.taskRouteFeatures.personalTodosRoute == .moduleOffRemembered)
+        let reEnabled = try await AddTodoFlow.add(offClient, title: "Milk", notes: nil)
+        #expect(reEnabled.id == "todo_on")
+        #expect(offHub.sent("POST", "/api/v1/modules/personal-todos/items").count == 1)
+        #expect(offHub.sent("POST", "/api/v1/todos").isEmpty)
+    }
+
+    /// Remembered modules marker but no personal module route (the module is switched off): the router's real
+    /// pre-handler 404 is reported as "Personal To-dos is off", never as a legacy write to `/todos`.
+    @Test func rememberedModuleOffRouteMissDoesNotFallBackToLegacy() async throws {
+        let name = "TaskRouteMigrationTests.off." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        TaskRouteCapabilities.remember(hello: [TaskRouteCapabilities.modulesMarker], group: "off", in: defaults)
+
+        let hub = FakeHub()
+        // The legacy route exists on this hub, but must not be used while the module system was remembered.
+        hub.on("POST", "/api/v1/todos", json: #"{"todo":{"id":"legacy","title":"Milk"}}"#)
+        var client = hub.client
+        TaskRouteCapabilities.applyRemembered(TaskRouteCapabilities.remembered("off", in: defaults), to: &client)
+
+        await #expect(throws: TaskRouteFallback.PersonalTodosModuleOffError.self) {
+            _ = try await client.createPersonalTodo(title: "Milk", notes: nil)
+        }
+        #expect(hub.sent("POST", "/api/v1/modules/personal-todos/items").count == 1)
+        #expect(hub.sent("POST", "/api/v1/todos").isEmpty)
+    }
+
+    @Test func rosterMapsSummaryAndWriteAckV2WithDefaultHelloFallback() throws {
+        let hello = TaskRouteFeatures([
+            TaskRouteCapabilities.summaryV2Feature,
+            TaskRouteCapabilities.writeAckV2Feature,
+        ])
+        let modern = try roster([
+            (id: "home", write: true, modules: nil),
+            (id: "work", write: true, modules: nil),
+        ], summaryV2: ["home": true], writeAckV2: ["home": true])
+        let mapped = modern.taskRouteFeatures(hello: hello)
+        #expect(mapped.managers["home"]?.tasksSummaryV2 == true)
+        #expect(mapped.managers["home"]?.tasksWriteAckV2 == true)
+        #expect(mapped.managers["work"]?.tasksSummaryV2 == false)
+        #expect(mapped.managers["work"]?.tasksWriteAckV2 == false)
+
+        // An older roster entry without the per-Manager fields inherits only the default Manager's hello aggregate.
+        let fallback = try roster([
+            (id: "home", write: true, modules: nil),
+            (id: "work", write: true, modules: nil),
+        ])
+        let fallbackMapped = fallback.taskRouteFeatures(hello: hello)
+        #expect(fallbackMapped.managers["home"]?.tasksSummaryV2 == true)
+        #expect(fallbackMapped.managers["home"]?.tasksWriteAckV2 == true)
+        #expect(fallbackMapped.managers["work"]?.tasksSummaryV2 == false)
+        #expect(fallbackMapped.managers["work"]?.tasksWriteAckV2 == false)
+
+        let oldMapped = fallback.taskRouteFeatures(hello: TaskRouteFeatures())
+        #expect(oldMapped.managers["home"]?.tasksSummaryV2 == false)
+        #expect(oldMapped.managers["home"]?.tasksWriteAckV2 == false)
+
+        var previous = TodoItem(id: "t1", title: "Ship",
+                                somedayUntil: Date(timeIntervalSince1970: 1_900_000_000))
+        previous.corePhase = "idle"
+        previous.quiet = true
+        previous.priority = "high"
+        previous.project = "kb"
+        previous.dueAt = Date(timeIntervalSince1970: 300)
+        let summaryWire = try JSONDecoder().decode(TaskSummary.self, from: Data(#"""
+            {"id":"t1","manager":"home","title":"Ship","phase":"idle","updated_at":"2026-12-22T08:00:00Z",
+             "idle":{"reason":"stopped"}}
+            """#.utf8))
+        let modernSummary = previous.mergingCoreSummary(summaryWire.todo(),
+                                                         routes: try #require(mapped.managers["home"]))
+        #expect(modernSummary.quiet == false && modernSummary.priority == nil)
+        #expect(modernSummary.somedayUntil == nil)
+        let oldSummary = previous.mergingCoreSummary(summaryWire.todo(),
+                                                     routes: try #require(mapped.managers["work"]))
+        #expect(oldSummary.quiet == true && oldSummary.priority == "high")
+
+        var writePrevious = previous
+        writePrevious.doneAt = Date(timeIntervalSince1970: 400)
+        writePrevious.reopenedAt = Date(timeIntervalSince1970: 350)
+        let writtenWire = try JSONDecoder().decode(TaskWritten.self, from: Data(#"""
+            {"id":"t1","manager":"home","title":"Ship","notes":"","created_at":"2026-12-20T08:00:00Z",
+             "updated_at":"2026-12-22T08:00:00Z","reopened_at":"2026-12-22T08:00:00Z","quiet":false}
+            """#.utf8))
+        let modernWrite = writePrevious.mergingCoreWrite(writtenWire.todo(),
+                                                         routes: try #require(mapped.managers["home"]))
+        #expect(modernWrite.project == nil && modernWrite.dueAt == nil)
+        #expect(modernWrite.somedayUntil == nil)
+        let oldWrite = writePrevious.mergingCoreWrite(writtenWire.todo(),
+                                                      routes: try #require(mapped.managers["work"]))
+        #expect(oldWrite.project == "kb" && oldWrite.dueAt == previous.dueAt)
+    }
+
+    /// A Manager reconnecting with a changed capability (the roster refreshes) changes the route of its next request:
+    /// adding writes moves them to `/tasks`, losing them moves them back to the legacy route.
+    @Test func managerReconnectCapabilityChangeUpdatesRouting() async throws {
+        let hub = capableHub([write])
+        let offline = try roster([(id: "home", write: true, modules: nil), (id: "work", write: false, modules: nil)])
+        let mapped = offline.taskRouteFeatures(hello: TaskRouteFeatures(hub.taskRouteFeatures))
+        hub.taskRouteManagers = mapped.managers
+        hub.taskRouteDefaultManager = mapped.defaultManager
+        hub.on("POST", "/api/v1/todos/t1/accept", json: #"{"ok":true}"#)
+        hub.on("POST", "/api/v1/tasks/t1/accept", json: #"{"ok":true}"#)
+        _ = try await hub.client.manager("work").acceptTodo("t1", askedAt: round)
+        #expect(hub.sent("POST", "/api/v1/todos/t1/accept").count == 1)
+        #expect(hub.sent("POST", "/api/v1/tasks/t1/accept").isEmpty)
+
+        // It reconnects with Core Task write routes, while the old hello aggregate still says nothing for it.
+        let online = try roster([(id: "home", write: true, modules: nil), (id: "work", write: true, modules: nil)])
+        let refreshed = online.taskRouteFeatures(hello: TaskRouteFeatures(hub.taskRouteFeatures))
+        hub.taskRouteManagers = refreshed.managers
+        hub.taskRouteDefaultManager = refreshed.defaultManager
+        _ = try await hub.client.manager("work").acceptTodo("t1", askedAt: round)
+        #expect(hub.sent("POST", "/api/v1/tasks/t1/accept").count == 1)
+        #expect(hub.sent("POST", "/api/v1/todos/t1/accept").count == 1)
+
+        // It reconnects without them again: its next write stays legacy instead of hitting a 409 on /tasks.
+        let dropped = try roster([(id: "home", write: true, modules: nil), (id: "work", write: false, modules: nil)])
+        let remapped = dropped.taskRouteFeatures(hello: TaskRouteFeatures(hub.taskRouteFeatures))
+        hub.taskRouteManagers = remapped.managers
+        hub.taskRouteDefaultManager = remapped.defaultManager
+        _ = try await hub.client.manager("work").acceptTodo("t1", askedAt: round)
+        #expect(hub.sent("POST", "/api/v1/tasks/t1/accept").count == 1)
+        #expect(hub.sent("POST", "/api/v1/todos/t1/accept").count == 2)
+    }
+
+    /// Switching the target with `manager(_:)` uses that target's capability and preserves the hello default when
+    /// switching back.
+    @Test func switchingTargetManagerUsesItsOwnCapability() async throws {
+        let hub = capableHub([write, personal])
+        hub.taskRouteManagers = [
+            "home": TaskRouteFeatures([write, personal]),
+            "work": TaskRouteFeatures([personal]),
+        ]
+        hub.taskRouteDefaultManager = "home"
+        hub.on("POST", "/api/v1/tasks/t1/accept", json: #"{"ok":true}"#)
+        hub.on("POST", "/api/v1/todos/t1/accept", json: #"{"ok":true}"#)
+        let base = hub.client
+        #expect(base.taskWriteRoutes)
+        let work = base.manager("work")
+        #expect(!work.taskWriteRoutes)
+        _ = try await work.acceptTodo("t1", askedAt: round)
+        let back = work.manager(nil)
+        #expect(back.taskWriteRoutes)
+        _ = try await back.acceptTodo("t1", askedAt: round)
+        let home = work.manager("home")
+        #expect(home.taskWriteRoutes)
+        _ = try await home.acceptTodo("t1", askedAt: round)
+        #expect(hub.sent("POST", "/api/v1/todos/t1/accept").count == 1)
+        #expect(hub.sent("POST", "/api/v1/tasks/t1/accept").count == 2)
     }
 }

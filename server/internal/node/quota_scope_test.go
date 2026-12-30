@@ -2,10 +2,37 @@ package node
 
 import (
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+func TestTerminalQuotaScopeWiredToProfileSources(t *testing.T) {
+	home := t.TempDir()
+	claudePath := filepath.Join(home, ".claude", "projects", "-home", "s1.jsonl")
+	codexHome := filepath.Join(home, ".codex")
+	n := &Node{
+		mu:      sync.Mutex{},
+		paths:   map[string]string{"s1": claudePath},
+		codices: &codexRegistry{mu: sync.Mutex{}, threads: map[string]codexSource{"t1": {home: codexHome}}},
+	}
+	for _, tc := range []struct {
+		id, agent, want string
+	}{
+		{"s1", "claude", quotaProfileScope("claude", filepath.Join(home, ".claude"))},
+		{"s1", "", quotaProfileScope("claude", filepath.Join(home, ".claude"))},
+		{"t1", "codex", quotaProfileScope("codex", codexHome)},
+		{"s1", "cursor", ""},
+		{"missing", "codex", ""},
+	} {
+		row := proto.Session{SessionID: tc.id, Agent: tc.agent, TurnErrorKind: proto.TurnErrorUsageLimit}
+		n.setTerminalQuotaScope(&row)
+		if got := row.QuotaScope(); got != tc.want {
+			t.Fatalf("%s/%s scope %q, want %q", tc.id, tc.agent, got, tc.want)
+		}
+	}
+}
 
 func TestAgyProfileRuntimeScopeSurvivesUpdatesHistoryAndReconnect(t *testing.T) {
 	host := &runtimeConn{hello: runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent}}
@@ -25,25 +52,12 @@ func TestAgyProfileRuntimeScopeSurvivesUpdatesHistoryAndReconnect(t *testing.T) 
 	}
 }
 
-func TestLauncherQuotaScopesUseConfiguredAccountInstances(t *testing.T) {
+func TestCodexAliasQuotaScopesUseConfiguredHomes(t *testing.T) {
 	dir := t.TempDir()
 	first, second := filepath.Join(dir, "one"), filepath.Join(dir, "two")
-	rows := launcherQuotaScopes([]proto.Launcher{
-		{Name: "claude-first", ConfigDir: first},
-		{Name: "claude-same", ConfigDir: first},
-		{Name: "claude-second", ConfigDir: second},
-		{Name: "unknown"},
-	})
-	if rows[0].QuotaScope == "" || rows[0].QuotaScope != rows[1].QuotaScope ||
-		rows[0].QuotaScope == rows[2].QuotaScope || rows[3].QuotaScope != "" {
-		t.Fatalf("Claude accounts: %+v", rows)
-	}
 	aliases, _ := parseCodexAliases("one\x1fCODEX_HOME=" + first + "\x1fcodex\x1f\x1etwo\x1fCODEX_HOME=" + second + "\x1fcodex\x1f")
 	if len(aliases) != 2 || aliases[0].QuotaScope != quotaProfileScope("codex", first) ||
 		aliases[1].QuotaScope != quotaProfileScope("codex", second) || aliases[0].QuotaScope == aliases[1].QuotaScope {
 		t.Fatalf("Codex accounts: %+v", aliases)
-	}
-	if runtimeQuotaScope("runtime-a", "same-launcher") == runtimeQuotaScope("runtime-b", "same-launcher") {
-		t.Fatal("two registered runtime instances share a quota scope")
 	}
 }

@@ -76,7 +76,7 @@ nonisolated enum PerfTrace {
 /// main thread's time from a push until the run loop goes idle again (SwiftUI's update and layout included; pushes
 /// applied in the same pass of the run loop count once there). Read through the hidden `perf.counts` text.
 @MainActor enum PerfCount {
-    static let enabled = UserDefaults.standard.bool(forKey: "perfCounts")
+    static var enabled = UserDefaults.standard.bool(forKey: "perfCounts")
     private(set) static var bodies: [String: Int] = [:]
     private(set) static var events = 0
     private(set) static var passes = 0
@@ -153,7 +153,7 @@ struct PerfCountProbe: View {
 /// - `replaced`: something on screen was taken away and drawn anew while it was still in view (a flash);
 /// - `stopped`: a glide cut short;
 /// - `resized`: the content's height changed;
-/// - `defaults`: UserDefaults changed (every `@AppStorage` view in the app is drawn again: the list re-laid itself out).
+/// - `defaults`: UserDefaults changed (every SwiftUI AppStorage view in the app is drawn again: the list re-laid itself out).
 /// Each is put down to the kind of push that came in the 0.6 s before it (`causes`, "kind:push"), or "none".
 /// One in the 0.3 s after a page let go of what it held (`released()`: the Agents list), or in the first 0.5 s of the
 /// first scroll after it let go at rest, is that landing: the update arriving as designed, which UIKit lays out under

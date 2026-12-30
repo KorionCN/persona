@@ -1,17 +1,18 @@
 // @vitest-environment jsdom
+import { FULL_STATUS_BAR, placeEntries } from "../../test/placed-entries";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
 import * as api from "../../lib/api";
 import { openFirstScreenGate } from "../../lib/first-screen-gate";
 import { clearRateHistories, emptyRateHistory, saveRateHistory } from "../../lib/token-rate";
-import { StandaloneLayout } from "./composer-layout/host";
-import { RefinedAgentStatusLine } from "./RefinedAgentStatusLine";
+import { StandaloneLayout } from "../shell/chat/composer-layout/host";
+import { RefinedAgentStatusLine } from "../shell/chat/RefinedAgentStatusLine";
 import type { Session } from "../../lib/types";
 import type { UsageAccount } from "../../lib/usage-windows";
-import { AgentStatusLine, gitPanelCwd, sessionQuota, workingLocation } from "./AgentStatusLine";
+import { AgentStatusLine, gitPanelCwd, sessionQuota, workingLocation } from "../shell/chat/AgentStatusLine";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -26,6 +27,8 @@ const quota: UsageAccount = {
 };
 
 describe("Agent status line", () => {
+  beforeEach(() => void placeEntries(FULL_STATUS_BAR));
+
   it("uses the latest turn average until a generation sample arrives for this session", () => {
     const host = document.createElement("div");
     const root = createRoot(host);
@@ -159,5 +162,19 @@ describe("Agent status line", () => {
     expect(usageOnly).toContain("2K tok");
 
     expect(renderToStaticMarkup(<AgentStatusLine session={{ ...session, assistant: true }} assistant />)).toBe("");
+  });
+
+  it("locks vertical overflow and pads touch/focus bounds on RefinedAgentStatusLine's sideways scroller (#32047)", () => {
+    const html = renderToStaticMarkup(
+      <StandaloneLayout scene="agent">
+        <RefinedAgentStatusLine
+          session={{ ...session, repo_root: "/work/project", branch: "main", context_tokens: 40_000, context_window: 200_000 }}
+        />
+      </StandaloneLayout>,
+    );
+    expect(html).toContain("data-refined-status-line");
+    expect(html).toMatch(/overflow-x-auto[^"]*overflow-y-hidden/);
+    expect(html).toContain("scrollbar-none");
+    expect(html).toContain("[@media(pointer:coarse)]:py-4");
   });
 });

@@ -1,3 +1,5 @@
+//go:build !node_shard || node_codex
+
 package node
 
 import (
@@ -10,6 +12,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -27,7 +30,7 @@ func TestCodexRejectRunResetsOnAcceptedHandshake(t *testing.T) {
 		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 		defer cancel()
 		_, b, err := ws.Read(ctx)
-		var req codexMessage
+		var req agentexec.CodexMessage
 		_ = json.Unmarshal(b, &req)
 		accepted <- err == nil && req.Method == "initialize"
 		// Close after the actual initialize request, proving the HTTP upgrade worked.
@@ -57,9 +60,9 @@ func TestCodexRejectRunResetsOnAcceptedHandshake(t *testing.T) {
 	}
 	n.codices.mu.Lock()
 	lines := n.codices.noteRejected(endpoint, 401, time.Now())
-	state := *n.codices.rejects[endpoint]
+	pending := n.codices.rejectLog.PendingCount(endpoint)
 	n.codices.mu.Unlock()
 	if len(lines) != 1 || !strings.Contains(lines[0], "attempts=1 ") {
-		t.Fatalf("101 succeeded but next 401 was not logged immediately: lines=%q pending=%d", lines, state.count)
+		t.Fatalf("101 succeeded but next 401 was not logged immediately: lines=%q pending=%d", lines, pending)
 	}
 }

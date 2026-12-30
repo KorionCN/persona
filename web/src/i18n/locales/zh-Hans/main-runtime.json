@@ -1,6 +1,5 @@
 {
   "main": "主对话",
-  "not_started": "主对话尚未启动",
   "starting": "主对话 · 启动中…",
   "running": "运行中",
   "proxy": "经 {name} 接入",
@@ -10,5 +9,8 @@
   "last_location": "上次运行于 {location}",
   "interactive": "{harness}（交互式）",
   "print": "{harness}（打印模式）",
-  "print_note": "交互式 Claude Code 启动失败：{reason}"
+  "print_note": "交互式 Claude Code 启动失败：{reason}",
+  "direction_starting": "方向 · 启动中…",
+  "direction_state": "方向 · {state}",
+  "ready": "就绪"
 }

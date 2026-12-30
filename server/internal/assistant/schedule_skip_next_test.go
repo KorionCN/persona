@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 )
 
 func skipFixture(t *testing.T, task schedule.Task) (*Service, *fakeHub, *memOver, *atomic.Bool) {
@@ -31,7 +32,7 @@ func skipFixture(t *testing.T, task schedule.Task) (*Service, *fakeHub, *memOver
 		t.Fatal(err)
 	}
 	f := readyHub()
-	f.settings = &Settings{Timezone: "UTC"}
+	f.settings = &Settings{Zone: timezone.Named("UTC")}
 	return newServiceOn(t, f, st), f, st, failBatch
 }
 
@@ -197,7 +198,7 @@ func TestScheduleSkipNextConcurrentMarksArmOnceAndConsumeBeforeOwnerHold(t *test
 	s.relays.mu.Lock()
 	s.relays.ownerSpokeLocked(task.SessionID, at.Add(-time.Second))
 	s.relays.mu.Unlock()
-	if h := runHold(s.ownersPresent(at), task, at, at); h <= 0 {
+	if h := s.relays.timings().runHold(s.ownersPresent(at), task, at, at); h <= 0 {
 		t.Fatal("fixture does not exercise the owner-presence hold")
 	}
 	s.schedule().RunDue(ctx, at)

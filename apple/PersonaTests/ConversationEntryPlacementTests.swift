@@ -35,8 +35,47 @@ struct ConversationEntryPlacementTests {
             #expect(!SidebarConversationPlacement.directionBadge.shows(in: sidebar))
             #expect((reader.projection(in: MessageFooterPlacement.region.id) != nil) == (scope != .mac))
             #expect((reader.projection(in: ComposerActionPlacement.region.id) != nil) == (scope != .mac))
+            #expect((reader.projection(in: AgyAccountsPlacement.region.id) != nil) == (scope != .mac))
             #expect((reader.projection(in: PhoneTabPlacement.region.id) != nil) == (scope == .iPhone))
         }
+    }
+
+    @Test func agyManageShortcutDefaultsHiddenOnlyThroughTheDeviceProjection() async throws {
+        struct Snapshot: Encodable {
+            let layout: UIPlacementLayout
+            let recommendation: UIPlacementRecommendation
+        }
+        let placement = AgyAccountsPlacement.manageAccounts
+        let region = AgyAccountsPlacement.region.id
+        let owner = UIPlacementOwnerRef(kind: .hubPublic, hubScope: "example", managerId: .init("layout"))
+        let hello = UIPlacementHello(features: [UIPlacementHello.feature], owner: owner)
+        let hidden = UIPlacementBucket(scope: .init("global"), regionId: region, entries: [
+            .init(id: placement.id, binding: .init(hosts: ["ios"]), visibility: .hidden),
+        ])
+        let reader = HubLink.placementReader(for: .iPhone)
+        func shown() -> Bool {
+            placement.shows(in: reader.currentProjection(in: region))
+        }
+
+        #expect(shown())
+        let accepted = try JSONEncoder().encode(Snapshot(
+            layout: .init(owner: owner, revision: .init("1"), baseline: [hidden], overrides: []),
+            recommendation: .init(digest: "test", baseline: [hidden])
+        ))
+        await reader.hello(hello) { accepted }?.value
+        #expect(!shown())
+
+        let legacy = try JSONEncoder().encode(Snapshot(
+            layout: .init(owner: owner, revision: .init("2"), baseline: [], overrides: []),
+            recommendation: .init(digest: "test", baseline: [])
+        ))
+        await reader.hello(hello) { legacy }?.value
+        #expect(shown())
+        reader.hello(.init(features: [], owner: nil)) {
+            Issue.record("Legacy hubs do not read placements")
+            return Data()
+        }
+        #expect(shown())
     }
 
     @Test func directionBadgeFollowsOnlyTheSelectedDeviceAndClearsOnLegacyHello() async throws {
@@ -70,72 +109,6 @@ struct ConversationEntryPlacementTests {
             }
             #expect(!visible())
         }
-    }
-
-    @Test func directionRowIndicatorGatesIOSAndPreservesVisionOSDefault() {
-        let region = UIPlacementRegion(id: SidebarConversationPlacement.region.id,
-                                       entries: [SidebarConversationPlacement.directionBadge.id])
-        let hidden = projection(region, hidden: [SidebarConversationPlacement.directionBadge.id])
-        let shown = projection(region, pinned: [SidebarConversationPlacement.directionBadge.id])
-
-        // iOS / iPadOS (placement gate active): hidden by default, shown only when explicitly pinned.
-        #expect(!DirectionRowIndicator.isVisible(isDirection: true, orthogonal: true, projection: nil, usesPlacementGate: true))
-        #expect(!DirectionRowIndicator.isVisible(isDirection: true, orthogonal: true, projection: hidden, usesPlacementGate: true))
-        #expect(DirectionRowIndicator.isVisible(isDirection: true, orthogonal: true, projection: shown, usesPlacementGate: true))
-        #expect(!DirectionRowIndicator.isVisible(isDirection: false, orthogonal: true, projection: shown, usesPlacementGate: true))
-        #expect(!DirectionRowIndicator.isVisible(isDirection: true, orthogonal: false, projection: shown, usesPlacementGate: true))
-
-        // visionOS (no native Interface Layout settings page): keeps orthogonal direction badge visible by default.
-        #expect(DirectionRowIndicator.isVisible(isDirection: true, orthogonal: true, projection: nil, usesPlacementGate: false))
-        #expect(DirectionRowIndicator.isVisible(isDirection: true, orthogonal: true, projection: hidden, usesPlacementGate: false))
-        #expect(!DirectionRowIndicator.isVisible(isDirection: false, orthogonal: true, projection: nil, usesPlacementGate: false))
-        #expect(!DirectionRowIndicator.isVisible(isDirection: true, orthogonal: false, projection: nil, usesPlacementGate: false))
-    }
-
-    @Test func directionRowAccessibilityRolePersistsWhenVisualBadgeIsHidden() {
-        let region = UIPlacementRegion(id: SidebarConversationPlacement.region.id,
-                                       entries: [SidebarConversationPlacement.directionBadge.id])
-        let hidden = projection(region, hidden: [SidebarConversationPlacement.directionBadge.id])
-        #expect(!DirectionRowIndicator.isVisible(isDirection: true, orthogonal: true, projection: hidden, usesPlacementGate: true))
-        #expect(DirectionRowIndicator.accessibilityRoleLabel(isDirection: true, orthogonal: true) == String(localized: "Direction [Direction Membership]"))
-        #expect(DirectionRowIndicator.accessibilityRoleLabel(isDirection: false, orthogonal: true) == nil)
-        #expect(DirectionRowIndicator.accessibilityRoleLabel(isDirection: true, orthogonal: false) == nil)
-    }
-
-    @Test func directionBadgeSettingsReflectsOrthogonalPinsPrerequisiteAndChoice() async throws {
-        #expect(DirectionBadgeSettingsState.unavailableReason(orthogonalPinsAvailable: true) == nil)
-        let reason = try #require(DirectionBadgeSettingsState.unavailableReason(orthogonalPinsAvailable: false))
-        #expect(!reason.isEmpty)
-
-        struct Snapshot: Encodable {
-            let layout: UIPlacementLayout
-            let recommendation: UIPlacementRecommendation
-        }
-        let badge = SidebarConversationPlacement.directionBadge
-        let region = SidebarConversationPlacement.region.id
-        let owner = UIPlacementOwnerRef(kind: .hubPublic, hubScope: "example", managerId: .init("layout"))
-        let hello = UIPlacementHello(features: [UIPlacementHello.feature], owner: owner)
-        let baseline = UIPlacementBucket(scope: .init("global"), regionId: region, entries: [
-            .init(id: badge.id, binding: .init(hosts: ["ios", "macos"]), visibility: .hidden),
-        ])
-        let reader = HubLink.placementReader(for: .iPhone)
-        #expect(!DirectionBadgeSettingsState.showsBadge(reader: reader, defaultVisibility: .hidden))
-
-        let pinned = UIPlacementBucket(scope: .init("ios:compact"), regionId: region,
-                                       entries: [.init(id: badge.id, visibility: .pinned)])
-        let data = try JSONEncoder().encode(Snapshot(
-            layout: .init(owner: owner, revision: .init("1"), baseline: [baseline], overrides: [pinned]),
-            recommendation: .init(digest: "test", baseline: [baseline])
-        ))
-        await reader.hello(hello) { data }?.value
-        #expect(DirectionBadgeSettingsState.showsBadge(reader: reader, defaultVisibility: .hidden))
-
-        let defaultOnly = try JSONEncoder().encode(Snapshot(
-            layout: .init(owner: owner, revision: .init("2"), baseline: [baseline], overrides: []),
-            recommendation: .init(digest: "test", baseline: [baseline])
-        ))
-        await reader.hello(hello) { defaultOnly }?.value
-        #expect(!DirectionBadgeSettingsState.showsBadge(reader: reader, defaultVisibility: .hidden))
     }
 
     @Test func sheetAndMenuKeepOnlyEligibleSourcesInNativeOrder() {

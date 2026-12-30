@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/kb/kblexicon"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
@@ -83,20 +84,25 @@ func dedupeCandidates(projects []*Project) []dedupeCandidate {
 			parents[p.Parent] = true
 		}
 	}
-	var live []*Project
+	type indexedProject struct {
+		*Project
+		people, chats, items, words kblexicon.TermSet
+	}
+	var live []indexedProject
 	for _, p := range projects {
 		if p.Live() && p.Status != "ignored" && !protectedProject(p) && !parents[p.Slug] {
-			live = append(live, p)
+			live = append(live, indexedProject{p, kblexicon.NewTermSet(p.People), kblexicon.NewTermSet(p.Chats),
+				kblexicon.NewTermSet(p.Items), kblexicon.NewTermSet(nameWords(p))})
 		}
 	}
 	var out []dedupeCandidate
 	for i := 0; i < len(live); i++ {
 		for j := i + 1; j < len(live); j++ {
 			a, b := live[i], live[j]
-			shared := overlap(a.People, b.People)
-			chats := overlap(a.Chats, b.Chats)
-			items := overlap(a.Items, b.Items)
-			words := overlap(nameWords(a), nameWords(b))
+			shared := a.people.Overlap(b.people)
+			chats := a.chats.Overlap(b.chats)
+			items := a.items.Overlap(b.items)
+			words := a.words.Overlap(b.words)
 			smaller := min(len(a.People), len(b.People))
 			// Everyone is in a few big groups: people alone count only when it is a good part of the smaller side.
 			byPeople := shared >= dedupeMinShared && smaller > 0 && float64(shared)/float64(smaller) >= 0.3
@@ -107,7 +113,7 @@ func dedupeCandidates(projects []*Project) []dedupeCandidate {
 			if smaller > 0 {
 				score += 5 * float64(shared) / float64(smaller)
 			}
-			out = append(out, dedupeCandidate{a: a, b: b, shared: shared, score: score})
+			out = append(out, dedupeCandidate{a: a.Project, b: b.Project, shared: shared, score: score})
 		}
 	}
 	sort.SliceStable(out, func(i, j int) bool {
@@ -119,38 +125,19 @@ func dedupeCandidates(projects []*Project) []dedupeCandidate {
 	return out
 }
 
-func overlap(a, b []string) int {
-	set := map[string]bool{}
-	for _, x := range a {
-		set[x] = true
-	}
-	n := 0
-	seen := map[string]bool{}
-	for _, x := range b {
-		if set[x] && !seen[x] {
-			seen[x] = true
-			n++
-		}
-	}
-	return n
-}
-
 // nameWords are the words of a project's name and aliases, lowercased, two characters or more: "Acme codex plan" →
 // acme, codex, plan. Common words every project has say nothing and are left out.
 func nameWords(p *Project) []string {
 	var out []string
 	for _, n := range append([]string{p.Name}, p.Aliases...) {
 		for _, w := range strings.Split(Slug(n), "-") {
-			if len([]rune(w)) >= 2 && !genericWord[w] {
+			if len([]rune(w)) >= 2 && !kblexicon.IsGenericWord(w) {
 				out = addUnique(out, w)
 			}
 		}
 	}
 	return out
 }
-
-var genericWord = map[string]bool{"项目": true, "方案": true, "需求": true, "支持": true, "优化": true, "改版": true, "上线": true,
-	"迭代": true, "联调": true, "接入": true, "agent": true, "ai": true, "the": true, "and": true}
 
 // DedupeProjects asks about at most max candidate pairs not judged yet (or judged different a while ago) and merges
 // the ones the model calls the same. Returns how many were merged.
@@ -227,7 +214,13 @@ func (e *Engine) judgeDuplicate(ctx context.Context, c dedupeCandidate) (same, k
 		return prompts.KBDedupeProject{Language: owner.Language, Key: key, Name: p.Name, Aliases: p.Aliases, OneLine: p.OneLine, Goal: p.Goal,
 			Summary: clip(e.Store.Summary(KindProject, p.Slug), 1500), Chats: chats, People: len(p.People)}
 	}
-	in := prompts.RenderKBDedupeInput(prompts.KBDedupeInput{Language: owner.Language, A: side("A", c.a), B: side("B", c.b), Shared: c.shared})
+	// A side lists the aliases the other side mentions, whole, before its latest ones: they are what says the two are one.
+	text := func(p prompts.KBDedupeProject) string {
+		return foldText(strings.Join(slices.Concat([]string{p.Name, p.OneLine, p.Goal, p.Summary}, p.Aliases, p.Chats), "\n"))
+	}
+	a, b := side("A", c.a), side("B", c.b)
+	a.Aliases, b.Aliases = promptAliases(c.a, text(b)), promptAliases(c.b, text(a))
+	in := prompts.RenderKBDedupeInput(prompts.KBDedupeInput{Language: owner.Language, A: a, B: b, Shared: c.shared})
 	var d struct {
 		Same   bool   `json:"same"`
 		Sure   bool   `json:"sure"`
@@ -271,14 +264,16 @@ func hedged(reason string) bool {
 func (e *Engine) MergeProjects(keepSlug, dropSlug, why string) error {
 	e.Store.applyMu.Lock()
 	defer e.Store.applyMu.Unlock()
-	return e.mergeProjects(keepSlug, dropSlug, why, false)
+	return e.mergeProjects(keepSlug, dropSlug, why, false, false)
 }
 
 func protectedProject(p *Project) bool {
-	return p.referenceOnly() || len(p.SourceURLs) > 0 || p.Pinned != "" || p.Locked || len(p.LockedFields) > 0
+	return p.referenceOnly() || len(p.SourceURLs) > 0 || p.Pinned != "" || p.Locked || len(p.LockedFields) > 0 || len(normalizeSensitiveCategories(p.SensitiveCategories)) > 0
 }
 
-func (e *Engine) mergeProjects(keepSlug, dropSlug, why string, manual bool) error {
+// mergeProjects folds drop into keep. manual: by hand (the user's or an extension's merge_into), which joins what each
+// protects; ask: the owner asked for it, so the merged summary is rewritten at the next round (UserUpdate.NotOwner).
+func (e *Engine) mergeProjects(keepSlug, dropSlug, why string, manual, ask bool) error {
 	if keepSlug == dropSlug {
 		return errors.New("a project cannot be merged into itself")
 	}
@@ -377,6 +372,8 @@ func (e *Engine) mergeProjects(keepSlug, dropSlug, why string, manual bool) erro
 			}
 		}
 	}
+	// Sensitivity categories are add-only across merges regardless of lock state and are not rolled back on unmerge.
+	applySensitiveCategories(drop.SensitiveCategories, &keep.Tagging)
 	if keep.Status == "done" && drop.Status == "active" {
 		keep.Status = "active"
 	}
@@ -404,7 +401,7 @@ func (e *Engine) mergeProjects(keepSlug, dropSlug, why string, manual bool) erro
 		return err
 	}
 	_ = e.Store.AppendLog(keep.Slug, time.Now(), "Persona", fmt.Sprintf("合并了项目「%s」（%s）", drop.Name, why))
-	keep.Dirty = true
+	keep.changed(ask)
 	keep.Updated = time.Now().UTC()
 	if err := e.Store.putEntity(KindProject, keep.Slug, keep, &keep.Tagging, manual); err != nil {
 		return err
@@ -616,21 +613,36 @@ func rank(p string) int {
 	return 4
 }
 
-// mergeLogs rewrites keep's timeline with drop's lines in it, by time (the lines start with "- 2006-01-02 15:04").
+// mergeLogs rewrites keep's active log.md with drop's lines not already present in keep's archive shards or active
+// log.md, by time (the lines start with "- 2006-01-02 15:04"). Archive shards under keep/logs/*.md stay untouched so
+// historical entries are never duplicated into log.md.
 func (e *Engine) mergeLogs(keepSlug, dropSlug string) error {
-	lines := e.Store.projectLog(keepSlug, math.MaxInt) // both in the archive's zone
-	other := e.Store.projectLog(dropSlug, math.MaxInt)
+	other := e.Store.projectLog(dropSlug, math.MaxInt) // both in the archive's zone
 	if len(other) == 0 {
 		return nil
 	}
-	seen := map[string]bool{}
+	shards, err := e.Store.projectShardLog(keepSlug)
+	if err != nil {
+		return err
+	}
+	lines := e.Store.projectActiveLog(keepSlug)
+	seen := make(map[string]bool, len(shards)+len(lines))
+	for _, l := range shards {
+		seen[l] = true
+	}
 	for _, l := range lines {
 		seen[l] = true
 	}
+	added := false
 	for _, l := range other {
 		if !seen[l] {
+			seen[l] = true
 			lines = append(lines, l)
+			added = true
 		}
+	}
+	if !added {
+		return nil
 	}
 	sort.SliceStable(lines, func(i, j int) bool { return logTime(lines[i]) < logTime(lines[j]) })
 	return e.Store.WriteLog(keepSlug, lines)

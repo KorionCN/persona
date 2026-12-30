@@ -9,6 +9,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/parkwatch"
 	"github.com/nwverse/persona/server/internal/assistant/prwait"
+	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 )
 
@@ -37,9 +39,9 @@ func (s *Service) admitPRWait(ctx context.Context, e *ParkEvidence, prior *TaskR
 var errPRWaitForgeUnavailable = fmt.Errorf("PR status forge unavailable")
 
 const (
-	prEventMerged           = "merged"
-	prEventTerminal         = "terminal"
-	prEventTerminalOrReview = "terminal_or_review"
+	prEventMerged           = prwait.PREventMerged
+	prEventTerminal         = prwait.PREventTerminal
+	prEventTerminalOrReview = prwait.PREventTerminalOrReview
 	externalPRReviewPrefix  = "external-pr@"
 )
 
@@ -68,7 +70,7 @@ func externalParkPRURL(r *TaskReview) string {
 		return source
 	}
 	source := triageNormalizePRURL(r.Evidence.URL)
-	if parkwatch.SourceURL(source) && otherReviewLink(source) {
+	if parkwatch.SourceURL(source) && repository.OtherReviewLink(source) {
 		return source
 	}
 	return ""
@@ -83,15 +85,16 @@ func parkPREvent(r *TaskReview) string {
 
 // externalPRObservation travels with the park even when the task has no stage PR.
 type externalPRObservation struct {
-	URL                 string            `json:"url"`
-	State               string            `json:"state"`
-	CheckedAt           time.Time         `json:"checked_at"`
-	HeadOID             string            `json:"head_oid,omitempty"`
-	Conflicts           bool              `json:"conflicts,omitempty"`
-	Review              prSubmittedReview `json:"review,omitzero"`
-	ReadySince          time.Time         `json:"ready_since,omitzero"`
-	CurrentHeadReviewed *bool             `json:"current_head_reviewed,omitempty"`
-	PendingSince        time.Time         `json:"pending_since,omitzero"`
+	URL                 string                   `json:"url"`
+	State               string                   `json:"state"`
+	CheckedAt           time.Time                `json:"checked_at"`
+	HeadOID             string                   `json:"head_oid,omitempty"`
+	Conflicts           bool                     `json:"conflicts,omitempty"`
+	Review              stages.PrSubmittedReview `json:"review,omitzero"`
+	Delivers            bool                     `json:"delivers,omitempty"` // the task delivers this PR: its conflicts are the task's own
+	ReadySince          time.Time                `json:"ready_since,omitzero"`
+	CurrentHeadReviewed *bool                    `json:"current_head_reviewed,omitempty"`
+	PendingSince        time.Time                `json:"pending_since,omitzero"`
 }
 
 func (o externalPRObservation) terminalWakes(r *TaskReview) bool {
@@ -99,7 +102,7 @@ func (o externalPRObservation) terminalWakes(r *TaskReview) bool {
 }
 
 func (o externalPRObservation) conflictWakes() bool {
-	return o.State == "open" && o.Conflicts && o.HeadOID != ""
+	return o.State == "open" && o.Conflicts && o.HeadOID != "" && o.Delivers
 }
 
 func (o externalPRObservation) reviewWakes(r *TaskReview) bool {
@@ -115,7 +118,7 @@ func (o externalPRObservation) wakesWithoutRouted(r *TaskReview, conflictRouted,
 	return o.terminalWakes(r) || (parkPREvent(r) != prEventMerged && !conflictRouted && o.conflictWakes()) || (!reviewRouted && o.reviewWakes(r))
 }
 
-func externalParkAcceptsStatus(cur Todo, held *TaskReview, status TodoPRStatus) bool {
+func externalParkAcceptsStatus(cur Todo, held *TaskReview, status stages.TodoPRStatus) bool {
 	source := externalParkPRURL(held)
 	if !taskOpen(cur) || source == "" || source != triageNormalizePRURL(status.URL) || held.At.IsZero() ||
 		status.CheckedAt.IsZero() || status.CheckedAt.Before(held.At) ||
@@ -134,7 +137,7 @@ func externalParkAcceptsStatus(cur Todo, held *TaskReview, status TodoPRStatus) 
 	return true
 }
 
-func (s *Service) applyExternalParkPRStatus(ctx context.Context, t Todo, held *TaskReview, status TodoPRStatus, conflictRouted, reviewRouted bool, wake func(superviseSignal)) (bool, error) {
+func (s *Service) applyExternalParkPRStatus(ctx context.Context, t Todo, held *TaskReview, status stages.TodoPRStatus, delivers, conflictRouted, reviewRouted bool, wake func(superviseSignal)) (bool, error) {
 	source := externalParkPRURL(held)
 	if source == "" || source != triageNormalizePRURL(status.URL) || held.At.IsZero() ||
 		status.CheckedAt.IsZero() || status.CheckedAt.Before(held.At) ||
@@ -142,7 +145,7 @@ func (s *Service) applyExternalParkPRStatus(ctx context.Context, t Todo, held *T
 		return false, nil
 	}
 	observation := externalPRObservation{URL: source, State: status.State, CheckedAt: status.CheckedAt,
-		HeadOID: status.HeadOID, Conflicts: status.Conflicts, Review: status.submittedReview}
+		HeadOID: status.HeadOID, Conflicts: status.Conflicts, Delivers: delivers, Review: status.SubmittedReview}
 	hint := ""
 	if status.State == "closed" { // closed unmerged: name the linked PRs that may continue it (#14049)
 		hint = s.closedPRSuccessors(ctx, t, status.URL)
@@ -164,8 +167,8 @@ func (s *Service) applyExternalParkPRStatus(ctx context.Context, t Todo, held *T
 		if f := prFacts(cur, status.URL); f != nil && status.CheckedAt.Before(f.CheckedAt) {
 			return false
 		}
-		if status.State == "open" && !status.Draft && status.HeadOID != "" && status.currentHeadReviewed != nil {
-			observation.CurrentHeadReviewed = status.currentHeadReviewed
+		if status.State == "open" && !status.Draft && status.HeadOID != "" && status.CurrentHeadReviewed != nil {
+			observation.CurrentHeadReviewed = status.CurrentHeadReviewed
 			observation.ReadySince = status.CheckedAt
 			if prev := p.ExternalPR; prev != nil && prev.HeadOID == observation.HeadOID && !prev.ReadySince.IsZero() {
 				observation.ReadySince = prev.ReadySince
@@ -187,7 +190,7 @@ func (s *Service) applyExternalParkPRStatus(ctx context.Context, t Todo, held *T
 	return false, nil
 }
 
-func (v *Supervision) externalPRWakeFrom(held *TaskReview, status TodoPRStatus) bool {
+func (v *Supervision) externalPRWakeFrom(held *TaskReview, status stages.TodoPRStatus) bool {
 	r := v.externalPRWake()
 	return r != nil && held != nil && r.At.Equal(held.At) && r.ExternalPR.CheckedAt.Equal(status.CheckedAt)
 }
@@ -205,8 +208,8 @@ func (v *Supervision) externalPRWake() *TaskReview {
 
 func (v *Supervision) externalPRConflictWoke(prURL, headOID string) bool {
 	r := v.externalPRWake()
-	if r == nil || r.ExternalPR == nil || !r.ExternalPR.conflictWakes() || headOID == "" {
-		return false
+	if r == nil || r.ExternalPR == nil || r.ExternalPR.State != "open" || !r.ExternalPR.Conflicts || headOID == "" || !r.ExternalPR.Delivers && r.ExternalPR.reviewWakes(r) {
+		return false // whether the wake told this conflict (detail), also one saved before Delivers; a review wake without Delivers told only the review
 	}
 	return r.ExternalPR.HeadOID == headOID && normalizePRKey(r.ExternalPR.URL) == normalizePRKey(prURL)
 }
@@ -218,10 +221,10 @@ func (o externalPRObservation) detail(r *TaskReview) string {
 		switch {
 		case hasConflict && hasReview:
 			return fmt.Sprintf("The bound PR has merge conflicts at head %s and a new review (%s#pullrequestreview-%d). Reassess the task against its criteria.", o.HeadOID, o.URL, o.Review.ID)
-		case hasConflict:
-			return fmt.Sprintf("The bound PR has merge conflicts at head %s: %s. Reassess the task against its criteria.", o.HeadOID, o.URL)
-		default:
+		case hasReview:
 			return fmt.Sprintf("A new review was submitted on the bound PR: %s#pullrequestreview-%d. Reassess the task against its criteria.", o.URL, o.Review.ID)
+		default: // a conflict, also one recorded before an observation said whether the task delivers the PR
+			return fmt.Sprintf("The bound PR has merge conflicts at head %s: %s. Reassess the task against its criteria.", o.HeadOID, o.URL)
 		}
 	}
 	return fmt.Sprintf("The bound PR is %s: %s. Reassess the task against its criteria.", o.State, o.URL)

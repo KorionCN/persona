@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/federation/voice"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -123,7 +124,7 @@ func originDeviceID(ctx context.Context) string {
 	if p.ID != "" && p.PairHash == "" && (p.Role == roleFull || p.Role == roleAnswer) {
 		return p.ID
 	}
-	if dev, _ := ctx.Value(voiceOriginDeviceKey{}).(string); dev != "" {
+	if dev := voice.DeviceFromContext(ctx); dev != "" {
 		return dev
 	}
 	return ""
@@ -194,7 +195,7 @@ func (h *Hub) handoffApprover(r *http.Request, features ...string) (assistantwir
 // handoffGate checks answer res to card id before it is relayed: r to relay (carrying the approver when the manager
 // needs it), or false when it was refused and answered here. An answer to another card passes untouched.
 func (h *Hub) handoffGate(w http.ResponseWriter, r *http.Request, id string, res proto.Resolution) (*http.Request, bool) {
-	ix, known := h.pendingInteraction(id)
+	ix, known := h.reported.cards.Find(id)
 	if known && proto.SecretRunEnvInteraction(ix) {
 		if proto.SecretHandoffDeclines(res) {
 			return r, true
@@ -254,14 +255,14 @@ func (h *Hub) refuseHandoff(w http.ResponseWriter, r *http.Request, ix proto.Int
 	case p.ID != "":
 		actor = "non_device"
 	}
-	detail := map[string]any{"interaction_id": rowText(ix.ID, 128), "machine_id": rowText(ix.MachineID, 128),
-		"session_id": rowText(ix.SessionID, 128), "role": p.Role, "reason": why}
+	detail := map[string]any{"interaction_id": proto.BoundedListText(ix.ID, 128), "machine_id": proto.BoundedListText(ix.MachineID, 128),
+		"session_id": proto.BoundedListText(ix.SessionID, 128), "role": p.Role, "reason": why}
 	if p.Name != "" && p.registeredDevice && p.Role != roleExtension && p.Extension == "" && p.PairHash == "" {
-		detail["device_name"] = rowText(p.Name, 128)
+		detail["device_name"] = proto.BoundedListText(p.Name, 128)
 	}
 	defer writeErrCode(w, http.StatusForbidden, proto.CodeSecretHandoffElsewhere,
 		errors.New(i18n.T(h.requestLang(r), "hub-secret_handoff.approve_elsewhere")))
-	key := rowText(ix.ID, 128) + "\x00" + rowText(actor, 160) + "\x00" + why
+	key := proto.BoundedListText(ix.ID, 128) + "\x00" + proto.BoundedListText(actor, 160) + "\x00" + why
 	if !h.handoffRecorded.first(key, time.Now()) {
 		return // recorded lately
 	}
@@ -301,7 +302,7 @@ func handoffProviders(ix proto.Interaction) []string {
 	var out []string
 	seen := map[string]bool{}
 	for _, v := range in.Variables {
-		prov := rowText(v.Provider, 128)
+		prov := proto.BoundedListText(v.Provider, 128)
 		if prov == "" || seen[prov] {
 			continue
 		}

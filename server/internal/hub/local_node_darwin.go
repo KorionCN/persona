@@ -19,17 +19,17 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func syncLocalNode(ctx context.Context, root string, services serviceFinder, want *update.Manifest) error {
+func syncLocalNode(ctx context.Context, root string, services serviceFinder, want update.Build) error {
 	_, err := syncLocalNodeMode(ctx, root, services, want, false)
 	return err
 }
 
-func retryLocalNode(ctx context.Context, root string, services serviceFinder, want *update.Manifest) (residentHandover, error) {
+func retryLocalNode(ctx context.Context, root string, services serviceFinder, want update.Build) (residentHandover, error) {
 	return syncLocalNodeMode(ctx, root, services, want, true)
 }
 
-func syncLocalNodeMode(ctx context.Context, root string, services serviceFinder, want *update.Manifest, repeat bool) (residentHandover, error) {
-	if want.Version == "" || want.Build <= 0 {
+func syncLocalNodeMode(ctx context.Context, root string, services serviceFinder, want update.Build, repeat bool) (residentHandover, error) {
+	if want.Version == "" || want.Number <= 0 {
 		return residentHandover{}, nil
 	}
 	domain := "gui/" + strconv.Itoa(os.Getuid()) + "/"
@@ -38,15 +38,15 @@ func syncLocalNodeMode(ctx context.Context, root string, services serviceFinder,
 	var first error
 	// Persona installs the resident in the current user's login session.
 	for _, label := range []string{"com.persona.node", compat.NodeLabel} {
-		job, ok := readLaunchdJob(filepath.Join(services.home, "Library", "LaunchAgents", label+".plist"))
-		if !ok || job.disabled || job.label != label || len(job.args) < 3 ||
-			job.args[1] != "node" || !slices.Contains(job.args[2:], "--attach") {
+		job, ok := readLaunchdJob(filepath.Join(services.Home(), "Library", "LaunchAgents", label+".plist"))
+		if !ok || job.Disabled() || job.Label() != label || len(job.Args()) < 3 ||
+			job.Args()[1] != "node" || !slices.Contains(job.Args()[2:], "--attach") {
 			continue
 		}
-		if job.stateRoot != "" && resolvedPath(job.stateRoot) != resolvedPath(root) {
+		if job.StateRoot() != "" && resolvedPath(job.StateRoot()) != resolvedPath(root) {
 			continue
 		}
-		entry := homePath(job.args[0], services.home)
+		entry := homePath(job.Args()[0], services.Home())
 		target, program := residentProgram(binDir, entry)
 		if target == "" {
 			continue

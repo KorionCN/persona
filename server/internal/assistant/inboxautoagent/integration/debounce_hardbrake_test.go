@@ -9,6 +9,20 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+func TestInboxTwinMachineNotification(t *testing.T) {
+	cfg := assistantwire.InboxAgentConfig{Machine: "original"}
+	inboxautoagent.ApplyTwinChanged(&cfg, assistantwire.InboxTwinChanged{})
+	if cfg.Machine != "original" {
+		t.Fatal("legacy notification cleared the machine")
+	}
+	for _, machine := range []string{"desk", ""} {
+		inboxautoagent.ApplyTwinChanged(&cfg, assistantwire.InboxTwinChanged{Machine: &machine})
+		if cfg.Machine != machine {
+			t.Fatalf("machine = %q, want %q", cfg.Machine, machine)
+		}
+	}
+}
+
 func TestDirectAndGroupChatDebounceLogic(t *testing.T) {
 	if !inboxautoagent.IsDirectChatItem("dm", false, false, false, false, false, false) {
 		t.Fatal("kind=dm should be a direct chat")
@@ -227,4 +241,39 @@ func TestHardBrakeQueueSuppressionAndEligibility(t *testing.T) {
 	if got := inboxautoagent.HardBrakeSettleTrigger("user"); got != "archived" {
 		t.Fatalf("settle trigger for user = %q, want archived", got)
 	}
+}
+
+func TestSlotClosureBrakesRequireCommitAndOwnership(t *testing.T) {
+	var q inboxautoagent.HardBrakeQueue
+	ids := []string{"failed", "reopened", "shared", "assistant"}
+	for _, id := range ids {
+		q.Enqueue(inboxautoagent.NewHardBrakeTarget(id, "merged", "server", id, "", ""))
+	}
+	plans := inboxautoagent.FlushHardBrakes(&q, ids, func(id string) string { return id }, func(id string) bool { return id == "reopened" }, map[string]bool{"failed": true}, time.Now())
+	if len(plans) != 2 || plans[0].ItemID() != "shared" || plans[1].ItemID() != "assistant" {
+		t.Fatalf("plans=%v", plans)
+	}
+	for _, id := range ids[:2] {
+		if _, ok := q.Take(id); ok || q.IsSuppressed("server", id, time.Now()) {
+			t.Fatalf("stale plan for %s", id)
+		}
+	}
+	manual, ok := inboxautoagent.ExtractCloseHardBrakeTarget("manual", "replied", "", "", false, false, "", "", true, "server", "manual")
+	if ok || manual.HasWork() {
+		t.Fatal("a history link alone authorized stopping a manual session")
+	}
+	inboxautoagent.RunHardBrakes(plans, &q, func() string { return "server" }, true,
+		func(_, sid string) bool {
+			if sid == "shared" {
+				t.Fatal("shared session had pending interactions rejected")
+			}
+			return false
+		},
+		func(_, sid string) (proto.Session, bool, bool) {
+			return proto.Session{SessionID: sid, Assistant: true, Status: proto.StatusWorking}, true, true
+		},
+		func(string, string, proto.Session) bool { t.Fatal("stop escaped ownership check"); return false },
+		func(string, string, string) (bool, bool) { return false, false }, func(string, string, string, string) bool { return false },
+		func(string, string, string, string) { t.Fatal("merge stopped a downstream agent") }, func(string, string) { t.Fatal("merge settled a to-do") },
+		func(_, _, sid string) bool { return sid == "shared" })
 }

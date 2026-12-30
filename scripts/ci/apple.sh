@@ -245,6 +245,8 @@ if [ "$LANE" = all ] || [ "$LANE" = ios ] || [ "$LANE" = packages ]; then
   # The wire layer every app target links, the watch and widgets included (#7895). -warnings-as-errors on the command line
   # also applies to a package's dependencies, so PersonaWire builds without warnings for the packages built on it (#12734).
   ci_run 'PersonaWire unit tests' 300 xcrun swift test --package-path "$SOURCE/apple/Packages/PersonaWire" --scratch-path "$SPM/PersonaWire" -Xswiftc -warnings-as-errors
+  ci_run 'PersonaClientInfo unit tests' 300 xcrun swift test --package-path "$SOURCE/apple/Packages/PersonaClientInfo" --scratch-path "$SPM/PersonaClientInfo" -Xswiftc -warnings-as-errors
+  ci_run 'PersonaAppCore unit tests' 300 xcrun swift test --package-path "$SOURCE/apple/Packages/PersonaAppCore" --scratch-path "$SPM/PersonaAppCore" -Xswiftc -warnings-as-errors
   ci_run 'PersonaIntegrations unit tests' 300 xcrun swift test --package-path "$SOURCE/apple/Packages/PersonaIntegrations" --scratch-path "$SPM/PersonaIntegrations" -Xswiftc -warnings-as-errors
   ci_run 'TasksKernel unit tests' 300 xcrun swift test --package-path "$SOURCE/apple/Packages/TasksKernel" --scratch-path "$SPM/TasksKernel" -Xswiftc -warnings-as-errors
   ci_run 'PersonaNavigationSchedules unit tests' 300 xcrun swift test --package-path "$SOURCE/apple/Packages/PersonaNavigationSchedules" --scratch-path "$SPM/PersonaNavigationSchedules" -Xswiftc -warnings-as-errors
@@ -376,8 +378,11 @@ if [ "$LANE" != packages ] && [ "$LANE" != ios-build ] && [ "$LANE" != ios-core-
   # CI-only settings for the one offline test build (#11828): no debug info, no index store and larger compile batches
   # cut its compile CPU by about 16 % on 3 cores. Crash logs from these tests lose line numbers; project.yml, local
   # and release builds are unchanged. $(inherited) keeps the project's own Swift flags.
+  # Batches of at most 100 files (#34374). On the runner's 3 cores and 7 GiB, test batches of about 148 files (limit 150)
+  # compiled at less than half the per-file speed of batches of 115 or fewer. A fixed batch count is no substitute:
+  # it splits every package into that many one- or two-file batches, each paying a compiler's start-up cost.
   IOS_BUILD_SPEED=(GCC_GENERATE_DEBUGGING_SYMBOLS=NO COMPILER_INDEX_STORE_ENABLE=NO
-    'OTHER_SWIFT_FLAGS=$(inherited) -driver-batch-size-limit 150')
+    'OTHER_SWIFT_FLAGS=$(inherited) -driver-batch-size-limit 100')
   IOS_COMMON=(xcodebuild -project "$OFFLINE_PROJECT" -configuration Debug \
     -clonedSourcePackagesDirPath "$SPM/SourcePackages" -scheme PersonaOfflineUnitTests -derivedDataPath "$OUTPUT/ios-tests" \
     -parallel-testing-enabled NO -disableAutomaticPackageResolution "${TEST_SIGNING[@]}")

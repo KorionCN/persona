@@ -360,11 +360,11 @@ struct AgentsSearchOverlay: View {
     @StoredValue(AgentSearchScope.key) private var scope: AgentSearchScope = .all
 
     var body: some View {
-        // From the top of the safe area: the navigation bar's row.
-        GeometryReader { proxy in
-            let from = header.listTop + AgentsHeader.room(shell: shell) - proxy.frame(in: .global).minY // the row's field
-            let retained = AgentsSearchVisibility.retained(query: query)
-            if header.floating || retained {
+        let retained = AgentsSearchVisibility.retained(query: query)
+        if header.floating || retained {
+            // From the top of the safe area: the navigation bar's row.
+            GeometryReader { proxy in
+                let from = header.listTop + AgentsHeader.room(shell: shell) - proxy.frame(in: .global).minY // perf-ok: mounted only while searching or holding a retained query
                 let start = header.pendingSearch
                 HStack(alignment: .top, spacing: Theme.Size.searchCloseGap) {
                     // A retained field is the ordinary flat capsule and never autofocuses. Explicit activation changes
@@ -616,7 +616,13 @@ struct AgentsSearchField: UIViewRepresentable {
             #if os(iOS)
             context.coordinator.updateClearAction(for: holder)
             #endif
-            if field.isFirstResponder { field.resignFirstResponder() }
+            if field.isFirstResponder {
+                let coordinator = context.coordinator
+                DispatchQueue.main.async { [weak field, weak coordinator] in
+                    guard let field, let coordinator, !coordinator.parent.active, field.isFirstResponder else { return }
+                    field.resignFirstResponder()
+                }
+            }
         }
     }
 

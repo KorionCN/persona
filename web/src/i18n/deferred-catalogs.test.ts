@@ -72,6 +72,24 @@ it("runs an early entry with its strings while an ordinary lazy entry still wait
   await expect(earlyImport).resolves.toBe("Early English");
 });
 
+// The transcript reads its IndexedDB page cache before asking for its first page (views/chat/useTranscript.ts), and
+// on the main conversation rest waits for those first messages (lib/first-screen-gate.ts). When the cache's module
+// waited for rest too, the two waited for each other until the gate's ten-second deadline (#35494).
+it("loads the transcript's IndexedDB page cache on the early strings, before rest", async () => {
+  const { startI18n } = await import("./index");
+  const { deferMainRestCatalog, openFirstScreenGate } = await import("../lib/first-screen-gate");
+  await startI18n("en", deferMainRestCatalog);
+  const cacheEntry = [...earlyEntryIds].find((id) => id.endsWith("/src/lib/feed-cache-idb.ts"));
+  expect(cacheEntry).toBeDefined();
+  const cacheImport = lazyImport(cacheEntry!, () => "cache");
+  void cacheImport.catch(() => {});
+  early.resolve();
+  await expect(cacheImport).resolves.toBe("cache");
+  expect(rest.load).not.toHaveBeenCalled();
+  openFirstScreenGate();
+  rest.resolve();
+});
+
 it.each(["/settings", "/agents", "/persona/linked-chat?at=message", "/screen/computer", "/#/authorize-browser?request=demo"])(
   "starts both catalogs in parallel on %s and merges early first",
   async (path) => {
@@ -128,4 +146,23 @@ it("does not fetch the old language's rest when its gate opens after an init", a
   release();
   await oldLoad;
   expect(rest.load).not.toHaveBeenCalled();
+});
+
+it("gates chat-slot module entries and module-code on early strings instead of rest (#48635)", async () => {
+  const { startI18n } = await import("./index");
+  const { deferMainRestCatalog, openFirstScreenGate } = await import("../lib/first-screen-gate");
+  await startI18n("en", deferMainRestCatalog);
+  const voiceSlots = lazyImport("/web/src/modules/voice/chat/slots.tsx", () => "slots");
+  const moduleCode = lazyImport("/web/src/core/module-code.ts", () => "validator");
+  const voiceCall = lazyImport("/web/src/modules/voice/chat/VoiceCall.tsx", () => "call");
+  void voiceSlots.catch(() => {});
+  void moduleCode.catch(() => {});
+  void voiceCall.catch(() => {});
+  early.resolve();
+  await expect(voiceSlots).resolves.toBe("slots");
+  await expect(moduleCode).resolves.toBe("validator");
+  expect(rest.load).not.toHaveBeenCalled();
+  openFirstScreenGate();
+  rest.resolve();
+  await expect(voiceCall).resolves.toBe("call");
 });

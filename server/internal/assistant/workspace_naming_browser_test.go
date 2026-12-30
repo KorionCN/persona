@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/workspacenaming"
 )
@@ -26,11 +27,8 @@ func TestWorkspaceNamingBrowserHarness(t *testing.T) {
 	if os.Getenv("WORKSPACE_NAMING_QA") != "1" {
 		t.Skip("opt-in isolated browser fixture")
 	}
-	database, err := db.Open(t.Context(), newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer database.Close()
+	database := managerDB(t)
+	var err error
 	f := newFakeHub().withMachine()
 	f.nodes = map[string]nodeAnswer{"workspace.naming.resolve": func(_ string, raw json.RawMessage) (any, error) {
 		var source workspacenaming.Source
@@ -41,7 +39,7 @@ func TestWorkspaceNamingBrowserHarness(t *testing.T) {
 	}}
 	s := newServiceOn(t, f, database)
 	s.repositoryCheck = func(context.Context, repository.Identity) error { return nil }
-	if _, err = s.updateSettings(t.Context(), func(v *Settings) error { v.MachineID = "server"; v.Timezone = "UTC"; return nil }); err != nil {
+	if _, err = s.updateSettings(t.Context(), func(v *Settings) error { v.MachineID = "server"; v.Zone = timezone.Named("UTC"); return nil }); err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"web", "api"} {

@@ -1,11 +1,13 @@
+import { OAuthStep } from "./OAuthStep";
 // An extension's sign-in (#4507, docs/protocol/protocol.md): the "Sign in" group on its detail (state, "Sign in" / "Sign in again",
 // "Sign out") and the dialog of steps the extension's program asks for: fields to fill in, a device code (a link to open,
 // the code to enter, and the link's QR code for another phone), a QR code to scan, or loopback_oauth (automatic
 // same-machine browser callback with graceful fallback on remote access). A device code / QR step is asked again every
 // interval (lib/extension-auth.ts pollAuth) until it is done or another step comes. The rules and words are in
 // lib/extension-auth.ts; the QR code is the one the connectors' sign-in draws (LoginSteps.tsx).
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { ApiError, errorText } from "../../lib/api";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { ApiError, credentialOwner, errorText, subscribeCredentialOwner } from "../../lib/api";
+import { shownManager } from "../../lib/manager-choice";
 import type { ScopedAssistantClient } from "../../lib/scoped-assistant-api";
 import { fieldInput } from "../../lib/connectors";
 import type { AuthMode } from "../../lib/extension-wire";
@@ -40,25 +42,81 @@ export function AuthGroup({ id, auth, enabled, start, onChange, client, hideHead
   hideHeader?: boolean;
   hideSignOut?: boolean;
 }) {
+  const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
+  const scope = JSON.stringify([id, client?.key ?? "", owner]);
+  const [renderedScope, setRenderedScope] = useState(scope);
   const [open, setOpen] = useState(false);
   const [leaving, setLeaving] = useState(false);
-  const started = useRef(false);
+  if (renderedScope !== scope) {
+    setRenderedScope(scope);
+    if (open) setOpen(false);
+    if (leaving) setLeaving(false);
+  }
+  const mountedRef = useRef(false);
+  const viewEpochRef = useRef(0);
+  const scopeEpochRef = useRef(0);
+  const activeScopeRef = useRef(scope);
+  const leavingRef = useRef(false);
+  const startedScopeRef = useRef<string | null>(null);
+  const onChangeRef = useRef(onChange);
+
+  useLayoutEffect(() => {
+    onChangeRef.current = onChange;
+  }, [onChange]);
+
+  useLayoutEffect(() => {
+    mountedRef.current = true;
+    viewEpochRef.current += 1;
+    return () => {
+      mountedRef.current = false;
+      viewEpochRef.current += 1;
+      leavingRef.current = false;
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    if (activeScopeRef.current !== scope) {
+      activeScopeRef.current = scope;
+      scopeEpochRef.current += 1;
+      viewEpochRef.current += 1;
+      leavingRef.current = false;
+      startedScopeRef.current = null;
+    }
+  }, [scope]);
+
   useEffect(() => {
-    if (start && enabled && !started.current) {
-      started.current = true;
+    if (start && enabled && startedScopeRef.current !== scope) {
+      startedScopeRef.current = scope;
       setOpen(true);
     }
-  }, [start, enabled]);
+  }, [start, enabled, scope]);
+
   const tone = authTone(auth);
   const signOut = async () => {
+    if (!mountedRef.current || !enabled || leavingRef.current) return;
+    const scopeEpoch = scopeEpochRef.current;
+    const viewEpoch = viewEpochRef.current;
+    const targetOwner = owner;
+    const targetId = id;
+    const targetClient = client;
+    const isSameScope = () => scopeEpochRef.current === scopeEpoch && credentialOwner() === targetOwner;
+    const isSameView = () => mountedRef.current && viewEpochRef.current === viewEpoch && isSameScope();
+    leavingRef.current = true;
     setLeaving(true);
     try {
-      onChange(await authLogout(id, client));
-      toast(t("settings-extensionauth.signed_out"), "ok");
+      const next = await authLogout(targetId, targetClient);
+      if (!isSameScope()) return;
+      // Deliver same-scope parent reconciliation even after a local disclosure/keyed unmount,
+      // while suppressing post-unmount local state updates and toasts.
+      onChangeRef.current(next);
+      if (isSameView()) toast(t("settings-extensionauth.signed_out"), "ok");
     } catch (e) {
-      toast(t("settings-extensionauth.sign_out_failed", { error: errorText(e) }), "error");
+      if (isSameView()) toast(t("settings-extensionauth.sign_out_failed", { error: errorText(e) }), "error");
     } finally {
-      setLeaving(false);
+      if (isSameView()) {
+        leavingRef.current = false;
+        setLeaving(false);
+      }
     }
   };
   return (
@@ -77,19 +135,20 @@ export function AuthGroup({ id, auth, enabled, start, onChange, client, hideHead
               {t("settings-extensionauth.sign_out")}
             </Button>
           )}
-          <Button tone={auth.state === "signed_in" ? "secondary" : "accent"} icon="key" disabled={!enabled || leaving} onClick={() => setOpen(true)}>
+          <Button tone={auth.state === "signed_in" ? "secondary" : "accent"} icon="key" disabled={!enabled || leaving} onClick={() => { if (enabled && !leavingRef.current) setOpen(true); }}>
             {signInLabel(auth)}
           </Button>
         </span>
       </div>
-      {open && <SignInDialog id={id} client={client} title={auth.title} flows={auth.flows} onClose={() => setOpen(false)} onDone={() => onChange()} />}
+      {open && <SignInDialog id={id} client={client} title={auth.title} flows={auth.flows} onClose={() => setOpen(false)} onDone={() => onChangeRef.current()} />}
     </Group>
   );
 }
 
 /** The sign-in, one step at a time; closes itself when the extension says it is done (onDone asks for the new state). */
 export function SignInDialog(props: { id: string; client?: ScopedAssistantClient; title: string; flows?: AuthMode[]; onClose: () => void; onDone: () => void }) {
-  return <SignInFlow key={props.client?.key ?? props.id} {...props} />;
+  const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
+  return <SignInFlow key={JSON.stringify([props.id, props.client?.key ?? "", owner])} {...props} />;
 }
 
 type AuthRun = { busy: boolean };
@@ -226,8 +285,10 @@ function SignInFlow({ id, title, flows, onClose, onDone, client }: Parameters<ty
       if (timer) clearTimeout(timer);
       offAuth();
     };
-    const offAuth = onAuthChange((extId, auth) => {
+    const offAuth = onAuthChange((extId, auth, from) => {
       if (stopped || run.current !== owner || extId !== id || auth.state !== "signed_in") return;
+      const expectedManager = client?.managerId ?? shownManager();
+      if (from !== expectedManager) return;
       stopAll();
       clearLoopback(false);
       take({ done: true, account: auth.account }, owner);
@@ -319,6 +380,7 @@ function SignInFlow({ id, title, flows, onClose, onDone, client }: Parameters<ty
         <p className="flex items-center gap-2 py-6 text-meta text-ink-3"><Spinner size={11} />{t("settings-extensionauth.starting")}</p>
       )}
       {prompt?.hint && <p className="mb-3 text-meta leading-relaxed text-ink-2">{prompt.hint}</p>}
+      {prompt && view === "oauth2" && <OAuthStep prompt={prompt} />}
       {prompt && view === "device_code" && <DeviceCode p={prompt} />}
       {prompt && view === "loopback_oauth" && (
         <div className="flex flex-col gap-3">

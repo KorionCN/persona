@@ -11,7 +11,14 @@ const stubs = new Map([
 ]);
 registerHooks({
   resolve(spec, ctx, next) {
-    return stubs.has(spec) ? {url:'dictation:' + spec,shortCircuit:true} : next(spec, ctx);
+    if (stubs.has(spec)) return {url:'dictation:' + spec,shortCircuit:true};
+    if (spec === '../core/HubDictationWire' || spec === '../core/HubDictationSession') {
+      return {url: new URL(spec + '.ts', ctx.parentURL).href, shortCircuit: true};
+    }
+    if (spec === './HubDictationWire' && ctx.parentURL?.endsWith('/HubDictationSession.ts')) {
+      return {url: new URL('./HubDictationWire.ts', ctx.parentURL).href, shortCircuit: true};
+    }
+    return next(spec, ctx);
   },
   load(url, ctx, next) {
     if (url.startsWith('dictation:')) return {format:'module',source:stubs.get(url.slice(10)),shortCircuit:true};
@@ -24,7 +31,7 @@ registerHooks({
       const imports='import {NativeDictation} from '+JSON.stringify(native)+'; const Colors={ink:"#19191d"}; const i18n={getSystemLanguage:()=>"zh-CN"};\n';
       return {format:'module',shortCircuit:true,source:imports+stripTypeScriptTypes(component)};
     }
-    if (url.endsWith('/NativeDictation.ets')) return {format:'module',shortCircuit:true,
+    if (url.endsWith('/NativeDictation.ets') || url.endsWith('/HubDictationWire.ts') || url.endsWith('/HubDictationSession.ts')) return {format:'module',shortCircuit:true,
       source:stripTypeScriptTypes(readFileSync(new URL(url), 'utf8'))};
     return next(url, ctx);
   }
@@ -173,4 +180,25 @@ test('denial, cancel during recording, and closing an already completed review p
     control.accept();
     assert.equal(state.drafts.A,'existing');assert.equal(state.insertions,0);
   }
+});
+
+test('finish during pending AudioCapturer.start completes cleanly when releasing input rejects start()', async () => {
+  const {run, engine, input, events} = setup();
+  let rejectStart;
+  input.start = () => new Promise((_, reject) => { rejectStart = reject; });
+  input.release = async () => {
+    input.released++;
+    if (rejectStart) {
+      const fn = rejectStart;
+      rejectStart = undefined;
+      fn(new Error('capturer_released'));
+    }
+  };
+  await run.start({});
+  await tick();
+  engine.listener.onResult(engine.session, {result: '早安', isFinal: true});
+  run.finish();
+  await tick();
+  engine.listener.onComplete(engine.session, '');
+  assert.deepEqual(events, [['preview', '早安'], ['complete', '早安']]);
 });

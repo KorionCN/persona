@@ -16,7 +16,7 @@ public struct NativeChatStoreContinuityReplay {
     public static func replayAll(in directory: URL = ContinuityCase.repositoryDirectory) async throws -> (cases: Int, steps: Int) {
         let cases = try await ContinuityCase.all(in: directory)
         print("native continuity directory: \(directory.path), cases: \(cases.count)")
-        for `case` in cases { try replay(`case`) }
+        for `case` in cases { try await replay(`case`) }
         return (cases.count, cases.reduce(0) { $0 + $1.events.count })
     }
 
@@ -24,7 +24,7 @@ public struct NativeChatStoreContinuityReplay {
     /// selector or default implementation is changed; diagnostics identify the rule and input shape, not item text.
     public static func replayShadow(_ case: ContinuityCase) async throws {
         do {
-            try replay(`case`)
+            try await replay(`case`)
             try await replayCoreShadow(`case`)
         } catch let mismatch as CoreContinuityShadow.Mismatch {
             throw mismatch
@@ -130,7 +130,7 @@ public struct NativeChatStoreContinuityReplay {
         }
     }
 
-    private static func replay(_ case: ContinuityCase) throws {
+    private static func replay(_ case: ContinuityCase) async throws {
         let initial = `case`.initial
         let key = SessionKey(machineID: "fixture", sessionID: "continuity-\(UUID())")
         let folder = FileManager.default.temporaryDirectory.appending(path: "persona-continuity-\(UUID())", directoryHint: .isDirectory)
@@ -140,6 +140,7 @@ public struct NativeChatStoreContinuityReplay {
         ChatCache.save(key, items: items, hasMore: initial.boolean("has_more") ?? false,
                        history: initial.text("history"), covered: initial.number("covered"), in: folder)
         let store = ChatStore(key: key, cacheFolder: folder)
+        await store.waitForCachedHistoryLoad()
         store.setContinuityShadowEnabledForFixtureReplay(false)
         if initial.flag("loaded_once") { store.merge([], backlog: true) }
         var opened: Item?
@@ -148,11 +149,19 @@ public struct NativeChatStoreContinuityReplay {
             let label = "\(`case`.file)/\(`case`.name) step \(index)"
             var gap: ChatStore.Gap = .none
             switch event.text("kind") {
-            case "http_latest", "ws_items":
-                gap = store.apply(try decodeItems(event), span: span(event), backlog: event.text("kind") == "http_latest" || event.flag("backlog"),
-                                  hasMore: event.boolean("has_more"), moreAfter: event.flag("more_after"))
+            case "http_latest":
+                gap = store.apply(.batch(.latest, items: try decodeItems(event), span: span(event), backlog: true,
+                                         hasMore: event.boolean("has_more"), moreAfter: event.flag("more_after"))) ?? .none
+            case "ws_items":
+                // Shared `spec/fixtures/continuity` and Rust `ContinuityFixture.chatEvent()` route all `ws_items`
+                // through `.pushed` (`Session::received`). Production `AppModel.handle(.items)` additionally upgrades
+                // WS subscribe backlogs from the end (`backlog && span.from == nil`) to `.latest`, covered directly in
+                // `ChatStoreTests` and `ProductionContinuityShadowTests`.
+                gap = store.apply(.batch(.pushed, items: try decodeItems(event), span: span(event), backlog: event.flag("backlog"),
+                                         hasMore: event.boolean("has_more"), moreAfter: event.flag("more_after"))) ?? .none
             case "http_after":
-                gap = store.apply(try decodeItems(event), span: span(event), moreAfter: event.flag("more_after"))
+                gap = store.apply(.batch(.after, items: try decodeItems(event), span: span(event),
+                                         moreAfter: event.flag("more_after"))) ?? .none
             case "http_reload":
                 store.replace(with: try decodeItems(event), hasMore: try required(event.boolean("has_more"), "http_reload has_more"), span: span(event))
             case "http_older":
@@ -208,7 +217,8 @@ public struct NativeChatStoreContinuityReplay {
     }
 
     private static func span(_ event: ContinuityJSON) -> ItemSpan {
-        ItemSpan(history: event.text("history"), from: event.number("from_seq"), to: event.number("to_seq"))
+        ItemSpan(history: event.text("history"), from: event.number("from_seq"), to: event.number("to_seq"),
+                 committedToSeq: event.number("committed_to_seq"))
     }
 
     private static func required<T>(_ value: T?, _ field: String) throws -> T {

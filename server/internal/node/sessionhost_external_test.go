@@ -1,3 +1,5 @@
+//go:build !node_shard || node_session
+
 package node
 
 import (
@@ -11,27 +13,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/noderunner"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/sessionhost"
 )
-
-// agyCompanionTestDir is a short data directory for the companions of one test, whose runners it reclaims at the end.
-func agyCompanionTestDir(t *testing.T) string {
-	t.Helper()
-	dir := shortTempDir(t)
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if listed, err := noderunner.List(ctx, dir); err == nil {
-			for _, h := range listed {
-				_, _ = noderunner.Reclaim(ctx, dir, string(h.Conv))
-			}
-		}
-	})
-	return dir
-}
 
 func TestRunnerRuntimeOfCoversExternalAdapters(t *testing.T) {
 	for name, want := range map[string]bool{
@@ -47,30 +36,6 @@ func TestRunnerRuntimeOfCoversExternalAdapters(t *testing.T) {
 		}
 		if _, external := rt.(externalRunner); external != (want && name != runnerRuntimeClaude) {
 			t.Errorf("runnerRuntimeOf(%q) = %T", name, rt)
-		}
-	}
-}
-
-func TestAgyCompanionStateRoundTripsAndRefusesOthers(t *testing.T) {
-	blob, err := agyCompanionState{Instance: "agy-node-1", Socket: "/run/runtime.sock", AgyBin: "/opt/agy", PackageHash: "abc"}.encode()
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, err := decodeAgyCompanionState(blob)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.Schema != agyCompanionStateSchema || got.Instance != "agy-node-1" || got.Socket != "/run/runtime.sock" ||
-		got.AgyBin != "/opt/agy" || got.PackageHash != "abc" {
-		t.Fatalf("decoded %+v", got)
-	}
-	for name, blob := range map[string]string{
-		"not json":       "{",
-		"another schema": `{"schema":"persona.agy-companion/v0","instance":"agy-node-1"}`,
-		"no instance":    `{"schema":"` + agyCompanionStateSchema + `"}`,
-	} {
-		if _, err := decodeAgyCompanionState([]byte(blob)); err == nil {
-			t.Errorf("%s: decoded", name)
 		}
 	}
 }
@@ -130,7 +95,7 @@ func TestExternalAdapterStateRoundTripsAndRefusesOthers(t *testing.T) {
 // An external adapter conversation is handed over only with the target it was started on, and restored only by the
 // runtime of the same adapter.
 func TestExternalRunnerRefusesWithoutItsTarget(t *testing.T) {
-	if _, err := (externalRunner{}).handOff(t.TempDir(), &assistantProc{id: "external-no-target"}, 0, nil); err == nil {
+	if _, err := (externalRunner{}).handOff(t.TempDir(), testProc(agentexec.ProcessStart{ID: "external-no-target"}), 0, nil); err == nil {
 		t.Fatal("handed over without a recorded target")
 	}
 	record, _ := json.Marshal(runnerRecord{Conv: "c1", Launcher: proto.ExternalLauncherName("acme", "fast")})
@@ -147,7 +112,7 @@ func TestExternalRunnerRefusesWithoutItsTarget(t *testing.T) {
 
 func TestStartExternalHostedRefusesAnUnknownAdapter(t *testing.T) {
 	n := &Node{}
-	err := n.startExternalHosted(t.Context(), &runnerProcess{}, "c1", proto.ExternalLauncherName("acme", "fast"),
+	err := n.startExternalHosted(t.Context(), nodeassistant.NewRunner("c1", "", nil), "c1", proto.ExternalLauncherName("acme", "fast"),
 		exec.Command("/bin/true"))
 	var wire *rpc.Error
 	if !errors.As(err, &wire) || wire.Code != "adapter_unavailable" {
@@ -241,11 +206,11 @@ func TestAgyCompanionOutlivesTheNodeProcessAndIsTakenOver(t *testing.T) {
 	instance := host.builtinAgyInstance()
 	var conv string
 	waitFor(t, "the companion supervised", func() bool {
-		host.agy.mu.Lock()
-		pid := host.agy.pid
-		host.agy.mu.Unlock()
+		host.agy().mu.Lock()
+		pid := host.agy().pid
+		host.agy().mu.Unlock()
 		liveCompanions.Range(func(k, v any) bool {
-			if c := v.(*hostedCompanion); c.runner.runtime == agyCompanionRuntime && c.runner.childPID == pid && pid > 0 {
+			if c := v.(*hostedCompanion); c.runner.Runtime() == agyCompanionRuntime && c.runner.Meta().ChildPID == pid && pid > 0 {
 				conv = k.(string)
 				return false
 			}
@@ -271,7 +236,7 @@ func TestAgyCompanionOutlivesTheNodeProcessAndIsTakenOver(t *testing.T) {
 	if string(e.Conv) != conv || !e.Companion || e.Runtime != agyCompanionRuntime || e.ChildPID < 2 {
 		t.Fatalf("companion entry %+v", e)
 	}
-	state, err := decodeAgyCompanionState(e.AdapterBlob)
+	state, err := agy.DecodeCompanionState(e.AdapterBlob)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -304,10 +269,10 @@ func TestAgyCompanionOutlivesTheNodeProcessAndIsTakenOver(t *testing.T) {
 	next.ctx, next.socketCheck = t.Context(), wake
 	next.setAgyBridge(true)
 	defer next.setAgyBridge(false)
-	next.agy.mu.Lock()
-	expected, expectedInstance, expectedPID := next.agy.expected, next.agy.instance, next.agy.pid
-	next.agy.mu.Unlock()
-	if expected != conv || expectedInstance != instance || expectedPID != e.ChildPID {
+	next.agy().mu.Lock()
+	expected, expectedInstance, expectedPID := next.agy().expected, next.agy().instance, next.agy().pid
+	next.agy().mu.Unlock()
+	if expected != conv || expectedInstance != instance || expectedPID != e.ChildPID || !next.reconnectingAgy([]int{e.ChildPID}) {
 		t.Fatalf("expected companion %q %q %d", expected, expectedInstance, expectedPID)
 	}
 	time.Sleep(10 * agyBridgeProbeEvery) // sleep-ok: proves no launch happens while the generation is being taken over
@@ -330,9 +295,9 @@ func TestAgyCompanionOutlivesTheNodeProcessAndIsTakenOver(t *testing.T) {
 		_, ok := liveCompanions.Load(conv)
 		return ok
 	})
-	next.agy.mu.Lock()
-	gotInstance, gotPID, gotExpected := next.agy.instance, next.agy.pid, next.agy.expected
-	next.agy.mu.Unlock()
+	next.agy().mu.Lock()
+	gotInstance, gotPID, gotExpected := next.agy().instance, next.agy().pid, next.agy().expected
+	next.agy().mu.Unlock()
 	if gotInstance != instance || gotPID != e.ChildPID || gotExpected != "" {
 		t.Fatalf("supervising %q pid %d expected %q", gotInstance, gotPID, gotExpected)
 	}
@@ -355,7 +320,7 @@ func TestAgyCompanionOutlivesTheNodeProcessAndIsTakenOver(t *testing.T) {
 
 // A take over that finds no bridge to give the companion to fails, and the caller releases it.
 func TestRestoreAgyCompanionWithoutABridgeFails(t *testing.T) {
-	blob, err := agyCompanionState{Instance: "agy-node-1"}.encode()
+	blob, err := agy.CompanionState{Instance: "agy-node-1"}.Encode()
 	if err != nil {
 		t.Fatal(err)
 	}

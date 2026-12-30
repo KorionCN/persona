@@ -8,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -20,6 +22,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/checkpointrewind"
+	"github.com/nwverse/persona/server/internal/node/workspace/gitops"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -628,6 +632,8 @@ func TestCheckpointSendContinuesAfterCapture(t *testing.T) {
 func TestCheckpointSendSucceedsAfterCapture(t *testing.T) {
 	r := newReviewRepo(t, map[string]string{"a.txt": "one\n"})
 	n, f, _ := herdrNode(t)
+	logs := &lockedLogBuffer{}
+	n.logger = log.New(logs, "", 0) // message.node's phases on a terminal's path, as its send_timing lines say them
 	f.setScreen("w1:p1", cxEmpty)
 	seedAgents(t, n, f, agentOf("codex", "session-1", proto.StatusIdle, "w1:p1", "w1:t1", "w1", r.dir, ""))
 	started := make(chan struct{})
@@ -664,6 +670,9 @@ func TestCheckpointSendSucceedsAfterCapture(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatalf("send did not finish: %v", ctx.Err())
+	}
+	if got := regexp.MustCompile(`phase=\w+ `).FindAllString(logs.String(), -1); strings.Join(got, "") != "phase=checkpoint_waited phase=typing_locked phase=preflight_done phase=input_written " {
+		t.Errorf("phases %q", got)
 	}
 }
 
@@ -848,11 +857,11 @@ func TestCheckpointLargeWorkingBlobIsCompared(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want, ok := checkpointBlob(context.Background(), r.dir, base, "big.bin")
+	want, ok := gitops.CheckpointBlob(context.Background(), r.dir, base, "big.bin")
 	if !ok {
 		t.Fatal("base blob not found")
 	}
-	got, err := workingBlob(context.Background(), r.dir, "big.bin", st)
+	got, err := gitops.WorkingBlob(context.Background(), r.dir, "big.bin", st)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -884,10 +893,9 @@ func TestCheckpointPathBytesLimitAndConcurrencyCap(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Stops as soon as total exceeds limit (100+200=300 > 150) without adding c.bin (5000).
-	got, err := pathBytesLimit(context.Background(), dir, []string{"a.bin", "b.bin", "c.bin"}, 150)
-	if err != nil || got != 300 {
-		t.Fatalf("pathBytesLimit = (%d, %v), want (300, nil)", got, err)
+	// Stops as soon as total exceeds limit (100+200=300 > 150) without adding c.bin (5000), and marks truncated.
+	if got, scanned, totalFiles, truncated, err := checkpointrewind.MeasurePathBytes(context.Background(), dir, []string{"a.bin", "b.bin", "c.bin"}, 150); err != nil || got != 300 || scanned != 2 || totalFiles != 3 || !truncated {
+		t.Fatalf("MeasurePathBytes = (%d, %d/%d, trunc=%v, %v), want (300, 2/3, true, nil)", got, scanned, totalFiles, truncated, err)
 	}
 
 	// noteCheckpointEnds bounds concurrent background captures to checkpointMaxConcurrent.

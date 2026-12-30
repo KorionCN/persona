@@ -22,11 +22,12 @@ import { t } from "../i18n";
 import { resetDirectionNames } from "../lib/direction-names";
 import { resetDirectionSessions } from "../lib/direction-sessions";
 import { resetDirectionTree, type DirectionTree } from "../lib/direction-tree";
+import { endSplitDrag, getActiveSplitDrag, parseSplitDragPayload, SPLIT_SESSION_DRAG_MIME } from "../lib/split-drag";
 import { getState, refresh, reset } from "../lib/store";
 import type { Session } from "../lib/types";
 import { ConversationRowMenu, type ConversationRowMenuViewProps } from "./ConversationRowMenu";
-import { Sidebar } from "./Sidebar";
-import { SidebarDirectionRow, SidebarDirectionsSection } from "./SidebarDirections";
+import { Sidebar } from "./shell/navigation/Sidebar";
+import { SidebarDirectionRow, SidebarDirectionsSection, type SidebarDirectionEntry } from "./SidebarDirections";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -104,6 +105,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  endSplitDrag();
   act(() => root.unmount());
   host.remove();
   reset();
@@ -122,7 +124,7 @@ describe("SidebarDirectionsSection direct drag-and-drop reordering", () => {
   ];
 
   function renderControlled(opts: {
-    list?: typeof entries;
+    list?: readonly SidebarDirectionEntry[];
     onReorder?: (order: string[]) => void;
     hover?: (k: string | null) => void;
     onClickRow?: (id: string) => void;
@@ -209,6 +211,59 @@ describe("SidebarDirectionsSection direct drag-and-drop reordering", () => {
     expect(onReorder).toHaveBeenLastCalledWith(["lead-b", "lead-a", "lead-c"]);
   });
 
+  it("emits Split Stage session drag payload alongside direction reorder MIME and clears it on dragend and drop", () => {
+    const onReorder = vi.fn();
+    renderControlled({
+      list: [
+        entries[0]!,
+        { id: "ext-1", external: { external: true, machine_id: "studio", session_id: "ext-sess" } },
+      ],
+      onReorder,
+    });
+
+    const handleA = host.querySelector<HTMLElement>('[data-direction-drag-handle="lead-a"]')!;
+    const handleExt = host.querySelector<HTMLElement>('[data-direction-drag-handle="ext-1"]')!;
+    const itemExt = host.querySelector<HTMLElement>('[data-direction-drag-item="ext-1"]')!;
+    mockBox(itemExt, 40, 40);
+
+    // 1. Conversation-backed direction sets both direction reorder data and assistant split drag payload.
+    const dt1 = makeDataTransfer();
+    act(() => { handleA.dispatchEvent(dragEvent("dragstart", { dataTransfer: dt1 })); });
+    expect(dt1.getData("application/x-persona-direction")).toBe("lead-a");
+    expect(parseSplitDragPayload(dt1.getData(SPLIT_SESSION_DRAG_MIME))).toEqual({
+      kind: "session",
+      mid: "hub",
+      sid: "lead-a",
+      assistant: true,
+      title: "Alpha",
+    });
+    expect(getActiveSplitDrag()).toEqual({
+      kind: "session",
+      mid: "hub",
+      sid: "lead-a",
+      assistant: true,
+      title: "Alpha",
+    });
+    act(() => { handleA.dispatchEvent(dragEvent("dragend", { dataTransfer: dt1 })); });
+    expect(getActiveSplitDrag()).toBeNull();
+
+    // 2. External Agent direction sets split drag payload without assistant: true, and reorder drop clears split drag.
+    const dt2 = makeDataTransfer();
+    act(() => { handleExt.dispatchEvent(dragEvent("dragstart", { dataTransfer: dt2 })); });
+    expect(parseSplitDragPayload(dt2.getData(SPLIT_SESSION_DRAG_MIME))).toEqual({
+      kind: "session",
+      mid: "studio",
+      sid: "ext-sess",
+      title: "ext-1",
+    });
+    const itemA = host.querySelector<HTMLElement>('[data-direction-drag-item="lead-a"]')!;
+    mockBox(itemA, 0, 40);
+    act(() => { itemA.dispatchEvent(dragEvent("dragover", { clientY: 5, dataTransfer: dt2 })); });
+    act(() => { itemA.dispatchEvent(dragEvent("drop", { clientY: 5, dataTransfer: dt2 })); });
+    expect(onReorder).toHaveBeenLastCalledWith(["ext-1", "lead-a"]);
+    expect(getActiveSplitDrag()).toBeNull();
+  });
+
   it("resets drag state cleanly on dragend cancel without calling onReorder", () => {
     const onReorder = vi.fn();
     renderControlled({ onReorder });
@@ -224,6 +279,23 @@ describe("SidebarDirectionsSection direct drag-and-drop reordering", () => {
     expect(onReorder).not.toHaveBeenCalled();
     expect(itemA.hasAttribute("data-direction-dragging")).toBe(false);
     expect(host.querySelector("[data-direction-drop-line]")).toBeNull();
+  });
+
+  it("does not leave a row stuck dimmed when a capture-phase dragstart listener prevents the native drag", () => {
+    const onReorder = vi.fn();
+    renderControlled({ onReorder });
+    const itemA = host.querySelector<HTMLElement>('[data-direction-drag-item="lead-a"]')!;
+    const handleA = host.querySelector<HTMLElement>('[data-direction-drag-handle="lead-a"]')!;
+    const cancelDrag = (e: Event) => { e.preventDefault(); };
+    window.addEventListener("dragstart", cancelDrag, { capture: true });
+    try {
+      act(() => { handleA.dispatchEvent(dragEvent("dragstart")); });
+    } finally {
+      window.removeEventListener("dragstart", cancelDrag, { capture: true });
+    }
+    expect(itemA.hasAttribute("data-direction-dragging")).toBe(false);
+    expect(itemA.className).not.toContain("opacity-50");
+    expect(onReorder).not.toHaveBeenCalled();
   });
 
   it("preserves normal row click and chevron disclosure, and ignores dragging inside expanded sub-todo rows", async () => {
@@ -248,12 +320,13 @@ describe("SidebarDirectionsSection direct drag-and-drop reordering", () => {
     expect(btnDrag.defaultPrevented).toBe(true);
     expect(host.querySelector("[data-direction-dragging]")).toBeNull();
 
-    // Dragging on an expanded sub-todo link never starts a direction drag.
-    const todoLink = host.querySelector<HTMLAnchorElement>('[data-direction="lead-a"] a[href="/todos?id=t-1"]')!;
-    expect(todoLink).not.toBeNull();
+    // Dragging on an expanded child row never starts a direction drag.
+    const childRow = host.querySelector<HTMLElement>('[data-direction="lead-a"] [data-direction-queued-task="t-1"], [data-direction="lead-a"] [data-conversation-agent]')!;
+    expect(childRow).not.toBeNull();
+    expect(host.querySelector('[data-direction="lead-a"] a[href^="/todos?id="]')).toBeNull();
     const itemB = host.querySelector<HTMLElement>('[data-direction-drag-item="lead-b"]')!;
     mockBox(itemB, 40, 40);
-    act(() => { todoLink.dispatchEvent(dragEvent("dragstart")); });
+    act(() => { childRow.dispatchEvent(dragEvent("dragstart")); });
     act(() => { itemB.dispatchEvent(dragEvent("dragover", { clientY: 60 })); });
     act(() => { itemB.dispatchEvent(dragEvent("drop", { clientY: 60 })); });
     expect(onReorder).not.toHaveBeenCalled();
@@ -267,34 +340,30 @@ describe("SidebarDirectionsSection direct drag-and-drop reordering", () => {
     expect(host.querySelector("[data-direction-drag-handle]")).toBeNull();
   });
 
-  it("renders one decorative grip inside every reorderable drag handle and nowhere else", () => {
+  it("keeps reorderable drag handles free of floating grip icons outside the row capsule", () => {
     renderControlled({ onReorder: vi.fn() });
     const handles = [...host.querySelectorAll<HTMLElement>("[data-direction-drag-handle]")];
     expect(handles).toHaveLength(3);
     for (const handle of handles) {
-      const grips = handle.querySelectorAll(":scope > .direction-drag-grip");
-      expect(grips).toHaveLength(1);
-      const grip = grips[0]!;
-      // Decorative: the whole header is the drag surface; the labeled Move up / Move down menu covers keyboards.
-      expect(grip.getAttribute("aria-hidden")).toBe("true");
-      expect(grip.querySelector("svg")).not.toBeNull();
+      expect(handle.getAttribute("draggable")).toBe("true");
+      expect(handle.querySelector(".direction-drag-grip")).toBeNull();
     }
-    expect(host.querySelectorAll(".direction-drag-grip")).toHaveLength(3);
+    expect(host.querySelectorAll(".direction-drag-grip")).toHaveLength(0);
   });
 
-  it("renders no grip while reordering is unavailable", () => {
-    // Several directions but no onReorder handler: no drag wrapper, no grip.
+  it("renders no drag handles while reordering is unavailable", () => {
+    // Several directions but no onReorder handler: no drag wrapper.
     renderControlled({ onReorder: undefined });
     expect(host.querySelector("[data-direction-drag-handle]")).toBeNull();
     expect(host.querySelector(".direction-drag-grip")).toBeNull();
 
-    // A reorder handler with a single direction: dragging stays off and no grip promises it.
+    // A reorder handler with a single direction: dragging stays off.
     renderControlled({ list: [entries[0]], onReorder: vi.fn() });
     expect(host.querySelector("[data-direction-drag-handle]")).toBeNull();
     expect(host.querySelector(".direction-drag-grip")).toBeNull();
   });
 
-  it("puts the grip in the drag wrapper even when the direction has no tree node", () => {
+  it("keeps the drag wrapper clean even when the direction has no tree node", () => {
     const dragHeaderProps = {
       draggable: true as const,
       onDragStart: vi.fn(),
@@ -316,10 +385,8 @@ describe("SidebarDirectionsSection direct drag-and-drop reordering", () => {
     });
     const handle = host.querySelector<HTMLElement>('[data-direction-drag-handle="lead-solo"]')!;
     expect(handle).not.toBeNull();
-    const grip = handle.querySelector(":scope > .direction-drag-grip")!;
-    expect(grip).not.toBeNull();
-    expect(grip.getAttribute("aria-hidden")).toBe("true");
-    // The row link stays a sibling of the grip, not covered by it.
+    expect(handle.getAttribute("draggable")).toBe("true");
+    expect(handle.querySelector(".direction-drag-grip")).toBeNull();
     expect(handle.querySelector('a[href="/persona/lead-solo"]')).not.toBeNull();
   });
 });
@@ -358,11 +425,11 @@ describe("Sidebar pinned chat drag integration and ConversationRowMenu fallback"
     const itemC = host.querySelector<HTMLElement>('[data-direction-drag-item="lead-c"]')!;
     mockBox(itemC, 80, 40);
 
-    // Every reorderable leader row carries the decorative grip that makes the gesture discoverable.
+    // Reorderable leader rows carry whole-header drag handles without floating external grip icons.
     for (const id of ["lead-a", "lead-b", "lead-c"]) {
-      const grip = host.querySelector(`[data-direction-drag-handle="${id}"] > .direction-drag-grip`);
-      expect(grip, `missing grip for ${id}`).not.toBeNull();
-      expect(grip!.getAttribute("aria-hidden")).toBe("true");
+      const handle = host.querySelector(`[data-direction-drag-handle="${id}"]`);
+      expect(handle, `missing drag handle for ${id}`).not.toBeNull();
+      expect(handle!.querySelector(".direction-drag-grip")).toBeNull();
     }
 
     act(() => { handleA.dispatchEvent(dragEvent("dragstart")); });

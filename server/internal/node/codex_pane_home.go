@@ -1,6 +1,7 @@
 package node
 
 import (
+	"cmp"
 	"maps"
 	"slices"
 	"strings"
@@ -8,6 +9,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/localpath"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/codexrewrite"
 )
 
@@ -28,34 +31,29 @@ func (n *Node) codexPaneOwner(a host.Agent, reported, bound string) (home string
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if home = r.byPane[a.PaneID]; home != "" {
-		return home, true
-	}
+	paneHome := r.byPane[a.PaneID]
+	var boundHome string
+	boundOK, boundUsable := false, false
 	if reported == "" && bound != "" {
-		if s, ok := r.threads[bound]; ok && (s.path != "" || bound != s.thread) {
-			return s.home, true
+		if s, ok := r.threads[bound]; ok {
+			boundOK = true
+			boundUsable = s.path != "" || bound != s.thread
+			boundHome = s.home
 		}
 	}
+	var matches []codexhome.OwnerThread
 	if reported != "" {
 		for _, s := range r.threads {
-			if s.thread != reported || s.path == "" {
-				continue
+			if s.thread == reported && s.path != "" {
+				matches = append(matches, codexhome.NewOwnerThread(s.home, s.thread, s.path))
 			}
-			if home != "" && home != s.home {
-				return "", false
-			}
-			home = s.home
-		}
-		if home != "" {
-			return home, false // revalidate the indexed file before binding this live pane
 		}
 	}
-	if reported == "" && len(r.config.Homes) > 1 {
-		if _, _, named := codexTitleName(a.Title); named {
-			return "", false // the same title may be present in more than one home
-		}
-	}
-	return n.codexHome(), false
+	_, _, titleNamed := codexrewrite.TitleName(a.Title)
+	decision := codexhome.ResolveHerdrOwner(codexhome.NewHerdrOwnerFacts(
+		paneHome, boundHome, boundOK, boundUsable, matches, reported == "",
+		len(r.config.Homes) > 1, titleNamed, n.codexHome()))
+	return decision.Home(), decision.Verified()
 }
 
 type codexPaneQuery struct {
@@ -78,7 +76,7 @@ type codexPaneRead struct {
 
 // codexPaneReadRetry is the cooldown before an unfinished pane lookup may be superseded by a fresh bounded read,
 // so a wedged syscall or stale query does not leave a recovered pane unlisted indefinitely.
-var codexPaneReadRetry = 5 * time.Second
+const codexPaneReadRetry = 5 * time.Second
 
 // codexPaneMaxInflight bounds concurrent unfinished lookups for a single pane so one permanently wedged mount
 // cannot exhaust codexPaneReadSlots for healthy panes.
@@ -88,6 +86,7 @@ type codexPaneReads struct {
 	sync.Mutex
 	pending  map[string]*codexPaneRead
 	inflight map[string]int
+	retry    time.Duration // zero uses codexPaneReadRetry
 }
 
 // Reserve work for live panes even when every history-index worker is already in a slow filesystem.
@@ -104,7 +103,7 @@ func (p *codexPaneReads) retain(panes []host.Agent) {
 			case <-read.done:
 				delete(p.pending, id)
 			default:
-				if time.Since(read.started) >= codexPaneReadRetry {
+				if time.Since(read.started) >= cmp.Or(p.retry, codexPaneReadRetry) {
 					delete(p.pending, id)
 				}
 			}
@@ -120,6 +119,8 @@ func (n *Node) codexPaneIdentity(a host.Agent, bound string, waiting bool, taken
 	hook, reported := n.codexHookPane(a), a.SessionID()
 	if reported == "" && hook != "" {
 		bound = hook
+	} else if n.codices != nil && bound != "" && n.otherProduct(bound) {
+		bound = "" // a switch from another engine started this Codex in that session's pane (#34362): not its thread
 	}
 	q := codexPaneQuery{reported: reported, bound: bound, title: a.Title, waiting: waiting, hook: hook}
 	q.home, q.verified = n.codexPaneOwner(a, q.reported, bound)
@@ -138,7 +139,7 @@ func (n *Node) codexPaneIdentity(a host.Agent, bound string, waiting bool, taken
 			return codexPaneMatch{}, false
 		}
 	}
-	if _, _, ok := codexTitleName(a.Title); ok || (q.reported != "" && n.hasCodexRewriteCandidate(q.home, q.reported, q.hook, q.bound)) {
+	if _, _, ok := codexrewrite.TitleName(a.Title); ok || (q.reported != "" && n.hasCodexRewriteCandidate(q.home, q.reported, q.hook, q.bound)) {
 		q.taken = strings.Join(slices.Sorted(maps.Keys(taken)), "\x00")
 	}
 	if n.codices == nil {
@@ -160,7 +161,7 @@ func (n *Node) codexPaneIdentity(a host.Agent, bound string, waiting bool, taken
 			}
 			read = nil
 		default:
-			if time.Since(read.started) >= codexPaneReadRetry && p.inflight[a.PaneID] < codexPaneMaxInflight {
+			if time.Since(read.started) >= cmp.Or(p.retry, codexPaneReadRetry) && p.inflight[a.PaneID] < codexPaneMaxInflight {
 				// Cooldown elapsed: allow a fresh bounded lookup while per-pane and global caps hold.
 				read = nil
 			} else if read.query != q {
@@ -207,7 +208,7 @@ func (n *Node) codexPaneIdentity(a host.Agent, bound string, waiting bool, taken
 		}()
 	}
 	p.Unlock()
-	if !waitCodexScan(read.done, read.started, deadline) {
+	if !localpath.WaitWithin(read.done, read.started, deadline, codexhome.DefaultScanWait) {
 		return codexPaneMatch{}, false
 	}
 	p.Lock()
@@ -219,63 +220,53 @@ func (n *Node) codexPaneIdentity(a host.Agent, bound string, waiting bool, taken
 }
 
 func (n *Node) readCodexPane(q codexPaneQuery, a host.Agent, taken map[string]host.Agent) codexPaneMatch {
-	id, path, rewritten := q.reported, "", false
-	if id != "" {
-		id, path = mainThreadRollout(q.home, id)
-		if nextID, nextPath, ancestors := n.followCodexRewrite(q, a, id, path, taken); len(ancestors) > 0 {
-			id, path, rewritten = nextID, nextPath, true
-			if _, match, ok := codexTitleName(a.Title); ok && codexrewrite.MatchesAncestorTitle(ancestors, match,
-				func(t string) string { return threadTitle(q.home, t) },
-				func(t string, m func(string) bool) bool { return threadFormerlyNamed(q.home, t, m) }) {
-				a.Title = ""
+	qcore := codexhome.NewPaneQuery(q.home, q.reported, q.bound, q.title, q.hook, q.waiting, q.verified, q.moved)
+	legacy, pids := n.legacyCodexHome(), n.codexRewritePIDs(a)
+	var reported, hook, bound codexhome.OwnerThread
+	if q.reported != "" {
+		thread, path := mainThreadRollout(q.home, q.reported)
+		reported = codexhome.NewOwnerThread(q.home, thread, path)
+	}
+	if source, ok := n.codexSource(q.hook); ok && source.home == q.home {
+		hook = codexhome.NewOwnerThread(q.home, source.thread, source.path)
+	}
+	if source, ok := n.codexSource(q.bound); ok && source.home == q.home {
+		bound = codexhome.NewOwnerThread(q.home, source.thread, source.path)
+	}
+	var byID map[string]string
+	var byForkParent map[string][]string
+	if snap := rolloutCacheFor(q.home).published.Load(); snap != nil {
+		byID, byForkParent = snap.byID, snap.byForkParent
+	}
+	ev := codexhome.NewPaneEvidence(legacy, byID, byForkParent, pids, reported, hook, bound)
+	m := codexhome.ResolvePane(qcore, a, taken, ev,
+		rolloutPath,
+		func(home, path string) (string, bool) {
+			meta := metaOf(home, path)
+			return meta.forkedFrom, meta.sub
+		},
+		func(pids []int) (map[int][]string, bool) {
+			procs := make([]codexProcess, len(pids))
+			for i, pid := range pids {
+				procs[i] = codexProcess{pid: pid}
 			}
-		}
-		// A rename can leave the former title on screen. When another thread
-		// still uses that name, neither title lookup should take its rollout.
-		if _, match, ok := codexTitleName(a.Title); ok && path != "" && (id == q.reported || rewritten) &&
-			threadFormerlyNamed(q.home, id, match) && (q.hook == "" || q.hook == n.codexPublicID(q.home, id)) {
-			a.Title = ""
-		}
-	}
-	if q.hook != "" {
-		if titled := n.codexTitleThread(q.home, a); titled != "" && (titled != q.hook || q.reported == "") {
-			return codexPaneMatch{id: titled, titled: titled}
-		}
-	}
-	if id != "" && !q.verified && path == "" {
-		return codexPaneMatch{}
-	}
-	if q.waiting {
-		m := codexPaneMatch{titled: n.codexTitleThread(q.home, a)}
-		if id != "" {
-			m.named = n.codexPublicID(q.home, id)
-		} else if m.titled == "" {
-			m.named = q.hook
-		}
-		return m
-	}
-	sub := id != q.reported
-	if id == "" {
-		id = q.bound
-	}
-	if named, claimed := n.codexByTitle(q.home, a, id, taken); named != "" {
-		if id != named && (q.hook == "" || q.reported == "" || n.codexPublicID(q.home, named) != q.hook) {
-			id, path = named, ""
-		}
-	} else if claimed {
-		return codexPaneMatch{}
-	} else if _, match, ok := codexTitleName(a.Title); ok && (q.hook == "" || q.reported != "") {
-		if q.moved || (!sub && id != "" && threadTitle(q.home, id) != "" && !threadFormerlyNamed(q.home, id, match)) {
-			return codexPaneMatch{}
+			return scanOpenRolloutsOS(procs)
+		},
+		n.codexTitleThread,
+		n.codexByTitle,
+		threadTitle,
+		threadFormerlyNamed,
+	)
+	match := codexPaneMatch{id: m.ID(), named: m.Named(), titled: m.Titled()}
+	if home, thread, path, ok := m.Registration(); ok && n.codices != nil {
+		// A home the registry refuses names no session.
+		if public := n.registerCodex(home, thread, path); match.named != "" {
+			match.named = public
+		} else {
+			match.id = public
 		}
 	}
-	if id == "" {
-		return codexPaneMatch{}
-	}
-	if path != "" && n.codices != nil {
-		return codexPaneMatch{id: n.registerCodex(q.home, id, path)}
-	}
-	return codexPaneMatch{id: n.codexPublicID(q.home, id)}
+	return match
 }
 
 func (n *Node) hasCodexRewriteCandidate(home, reported, hook, bound string) bool {
@@ -283,73 +274,7 @@ func (n *Node) hasCodexRewriteCandidate(home, reported, hook, bound string) bool
 		return true
 	}
 	pub := codexSourceID(home, reported, n.legacyCodexHome())
-	return hook != "" && hook != pub || bound != "" && bound != pub
-}
-
-func (n *Node) followCodexRewrite(q codexPaneQuery, a host.Agent, id, path string, taken map[string]host.Agent) (string, string, []string) {
-	snap, legacy := rolloutCacheFor(q.home).published.Load(), n.legacyCodexHome()
-	rawInHome := func(pub string) (string, string) {
-		if pub == "" {
-			return "", ""
-		}
-		if src, ok := n.codexSource(pub); ok {
-			if src.home == q.home {
-				return src.thread, src.path
-			}
-			return "", ""
-		}
-		if q.home == legacy && rolloutUUID(pub) {
-			return pub, ""
-		}
-		return "", ""
-	}
-	hookThread, hookPath := rawInHome(q.hook)
-	boundThread, boundPath := rawInHome(q.bound)
-	pathOf := func(tid string) string {
-		if snap != nil && snap.byID[tid] != "" {
-			return snap.byID[tid]
-		}
-		if tid == hookThread && hookPath != "" {
-			return hookPath
-		}
-		if tid == boundThread && boundPath != "" {
-			return boundPath
-		}
-		return rolloutPath(q.home, tid)
-	}
-	var probed, readable bool
-	var open map[string]bool
-	processHolds := func(tid, _ string) (bool, bool) {
-		if !probed {
-			probed = true
-			if pids := n.codexRewritePIDs(a); len(pids) > 0 {
-				open, readable = codexrewrite.CollectOpenThreads(pids, q.home, func() (map[int][]string, bool) {
-					procs := make([]codexProcess, len(pids))
-					for i, pid := range pids {
-						procs[i] = codexProcess{pid: pid}
-					}
-					return scanOpenRolloutsOS(procs)
-				})
-			}
-		}
-		return open[tid], readable
-	}
-	childrenOf := func(parent string) []string {
-		if snap == nil {
-			return nil
-		}
-		return snap.byForkParent[parent]
-	}
-	parentOf := func(tid string) string {
-		if p := pathOf(tid); p != "" {
-			if m := metaOf(q.home, p); !m.sub && m.forkedFrom != "" && m.forkedFrom != tid {
-				return m.forkedFrom
-			}
-		}
-		return ""
-	}
-	return codexrewrite.Resolve(id, path, hookThread, boundThread, childrenOf, parentOf, pathOf,
-		func(tid string) bool { _, used := taken[codexSourceID(q.home, tid, legacy)]; return used }, processHolds)
+	return codexhome.RewriteCandidate(pub, hook, bound)
 }
 
 func (n *Node) codexRewritePIDs(a host.Agent) []int {

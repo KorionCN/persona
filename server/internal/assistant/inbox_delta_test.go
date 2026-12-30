@@ -10,6 +10,10 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 )
 
 // inboxSince is what GET /api/v1/inbox?since answers.
@@ -57,12 +61,12 @@ func byID(t *testing.T, items []json.RawMessage) map[string]string {
 }
 
 // change changes the item as the inbox does: the item, then its kept bytes forgotten.
-func change(h *inboxHub, id string, f func(*InboxItem)) {
-	h.Service.inbox.mu.Lock()
-	defer h.Service.inbox.mu.Unlock()
-	if it := h.Service.inbox.items[id]; it != nil {
+func change(h *inboxHub, id string, f func(*record.InboxItem)) {
+	h.Service.inbox.Hold()
+	defer h.Service.inbox.Release()
+	if it := h.Service.inbox.look().Items()[id]; it != nil {
 		f(it)
-		h.Service.inbox.forgetListed([]*InboxItem{it})
+		h.Service.inbox.ForgetListed([]*record.InboxItem{it})
 	}
 }
 
@@ -77,13 +81,13 @@ func TestInboxSinceIsTheDifference(t *testing.T) {
 	}
 	held := byID(t, first.Items)
 
-	change(h, "mail-1", func(it *InboxItem) { it.Title = "changed"; it.UpdatedAt = now.Add(time.Second) })
-	aged := now.Add(-inboxKeepDone - time.Minute)
-	change(h, "done-1", func(it *InboxItem) { it.DoneAt = &aged })
-	h.Service.inbox.mu.Lock()
-	h.Service.inbox.items["new-1"] = &InboxItem{ID: "new-1", Source: "mail", Kind: KindMail, Title: "new", Last: "u", UpdatedAt: now}
-	h.Service.inbox.drop("lark-1")
-	h.Service.inbox.mu.Unlock()
+	change(h, "mail-1", func(it *record.InboxItem) { it.Title = "changed"; it.UpdatedAt = now.Add(time.Second) })
+	aged := now.Add(-ledger.KeepDone - time.Minute)
+	change(h, "done-1", func(it *record.InboxItem) { it.DoneAt = &aged })
+	h.Service.inbox.Hold()
+	h.Service.inbox.look().Items()["new-1"] = &record.InboxItem{ID: "new-1", Source: "mail", Kind: record.KindMail, Title: "new", Last: "u", UpdatedAt: now}
+	h.Service.inbox.Drop("lark-1")
+	h.Service.inbox.Release()
 
 	d := getSince(t, h, first.Cursor, true)
 	if !d.Delta || d.Cursor == "" || d.Cursor == first.Cursor {
@@ -134,47 +138,12 @@ func TestInboxSinceUnknownCursorGetsTheWholeList(t *testing.T) {
 		t.Fatal("a cursor of the list with connectors followed for the list without")
 	}
 	old := all.Cursor
-	for i := range inboxSnapshotsMax + 1 { // as many other lists as are kept
-		change(h, "mail-1", func(it *InboxItem) { it.Title = "v" + string(rune('a'+i)) })
+	for i := range inboxview.SnapshotsMax + 1 { // as many other lists as are kept
+		change(h, "mail-1", func(it *record.InboxItem) { it.Title = "v" + string(rune('a'+i)) })
 		getSince(t, h, "", true)
 	}
 	if a := getSince(t, h, old, true); a.Delta {
 		t.Fatal("a cursor past the kept lists was followed")
-	}
-}
-
-// A list unused for inboxSnapshotTTL is dropped.
-func TestInboxSnapshotsExpire(t *testing.T) {
-	var k inboxSnapshots
-	now := time.Now()
-	all := inboxShape{all: true}
-	sn := k.note(all, []string{"a"}, [][]byte{[]byte(`{"id":"a"}`)}, now)
-	if k.find(k.cursor(sn), all, now.Add(inboxSnapshotTTL-time.Second)) == nil {
-		t.Fatal("a list used within the TTL was dropped")
-	}
-	if k.find(k.cursor(sn), all, now.Add(inboxSnapshotTTL+time.Second)) != nil {
-		t.Fatal("a list unused for the TTL was kept")
-	}
-}
-
-func TestInboxSnapshotsExpireFromLatestResponse(t *testing.T) {
-	var k inboxSnapshots
-	base := time.Unix(1000, 0)
-	all := inboxShape{all: true}
-	note := func(at time.Time) string {
-		return k.cursor(k.note(all, []string{"a"}, [][]byte{[]byte(`{"id":"a"}`)}, at))
-	}
-	cursor := note(base)
-	later := base.Add(inboxSnapshotTTL / 2)
-	// An older concurrent request finishes hashing after a more recent one.
-	if note(later) != cursor || note(base) != cursor {
-		t.Fatal("identical responses changed the cursor")
-	}
-	if k.find(cursor, all, base.Add(inboxSnapshotTTL)) == nil {
-		t.Fatal("a late request shortened the lifetime of a returned cursor")
-	}
-	if k.find(cursor, all, later.Add(inboxSnapshotTTL)) != nil {
-		t.Fatal("looking up a delta base extended its lifetime")
 	}
 }
 

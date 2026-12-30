@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/externalsourcestore"
-	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -59,8 +59,8 @@ func TestAuditPersistenceFilteringAndBounds(t *testing.T) {
 		return assistantwire.AutonomousAuditID("aut_" + string(rune('a'+seq%26)) + "_" + time.Unix(int64(seq), 0).UTC().Format("150405"))
 	})
 
-	mainCaller := EvaluateCaller(NewCallerContext(settings.OrchestrationAutonomous, "srv", "main-1").WithRoles(true, false, false, false))
-	leadCaller := EvaluateCaller(NewCallerContext(settings.OrchestrationAutonomous, "srv", "lead-1").WithRoles(false, true, false, false))
+	mainCaller := EvaluateCaller(NewCallerContext(permissions.OrchestrationAutonomous, "srv", "main-1").WithRoles(true, false, false, false))
+	leadCaller := EvaluateCaller(NewCallerContext(permissions.OrchestrationAutonomous, "srv", "lead-1").WithRoles(false, true, false, false))
 
 	spec, bs, as, err := NewSettingsRollbackSpec([]byte(`{"task_lessons":false}`), []byte(`{"task_lessons":true}`), nil, nil)
 	if err != nil || spec == nil {
@@ -105,7 +105,7 @@ func TestSettingsRollbackDirtyWriteIdempotencyAndNoReEscalation(t *testing.T) {
 	ctx := context.Background()
 	st := newMemSettingStore()
 	eng := NewEngine()
-	mainCaller := EvaluateCaller(NewCallerContext(settings.OrchestrationAutonomous, "srv", "main-1").WithRoles(true, false, false, false))
+	mainCaller := EvaluateCaller(NewCallerContext(permissions.OrchestrationAutonomous, "srv", "main-1").WithRoles(true, false, false, false))
 
 	// 1. Live settings with unset bool + int field mutated autonomously.
 	var liveMu sync.Mutex
@@ -127,10 +127,10 @@ func TestSettingsRollbackDirtyWriteIdempotencyAndNoReEscalation(t *testing.T) {
 
 	var applyCalls atomic.Int32
 	hooks := NewRollbackHooks(
-		func(_ context.Context, mutate func([]byte) ([]byte, error)) error {
+		func(_ context.Context, edit ProfileRollback) error {
 			liveMu.Lock()
 			defer liveMu.Unlock()
-			next, err := mutate(liveSettings)
+			next, err := edit.Mutate(liveSettings)
 			if err != nil {
 				return err
 			}
@@ -220,7 +220,7 @@ func TestConcurrentRollbackRaceSafety(t *testing.T) {
 	ctx := context.Background()
 	st := newMemSettingStore()
 	eng := NewEngine()
-	mainCaller := EvaluateCaller(NewCallerContext(settings.OrchestrationAutonomous, "srv", "main-1").WithRoles(true, false, false, false))
+	mainCaller := EvaluateCaller(NewCallerContext(permissions.OrchestrationAutonomous, "srv", "main-1").WithRoles(true, false, false, false))
 
 	before := []byte(`{"kb_topics":true}`)
 	after := []byte(`{"kb_topics":false}`)
@@ -239,7 +239,7 @@ func TestConcurrentRollbackRaceSafety(t *testing.T) {
 	started := make(chan struct{}, 1)
 	var execCount atomic.Int32
 
-	hooks := NewRollbackHooks(func(_ context.Context, mutate func([]byte) ([]byte, error)) error {
+	hooks := NewRollbackHooks(func(_ context.Context, edit ProfileRollback) error {
 		select {
 		case started <- struct{}{}:
 		default:
@@ -247,7 +247,7 @@ func TestConcurrentRollbackRaceSafety(t *testing.T) {
 		<-gate
 		mu.Lock()
 		defer mu.Unlock()
-		next, err := mutate(cur)
+		next, err := edit.Mutate(cur)
 		if err != nil {
 			return err
 		}
@@ -382,7 +382,7 @@ func TestAutonomyAuditHTTPRoutes(t *testing.T) {
 	ctx := context.Background()
 	st := newMemSettingStore()
 	eng := NewEngine()
-	mainCaller := EvaluateCaller(NewCallerContext(settings.OrchestrationAutonomous, "srv", "main-1").WithRoles(true, false, false, false))
+	mainCaller := EvaluateCaller(NewCallerContext(permissions.OrchestrationAutonomous, "srv", "main-1").WithRoles(true, false, false, false))
 
 	cur := []byte(`{"task_lessons":true}`)
 	spec, bs, as, _ := NewSettingsRollbackSpec([]byte(`{"task_lessons":false}`), cur, nil, nil)
@@ -397,8 +397,8 @@ func TestAutonomyAuditHTTPRoutes(t *testing.T) {
 
 	mux := http.NewServeMux()
 	RegisterRoutes(func(pattern string, fn http.HandlerFunc) { mux.HandleFunc(pattern, fn) }, eng, func() SettingStore { return st }, func() RollbackHooks {
-		return NewRollbackHooks(func(_ context.Context, mutate func([]byte) ([]byte, error)) error {
-			next, err := mutate(cur)
+		return NewRollbackHooks(func(_ context.Context, edit ProfileRollback) error {
+			next, err := edit.Mutate(cur)
 			if err != nil {
 				return err
 			}

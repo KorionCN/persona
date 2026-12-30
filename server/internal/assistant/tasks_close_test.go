@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -28,7 +29,7 @@ func doneTaskStartup(t *testing.T, done time.Time, row proto.Session, cards ...p
 	}
 	s.fleet.mu.Lock()
 	for _, ix := range cards {
-		s.ixMapLocked()[ix.ID] = &pending{ix: ix}
+		pendCard(s, cardbooktest.Card{Ix: ix})
 	}
 	s.fleet.mu.Unlock()
 	return s, f
@@ -182,7 +183,7 @@ func TestDoneTaskStartupStopKeepsNewPermissionCard(t *testing.T) {
 	f.answerNode(deviceSessionStop, func(_ string, _ json.RawMessage) (any, error) {
 		s.fleet.mu.Lock()
 		defer s.fleet.mu.Unlock()
-		s.ixMapLocked()["permission"] = &pending{ix: proto.Interaction{ID: "permission", MachineID: "box", SessionID: "s1", Kind: proto.IxPermission}}
+		pendCard(s, cardbooktest.Card{Ix: proto.Interaction{ID: "permission", MachineID: "box", SessionID: "s1", Kind: proto.IxPermission}})
 		return map[string]bool{"stopped": true}, nil
 	})
 	s.closeDoneTaskAgents(t.Context(), taskCloseRefused{}, doneSeen{})
@@ -208,53 +209,6 @@ func TestDoneTaskStartupCleanupRechecksTaskOwnership(t *testing.T) {
 
 // A done task's agent closes once it has been still long enough; one working, waiting for the user, running
 // something in the background, or not running is left as it is.
-func TestRetirable(t *testing.T) {
-	now := time.Now()
-	done := now.Add(-time.Hour)
-	old := now.Add(-time.Hour)
-	cases := []struct {
-		name string
-		edit func(*proto.Session)
-		done time.Time
-		want bool
-	}{
-		{"idle long enough", func(*proto.Session) {}, done, true},
-		{"done, unread", func(s *proto.Session) { s.State = proto.StateUnread }, done, true},
-		{"codex", func(s *proto.Session) { s.Agent = "codex" }, done, true},
-		{"agy in a pane", func(s *proto.Session) { s.Agent = "agy" }, done, true},
-		{"agy run by its runtime", func(s *proto.Session) { s.Agent, s.SourceKind = "agy", "runtime" }, done, false},
-		{"cursor", func(s *proto.Session) { s.Agent = "cursor" }, done, false},
-		{"task done just now", func(*proto.Session) {}, now.Add(-time.Second), false},
-		{"active just now", func(s *proto.Session) { s.UpdatedAt = now.Add(-time.Second) }, done, false},
-		{"working", func(s *proto.Session) { s.Status = proto.StatusWorking }, done, false},
-		{"blocked", func(s *proto.Session) { s.Status = proto.StatusBlocked }, done, false},
-		{"unknown status", func(s *proto.Session) { s.Status = proto.StatusUnknown }, done, false},
-		{"needs you", func(s *proto.Session) { s.State = proto.StateNeedsYou }, done, false},
-		{"pending question", func(s *proto.Session) { s.PendingInteractions = 1 }, done, false},
-		{"queued", func(s *proto.Session) { s.Queued = []string{"next"} }, done, false},
-		{"background shell", func(s *proto.Session) { s.Background = []proto.BackgroundTask{{}} }, done, false},
-		{"subagent running", func(s *proto.Session) { s.Subagents = []proto.Subagent{{Running: true}} }, done, false},
-		{"subagent finished", func(s *proto.Session) { s.Subagents = []proto.Subagent{{}} }, done, true},
-		{"workflow running", func(s *proto.Session) { s.Workflows = []proto.Workflow{{TaskID: "w", Running: true}} }, done, false},
-		{"workflow ended", func(s *proto.Session) { s.Workflows = []proto.Workflow{{TaskID: "w", Status: proto.WorkflowCompleted}} }, done, true},
-		{"loop", func(s *proto.Session) { s.Loop = &proto.LoopInfo{} }, done, false},
-		{"serving a port", func(s *proto.Session) { s.Ports = []proto.Port{{}} }, done, false},
-		{"offline", func(s *proto.Session) { s.Status, s.PaneID = proto.StatusOffline, "" }, done, false},
-		{"starting", func(s *proto.Session) { s.Starting = true }, done, false},
-		{"assistant", func(s *proto.Session) { s.Assistant = true }, done, false},
-		{"another tool's", func(s *proto.Session) { s.SourceKind = "codex_app_server" }, done, false},
-		{"not started by the hub", func(s *proto.Session) { s.StartedByPersona = false }, done, false},
-		{"a runtime's agent", func(s *proto.Session) { s.Agent = "dsh" }, done, false},
-	}
-	for _, c := range cases {
-		s := idleAgent(old)
-		c.edit(&s)
-		if got := retirable(s, c.done, now); got != c.want {
-			t.Errorf("%s: retirable = %v, want %v", c.name, got, c.want)
-		}
-	}
-}
-
 // A task found done: its agent, still for long enough, is stopped on its machine and keeps its terminal; the todo
 // keeps it.
 func TestDoneTaskAgentIsClosed(t *testing.T) {
@@ -275,9 +229,7 @@ func TestDoneTaskAgentIsClosed(t *testing.T) {
 	if got := f.retires(); len(got) != 0 {
 		t.Fatalf("closed at once: %v", got)
 	}
-	old := taskCloseIdle
-	taskCloseIdle = 0
-	t.Cleanup(func() { taskCloseIdle = old })
+	shorten(t, &taskCloseIdle, 0)
 	s.closeDoneTaskAgents(ctx, refused, seen)
 	if got := f.retires(); len(got) != 1 || got[0] != "s1" {
 		t.Fatalf("retired %v", got)
@@ -308,9 +260,7 @@ func TestRefusedRetireIsNotRepeated(t *testing.T) {
 	ctx := context.Background()
 	s, f := newTaskService(t)
 	todo := startedTask(t, s, f)
-	old := taskCloseIdle
-	taskCloseIdle = 0
-	t.Cleanup(func() { taskCloseIdle = old })
+	shorten(t, &taskCloseIdle, 0)
 	f.mu.Lock()
 	f.retireErr = &rpc.Error{Code: "not_retirable", Message: "this session belongs to another tool"}
 	f.mu.Unlock()
@@ -351,9 +301,7 @@ func TestRefusedRetireIsNotRepeated(t *testing.T) {
 	if asked = count(); asked != 2 {
 		t.Fatalf("asked again at once: %d", asked)
 	}
-	oldRetry := taskCloseRetry
-	taskCloseRetry = 0
-	t.Cleanup(func() { taskCloseRetry = oldRetry })
+	shorten(t, &taskCloseRetry, 0)
 	s.closeDoneTaskAgents(ctx, refused, seen)
 	if got := f.retires(); count() != 3 || len(got) != 1 {
 		t.Fatalf("not asked again after a while: %d (%v closed)", count(), got)
@@ -377,9 +325,7 @@ func doneTaskAgentClosed(t *testing.T) (*Service, *fakeHub, Todo, taskCloseRefus
 	ctx := context.Background()
 	s, f := newTaskService(t)
 	todo := startedTask(t, s, f)
-	old := taskCloseIdle
-	taskCloseIdle = 0
-	t.Cleanup(func() { taskCloseIdle = old })
+	shorten(t, &taskCloseIdle, 0)
 	f.setSessions("box", idleAgent(time.Now().Add(-time.Hour)))
 	if ok, err := s.autoDoneTodo(ctx, todo.ID, "做完了", time.Time{}); err != nil || !ok {
 		t.Fatalf("auto done: %v %v", ok, err)
@@ -485,9 +431,7 @@ func TestLaunchingAgentOfDoneTaskIsNoResume(t *testing.T) {
 	ctx := context.Background()
 	s, f := newTaskService(t)
 	todo := startedTask(t, s, f)
-	old := taskCloseIdle
-	taskCloseIdle = 0
-	t.Cleanup(func() { taskCloseIdle = old })
+	shorten(t, &taskCloseIdle, 0)
 	at := time.Now().Add(-time.Hour)
 	launching := idleAgent(at)
 	launching.Starting, launching.PaneID = true, ""
@@ -523,9 +467,7 @@ func TestFirstSightHoldsOffTheStop(t *testing.T) {
 	if got := f.retires(); len(got) != 0 {
 		t.Fatalf("stopped on first sight: %v", got)
 	}
-	old := taskCloseIdle
-	taskCloseIdle = 0
-	t.Cleanup(func() { taskCloseIdle = old })
+	shorten(t, &taskCloseIdle, 0)
 	s.closeDoneTaskAgents(ctx, refused, seen)
 	if got := f.retires(); len(got) != 1 {
 		t.Fatalf("not stopped once still since first sight: %v", got)

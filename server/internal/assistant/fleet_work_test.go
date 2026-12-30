@@ -10,37 +10,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func TestWorkState(t *testing.T) {
-	done := &proto.WorkState{Phase: proto.WorkDone}
-	wake := time.Now()
-	ext := &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "部署", WakeAt: wake}
-	unwoken := &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "部署"}
-	background := &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Line: "后台 1 个任务在跑"}
-	user := &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitUser}
-	for _, c := range []struct {
-		state string
-		w     *proto.WorkState
-		want  string
-	}{
-		{proto.StateUnread, done, proto.StateIdle},
-		{proto.StateUnread, ext, proto.StateIdle},
-		{proto.StateUnread, user, proto.StateUnread},
-		{proto.StateUnread, unwoken, proto.StateUnread},
-		{proto.StateUnread, background, proto.StateIdle},
-		{proto.StateUnread, nil, proto.StateUnread},
-		{proto.StateNeedsYou, done, proto.StateNeedsYou},
-		{proto.StateWorking, done, proto.StateWorking},
-	} {
-		if got := workState(c.state, c.w); got != c.want {
-			t.Errorf("workState(%s, %+v) = %s, want %s", c.state, c.w, got, c.want)
-		}
-	}
-}
 
 func workReport(on bool, ws map[string]proto.WorkState) *WorkReport {
 	r := &WorkReport{On: on, Sessions: []assistantwire.SessionWork{}}
@@ -82,9 +57,9 @@ func TestWorkOnTheListsIsTheReport(t *testing.T) {
 	if sess := listed(t, s, "mac", "s2"); sess.Work == nil || sess.Work.InteractionID != "" || sess.Work.Line != "等你选方案" {
 		t.Fatalf("no card: %+v", sess.Work)
 	}
-	putPending(s, &pending{ix: proto.Interaction{ID: "work_1", MachineID: "mac", SessionID: "s2", Kind: proto.IxQuestion,
+	pendCard(s, cardbooktest.Card{Ix: proto.Interaction{ID: "work_1", MachineID: "mac", SessionID: "s2", Kind: proto.IxQuestion,
 		ToolName: assistantwire.WorkCardTool}})
-	putPending(s, &pending{ix: proto.Interaction{ID: "own", MachineID: "mac", SessionID: "s1", Kind: proto.IxQuestion,
+	pendCard(s, cardbooktest.Card{Ix: proto.Interaction{ID: "own", MachineID: "mac", SessionID: "s1", Kind: proto.IxQuestion,
 		Questions: []proto.Question{{Question: "删掉这个分支吗？"}}}})
 	if sess := listed(t, s, "mac", "s2"); sess.State != proto.StateNeedsYou || sess.Work.InteractionID != "work_1" {
 		t.Fatalf("the card: %s %+v", sess.State, sess.Work)
@@ -92,7 +67,7 @@ func TestWorkOnTheListsIsTheReport(t *testing.T) {
 	if sess := listed(t, s, "mac", "s1"); sess.Work.Phase != proto.WorkBlocked || sess.Work.Line != "删掉这个分支吗？" {
 		t.Fatalf("the agent's own question first: %+v", sess.Work)
 	}
-	s.finishInteraction("own")
+	s.FinishInteraction("own")
 
 	s1 := stopped("s1", "又改了一点")
 	s1.UpdatedAt = turnEnd.Add(time.Hour)
@@ -133,15 +108,16 @@ func TestJustFinished(t *testing.T) {
 	ended := func(id string, at time.Time) proto.Session {
 		c := stopped(id, "合好了")
 		c.UpdatedAt = at
+		c.SetQuietEnd(id == "quiet", recent) // a turn with nothing to say came after the one that did the work
 		return c
 	}
 	done := func(at time.Time) proto.WorkState {
 		return proto.WorkState{Phase: proto.WorkDone, Line: "已合并", TurnAt: at}
 	}
-	ft.d.setSessions("mac", []proto.Session{ended("fresh", recent), ended("old", old), ended("seen", recent), ended("asks", recent)})
+	ft.d.setSessions("mac", []proto.Session{ended("fresh", recent), ended("old", old), ended("seen", recent), ended("asks", recent), ended("quiet", now)})
 	s.markSeen(context.Background(), "mac", "seen")
 	s.fleetTakeSnapshot(Snapshot{Work: workReport(true, map[string]proto.WorkState{"fresh": done(recent), "old": done(old),
-		"seen": done(recent), "asks": {Phase: proto.WorkBlocked, On: proto.WaitUser, Line: "选哪个", TurnAt: recent}})})
+		"seen": done(recent), "quiet": done(recent), "asks": {Phase: proto.WorkBlocked, On: proto.WaitUser, Line: "选哪个", TurnAt: recent}})})
 	for _, c := range []struct {
 		sid   string
 		state string
@@ -150,6 +126,7 @@ func TestJustFinished(t *testing.T) {
 		{"fresh", proto.StateIdle, true},
 		{"old", proto.StateIdle, false},
 		{"seen", proto.StateIdle, false},
+		{"quiet", proto.StateIdle, true},
 		{"asks", proto.StateUnread, false},
 	} {
 		sess := listed(t, s, "mac", c.sid)
@@ -248,22 +225,6 @@ func TestJustFinishedRunsOut(t *testing.T) {
 	}
 }
 
-func TestFinishedDue(t *testing.T) {
-	at := func(id string, end time.Time, just bool) proto.Session {
-		return proto.Session{SessionID: id, UpdatedAt: end.Add(time.Second), Work: &proto.WorkState{Phase: proto.WorkDone, TurnAt: end, JustFinished: just}}
-	}
-	early, late := turnEnd, turnEnd.Add(time.Hour)
-	if due := finishedDue([]proto.Session{at("a", late, true), at("b", early, false), {SessionID: "c"}}, time.Hour); !due.Equal(late.Add(time.Hour)) {
-		t.Fatalf("due %v: the Just finished row's end and the window", due)
-	}
-	if due := finishedDue([]proto.Session{at("a", late, true), at("b", early, true)}, time.Hour); !due.Equal(early.Add(time.Hour)) {
-		t.Fatalf("due %v: the first to run out", due)
-	}
-	if due := finishedDue([]proto.Session{at("b", early, false)}, time.Hour); !due.IsZero() {
-		t.Fatalf("due %v with none", due)
-	}
-}
-
 // The assistant's own cards (its snapshot's interactions) are shown like any card; one that left the snapshot is
 // withdrawn and nothing is said to its Action.
 func TestWithdrawnCardSaysNothing(t *testing.T) {
@@ -289,7 +250,7 @@ func TestGoldenAssistantSnapshotWork(t *testing.T) {
 	s := ft.s
 	ft.f.devices = []Device{{ID: "server", Name: "服务器", Online: true, Reachable: true}, {ID: "laptop", Name: "笔记本"}, {ID: "desk", Name: "台式机"}}
 	ft.d.add("server", "服务器")
-	setSettings(t, s, func(v *Settings) { v.Timezone = "Asia/Shanghai" })
+	setSettings(t, s, func(v *Settings) { v.Zone = timezone.Named("Asia/Shanghai") })
 	at := time.Now().Add(-10 * time.Minute).UTC()
 	ft.d.setSessions("server", []proto.Session{
 		{SessionID: "aaaaaaaa-1", Cwd: "/code/demo", Title: "修登录", Status: proto.StatusDone, UpdatedAt: at},
@@ -302,7 +263,7 @@ func TestGoldenAssistantSnapshotWork(t *testing.T) {
 	})
 	setMutes(s, Pins{Sessions: []string{"server/ffffffff-6"}})
 	for _, sid := range []string{"eeeeeeee-5", "ffffffff-6"} {
-		putPending(s, &pending{ix: proto.Interaction{ID: "own-" + sid, MachineID: "server", SessionID: sid, Kind: proto.IxQuestion,
+		pendCard(s, cardbooktest.Card{Ix: proto.Interaction{ID: "own-" + sid, MachineID: "server", SessionID: sid, Kind: proto.IxQuestion,
 			Questions: []proto.Question{{Question: "删掉这个分支吗？"}}}})
 	}
 	wake := time.Now().Add(5 * time.Minute).UTC()
@@ -345,7 +306,7 @@ func TestSnapshotNeedsYouIsTheState(t *testing.T) {
 	})
 	user := proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitUser, Line: "你说先不管", TurnAt: at}
 	s.fleetTakeSnapshot(Snapshot{Work: workReport(true, map[string]proto.WorkState{"aaaaaaaa-1": user, "bbbbbbbb-2": user})})
-	putPending(s, &pending{ix: proto.Interaction{ID: "own", MachineID: "mac", SessionID: "cccccccc-3", Kind: proto.IxQuestion,
+	pendCard(s, cardbooktest.Card{Ix: proto.Interaction{ID: "own", MachineID: "mac", SessionID: "cccccccc-3", Kind: proto.IxQuestion,
 		Questions: []proto.Question{{Question: "删掉这个分支吗？"}}}})
 
 	needs, unread, awaiting, waiting, _, _, _ := s.snapshotAgents(context.Background(), ft.f.devices, "")
@@ -382,7 +343,7 @@ func TestSnapshotLeavesMutedAgentsOut(t *testing.T) {
 	setMutes(s, Pins{Spaces: []string{"mac/side"}, Sessions: []string{"mac/bbbbbbbb-2", "mac/dddddddd-4"},
 		Allowed: []string{"mac/eeeeeeee-5"}})
 	for _, sid := range []string{"aaaaaaaa-1", "bbbbbbbb-2"} {
-		putPending(s, &pending{ix: proto.Interaction{ID: "ix-" + sid, MachineID: "mac", SessionID: sid, Kind: proto.IxQuestion,
+		pendCard(s, cardbooktest.Card{Ix: proto.Interaction{ID: "ix-" + sid, MachineID: "mac", SessionID: sid, Kind: proto.IxQuestion,
 			Questions: []proto.Question{{Question: "删掉这个分支吗？"}}}})
 	}
 

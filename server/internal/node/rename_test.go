@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -58,14 +59,8 @@ func shortTitleWait(t *testing.T) {
 // writeAssistantTranscript writes the transcript Claude starts with its first turn.
 func writeAssistantTranscript(t *testing.T, home, id string) string {
 	t.Helper()
-	dir := filepath.Join(home, ".claude", "projects", "-home-me--persona-assistant")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	p := filepath.Join(dir, id+".jsonl")
-	if err := os.WriteFile(p, []byte(`{"type":"user","sessionId":"`+id+`"}`+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	p := filepath.Join(home, ".claude", "projects", "-home-me--persona-assistant", id+".jsonl")
+	writeFile(t, p, `{"type":"user","sessionId":"`+id+`"}`+"\n")
 	return p
 }
 
@@ -90,9 +85,10 @@ func customTitles(t *testing.T, p string) []string {
 }
 
 func keptTitles(n *Node) int {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	return len(n.titles)
+	s := n.switches()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.titles)
 }
 
 // The Feishu /agent names its conversation right after starting it, before Claude has written the transcript: the
@@ -102,7 +98,7 @@ func TestRenameRightAfterAnAssistantStart(t *testing.T) {
 	shortTitleWait(t)
 	n, home := testNode(t)
 	const id = "0e000000-0000-4000-8000-0000000000c1"
-	n.processes.Register(id, "", &assistantProc{id: id, agent: "claude", exited: make(chan struct{})})
+	n.processes.Register(id, "", testProc(agentexec.ProcessStart{ID: id, Agent: "claude"}))
 	first, second := "first title", "second title"
 	for _, title := range []*string{&first, &second} {
 		if err := n.renameSession(context.Background(), id, nil, title); err != nil {
@@ -128,15 +124,21 @@ func TestRenameRightAfterAnAssistantStart(t *testing.T) {
 func TestRenameBeforeATranscriptThatNeverComes(t *testing.T) {
 	shortTitleWait(t)
 	n, home := testNode(t)
+	n2, _ := testNode(t)
+	n2.share.Store(n.switches()) // the next connection shares the resident title table
 	const id = "0e000000-0000-4000-8000-0000000000c2"
-	proc := &assistantProc{id: id, agent: "claude", exited: make(chan struct{})}
+	proc := testProc(agentexec.ProcessStart{ID: id, Agent: "claude"}, exitWatched)
 	n.processes.Register(id, "", proc)
 	title := "never written"
 	if err := n.renameSession(context.Background(), id, nil, &title); err != nil {
 		t.Fatalf("rename before the transcript: %v", err)
 	}
-	close(proc.exited)
+	if got := keptTitles(n2); got != 1 {
+		t.Fatalf("the next connection sees %d kept titles, want 1", got)
+	}
+	exits(proc)
 	waitFor(t, "the kept title to be dropped", func() bool { return keptTitles(n) == 0 })
+	waitFor(t, "the shared title to be dropped on the next connection", func() bool { return keptTitles(n2) == 0 })
 	p := writeAssistantTranscript(t, home, id)
 	time.Sleep(30 * time.Millisecond)
 	if got := customTitles(t, p); len(got) != 0 {
@@ -165,8 +167,9 @@ func TestRenameCodexUsesItsAppServer(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := f.sent("thread/name/set")
-	if len(got) != 1 || got[0]["threadId"] != remoteRaw || got[0]["name"] != "Review the build" || len(got[0]) != 2 {
-		t.Fatalf("rename params %v", got)
+	st, _ := n.state.get(remoteRaw) // it carries no title, so the rename gives it none
+	if len(got) != 1 || got[0]["threadId"] != remoteRaw || got[0]["name"] != "Review the build" || len(got[0]) != 2 || st.InheritedTitle != "" {
+		t.Fatalf("rename params %v, inherited title %q", got, st.InheritedTitle)
 	}
 	f.mu.Lock()
 	f.reject = "thread/name/set"

@@ -8,8 +8,11 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/agentprompt"
-	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
+	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
+	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -19,7 +22,7 @@ import (
 
 // A task whose agents have all stopped (read-only: node stopped.go, #4754) goes on with a new agent when the user asks
 // it to: a message on its card (route) or its Retry. The new agent starts on the computer, in the directory and with
-// the launcher of the task's latest agent; its first message is the user's, after who worked on the task before and
+// the current configuration of the previous role when enabled; its first message is the user's, after who worked on the task before and
 // that agent's last reply (prompts agents/task_successor); it is linked to the task as the first was, and the card's
 // feed line says a new agent took it. Persona's own follow-ups (relayed answers, rework, digests) are not delivered to
 // a stopped agent and start nothing: errTaskAgentsStopped.
@@ -41,17 +44,50 @@ func liveTaskAgents(agents []proto.Session) (live []proto.Session, last proto.Se
 	return live, last
 }
 
+// successorRuntimeKey is scoped to a single owner reply, including a replay of its saved receipt.
+type successorRuntimeKey struct{}
+
 // startTaskSuccessor starts a new agent for task t after its stopped agent last, with the user's text as its first
 // message, and links it to t.
 func (s *Service) startTaskSuccessor(ctx context.Context, t Todo, last proto.Session, text string) (proto.Session, error) {
-	m, ok := s.device(ctx, last.MachineID)
-	if !ok || !m.Reachable {
-		return proto.Session{}, machineOffline(cmp.Or(m.Name, last.MachineID))
+	m, lookupErr := s.taskDevice(ctx, last.MachineID)
+	if lookupErr != nil {
+		return proto.Session{}, lookupErr
 	}
 	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), agentStartTimeout)
 	defer cancel()
 	sctx = context.WithValue(sctx, placementTaskKey{}, t.ID)
+	prev, known := s.resolvedLaunchFor(sctx, last.MachineID, last.SessionID)
+	var prior *assistantwire.ResolvedLaunchWire
+	if known {
+		prior = &prev
+	}
+	runtime, _ := ctx.Value(successorRuntimeKey{}).(string)
+	var fit models.StartAgent
+	var confirmed *PlanTask
+	if prev.Capability != "readonly" && (last.PermissionMode != proto.ModePlan || prev.Todo == t.ID && dispatchcap.NamedWriteCapability(prev.Capability)) {
+		var err error
+		confirmed, err = s.confirmedExecution(sctx, t)
+		if err != nil {
+			return proto.Session{}, err
+		}
+		if last.PermissionMode == proto.ModePlan && confirmed != nil && confirmed.Permission != proto.ModePlan {
+			confirmed = nil // Keep a later plan phase even if the original launch was writable.
+		}
+	}
+	mode, planCap := confirmed.replacementPermission()
+	resolved, pick, err := s.models().ResolveTaskSuccessor(sctx, m, last, t.ID, runtime, prior, mode, planCap, &fit)
+	if err != nil {
+		return proto.Session{}, err
+	}
+	resolved = resolved.FollowReadonlyMode(prev, s.followupReadonlyMode(sctx, t))
+	if err := s.checkReplacement(sctx, confirmed, m, resolved, fit, last.Cwd); err != nil {
+		return proto.Session{}, err
+	}
 	agent := last.Agent
+	if pick != nil {
+		agent = cmp.Or(resolved.Agent, resolved.Runtime)
+	}
 	if agent == "" {
 		agent = s.models().LauncherAgent(sctx, last.MachineID, last.Launcher)
 	}
@@ -73,38 +109,31 @@ func (s *Service) startTaskSuccessor(ctx context.Context, t Todo, last proto.Ses
 		prompt = prompts.RenderTaskSuccessor(successor)
 		prompt = s.withTodoDecisions(sctx, t.ID, prompt)
 	}
+	prompt = prompts.WithReadonlyTaskConstraint(prompt, answerLanguage(s.hello(ctx).Locale), resolved.PromptOnlyReadonly()) // nothing else keeps the new Agent from writing
+	prompt = s.withRoleInstruction(sctx, agent, prompt, pick)
 	params := map[string]any{"cwd": last.Cwd, "tab_name": t.Title, "prompt": prompt}
-	var prevDefs *assistantwire.LaunchDefaultsInput
-	if prev, ok := s.resolvedLaunchFor(sctx, last.MachineID, last.SessionID); ok {
-		d := prev.DefaultsInput()
-		prevDefs = &d
+	taskapp.ApplyReplyImagesToParams(ctx, params, text, decisionTextMax)
+	agentnaming.SetExplicitStartTitle(params, t.Title)
+	if bc := proto.MergeBoundaryConstraints(s.sessionBoundaryConstraints(sctx, last.MachineID, last.SessionID), s.todoBoundaryConstraints(t.ID, confirmed)); bc.Active() {
+		resolved.BoundaryConstraints, params[proto.ParamBoundaryConstraints] = bc, bc
 	}
-	resolved, _, err := s.models().ResolveLaunch(sctx, models.LaunchResolveReq{
-		Draft: assistantwire.LaunchDraftInput{
-			Machine: m.ID, Workdir: last.Cwd, Launcher: last.Launcher,
-			LegacyPermissionMode: last.PermissionMode, Todo: t.ID,
-		},
-		DraftFn:            launchadapt.DraftFromTaskSuccessor,
-		SpaceDefaults:      prevDefs,
-		KeepLegacyDefaults: true,
-		Caller:             assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
-	})
-	if err != nil {
-		return proto.Session{}, err
-	}
-	if last.PermissionMode != "" {
-		params["permission_mode"] = last.PermissionMode
-	} else {
-		s.models().ApplyResolvedToParams(sctx, resolved, params)
-		delete(params, "permission_mode")
-		dispatchAllowAll(sctx, s, m, cmp.Or(resolved.LegacyLauncher, last.Launcher), params)
+	if resolved.PromptOnlyReadonly() && (pick != nil || last.PermissionMode == "") {
+		params["permission_mode"] = dispatchcap.PromptOnlyReadonlyMode(fit, pick != nil && pick.Tier.Readonly)
+	} else if confirmed == nil && (pick == nil || last.PermissionMode == "" && resolved.Capability == "full" && resolved.Sources.Capability == "launcher_default") {
+		if last.PermissionMode != "" {
+			params["permission_mode"] = last.PermissionMode
+		} else {
+			s.models().ApplyResolvedToParams(sctx, resolved, params, fit)
+			delete(params, "permission_mode")
+			dispatchAllowAll(sctx, s, m, cmp.Or(resolved.LegacyLauncher, last.Launcher), params)
+		}
 	}
 	sup := supervisorOf(t)
-	c, err := s.startResolved(sctx, resolved, params, launchCustodyMeta{
-		ParentKind: db.CustodyParentConversation, ParentSession: sup, Origin: "task_successor", TodoID: t.ID,
+	c, err := s.startResolved(agentdelivery.ForSuccessor(sctx), resolved, params, launchCustodyMeta{
+		ParentKind: db.CustodyParentConversation, ParentSession: sup, Origin: "task_successor", TodoID: t.ID, confirmed: confirmed,
 	})
 	if err != nil {
-		if sendUnknown(err) {
+		if agentdelivery.StartUnsure(sctx, err, sendUnknown(err)) {
 			return proto.Session{}, &uncertainTaskStart{Message: i18n.Message{
 				Key: "assistant-tasks.route_start_unconfirmed", Args: i18n.Args{"reason": err},
 			}, cause: err}
@@ -133,76 +162,6 @@ type uncertainTaskStart struct {
 }
 
 func (e *uncertainTaskStart) Unwrap() error { return e.cause }
-
-// taskStart is a start of a task's agent on its way (tasksState.retrying).
-type taskStart struct {
-	done chan struct{} // closed when it ended
-	// agent is the new agent a start after stopped ones brought up (startTaskSuccessor), set before done closes; empty
-	// for other starts and for one that failed.
-	agent proto.Session
-	// Written by the starter before done closes. A waiter must not start a second agent when the first may exist.
-	uncertain bool
-}
-
-// claimTaskStart marks task id's agent as starting. ok is false when a start is on its way already: cur is that one.
-func (s *Service) claimTaskStart(id string) (cur *taskStart, ok bool) {
-	s.tasks.mu.Lock()
-	defer s.tasks.mu.Unlock()
-	return s.claimTaskStartLocked(id)
-}
-
-// claimTaskStartLocked is claimTaskStart under tasks.mu.
-func (s *Service) claimTaskStartLocked(id string) (cur *taskStart, ok bool) {
-	if cur := s.tasks.retrying[id]; cur != nil {
-		return cur, false
-	}
-	st := &taskStart{done: make(chan struct{})}
-	s.tasks.retrying[id] = st
-	return st, true
-}
-
-// claimRouteTaskStart is claimTaskStart for a message routed to a task. Besides a successor/Retry start it returns an
-// in-flight plan takeover (tasks.taking), whose start is held separately until its Agent links: a decision answer
-// arriving in that gap waits for the replacement instead of being recorded as undeliverable. claimed says this caller
-// owns a new start and must end it.
-func (s *Service) claimRouteTaskStart(id string) (cur *taskStart, claimed bool) {
-	s.tasks.mu.Lock()
-	defer s.tasks.mu.Unlock()
-	if cur := s.tasks.retrying[id]; cur != nil {
-		return cur, false
-	}
-	if s.tasks.reusing[id] {
-		if cur := s.tasks.taking[id]; cur != nil {
-			return cur, false
-		}
-	}
-	st := &taskStart{done: make(chan struct{})}
-	s.tasks.retrying[id] = st
-	return st, true
-}
-
-// endTaskStart ends task id's start st; agent is the new agent it started, if any. Ending it again does nothing.
-func (s *Service) endTaskStart(id string, st *taskStart, agent proto.Session) {
-	s.tasks.mu.Lock()
-	defer s.tasks.mu.Unlock()
-	select {
-	case <-st.done:
-		return
-	default:
-	}
-	if s.tasks.retrying[id] == st {
-		delete(s.tasks.retrying, id)
-	}
-	st.agent = agent
-	close(st.done)
-}
-
-// taskStartOnWay reports whether a start of task id's agent is on its way.
-func (s *Service) taskStartOnWay(id string) bool {
-	s.tasks.mu.Lock()
-	defer s.tasks.mu.Unlock()
-	return s.tasks.retrying[id] != nil
-}
 
 // taskStartWait bounds how long a message for a task waits for the start of its agent already on its way: that start's
 // own bound and a margin (tests shorten it).

@@ -46,7 +46,7 @@ func TestIngestRecordsStateWithoutLines(t *testing.T) {
 	}
 	p, _ := e.Store.Project("fix-a")
 	p.Dirty = false
-	_ = e.Store.putEntity(KindProject, p.Slug, p, &p.Tagging, false)
+	_ = e.Store.writeProjectReplayMetadata(p) // the mark cleared as a rewrite clears it
 
 	merged := at.Add(time.Hour)
 	sc := SourceChat{ID: "repo-1", Name: "repo#repo-1", Kind: "pr", State: "merged", StateAt: merged}
@@ -214,7 +214,7 @@ func TestRewriteKeepsAFinishedProjectDone(t *testing.T) {
 	}
 	// News revives it, as before.
 	c := prChat(t, e, "a1", "", time.Now())
-	if slug := e.evolveProject("p", "short", nil, "", c, true, "reopened", time.Now()); slug != "p" {
+	if slug := e.evolveProject("p", "short", nil, "", c, true, "reopened", time.Now(), time.Now()); slug != "p" {
 		t.Fatal(slug)
 	}
 	if p, _ := e.Store.Project("p"); p.Status != "active" {

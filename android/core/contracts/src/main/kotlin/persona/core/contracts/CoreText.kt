@@ -441,7 +441,10 @@ data class CoreText(val key: Key, val args: List<Any> = emptyList()) {
         HubTooOld("The hub is too old; some features won’t work"),
         HubUpdating("Hub updating: %1\$s"),
         HubAutoOn("The hub updates itself when idle"),
+        HubUpgradeBlocked("Hub %1\$s update is blocked: review details before updating"),
         HubAutoPaused("Auto-update paused for hub %1\$s: some apps need an update"),
+        HubClientCompatWarning("Hub %1\$s requires updating some apps first"),
+        HubClientCompatWarningCount("Hub %2\$s requires updating %1\$d apps first"),
         HubAvailable("Hub version %1\$s is available"),
         HubNewImage("A new hub image %1\$s is available"),
         NotMeasured("Not measured"),
@@ -562,6 +565,13 @@ data class CoreText(val key: Key, val args: List<Any> = emptyList()) {
         ArchivedBadge("Archived"),
         ArchiveRestore("Restore"),
         ArchiveRestored("Restored"),
+        OutboundPreviewTruncated("Part of this message is hidden (%1\$s). The full text is %2\$d characters."),
+        OutboundPreviewTruncatedCount("Part of this message is hidden. The full text is %1\$d characters."),
+        OutboundPreviewTruncatedGeneric("Part of this message is hidden. Open details to read the full text."),
+        OutboundPreviewTruncationTransportCap("cut for transport"),
+        OutboundPreviewTruncationPreviewCap("message too long for the preview"),
+        OutboundPreviewTruncationSummaryCap("message too long for the summary"),
+        OutboundPreviewTruncationCardCap("message too long for the card"),
     }
 
     /** The English words with [args] filled in, for logs and messages; the screen uses the app's resources. */

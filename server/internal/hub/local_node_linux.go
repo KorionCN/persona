@@ -18,30 +18,30 @@ import (
 	"github.com/nwverse/persona/server/internal/update"
 )
 
-func syncLocalNode(ctx context.Context, root string, services serviceFinder, want *update.Manifest) error {
+func syncLocalNode(ctx context.Context, root string, services serviceFinder, want update.Build) error {
 	_, err := syncLocalNodeMode(ctx, root, services, want, false)
 	return err
 }
 
-func retryLocalNode(ctx context.Context, root string, services serviceFinder, want *update.Manifest) (residentHandover, error) {
+func retryLocalNode(ctx context.Context, root string, services serviceFinder, want update.Build) (residentHandover, error) {
 	return syncLocalNodeMode(ctx, root, services, want, true)
 }
 
-func syncLocalNodeMode(ctx context.Context, root string, services serviceFinder, want *update.Manifest, repeat bool) (residentHandover, error) {
-	if want.Version == "" || want.Build <= 0 {
+func syncLocalNodeMode(ctx context.Context, root string, services serviceFinder, want update.Build, repeat bool) (residentHandover, error) {
+	if want.Version == "" || want.Number <= 0 {
 		return residentHandover{}, nil
 	}
 	binDir := resolvedPath(filepath.Join(root, "bin"))
 	var got residentHandover
 	var first error
-	for _, scope := range services.scopes {
-		units := scope.units()
+	for _, scope := range services.Scopes() {
+		units := scope.Units()
 		for _, name := range []string{"personad-node.service", "persona-node.service", compat.HubService + "-node.service"} {
 			unit, ok := units[name]
 			if !ok {
 				continue
 			}
-			programs := unitPrograms(unit.path, unit.dropins, services.home)
+			programs := unitPrograms(unit.Path(), unit.Dropins(), services.Home())
 			if len(programs) != 1 {
 				continue
 			}
@@ -49,7 +49,7 @@ func syncLocalNodeMode(ctx context.Context, root string, services serviceFinder,
 			if target == "" {
 				continue
 			}
-			pid := activeMainPID(ctx, scope.user, name)
+			pid := activeMainPID(ctx, scope.User(), name)
 			if pid <= 1 {
 				continue
 			}
@@ -96,7 +96,7 @@ func activeMainPID(ctx context.Context, user bool, name string) int {
 	return pid
 }
 
-func reloadResidentPID(ctx context.Context, root, target, program string, pid int, proc *os.Process, want *update.Manifest, repeat bool) (residentHandover, error) {
+func reloadResidentPID(ctx context.Context, root, target, program string, pid int, proc *os.Process, want update.Build, repeat bool) (residentHandover, error) {
 	start := procinfo.StartMark(pid)
 	if start == "" {
 		return residentHandover{}, nil

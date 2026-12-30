@@ -46,6 +46,26 @@ func minuteInWindow(stamp string, zone *time.Location, from, to time.Time) bool 
 	return true
 }
 
+// isMailChat decides the activity day's medium from the chat's own kind.
+// Current mail archives carry kind "mail". Older mail rows were archived with
+// the source name "mail" while their kind stayed dm, group or empty; those
+// historical rows keep their mail classification. An explicit other kind
+// (for example bot) wins over the source name.
+func isMailChat(chat *kb.Chat) bool {
+	if chat.Kind == "mail" {
+		return true
+	}
+	if chat.Source != "mail" {
+		return false
+	}
+	switch chat.Kind {
+	case "dm", "group", "":
+		return true
+	default:
+		return false
+	}
+}
+
 func ChatDays(ctx context.Context, engine *kb.Engine, from, to time.Time, size int) ([]wire.ActivityChatDay, bool, error) {
 	chats := engine.Store.Chats()
 	slices.SortFunc(chats, func(left, right *kb.Chat) int { return strings.Compare(left.ID, right.ID) })
@@ -70,7 +90,7 @@ func ChatDays(ctx context.Context, engine *kb.Engine, from, to time.Time, size i
 				continue
 			}
 			day := wire.ActivityChatDay{Date: date, Chat: identity.Chat.Name, Kind: wire.ActivityChatKindChat, Lines: []string{}}
-			if identity.Chat.Source == "mail" {
+			if isMailChat(identity.Chat) {
 				day.Kind = wire.ActivityChatKindMail
 			}
 			for _, message := range messages {
@@ -136,7 +156,7 @@ func Meetings(store *kb.Store, from, to time.Time, limit int) ([]wire.ActivityMi
 	slices.SortStableFunc(recordings, func(left, right *kb.Recording) int { return right.StartedAt.Compare(left.StartedAt) })
 	var out []wire.ActivityMinutes
 	for _, recording := range recordings {
-		if !recording.IsMeeting() || recording.StartedAt.Before(from) || !recording.StartedAt.Before(to) || tagged(recording.Tagging) ||
+		if !recording.IsMeeting() || !recording.HasClock() || recording.StartedAt.Before(from) || !recording.StartedAt.Before(to) || tagged(recording.Tagging) ||
 			linked(store, recording.Items) || hiddenMeeting(store, recording.Meeting) || hiddenMeeting(store, recording.ImportedMeeting) {
 			continue
 		}
@@ -168,6 +188,9 @@ func Meetings(store *kb.Store, from, to time.Time, limit int) ([]wire.ActivityMi
 }
 
 func tagged(tags kb.Tagging) bool {
+	if slices.ContainsFunc(tags.SensitiveCategories, kbwire.IsSensitiveCategory) {
+		return true
+	}
 	return slices.ContainsFunc(tags.Tags, func(tag string) bool {
 		return kbwire.IsSensitiveCategory(tag) || strings.TrimSpace(tag) == "健康" // i18n-ignore: legacy archive tag
 	})

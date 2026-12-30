@@ -2,11 +2,15 @@ package node
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"sync"
 	"time"
 
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/resident/update"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -31,6 +35,7 @@ type ResidentReload struct {
 	servingCond           *sync.Cond
 	logger                *log.Logger
 	draining              *proto.NodeUpdateDraining
+	preflight             update.PreflightSlot
 	bundleMu              sync.Mutex
 	bundleExit            func()
 	bundleParked          bool
@@ -46,7 +51,7 @@ func (r *ResidentReload) enter() (func(), error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.paused {
-		return nil, &rpc.Error{Code: nodeproto.CodeRestarting, Message: nodeproto.CodeRestarting}
+		return nil, &rpc.Error{Code: nodeproto.CodeRestarting, Message: nodeproto.CodeRestarting, Data: json.RawMessage(`{"delivered":"none"}`)}
 	}
 	if r.active == 0 {
 		r.idle = make(chan struct{})
@@ -69,7 +74,7 @@ func (r *ResidentReload) enterHeadless() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.paused || r.headlessPaused || r.prepareHeadlessPaused {
-		return &rpc.Error{Code: nodeproto.CodeRestarting, Message: nodeproto.CodeRestarting}
+		return &rpc.Error{Code: nodeproto.CodeRestarting, Message: nodeproto.CodeRestarting, Data: json.RawMessage(`{"delivered":"none"}`)}
 	}
 	return nil
 }
@@ -171,6 +176,7 @@ func (r *ResidentReload) peer(p *rpc.Peer, disconnect func(), revokeOutput ...fu
 			entry.revokeOutput = revokeOutput[0]
 		}
 		r.peers[p] = entry
+		r.preflight.Replay(context.Background(), p)
 		return
 	}
 	delete(r.peers, p)
@@ -263,7 +269,10 @@ func HandoverAckAbandoned(err error) bool {
 	return err.Error() == rpc.ErrClosed.Error()
 }
 
-func (n *Node) SetResidentReload(r *ResidentReload) { n.reload = r }
+func (n *Node) SetResidentReload(r *ResidentReload) {
+	n.reload = r
+	n.updateSvc.SetGraceSetter(r)
+}
 
 func (r *ResidentReload) Resume() {
 	r.mu.Lock()
@@ -343,11 +352,16 @@ func (r *ResidentReload) Prepare(ctx context.Context) error {
 			return ctx.Err()
 		}
 	}
-	var procs []*assistantProc
-	liveAssistants.Range(func(key, _ any) bool {
-		p := key.(*assistantProc)
-		if p.handoverCapable() && p.registered() {
+	var procs []*nodeassistant.Process
+	nodeassistant.EachLive(func(p *nodeassistant.Process) bool {
+		registered := registeredAssistant(p)
+		if registered && handoverCapable(p) {
 			return true // handed to the next node process at the exit (assistantKeeper.stopAll)
+		}
+		if registered {
+			stopForRestart(p)
+		} else {
+			p.Stop()
 		}
 		procs = append(procs, p)
 		return true
@@ -397,6 +411,7 @@ func (r *ResidentReload) ReportUpdateDraining(ctx context.Context, id, target st
 	draining := proto.NodeUpdateDraining{ID: proto.NodeUpdateID(id), Target: target}
 	r.mu.Lock()
 	r.draining = &draining
+	r.preflight.Clear()
 	peers := make([]*rpc.Peer, 0, len(r.peers))
 	for peer := range r.peers {
 		peers = append(peers, peer)
@@ -435,13 +450,13 @@ func (r *ResidentReload) Announce(ctx context.Context) error {
 			continue
 		}
 		if err != nil {
-			return err
+			return fmt.Errorf("send %s: %w", nodeproto.EventRestarting, err)
 		}
 		// The ordered request fences the announcement and drains manager calls before the old node closes.
 		if err := r.exchange(ctx, peer, func() error {
 			return peer.Call(ctx, "state.load", map[string]bool{"restart_barrier": true}, nil)
 		}); err != nil && !errors.Is(err, rpc.ErrClosed) {
-			return err
+			return fmt.Errorf("restart barrier state.load: %w", err)
 		}
 	}
 	return nil
@@ -449,16 +464,11 @@ func (r *ResidentReload) Announce(ctx context.Context) error {
 
 // ReportUpdatePreflightFailure lets the manager stop waiting for a replacement while the current node keeps serving.
 func (r *ResidentReload) ReportUpdatePreflightFailure(ctx context.Context, id string, err error) {
-	failure := proto.NodeUpdatePreflightFailure{ID: id, Error: err.Error()}
+	send := r.preflight.Store(id, err)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for peer := range r.peers {
-		// The notification must never stall the reload worker or interrupt the surviving connection.
-		go func() {
-			send, cancel := context.WithTimeout(ctx, time.Second)
-			defer cancel()
-			_ = peer.NotifyContext(send, nodeproto.EventUpdatePreflightFailed, failure)
-		}()
+		go send(ctx, peer)
 	}
 }
 

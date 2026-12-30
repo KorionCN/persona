@@ -35,7 +35,7 @@ func TestAgyNodeConfigureSkipsOnColdStartDBFailureAndRetriesAfterConnect(t *test
 	// Recover DB with agy_idle_auto_compact=false.
 	off := false
 	setFail()
-	if err := st.PutSetting(ctx, settingsKey, Settings{MachineID: "mac", AgyIdleAutoCompact: &off}); err != nil {
+	if err := st.PutSetting(ctx, settingsKey, map[string]any{"machine_id": "mac", "agy_idle_auto_compact": off}); err != nil {
 		t.Fatal(err)
 	}
 	s.prefs.profile.Expire()
@@ -221,10 +221,7 @@ func TestSupervisedTasksQuietUnreadDefaultAndOptIn(t *testing.T) {
 func TestSupervisedTasksQuietUnreadSettingsTool(t *testing.T) {
 	ctx := context.Background()
 	s := newTestService(t, newFakeHub().withMachine())
-	tool := func(args string) (string, bool) {
-		r := s.Tool(ctx, ToolCall{Name: "persona_settings", Arguments: json.RawMessage(args), MachineID: "server", SessionID: "c1"})
-		return r.Content[0].Text, r.IsError
-	}
+	tool := settingsToolAs(ctx, s, "c1")
 	if got, isErr := tool(`{"action":"get","key":"assistant.supervised_tasks_quiet_unread"}`); isErr || got != "false" {
 		t.Fatalf("default get = %q err=%v, want false", got, isErr)
 	}

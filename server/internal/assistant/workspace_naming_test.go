@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/repositorywire"
@@ -21,11 +22,7 @@ import (
 )
 
 func TestWorkspaceNamingSettingsWireRoundTrip(t *testing.T) {
-	database, err := db.Open(t.Context(), newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer database.Close()
+	database := managerDB(t)
 	f := newFakeHub()
 	s := newServiceOn(t, f, database)
 	check := func(t *testing.T, s *Service, method, body string, saved, effective map[string]string) {
@@ -109,11 +106,7 @@ func TestWorkspaceNamingSampleUsesRepositoryDefaultAndDescribesOldNode(t *testin
 
 func namingHTTPFixture(t *testing.T) (*Service, *repositorystore.Store, *atomic.Int32) {
 	t.Helper()
-	database, err := db.Open(t.Context(), newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(database.Close)
+	database := managerDB(t)
 	f := newFakeHub()
 	f.sessions["box"] = nil
 	calls := new(atomic.Int32)
@@ -199,11 +192,7 @@ func TestWorkspaceNamingCrossTodoOperationConflictsBeforeNode(t *testing.T) {
 }
 
 func TestWorkspaceNamingSettingsPersistAndOldClientsKeepWorking(t *testing.T) {
-	database, err := db.Open(t.Context(), newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer database.Close()
+	database := managerDB(t)
 	f := newFakeHub()
 	s := newServiceOn(t, f, database)
 	put := func(body string, owner bool) *httptest.ResponseRecorder {
@@ -226,7 +215,7 @@ func TestWorkspaceNamingSettingsPersistAndOldClientsKeepWorking(t *testing.T) {
 		t.Fatal(w.Code, w.Body)
 	}
 	restarted := newServiceOn(t, f, database)
-	if got := restarted.settings(t.Context()); got.WorkspaceRules.BranchTemplate != "custom/{task-id}" || got.TaskWorkspacePreference != "prefer-new" {
+	if got := restarted.settings(t.Context()); got.Workspaces.Rules().BranchTemplate != "custom/{task-id}" || got.TaskWorkspacePreference != "prefer-new" {
 		t.Fatal(got)
 	}
 	if w := put(`{"workspace_rules":{"branch_template":null}}`, true); w.Code != 200 {
@@ -238,11 +227,7 @@ func TestWorkspaceNamingSettingsPersistAndOldClientsKeepWorking(t *testing.T) {
 }
 
 func TestWorkspaceNamingAndDispatchPolicySettingsAreAtomic(t *testing.T) {
-	database, err := db.Open(t.Context(), newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer database.Close()
+	database := managerDB(t)
 	f := newFakeHub()
 	s := newServiceOn(t, f, database)
 	put := func(body string, owner bool) *httptest.ResponseRecorder {
@@ -288,17 +273,13 @@ func TestWorkspaceNamingAndDispatchPolicySettingsAreAtomic(t *testing.T) {
 		t.Fatal(w.Code, w.Body)
 	}
 	got := newServiceOn(t, f, database).settings(t.Context())
-	if got.WorkspaceRules != (workspacenaming.Rules{}) || got.DispatchPolicy != nil || got.Notes == nil || *got.Notes != "Before" {
+	if got.Workspaces.Rules() != (workspacenaming.Rules{}) || !got.DispatchPolicy.InForce(time.Time{}).Empty() || got.Notes == nil || *got.Notes != "Before" {
 		t.Fatalf("clearing both settings did not persist: %+v", got)
 	}
 }
 
 func TestWorkspaceNamingHTTPOverridesAndStableOperationRetry(t *testing.T) {
-	database, err := db.Open(t.Context(), newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer database.Close()
+	database := managerDB(t)
 	f := newFakeHub()
 	f.sessions["box"] = nil
 	calls := 0
@@ -345,11 +326,7 @@ func TestWorkspaceNamingHTTPOverridesAndStableOperationRetry(t *testing.T) {
 func TestWorkspaceNamingLegacyImportBeforeResolution(t *testing.T) {
 	for _, edit := range []string{"none", "links", "selected ref"} {
 		t.Run(edit, func(t *testing.T) {
-			database, err := db.Open(t.Context(), newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(database.Close)
+			database := managerDB(t)
 			store := repositorystore.New(database)
 			const id = "todo_legacy_naming"
 			now := time.Now().UTC()
@@ -369,7 +346,7 @@ func TestWorkspaceNamingLegacyImportBeforeResolution(t *testing.T) {
 			}
 			urls := []string{"https://github.com/example/web/pull/7", "https://github.com/example/api/pull/9"}
 			const latest = "https://github.com/example/web/pull/8"
-			if err := database.PutSetting(t.Context(), reportStagesKey, map[string]todoStage{id: {Stage: "review", PR: latest, PRs: urls}}); err != nil {
+			if err := database.PutSetting(t.Context(), stages.Key, map[string]stages.TodoStage{id: {Stage: "review", PR: latest, PRs: urls}}); err != nil {
 				t.Fatal(err)
 			}
 			before, err := store.TodoRepositories(t.Context(), id)

@@ -39,6 +39,10 @@ const GlobalHookFlag = "--persona-global"
 // have PERSONA_HOME in front as the shell-form hooks do.
 const HomeFlag = "--persona-home"
 
+// DispatchReadonlyFlag marks the dedicated wildcard PreToolUse hook entry attached only to read-only Claude
+// dispatches (node/generated.go). It enforces read-only fail-closed checks without duplicating ordinary hook events.
+const DispatchReadonlyFlag = "--dispatch-readonly"
+
 // HookPane is the pane a hook runs in, from its environment, as a stored PaneRef: herdr's HERDR_PANE_ID as it always
 // was in the default server, qualified with its session in a named one ("@<session>:w4:p1", herdr.PaneOf, #2196),
 // else herdr-core's HC_TERMINAL_ID ("herdr-core:t7"), else Orca's ORCA_PANE_KEY (or its older ORCA_AGENT_PANE:
@@ -83,12 +87,24 @@ func RunHook(ctx context.Context, args []string, stdin io.Reader, stdout io.Writ
 		RunCursorHook(ctx, args[1:], stdin, stdout, os.Getenv)
 		return
 	}
+	readonlyFlag := len(args) > 0 && args[0] == DispatchReadonlyFlag
+	if readonlyFlag {
+		args = args[1:]
+	}
 	input, err := io.ReadAll(stdin)
 	if err != nil || !json.Valid(input) {
+		if readonlyFlag || os.Getenv(DispatchReadonlyEnv) == "1" {
+			out := dispatchReadonlyUnavailable(ctx, "PreToolUse")
+			_, _ = stdout.Write(append(out, '\n'))
+		}
 		return
 	}
 	if len(args) > 0 && args[0] == GlobalHookFlag { // an entry in the user's settings.json: report only
 		ReportHook(ctx, input, HookPane(os.Getenv))
+		return
+	}
+	if blockedPersonadRPCBash(input) {
+		_, _ = stdout.Write(append(personadRPCDenyOutput(ctx), '\n'))
 		return
 	}
 	if err := persistAssistantShellPATH(input, os.Getenv); err != nil {
@@ -109,7 +125,7 @@ func RunHook(ctx context.Context, args []string, stdin io.Reader, stdout io.Writ
 		Display(ctx, input)
 		return
 	}
-	out := runHookRequest(ctx, input, HookPane(os.Getenv), len(args) > 0 && args[0] == ResultContextFlag)
+	out := runHookRequest(ctx, input, HookPane(os.Getenv), len(args) > 0 && args[0] == ResultContextFlag, readonlyFlag)
 	if len(out) == 0 {
 		return
 	}
@@ -157,13 +173,27 @@ func mentionsGateWord(input json.RawMessage, words string) bool {
 	return false
 }
 
-// mentionsWord checks a shell command after its quotes and escapes are removed: `o'p'` runs the same program as `op`.
+var (
+	gateWordLineCont   = strings.NewReplacer("\\\r\n", "", "\\\n", "")
+	gateWordQuoteStrip = strings.NewReplacer("'", "", "\"", "", "\\", "")
+)
+
+// mentionsWord checks a shell command after line continuations, quotes, and escapes are removed:
+// `o'p'` and `o\<newline>p` run the same program as `op`, and `$OP`/`${OP}` reference it even inside
+// compound syntax that shellcmd.Split does not parse.
 func mentionsWord(s, word string) bool {
 	if containsWord(s, word) {
 		return true
 	}
-	cleaned := strings.NewReplacer("'", "", "\"", "", "\\", "").Replace(s)
+	norm := gateWordLineCont.Replace(s)
+	if norm != s && containsWord(norm, word) {
+		return true
+	}
+	cleaned := gateWordQuoteStrip.Replace(norm)
 	if containsWord(cleaned, word) {
+		return true
+	}
+	if containsVarRef(norm, word) {
 		return true
 	}
 	segs, ok := shellcmd.Split(s)
@@ -172,7 +202,8 @@ func mentionsWord(s, word string) bool {
 	}
 	for _, seg := range segs {
 		for _, w := range seg.Words {
-			if w == word || filepath.Base(w) == word {
+			if w == word || filepath.Base(w) == word ||
+				strings.HasPrefix(w, "$") && strings.EqualFold(strings.Trim(w[1:], "{}"), word) {
 				return true
 			}
 		}
@@ -181,6 +212,52 @@ func mentionsWord(s, word string) bool {
 				return true
 			}
 		}
+	}
+	return false
+}
+
+// containsVarRef reports whether s contains a shell variable expansion ($WORD or ${WORD...}) whose
+// identifier matches word case-insensitively on a full identifier boundary (so ${OL} matches "ol"
+// while ${OL_BIN} does not).
+func containsVarRef(s, word string) bool {
+	if word == "" || !strings.ContainsRune(s, '$') {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] != '$' {
+			continue
+		}
+		bs := 0
+		for k := i - 1; k >= 0 && s[k] == '\\'; k-- {
+			bs++
+		}
+		if bs%2 == 1 {
+			continue
+		}
+		j := i + 1
+		braced := false
+		if j < len(s) && s[j] == '{' {
+			braced = true
+			j++
+		}
+		if j+len(word) > len(s) || !strings.EqualFold(s[j:j+len(word)], word) {
+			continue
+		}
+		end := j + len(word)
+		if end < len(s) && wordByte(s[end]) {
+			continue
+		}
+		if braced {
+			if end >= len(s) {
+				continue
+			}
+			switch s[end] {
+			case '}', ':', '-', '=', '+', '?', '#', '%', '/':
+			default:
+				continue
+			}
+		}
+		return true
 	}
 	return false
 }
@@ -232,26 +309,33 @@ func runsCua(input json.RawMessage) bool {
 // Without a node, opted-in write checks deny and ordinary hooks leave the decision to the TUI. So do they when a resident
 // node answers from standby (its manager is away), since nothing checked the write.
 func Hook(ctx context.Context, input json.RawMessage, pane string) json.RawMessage {
-	return runHookRequest(ctx, input, pane, false)
+	return runHookRequest(ctx, input, pane, false, false)
 }
 
 // ResultContextFlag is present only in settings that also install both result hooks.
 const ResultContextFlag = "--result-context"
 
-func runHookRequest(ctx context.Context, input json.RawMessage, pane string, resultContext bool) json.RawMessage {
+func runHookRequest(ctx context.Context, input json.RawMessage, pane string, resultContext, readonlyOnly bool) json.RawMessage {
 	var cached struct {
 		HookEventName string `json:"hook_event_name"`
 		ToolName      string `json:"tool_name"`
 	}
 	parsed := json.Unmarshal(input, &cached) == nil
 	writeBoundary := cached.HookEventName == "PreToolUse" && os.Getenv("PERSONA_MAIN_WRITE_BOUNDARY") == "1"
-	if parsed && cached.HookEventName == "PreToolUse" && cached.ToolName == "PowerShell" && !writeBoundary {
+	dispatchReadonly := readonlyOnly || (os.Getenv(DispatchReadonlyEnv) == "1" && (!parsed || cached.HookEventName == "PreToolUse"))
+	if parsed && cached.HookEventName == "PreToolUse" && cached.ToolName == "PowerShell" && !writeBoundary && !dispatchReadonly {
 		return json.RawMessage(`{"continue":true}`)
 	}
-	req := Request{Kind: "hook", Input: input, Pane: pane, Attempt: NewAttempt(), WriteBoundary: writeBoundary, ResultContext: resultContext}
+	req := Request{Kind: "hook", Input: input, Pane: pane, Attempt: NewAttempt(), WriteBoundary: writeBoundary, DispatchReadonly: dispatchReadonly, ReadonlyOnly: readonlyOnly, ResultContext: resultContext}
+	if cached.HookEventName == "SessionStart" {
+		req.CategoriesFile = liveCategoriesFile(os.Getenv)
+	}
 	req.AgentPID, req.AgentStart = AgentOf(input)
 	line, err := dialHook(ctx, cached.HookEventName, req, Dial)
 	if err != nil {
+		if dispatchReadonly {
+			return dispatchReadonlyUnavailable(ctx, cached.ToolName)
+		}
 		if writeBoundary {
 			return writeBoundaryUnavailable(ctx, cached.ToolName)
 		}
@@ -262,9 +346,16 @@ func runHookRequest(ctx context.Context, input json.RawMessage, pane string, res
 		Standby bool            `json:"standby"`
 	}
 	_ = json.Unmarshal(line, &resp)
-	if resp.Standby && writeBoundary {
-		if out := writeBoundaryUnavailable(ctx, cached.ToolName); out != nil {
-			return out
+	if resp.Standby {
+		if dispatchReadonly {
+			if out := dispatchReadonlyUnavailable(ctx, cached.ToolName); out != nil {
+				return out
+			}
+		}
+		if writeBoundary {
+			if out := writeBoundaryUnavailable(ctx, cached.ToolName); out != nil {
+				return out
+			}
 		}
 	}
 	if len(resp.Output) == 0 || string(resp.Output) == "null" {
@@ -284,6 +375,24 @@ func dialHook(ctx context.Context, event string, req Request, dial Dialer) ([]by
 	ctx, cancel := context.WithTimeout(ctx, HookTimeout+ResumeWait)
 	defer cancel()
 	return DialResumable(ctx, dial, req)
+}
+
+// dispatchReadonlyUnavailable fails closed for a read-only dispatch when the node is unreachable
+// or in standby: only known read-only built-ins pass; every other tool is denied before execution.
+func dispatchReadonlyUnavailable(ctx context.Context, tool string) json.RawMessage {
+	switch tool {
+	case "Read", "Grep", "Glob", "LS", "NotebookRead", "WebFetch", "WebSearch", "ToolSearch", "AskUserQuestion":
+		return nil
+	}
+	subject := tool
+	if subject == "" {
+		subject = "unknown"
+	}
+	out, _ := json.Marshal(map[string]any{"hookSpecificOutput": map[string]string{
+		"hookEventName": "PreToolUse", "permissionDecision": "deny",
+		"permissionDecisionReason": i18n.T(i18n.From(ctx), "node-dispatch-readonly.unavailable", i18n.Args{"subject": subject}),
+	}})
+	return out
 }
 
 // writeBoundaryUnavailable is the write boundary's refusal of a write tool that no node could check; nil for any

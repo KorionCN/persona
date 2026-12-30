@@ -16,11 +16,17 @@ import com.pico.spatial.ui.platform.resize.ContainerResizeType
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import persona.spacepro.hooks.PicoOsHooks
+import persona.spacepro.hooks.SpatialResidentWindowHooks
 import persona.spacepro.state.SpatialAppController
+import persona.spacepro.ui.CommandBarWindow
 import persona.spacepro.ui.DetachedAgentWindow
 import persona.spacepro.ui.MainCockpitWindow
+import persona.spacepro.ui.MicroAnchorWindow
 import persona.spacepro.ui.OverviewGlanceWindow
+import persona.spacepro.ui.PopupCardWindow
 import persona.spacepro.ui.RemoteScreenWindow
+import persona.spacepro.ui.SPATIAL_COMMAND_BAR_HEIGHT_DP
+import persona.spacepro.ui.SPATIAL_COMMAND_BAR_WIDTH_DP
 import persona.spacepro.ui.SpatialWindowTheme
 import persona.spacepro.ui.VoiceOrbVolumeWindow
 
@@ -29,11 +35,14 @@ const val AGENT_WINDOW_ID = "persona_agent_window"
 const val REMOTE_SCREEN_WINDOW_ID = "persona_remote_screen_window"
 const val VOICE_ORB_WINDOW_ID = "persona_voice_orb_window"
 const val OVERVIEW_WINDOW_ID = "persona_overview_window"
+const val MICRO_ANCHOR_WINDOW_ID = "persona_micro_anchor_window"
+const val POPUP_CARD_WINDOW_ID = "persona_popup_card_window"
+const val COMMAND_BAR_WINDOW_ID = "persona_command_bar_window"
 
 /**
  * Multi-container Spatial Compose entry point for Persona on PICO Space Pro (PICO OS 6 / BOM 6.3.4).
- * Each container collects only `(spatialAppearance, selectedLanguageTag)` at its theme root so
- * message/terminal/voice updates never recompose unrelated sibling windows.
+ * Each container collects only `(spatialAppearance, selectedLanguageTag, spatialTypographyScale)` at its
+ * theme root so message/terminal/voice updates never recompose unrelated sibling windows.
  */
 fun personaSpatialApp(scope: SpatialAppScope) = with(scope) {
     val controller = SpatialAppController.shared
@@ -57,11 +66,27 @@ fun personaSpatialApp(scope: SpatialAppScope) = with(scope) {
     ) {
         val windowMachineId = bundle?.getString(PicoOsHooks.EXTRA_MACHINE_ID)
         val windowSessionId = bundle?.getString(PicoOsHooks.EXTRA_SESSION_ID)
+        val windowHubGen = bundle?.takeIf { it.containsKey(PicoOsHooks.EXTRA_HUB_GEN) }
+            ?.getLong(PicoOsHooks.EXTRA_HUB_GEN)
+            ?.takeIf { it > 0L }
+        val windowFocusEpoch = bundle?.takeIf { it.containsKey(PicoOsHooks.EXTRA_FOCUS_EPOCH) }
+            ?.getLong(PicoOsHooks.EXTRA_FOCUS_EPOCH)
+            ?.takeIf { it >= 0L }
+        val windowLayoutVersion = bundle?.takeIf { it.containsKey(PicoOsHooks.EXTRA_LAYOUT_VERSION) }
+            ?.getLong(PicoOsHooks.EXTRA_LAYOUT_VERSION)
+            ?.takeIf { it > 0L }
+        val windowLaunchToken = bundle?.takeIf { it.containsKey(PicoOsHooks.EXTRA_LAUNCH_TOKEN) }
+            ?.getLong(PicoOsHooks.EXTRA_LAUNCH_TOKEN)
+            ?.takeIf { it > 0L }
         ScopedSpatialTheme(controller) {
             DetachedAgentWindow(
                 controller = controller,
                 bundleMachineId = windowMachineId,
                 bundleSessionId = windowSessionId,
+                bundleHubGen = windowHubGen,
+                bundleFocusEpoch = windowFocusEpoch,
+                bundleLayoutVersion = windowLayoutVersion,
+                bundleLaunchToken = windowLaunchToken,
                 modifier = Modifier.windowConstraints(minWidth = 840.dp, minHeight = 560.dp),
             )
         }
@@ -76,10 +101,26 @@ fun personaSpatialApp(scope: SpatialAppScope) = with(scope) {
         enableMaterialBackground = true,
     ) {
         val boundMachineId = bundle?.getString(PicoOsHooks.EXTRA_MACHINE_ID)?.takeIf(String::isNotBlank)
+        val screenHubGen = bundle?.takeIf { it.containsKey(PicoOsHooks.EXTRA_HUB_GEN) }
+            ?.getLong(PicoOsHooks.EXTRA_HUB_GEN)
+            ?.takeIf { it > 0L }
+        val screenFocusEpoch = bundle?.takeIf { it.containsKey(PicoOsHooks.EXTRA_FOCUS_EPOCH) }
+            ?.getLong(PicoOsHooks.EXTRA_FOCUS_EPOCH)
+            ?.takeIf { it >= 0L }
+        val screenLayoutVersion = bundle?.takeIf { it.containsKey(PicoOsHooks.EXTRA_LAYOUT_VERSION) }
+            ?.getLong(PicoOsHooks.EXTRA_LAYOUT_VERSION)
+            ?.takeIf { it > 0L }
+        val screenLaunchToken = bundle?.takeIf { it.containsKey(PicoOsHooks.EXTRA_LAUNCH_TOKEN) }
+            ?.getLong(PicoOsHooks.EXTRA_LAUNCH_TOKEN)
+            ?.takeIf { it > 0L }
         ScopedSpatialTheme(controller) {
             RemoteScreenWindow(
                 controller = controller,
                 boundMachineId = boundMachineId,
+                bundleHubGen = screenHubGen,
+                bundleFocusEpoch = screenFocusEpoch,
+                bundleLayoutVersion = screenLayoutVersion,
+                bundleLaunchToken = screenLaunchToken,
                 modifier = Modifier.windowConstraints(minWidth = 880.dp, minHeight = 540.dp),
             )
         }
@@ -109,12 +150,57 @@ fun personaSpatialApp(scope: SpatialAppScope) = with(scope) {
         worldScale = WorldScale.Dynamic,
         enableMaterialBackground = true,
     ) {
+        val overviewFocusEpoch = bundle?.takeIf { it.containsKey(PicoOsHooks.EXTRA_FOCUS_EPOCH) }
+            ?.getLong(PicoOsHooks.EXTRA_FOCUS_EPOCH)
+            ?.takeIf { it >= 0L }
         ScopedSpatialTheme(controller) {
             OverviewGlanceWindow(
                 controller = controller,
+                bundleFocusEpoch = overviewFocusEpoch,
                 modifier = Modifier.windowConstraints(minWidth = 380.dp, minHeight = 520.dp),
             )
         }
+    }
+
+    residentWindows(controller)
+}
+
+/** The three small windows of the resident assistant; [SpatialResidentWindowHooks] opens and closes them. */
+private fun SpatialAppScope.residentWindows(controller: SpatialAppController) {
+    WindowContainer(
+        id = MICRO_ANCHOR_WINDOW_ID,
+        resizeType = ContainerResizeType.ContentSize,
+        // The bar itself, its enlarged touch target and room for the undo strip below it.
+        defaultSize = WindowContainerSize(width = 184.dp, height = 112.dp),
+        form = Form.Planar,
+        worldScale = WorldScale.Dynamic,
+        enableMaterialBackground = false,
+        placement = SpatialResidentWindowHooks::anchorPlacement,
+    ) {
+        ScopedSpatialTheme(controller) { MicroAnchorWindow(controller) }
+    }
+
+    WindowContainer(
+        id = POPUP_CARD_WINDOW_ID,
+        resizeType = ContainerResizeType.ContentSize,
+        defaultSize = WindowContainerSize(width = 520.dp, height = 300.dp),
+        form = Form.Planar,
+        worldScale = WorldScale.Dynamic,
+        enableMaterialBackground = true,
+        placement = SpatialResidentWindowHooks::cardPlacement,
+    ) {
+        ScopedSpatialTheme(controller) { PopupCardWindow(controller) }
+    }
+
+    WindowContainer(
+        id = COMMAND_BAR_WINDOW_ID,
+        resizeType = ContainerResizeType.ContentSize,
+        defaultSize = WindowContainerSize(width = SPATIAL_COMMAND_BAR_WIDTH_DP.dp, height = SPATIAL_COMMAND_BAR_HEIGHT_DP.dp),
+        form = Form.Planar,
+        worldScale = WorldScale.Dynamic,
+        enableMaterialBackground = false,
+    ) {
+        ScopedSpatialTheme(controller) { CommandBarWindow(controller) }
     }
 }
 
@@ -124,11 +210,17 @@ private fun ScopedSpatialTheme(
     content: @Composable () -> Unit,
 ) {
     val initial = remember(controller) {
-        controller.state.value.let { it.spatialAppearance to it.selectedLanguageTag }
+        controller.state.value.let { Triple(it.spatialAppearance, it.selectedLanguageTag, it.spatialTypographyScale) }
     }
     val prefsFlow = remember(controller) {
-        controller.state.map { it.spatialAppearance to it.selectedLanguageTag }.distinctUntilChanged()
+        controller.state.map { Triple(it.spatialAppearance, it.selectedLanguageTag, it.spatialTypographyScale) }
+            .distinctUntilChanged()
     }
     val prefs by prefsFlow.collectAsState(initial = initial)
-    SpatialWindowTheme(appearance = prefs.first, languageTag = prefs.second, content = content)
+    SpatialWindowTheme(
+        appearance = prefs.first,
+        languageTag = prefs.second,
+        typographyScale = prefs.third,
+        content = content,
+    )
 }

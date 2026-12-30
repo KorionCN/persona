@@ -2,6 +2,7 @@ import AVFoundation
 import Foundation
 import Testing
 @testable import Persona
+import PersonaClientInfo
 import PersonaWire
 
 // Hub transcription on the phone (#3862 phase 5; contract docs/assistant/meeting-minutes.md「Phase 5: hub transcription」,
@@ -410,10 +411,15 @@ struct MeetingTranscriptionRuleTests {
     /// network counts as not Wi-Fi until the monitor first answers.
     @MainActor @Test func wifiOnlyIsTheSystemsRuleAndTheNetworkStartsUnknown() throws {
         #expect(MeetingNetwork().kind == .unknown)
-        let api = APIClient(config: ServerConfig(url: URL(string: "https://hub.invalid")!, token: "t"))
+        var api = APIClient(config: ServerConfig(url: URL(string: "https://hub.invalid")!, token: "t"))
+        api.clientMetadata = RequestClientMetadata(platform: .iOS, surface: .app, version: "1.4+55")
         let kept = MeetingAudioEndpoint.request(api, recording: UUID(), wifiOnly: true)
         #expect(!kept.allowsCellularAccess && !kept.allowsExpensiveNetworkAccess)
         #expect(kept.value(forHTTPHeaderField: "Authorization") == "Bearer t" && kept.url?.scheme == "wss")
+        #expect(kept.value(forHTTPHeaderField: RequestClientMetadata.headerName) == "ios-app/1.4+55")
+        #expect(kept.value(forHTTPHeaderField: RequestClientMetadata.clientProtocolHeader) == "3")
+        #expect(kept.value(forHTTPHeaderField: RequestClientMetadata.minHubProtocolHeader) == "1")
+        #expect(kept.value(forHTTPHeaderField: RequestClientMetadata.appBuildHeader) == "55")
         let free = MeetingAudioEndpoint.request(api, recording: UUID(), wifiOnly: false)
         #expect(free.allowsCellularAccess && free.allowsExpensiveNetworkAccess, "cellular is allowed without the switch")
         var put = URLRequest(url: try #require(URL(string: "https://hub.invalid/api/v1/recordings/x/audio?at=0")))
@@ -1639,9 +1645,16 @@ private actor SlowPut {
             let contributes = transcription.map { #"{"transcription":\#(String(decoding: try! JSONEncoder().encode($0), as: UTF8.self))}"# } ?? "{}"
             return try JSON.decoder.decode(HubExtension.self, from: Data(#"{"id":"\#(id)","name":"\#(id.capitalized)","kind":"x","status":"running","contributes":\#(contributes)}"#.utf8))
         }
-        let builtIn = MeetingTranscriptionSettings.choices([try ext("voice", ["gpt-live"]), try ext("telegram", nil)])
+        let builtIn = MeetingTranscriptionSettings.choices([try ext("voice", ["gpt-live"]), try ext("telegram", nil)], selected: "")
         #expect(builtIn.map(\.ref) == [""] && !MeetingTranscriptionSettings.showsChoice(builtIn))
-        let more = MeetingTranscriptionSettings.choices([try ext("voice", ["gpt-live"]), try ext("example-asr", ["fast", "fast"])])
+        var installed = try ext("voice", ["gpt-live"])
+        installed.source = "installed"
+        let market = MeetingTranscriptionSettings.choices([installed], selected: "")
+        #expect(market.map(\.ref) == ["", "voice/gpt-live"] && MeetingTranscriptionSettings.showsChoice(market))
+        installed.source = "builtin"
+        let restored = MeetingTranscriptionSettings.choices([installed, try ext("example-asr", ["fast"])], selected: "voice/gpt-live")
+        #expect(restored.map(\.ref) == ["", "voice/gpt-live", "example-asr/fast"])
+        let more = MeetingTranscriptionSettings.choices([try ext("voice", ["gpt-live"]), try ext("example-asr", ["fast", "fast"])], selected: "")
         #expect(more.map(\.ref) == ["", "example-asr/fast"] && MeetingTranscriptionSettings.showsChoice(more))
     }
 
@@ -2000,7 +2013,7 @@ private actor SlowPut {
             let contributes = transcription.map { #"{"transcription":["\#($0.joined(separator: #"",""#))"]}"# } ?? "{}"
             return try JSON.decoder.decode(HubExtension.self, from: Data(#"{"id":"\#(id)","name":"\#(name)","kind":"x","status":"running","contributes":\#(contributes)}"#.utf8))
         }
-        let choices = MeetingTranscriptionSettings.choices([try ext("voice", "Voice", ["gpt-live"]), try ext("example-asr", "Example ASR", ["fast", "accurate"])])
+        let choices = MeetingTranscriptionSettings.choices([try ext("voice", "Voice", ["gpt-live"]), try ext("example-asr", "Example ASR", ["fast", "accurate"])], selected: "example-asr/fast")
         #expect(choices.map(\.ref) == ["", "example-asr/fast", "example-asr/accurate"])
         #expect(MeetingTranscriptionSettings.service("", choices: choices) == nil)
         #expect(MeetingTranscriptionSettings.service("example-asr/fast", choices: choices) == "Example ASR")

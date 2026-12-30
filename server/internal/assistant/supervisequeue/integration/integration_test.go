@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/modapi"
@@ -201,8 +202,8 @@ func (s *backlogStore) InsertTodoDecision(context.Context, db.TodoDecisionRow) (
 func (s *backlogStore) CommitTodoAnswer(context.Context, string, []db.TodoDecisionRow, map[string]any, time.Time) (*db.TodoRow, []db.TodoDecisionRow, error) {
 	return nil, nil, nil
 }
-func (s *backlogStore) SetTodoDecisionSupersedes(context.Context, string, string, string, time.Time) (*db.TodoDecisionRow, error) {
-	return nil, nil
+func (s *backlogStore) SetTodoDecisionSupersedes(context.Context, string, string, string, time.Time) (*db.TodoDecisionRow, time.Time, error) {
+	return nil, time.Time{}, nil
 }
 func (s *backlogStore) ReportConcern(context.Context, db.TodoDecisionRow, string) (*db.TodoRow, bool, error) {
 	return nil, false, nil
@@ -379,9 +380,12 @@ type recordedSend struct {
 	OnceID    string
 	Text      string
 	Source    string
+	Model     string // the send's model, where the hub records it (setupTestHub)
 }
 
 type backlogHub struct {
+	sendError  func(string) error
+	readPage   func(json.RawMessage) (json.RawMessage, error)
 	mu         sync.Mutex
 	sessions   []proto.Session
 	sends      []recordedSend
@@ -416,6 +420,9 @@ func (h *backlogHub) DeviceCall(_ context.Context, call assistant.DeviceCall) (j
 		}
 		return json.Marshal(map[string]any{"ok": false})
 	case assistant.DeviceSessionItems:
+		if h.readPage != nil {
+			return h.readPage(call.Params)
+		}
 		var in struct {
 			SessionID string `json:"session_id"`
 		}
@@ -446,6 +453,12 @@ func (h *backlogHub) DeviceCall(_ context.Context, call assistant.DeviceCall) (j
 			Text:      in.Text,
 			Source:    srcKind,
 		})
+		if h.sendError != nil {
+			if err := h.sendError(in.OnceID); err != nil {
+				h.mu.Unlock()
+				return nil, err
+			}
+		}
 		h.transcript[in.SessionID] = append(h.transcript[in.SessionID], proto.Item{
 			Role: "user",
 			Kind: proto.KindText,
@@ -574,6 +587,52 @@ func TestStalledContextHoldsSupervisionUntilRecovery(t *testing.T) {
 		refresh()
 		if queueLenFor(st, id) != 0 || len(hub.snapshotSends()) != 1 {
 			t.Fatal("the recovered conversation must receive the queued digest once")
+		}
+	})
+}
+
+func TestUsageLimitWithoutResetHoldsSupervisionAndRechecks(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := newBacklogStore(false)
+		const id = "lead-conv"
+		st.seedSetting("assistant.settings", map[string]any{"machine_id": "server", "main": id})
+		st.seedSetting(relaySettingKey, map[string]any{
+			"queue": map[string][]map[string]any{id: {{
+				"from": "supervise", "tool": "supervise", "text": "Check progress", "at": time.Now().UTC(),
+			}}},
+		})
+		// Stopped on usage_limit with no parseable TurnErrorResetsAt (as set by fleet decoration).
+		svc, hub := newBacklogService(st, proto.Session{
+			SessionID:     id,
+			MachineID:     "server",
+			Assistant:     true,
+			Status:        proto.StatusIdle,
+			TurnError:     "⚠ Individual quota reached.",
+			TurnErrorKind: proto.TurnErrorUsageLimit,
+		})
+		svc.SessionsChanged(t.Context(), assistant.DeviceSessions{MachineID: "server", Sessions: hub.sessions})
+		synctest.Wait()
+		if queueLenFor(st, id) != 1 || len(hub.snapshotSends()) != 0 {
+			t.Fatalf("usage_limit without reset should hold supervision: queue=%d sends=%d",
+				queueLenFor(st, id), len(hub.snapshotSends()))
+		}
+
+		// Recovery without a new SessionsChanged event must still deliver once the bounded re-check timer fires.
+		hub.mu.Lock()
+		hub.sessions[0].TurnError = ""
+		hub.sessions[0].TurnErrorKind = ""
+		hub.mu.Unlock()
+		<-time.After(supervisequeue.UsageLimitUnknownRecheck - time.Second)
+		synctest.Wait()
+		if queueLenFor(st, id) != 1 || len(hub.snapshotSends()) != 0 {
+			t.Fatalf("supervision drained before bounded re-check wait elapsed: queue=%d sends=%d",
+				queueLenFor(st, id), len(hub.snapshotSends()))
+		}
+		<-time.After(time.Second)
+		synctest.Wait()
+		if queueLenFor(st, id) != 0 || len(hub.snapshotSends()) != 1 {
+			t.Fatalf("supervision was not delivered after bounded re-check wait: queue=%d sends=%d",
+				queueLenFor(st, id), len(hub.snapshotSends()))
 		}
 	})
 }

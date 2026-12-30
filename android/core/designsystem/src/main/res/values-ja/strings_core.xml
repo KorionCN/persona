@@ -463,7 +463,12 @@
     <string name="designsystem_core_hub_too_old">ハブが古いため、一部の機能が使えません</string>
     <string name="designsystem_core_hub_updating">ハブを更新中：%1$s</string>
     <string name="designsystem_core_hub_auto_on">ハブはアイドル時に自動更新されます</string>
+    <string name="designsystem_core_hub_upgrade_blocked">ハブ %1$s への更新がブロックされています：更新前に詳細を確認してください</string>
     <string name="designsystem_core_hub_auto_paused">ハブ %1$s の自動更新を一時停止しました：一部端末でアプリの更新が必要です</string>
+    <string name="designsystem_core_hub_client_compat_warning">ハブ %1$s への更新前に一部端末でアプリの更新が必要です</string>
+    <plurals name="designsystem_core_hub_client_compat_warning_count">
+        <item quantity="other">ハブ %2$s への更新前に%1$d台の端末でアプリの更新が必要です</item>
+    </plurals>
     <string name="designsystem_core_hub_available">ハブの新しいバージョン%1$sがあります</string>
     <string name="designsystem_core_hub_new_image">ハブの新しいイメージ%1$sがあります</string>
     <string name="designsystem_core_not_measured">未計測</string>
@@ -600,4 +605,11 @@
     <string name="designsystem_core_archived_badge">アーカイブ済み</string>
     <string name="designsystem_core_archive_restore">復元</string>
     <string name="designsystem_core_archive_restored">復元しました</string>
+    <string name="designsystem_core_outbound_preview_truncated">このメッセージは一部のみ表示しています（%1$s）。全文は %2$d 文字です。</string>
+    <string name="designsystem_core_outbound_preview_truncated_count">このメッセージは一部のみ表示しています。全文は %1$d 文字です。</string>
+    <string name="designsystem_core_outbound_preview_truncated_generic">このメッセージは一部のみ表示しています。詳細で全文を確認できます。</string>
+    <string name="designsystem_core_outbound_preview_truncation_transport_cap">転送上限による省略</string>
+    <string name="designsystem_core_outbound_preview_truncation_preview_cap">プレビュー上限による省略</string>
+    <string name="designsystem_core_outbound_preview_truncation_summary_cap">要約上限による省略</string>
+    <string name="designsystem_core_outbound_preview_truncation_card_cap">カード上限による省略</string>
 </resources>

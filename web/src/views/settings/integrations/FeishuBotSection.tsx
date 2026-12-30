@@ -7,7 +7,7 @@
 //     Card 5 (LarkSync relocated from top + Knowledge scope), Card 6 (PolicySummaryRow + Subscriptions).
 //   - L3 Related context: non-empty ConnectedWorkGroup + folded Agents driven in Feishu.
 //   - L4 App credentials & danger zone: folded custom Feishu credentials & lark-cli profile switcher + unified DangerZone with Dialog confirmations.
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { ConnectedWorkGroup, useExternalBindingSummary } from "../../../features/external-sources/ConnectedWorkGroup";
 import { PolicySummaryGroup } from "../../../features/external-sources/PolicySummaryRow";
 import { isExternalSourcesUnsupported } from "../../../features/external-sources/api";
@@ -46,7 +46,12 @@ import {
   type IntegrationDetailSlots,
 } from "./DetailShell";
 import { FEATURES, STEPS, TopicGroups } from "./FeishuBotControls";
+import { FeishuCompanions } from "./FeishuCompanions";
 import { FeishuGroupAccess } from "./FeishuGroupAccess";
+import { MeetingRules } from "./MeetingRules";
+import { MEETING_AUTO_JOIN, projectMeetingAutoJoin } from "./meeting-auto-join-placements";
+import { usePublicUIPlacements } from "../../../lib/ui-placements-client";
+import { PHONE, useMedia } from "../../../lib/viewport";
 import { LarkCLIKeptHint, TokenProviderRows, TokenSourceChoiceRow, UseAnotherApp } from "./FeishuBotTokenSource";
 import { type IntegrationTarget } from "./model";
 import { DangerZone, DisclosureRow, SectionHeading } from "./primitives";
@@ -88,6 +93,7 @@ export const FEISHU_CORE_FEATURE_KEYS: readonly (keyof BotFeatures)[] = [
 const CORE_FEATURE_SET = new Set<keyof BotFeatures>(FEISHU_CORE_FEATURE_KEYS);
 
 const HUB_GATED_FEATURE_KEYS = new Set<keyof BotFeatures>([
+  "persona_cards",
   "agent_done",
   "report_steps",
   "answer_new_card",
@@ -118,6 +124,7 @@ function isFeatureVisible(key: keyof BotFeatures, features: BotFeatures): boolea
 
 function isFeatureDisabled(key: keyof BotFeatures, features: BotFeatures): boolean {
   return (
+    (key === "persona_cards" && !features.cards) ||
     (key === "all_cards" && !features.cards) ||
     (key === "agent_done" && !features.pushes) ||
     (key === "only_conclusions" && features.reports === false) ||
@@ -541,6 +548,10 @@ export function FeishuBotDetail({
   const [deletedNotice, setDeletedNotice] = useState("");
   const [configuringMeetings, setConfiguringMeetings] = useState(false);
   const [meetingConfigResult, setMeetingConfigResult] = useState<MeetingConfigureResult | null>(null);
+  // The auto-join rules are an optional placement, hidden until the owner turns them on in Settings › Labs.
+  const rulesPlacements = usePublicUIPlacements();
+  const rulesPhone = useMedia(PHONE);
+  const rulesPlaced = useMemo(() => projectMeetingAutoJoin(rulesPlacements, rulesPhone ? "compact" : "regular"), [rulesPlacements, rulesPhone]);
   // Where the app's tokens come from (FeishuBotTokenSource.tsx): the choice follows the hub's until the user picks the other.
   const tokenView = useMemo(() => tokenSourceOf(status), [status]);
   const [sourceChoice, setSourceChoice] = useState<TokenSource>(tokenView.source);
@@ -793,12 +804,25 @@ export function FeishuBotDetail({
 
   const renderFeatureRow = (f: (typeof FEATURES)[number]) => {
     const off = isFeatureDisabled(f.key, features);
+    // The auto-join rules depend on Join online meetings, so they sit right under it (inactive, saying why, while off),
+    // once the owner turned their optional placement on in Settings › Labs; only then does its description name them.
+    const rules = f.key === "meetings" && botEditable && Boolean(status?.owner) && rulesPlaced.shown;
+    const row = renderFeatureSwitch(f, off, rules ? t("settings-feishubot.feature_meetings_detail_with_rules") : f.detail);
+    if (f.key !== "meetings" || !botEditable || !status?.owner) return row;
+    return (
+      <Fragment key={f.key}>
+        {row}
+        {rulesPlaced.shown && <MeetingRules data-ui-placement={MEETING_AUTO_JOIN} client={client} joinOn={features.meetings ?? false} busy={saving} />}
+      </Fragment>
+    );
+  };
+  const renderFeatureSwitch = (f: (typeof FEATURES)[number], off: boolean, detail: string) => {
     return (
       <div key={f.key} className={cx("flex items-start gap-3 px-4 py-2.5", off && "opacity-50")}>
         <Icon name={f.icon} size={15} className="mt-0.5 shrink-0 text-accent" />
         <div className="min-w-0 flex-1">
           <div className="text-meta text-ink">{f.title}</div>
-          <div className="mt-0.5 text-submeta leading-snug text-ink-3">{f.detail}</div>
+          <div className="mt-0.5 text-submeta leading-snug text-ink-3">{detail}</div>
         </div>
         <Switch
           on={features[f.key] ?? false}
@@ -969,6 +993,8 @@ export function FeishuBotDetail({
           </DisclosureRow>
         </Group>
       )}
+
+      {botEditable && hasTopics && status?.owner && <FeishuCompanions key={`${client.key}:${status.owner.paired_at}`} client={client} />}
     </>
   ) : undefined;
 

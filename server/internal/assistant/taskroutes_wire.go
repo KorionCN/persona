@@ -10,9 +10,11 @@ import (
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/task/routes"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	todoview "github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/stoploss"
 )
 
 // The Core Task write routes' side of the root package (internal/assistant/task/routes): the component and its Host,
@@ -69,7 +71,7 @@ func (h taskRoutesHost) ScopeTodo(fn http.HandlerFunc, allowed func(http.Respons
 
 func (h taskRoutesHost) ExtensionSeesTask(ctx context.Context, w http.ResponseWriter, id string) bool {
 	verdict, decided, err := h.s.extensionTodoVerdict(ctx, id, nil, nil)
-	return !writeTaskSubjectRefusal(w, verdict, decided, err, assistantwire.CodeTaskNotFound, i18n.Err("assistant-task_reads.not_found"))
+	return !taskRefusal().Refuse(w, !decided || verdict == todoHidden, verdict == todoUntold, err)
 }
 
 func (h taskRoutesHost) EnsureTodosLoaded(ctx context.Context) error {
@@ -96,21 +98,11 @@ func (h taskRoutesHost) WriteRepositoriesError(w http.ResponseWriter, err error)
 }
 
 func (s *Service) taskWritten(t Todo) assistantwire.TaskWritten {
-	written := assistantwire.TaskWritten{
-		ID: assistantwire.TaskID(t.ID), Manager: s.taskManagerID(), Title: assistantwire.TaskTitle(t.Title),
-		Notes: t.Notes, CreatedAt: t.CreatedAt.UTC(), UpdatedAt: t.UpdatedAt.UTC(), Quiet: t.Quiet,
-		ExternalRun: taskview.ExternalRun(t.ExternalRun),
-	}
-	if t.DoneAt != nil {
-		written.DoneAt = t.DoneAt.UTC()
-	}
-	if t.ReopenedAt != nil {
-		written.ReopenedAt = t.ReopenedAt.UTC()
-	}
-	if t.SeenAt != nil {
-		written.SeenAt = t.SeenAt.UTC()
-	}
-	return written
+	return taskview.Written(s.taskManagerID(), (&todoview.Facts{
+		ID: t.ID, Title: t.Title, CreatedAt: t.CreatedAt, UpdatedAt: t.UpdatedAt, StartError: t.StartError,
+		DoneAt: t.DoneAt, ReopenedAt: t.ReopenedAt, SeenAt: t.SeenAt, CancelledAt: t.CancelledAt, Agents: projectionAgents(t.Agents),
+		DueAt: t.DueAt, Priority: t.Priority, Project: t.Project, Quiet: t.Quiet, StateRevision: t.StateRevision, ExternalRun: t.ExternalRun,
+	}).WithSessions(true, s.nodeSession), t.Cancelled(), t.Notes)
 }
 
 func (s *Service) writeTaskReply(w http.ResponseWriter, t Todo) {
@@ -148,7 +140,7 @@ func (s *Service) CommitInboxTask(ctx context.Context, row db.TodoRow, commit fu
 		return assistantwire.TaskWritten{}, err
 	}
 	s.todos.mu.Lock()
-	out := s.addTodoRowLocked(row)
+	out := s.addTodoRowLocked(ctx, row)
 	s.todos.mu.Unlock()
 	return s.taskWritten(out), nil
 }
@@ -165,6 +157,9 @@ func (s *Service) taskLinkRoutes() {
 	c := taskRoutesOf(s)
 	taskapp.NewLinks(s).Register(c.HandleTask, c.OwnerTaskID, c.WriteLinkError)
 	taskapp.RegisterInbox(c.HandleTask, fullRole, s)
+	taskapp.RegisterStopLoss(s.handle, fullRole, func() *stoploss.Controller { return stopLossCtrl(s) }, s.observeStoreWriteErr, func(ctx context.Context, d proto.StopLossDirective, snap proto.StopLossSnapshot) (int, int) {
+		return applyStopLossChange(s, ctx, d, snap)
+	})
 }
 
 func (s *Service) RepositoryTaskLinks(ctx context.Context, id string) ([]assistantwire.TaskLinkRecord, error) {

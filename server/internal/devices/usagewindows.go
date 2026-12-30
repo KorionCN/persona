@@ -33,13 +33,14 @@ import (
 const (
 	usageHubFresh           = 30 * time.Second // the merged answer stands this long for every app reading it
 	usageHubAsk             = 8 * time.Second  // per machine
+	usageHubReadWait        = 1 * time.Second  // foreground wait cap on cold or >= usageHubKept reads before returning partial or cached results while slow machines finish behind
 	usageHubStaleAfter      = 30 * time.Minute // a sample older than this is shown as stale
 	usageHubMaxAge          = 3 * 24 * time.Hour
 	usagePassResetTolerance = 60 * time.Second // reset-time jitter tolerance when matching a local sample to a pass-through extension row
 
-	// usageHubKept: the usage route answers with a merged answer up to this old at once and refreshes it behind
-	// (usageWindowsHub.read): the apps poll every minute, twice usageHubFresh, so nearly every poll found it expired
-	// and waited for every online computer (up to usageHubAsk each, #13348).
+	// usageHubKept bounds how long read serves a stale merged answer immediately while refreshing in the background.
+	// Past usageHubKept, read reuses usageHubReadWait so healthy machines return fresh data after idle without letting
+	// an unresponsive machine block the request for usageHubAsk.
 	usageHubKept = 3 * time.Minute
 
 	// usageHubRefreshAsk bounds one computer's usage.windows.refresh (Refresh now): the local collector's oneshot and a
@@ -61,22 +62,34 @@ type usageAnswer struct {
 }
 
 type usageWindowsHub struct {
-	mu        sync.Mutex
-	byMachine map[string]usageAnswer
-	merged    []proto.UsageAccount
-	at        time.Time
-	loading   chan struct{}      // closed when the poll in flight is done
-	manual    *usageRefreshRound // the Refresh now in flight, if loading is one: another press joins it
+	mu           sync.Mutex
+	byMachine    map[string]usageAnswer
+	merged       []proto.UsageAccount
+	at           time.Time
+	loading      chan struct{}      // closed when the poll in flight is done
+	quotaPending bool               // a native check published a sample the manager has yet to read
+	invalidated  bool               // the running poll started before that publication
+	manual       *usageRefreshRound // the Refresh now in flight, if loading is one: another press joins it
 	// gateways gives the samples of the account-pool gateways (usagegateways.go, #2595); nil: none.
 	gateways func(now time.Time) []proto.UsageAccount
 	// balances gives the launchers' prepaid balances (usagebalance.go, #11825); nil: none.
 	balances func(now time.Time) []proto.UsageAccount
 }
 
-// invalidate drops the merged list so that the next read builds it again (a gateway answered or was edited).
+// invalidate marks the merged list stale so that the next read rebuilds it from cached machine answers and current
+// gateways or balances without synchronously waiting for online machines, while poll treats the cache as expired.
 func (u *usageWindowsHub) invalidate() {
 	u.mu.Lock()
 	u.at = time.Time{}
+	u.mu.Unlock()
+}
+
+// A native check updates a node, so re-merging the manager's cached answers cannot show the new quota.
+func (u *usageWindowsHub) invalidateQuota() {
+	u.mu.Lock()
+	u.at = time.Time{}
+	u.quotaPending = true
+	u.invalidated = u.loading != nil
 	u.mu.Unlock()
 }
 
@@ -126,24 +139,94 @@ func (d *Devices) usageSourcesAsking(refresh bool) []usageSource {
 	return out
 }
 
-// read is poll for the usage route. A merged answer past usageHubFresh but younger than usageHubKept is returned at
-// once and polled again in the background, so the app that reads it does not wait for the machines; the next read gets
-// the new one. None yet, an older one, or one invalidated (a gateway answered, the sources were edited: invalidate zeroes
-// u.at, so it reads as too old) is polled first, as before. The scheduler's capacity view keeps calling poll itself.
+// read is poll for the usage route. A fresh merged answer (within usageHubFresh) is returned at once. A cached answer
+// within usageHubKept, invalidated by a gateway, balance, or admin update (u.at is zero), or read while a manual
+// Refresh now is in flight is returned immediately (re-merged in memory from cached machine snapshots and current
+// gateways or balances when invalidated) while at most one background refresh polls online machines. A cold read with
+// no cached answer yet, or a cached answer at least usageHubKept old, waits for online machines up to usageHubReadWait
+// before returning whatever responsive machines, cached snapshots, gateways, and balances are available while slow or
+// unresponsive machines finish in the background. A native quota publication uses that same wait limit to read
+// the updated node snapshot. The scheduler's capacity view keeps calling poll itself.
 func (u *usageWindowsHub) read(ctx context.Context, sources []usageSource, now time.Time) []proto.UsageAccount {
 	u.mu.Lock()
-	kept, age, busy := u.merged, now.Sub(u.at), u.loading != nil
-	if kept == nil || age < usageHubFresh || age >= usageHubKept {
+	if u.merged != nil && !u.at.IsZero() && now.Sub(u.at) < usageHubFresh {
+		out := u.merged
 		u.mu.Unlock()
-		return u.poll(ctx, sources, now)
+		return out
 	}
-	if !busy {
-		done := make(chan struct{})
-		u.loading = done
-		go u.refresh(ctx, sources, now, done, usageHubAsk) // it detaches each machine's call from ctx, bounded by usageHubAsk
+	if !u.quotaPending && u.merged != nil && u.manual != nil { // a Refresh now asks the computers for up to usageHubRefreshAsk: keep answering
+		out := u.merged
+		if (u.at.IsZero() || now.Sub(u.at) >= usageHubKept) &&
+			(u.byMachine != nil || (u.at.IsZero() && (u.gateways != nil || u.balances != nil))) {
+			out = u.mergeLocked(sources, now)
+			u.merged = out
+		}
+		u.mu.Unlock()
+		return out
 	}
+	if !u.quotaPending && u.merged != nil && (u.at.IsZero() || now.Sub(u.at) < usageHubKept) {
+		out := u.merged
+		if u.at.IsZero() && (u.byMachine != nil || u.gateways != nil || u.balances != nil) {
+			out = u.mergeLocked(sources, now)
+			u.merged = out
+		}
+		u.readRoundLocked(ctx, sources, now)
+		u.mu.Unlock()
+		return out
+	}
+
+	// A native check can publish either before or during this wait. Skip at most one
+	// pre-check round and share the replacement, all within the original read limit.
+	wait := u.readRoundLocked(ctx, sources, now)
 	u.mu.Unlock()
-	return kept
+	timer := time.NewTimer(usageHubReadWait)
+	defer timer.Stop()
+	for retried := false; ; retried = true {
+		timedOut := false
+		select {
+		case <-wait:
+			u.mu.Lock()
+			if !retried && u.quotaPending && ctx.Err() == nil {
+				wait = u.readRoundLocked(ctx, sources, now)
+				u.mu.Unlock()
+				continue
+			}
+			out := u.merged
+			u.mu.Unlock()
+			return out
+		case <-timer.C:
+			timedOut = true
+		case <-ctx.Done():
+		}
+
+		u.mu.Lock()
+		defer u.mu.Unlock()
+		select {
+		case <-wait:
+			return u.merged
+		default:
+		}
+		out := u.merged
+		if u.byMachine != nil || u.gateways != nil || u.balances != nil || (timedOut && u.merged == nil) {
+			out = u.mergeLocked(sources, now)
+		}
+		// Keep u.merged nil during a cold-start manual Refresh now so poll() still waits for the full round.
+		if timedOut && (u.merged != nil || u.manual == nil) {
+			u.merged = out
+			u.at = time.Time{}
+		}
+		return out
+	}
+}
+
+// readRoundLocked joins the current round or starts a snapshot read. The caller holds
+// u.mu while choosing the round and releases it before waiting for the result.
+func (u *usageWindowsHub) readRoundLocked(ctx context.Context, sources []usageSource, now time.Time) <-chan struct{} {
+	if u.loading == nil {
+		u.loading = make(chan struct{})
+		go u.refresh(ctx, sources, now, u.loading, usageHubAsk)
+	}
+	return u.loading
 }
 
 // poll asks the online machines (in parallel) and returns the merged accounts. Concurrent callers share one poll.
@@ -229,7 +312,8 @@ func (u *usageWindowsHub) refreshNow(ctx context.Context, sources []usageSource)
 }
 
 // refresh is the poll in flight that the caller marked as u.loading (done): it asks the machines (each for up to ask),
-// merges their answers with the gateways' and balances, and closes done. It also says how many machines answered.
+// records each machine's answer as it arrives so partial cold reads can use responsive machines without waiting for
+// unresponsive ones, merges all answers with gateways and balances, and closes done. It also says how many machines answered.
 func (u *usageWindowsHub) refresh(ctx context.Context, sources []usageSource, now time.Time, done chan struct{}, ask time.Duration) ([]proto.UsageAccount, int) {
 	answers := make([]*usageAnswer, len(sources))
 	var wg sync.WaitGroup
@@ -246,11 +330,21 @@ func (u *usageWindowsHub) refresh(ctx context.Context, sources []usageSource, no
 			if err != nil { // an older node does not know usage.windows; a failed call keeps the last answer
 				return
 			}
-			if !snap.Enabled {
-				answers[i] = &usageAnswer{} // the node is off: forget what it said
-				return
+			ans := &usageAnswer{} // disabled node: forget what it said
+			if snap.Enabled {
+				ans = &usageAnswer{accounts: snap.Accounts, at: now}
 			}
-			answers[i] = &usageAnswer{accounts: snap.Accounts, at: now}
+			answers[i] = ans
+			u.mu.Lock()
+			if u.byMachine == nil {
+				u.byMachine = map[string]usageAnswer{}
+			}
+			if ans.at.IsZero() {
+				delete(u.byMachine, s.id)
+			} else {
+				u.byMachine[s.id] = *ans
+			}
+			u.mu.Unlock()
 		}()
 	}
 	wg.Wait()
@@ -260,16 +354,30 @@ func (u *usageWindowsHub) refresh(ctx context.Context, sources []usageSource, no
 	if u.byMachine == nil {
 		u.byMachine = map[string]usageAnswer{}
 	}
-	known := map[string]string{} // id: name
-	for i, s := range sources {
-		known[s.id] = cmp.Or(s.name, s.id)
-		if a := answers[i]; a != nil {
-			if a.at.IsZero() {
-				delete(u.byMachine, s.id)
-			} else {
-				u.byMachine[s.id] = *a
-			}
+	u.merged, u.at = u.mergeLocked(sources, now), now
+	u.quotaPending = u.invalidated
+	if u.invalidated {
+		// A native quota publication arrived while this poll was collecting; keep the merged snapshot available but
+		// mark it stale so the next read rebuilds from the newly published sample.
+		u.at = time.Time{}
+		u.invalidated = false
+	}
+	u.loading, u.manual = nil, nil // a Refresh now in flight is this load; its presses take r from refreshNow
+	close(done)
+	answered := 0
+	for _, a := range answers {
+		if a != nil {
+			answered++
 		}
+	}
+	return u.merged, answered
+}
+
+// mergeLocked merges cached per-machine snapshots with current in-memory gateway and balance samples. Caller holds u.mu.
+func (u *usageWindowsHub) mergeLocked(sources []usageSource, now time.Time) []proto.UsageAccount {
+	known := map[string]string{} // id: name
+	for _, s := range sources {
+		known[s.id] = cmp.Or(s.name, s.id)
 	}
 	var all []proto.UsageAccount
 	for id, a := range u.byMachine {
@@ -308,16 +416,7 @@ func (u *usageWindowsHub) refresh(ctx context.Context, sources []usageSource, no
 	if u.balances != nil {
 		all = append(all, u.balances(now)...)
 	}
-	u.merged, u.at = mergeUsageAccounts(all, now), now
-	u.loading, u.manual = nil, nil // a Refresh now in flight is this load; its presses take r from refreshNow
-	close(done)
-	answered := 0
-	for _, a := range answers {
-		if a != nil {
-			answered++
-		}
-	}
-	return u.merged, answered
+	return mergeUsageAccounts(all, now)
 }
 
 // mergeUsageAccounts makes one account of the samples that are the same account, drops what has run out and orders
@@ -335,10 +434,14 @@ func (u *usageWindowsHub) refresh(ctx context.Context, sources []usageSource, no
 // dropped, and the remaining samples are marked stale according to their source. Accounts show where they were seen
 // and the gateway's name when available. The most used accounts come first, stale ones last.
 func mergeUsageAccounts(in []proto.UsageAccount, now time.Time) []proto.UsageAccount {
+	supersededRollouts := supersededCodexRollouts(in, now)
 	var live, passed []proto.UsageAccount
 	fileAccounts := map[string]proto.UsageAccount{}
 	for _, a := range in {
 		if now.Sub(a.SampledAt) > usageHubMaxAge {
+			continue
+		}
+		if supersededRollouts[a.Origin] && a.ReadingSource == proto.UsageReadingRollout {
 			continue
 		}
 		if a.Pass { // an extension's row stands as it was sent
@@ -697,7 +800,7 @@ func mergeUsageAccounts(in []proto.UsageAccount, now time.Time) []proto.UsageAcc
 			continue
 		}
 		acct := proto.UsageAccount{Provider: newest.Provider, Name: newest.Name, Plan: newest.Plan, AccountLabel: newest.AccountLabel, SampledAt: newest.SampledAt,
-			Problem: newest.Problem, CodexAccountKey: newest.CodexAccountKey, Balance: newest.Balance, ReadingSource: newest.ReadingSource}
+			Problem: newest.Problem, CodexAccountKey: newest.CodexAccountKey, Balance: newest.Balance, CreditsAvailable: newest.CreditsAvailable, ReadingSource: newest.ReadingSource}
 		// Gateway names take precedence. A bare email can become the label once the plan is known.
 		provider := canonicalUsageProvider(newest.Provider)
 		naming := -1
@@ -713,6 +816,7 @@ func mergeUsageAccounts(in []proto.UsageAccount, now time.Time) []proto.UsageAcc
 		claudeDetails := naming < 0 && namedLocal >= 0 && provider == "claude"
 		if naming >= 0 {
 			acct.Name, acct.Plan = members[naming].Name, members[naming].Plan
+			acct.Forwarded = members[naming].Forwarded
 		} else if claudeDetails {
 			// A Claude persona_account sample owns its plan exclusively via Details.Plan; ignore any
 			// heuristic top-level Name/Plan from local samples (including legacy/restored nodes).
@@ -855,6 +959,75 @@ func mergeUsageAccounts(in []proto.UsageAccount, now time.Time) []proto.UsageAcc
 	}
 	sortUsageAccounts(out)
 	return append(out, passed...) // an extension's rows last, in the order it gave them
+}
+
+// supersededCodexRollouts identifies stale fallback readings that a machine has clearly replaced with one verified
+// live Codex account. Rollout samples have no account key, so this is deliberately per machine and all-or-nothing:
+// multiple account keys or any additional unidentified local source leaves every historical reading available.
+// Matching plan windows provide the final correspondence check; machines, gateways and unidentified team readings
+// never collapse into one another merely because their reset seconds agree.
+func supersededCodexRollouts(in []proto.UsageAccount, now time.Time) map[string]bool {
+	type machineState struct {
+		rollouts     []proto.UsageAccount
+		current      []proto.UsageAccount
+		unidentified int
+		keys         map[string]bool
+	}
+	byMachine := map[wireids.MachineID]*machineState{}
+	for _, a := range in {
+		if now.Sub(a.SampledAt) > usageHubMaxAge || a.Pass || !a.Local || len(a.Sources) > 0 || a.Provider != "codex" || a.Origin == "" {
+			continue
+		}
+		// Origins are authoritative machine-scoped keys even when the canonical wire machine-ID helper rejects
+		// punctuation for MachineIDs. Only the first segment is needed to compare samples from the same hub source.
+		machineID, _, ok := strings.Cut(a.Origin, "/")
+		if !ok || machineID == "" {
+			continue
+		}
+		machine := wireids.MachineID(machineID)
+		state := byMachine[machine]
+		if state == nil {
+			state = &machineState{keys: map[string]bool{}}
+			byMachine[machine] = state
+		}
+		if a.CodexAccountKey == "" {
+			// Count every retained unidentified local source before classifying freshness or ReadingSource. Another
+			// fresh rollout, stale keyless runtime sample or registered file can own a different account/home.
+			state.unidentified++
+		}
+		switch {
+		case a.ReadingSource == proto.UsageReadingRollout && a.CodexAccountKey == "" && now.Sub(a.SampledAt) > usageHubStaleAfter:
+			state.rollouts = append(state.rollouts, a)
+		case a.ReadingSource == "" && now.Sub(a.SampledAt) <= usageHubStaleAfter:
+			state.current = append(state.current, a)
+		}
+		if a.Provider == "codex" && a.CodexAccountKey != "" {
+			state.keys[a.CodexAccountKey] = true
+		}
+	}
+
+	superseded := map[string]bool{}
+	for _, state := range byMachine {
+		if len(state.rollouts) != 1 || state.unidentified != 1 || len(state.keys) != 1 {
+			continue
+		}
+		old := state.rollouts[0]
+		oldWindows := indexPassWindows(old, now)
+		if len(oldWindows.plan) == 0 || len(oldWindows.multiPlan) > 0 {
+			continue
+		}
+		var newest proto.UsageAccount
+		for _, a := range state.current {
+			if a.SampledAt.After(newest.SampledAt) {
+				newest = a
+			}
+		}
+		if !newest.SampledAt.After(old.SampledAt) || !passWindowsMatch(oldWindows, indexPassWindows(newest, now)) {
+			continue
+		}
+		superseded[old.Origin] = true
+	}
+	return superseded
 }
 
 // normalizeGatewayUsageTitle changes display metadata after account identity has been determined.
@@ -1176,6 +1349,7 @@ func mergeLocalIntoPassed(out, passed []proto.UsageAccount, now time.Time) []pro
 				staleAt = &t
 			}
 			p.SampledAt, p.StaleAt, p.Stale, p.Problem = best.SampledAt, staleAt, bestReading.stale, best.Problem
+			p.CreditsAvailable = best.CreditsAvailable
 		}
 	}
 
@@ -1931,14 +2105,14 @@ func (d *Devices) usageWindowRoutes(api *http.ServeMux) {
 	api.HandleFunc("GET /api/v1/usage/windows", func(w http.ResponseWriter, r *http.Request) {
 		now := time.Now()
 		hidden := d.usageGW.config().HiddenProviders
-		writeJSON(w, usageWindowsAnswer(hideUsageProviders(d.usageWin.read(r.Context(), d.usageSources(), now), hidden), hidden, now))
+		writeJSON(w, d.usageAnswer(hideUsageProviders(d.usageWin.read(r.Context(), d.usageSources(), now), hidden), hidden, now))
 	})
 	api.HandleFunc(devicewire.UsageDetailsRoute, func(w http.ResponseWriter, r *http.Request) {
 		now := time.Now()
 		hidden := d.usageGW.config().HiddenProviders
 		w.Header().Set("Cache-Control", "private, no-store")
 		shown := hideUsageProviders(d.usageWin.read(r.Context(), d.usageSources(), now), hidden)
-		writeJSON(w, usageWindowsAnswer(usageAccountDetails(shown), hidden, now))
+		writeJSON(w, d.usageAnswer(usageAccountDetails(shown), hidden, now))
 	})
 	api.HandleFunc(devicewire.UsageRefreshRoute, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "private, no-store")
@@ -1950,8 +2124,8 @@ func (d *Devices) usageWindowRoutes(api *http.ServeMux) {
 		now := time.Now()
 		hidden := d.usageGW.config().HiddenProviders
 		shown := hideUsageProviders(accounts, hidden)
-		out := usageWindowsAnswer(shown, hidden, now)
-		out["details"] = usageWindowsAnswer(usageAccountDetails(shown), hidden, now)["accounts"]
+		out := d.usageAnswer(shown, hidden, now)
+		out["details"] = d.usageAnswer(usageAccountDetails(shown), hidden, now)["accounts"]
 		writeJSON(w, out)
 	})
 }
@@ -2055,6 +2229,9 @@ func publicUsageAccounts(accounts []proto.UsageAccount) []proto.UsageAccount {
 	out := slices.Clone(accounts)
 	for i := range out {
 		out[i].MachineLaunchers = usageMachineLaunchers(out[i].LocalReadings)
+		// A weekly window can outlive the sign-in. Send the policy even on a fresh sample
+		// so a client holding this answer can retire its meters at stale_at.
+		out[i].HideStaleWindows = len(out[i].Windows) > 0 && canonicalUsageProvider(out[i].Provider) == antigravityUsageProvider
 		if out[i].ReadingSource == proto.UsageReadingLocalFile {
 			out[i].ReadingSource = "" // The file source marker is only used by the node and manager.
 		}
@@ -2070,7 +2247,7 @@ func usageWindowsAnswer(accounts []proto.UsageAccount, hidden []string, now time
 		accounts = []proto.UsageAccount{}
 	}
 	// can_refresh announces Refresh now (POST /api/v1/usage/windows/refresh): a manager from before it says nothing.
-	out := map[string]any{"accounts": publicUsageAccounts(reconcileAntigravityUsage(accounts, now)), "checked_at": now.UTC(), "can_refresh": true}
+	out := map[string]any{"accounts": publicUsageAccounts(DisplayUsageAccounts(accounts, now)), "checked_at": now.UTC(), "can_refresh": true}
 	if len(hidden) > 0 {
 		out["hidden_providers"] = hidden
 	}

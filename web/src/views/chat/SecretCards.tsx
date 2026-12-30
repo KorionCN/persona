@@ -3,6 +3,9 @@
 // first screen (#20767).
 // What the agent is waiting on (questions, plans, permissions, terminal dialogs, MCP forms and links), as Beautiful UI's Approval Card.
 import { useLayoutEffect, useRef, useState } from "react";
+import { useComposition } from "../../lib/ime";
+import { overlayAbove } from "../../lib/overlay-open";
+import { isShortcutsHeld } from "../../lib/shortcuts";
 import type { Interaction } from "../../lib/types";
 import { secretHandoffInput, secretRunInput, type HandoffLauncherKind } from "../../lib/tool-detail";
 import { Button, SECRET_INPUT } from "../../ui/atoms";
@@ -10,7 +13,7 @@ import { Icon } from "../../ui/icons";
 import { t } from "../../i18n";
 import { useChatCardTapGuard } from "./card-tap-guard";
 import { Card, resolve, useCardKeys } from "./Interactions";
-import { CardDetails, CardText } from "./CardDetails";
+import { CardDetails, CardFold, CardText } from "./CardDetails";
 
 /** The commands a secret run's card lists before Details: the rest are one press away, beside the chat (#24195). */
 const SHOWN_COMMANDS = 3;
@@ -33,6 +36,8 @@ export function SecretRunCard({ ix }: { ix: Interaction }) {
   const [busy, setBusy] = useState<"run" | "decline" | null>(null);
   const [password, setPassword] = useState("");
   const input = useRef<HTMLInputElement>(null);
+  const run = useRef<HTMLButtonElement>(null);
+  const ime = useComposition();
   const keys = useCardKeys();
   const tapGuard = useChatCardTapGuard(ix);
   // a field taken off the page keeps its value until collected, and Firefox offers to save a formless password field
@@ -67,7 +72,16 @@ export function SecretRunCard({ ix }: { ix: Interaction }) {
       cardKeys={keys}
       tapGuard={tapGuard}
       footer={
-        <span className="ml-auto flex items-center gap-2">
+        <span className="ml-auto flex items-center gap-2"
+          onKeyDownCapture={(e) => {
+            // Holding the key that moved focus must never activate Run.
+            if (e.target === run.current && e.key === "Enter" &&
+              (e.repeat || ime.busy(e.nativeEvent) || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey)) {
+              e.preventDefault();
+              e.stopPropagation();
+            }
+          }}
+        >
           <Button
             tone="secondary"
             busy={busy === "decline"}
@@ -78,6 +92,7 @@ export function SecretRunCard({ ix }: { ix: Interaction }) {
             {t("chat-interactions.secret_run_decline")}
           </Button>
           <Button
+            ref={run}
             tone="primary"
             busy={busy === "run"}
             disabled={busy !== null || !ready}
@@ -130,11 +145,21 @@ export function SecretRunCard({ ix }: { ix: Interaction }) {
               type="password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              // Enter only puts the keyboard away, as Return does on the iPhone card
+              {...ime.handlers}
+              onBlur={ime.onBlur}
+              // Keep submission on the native Run button. Enter in the password
+              // field can move focus there, but is never itself an approval.
               onKeyDown={(e) => {
-                if (e.key !== "Enter") return;
+                if (e.key !== "Enter" || e.defaultPrevented || ime.busy(e.nativeEvent) ||
+                  e.repeat || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+                const field = e.currentTarget;
+                const doc = field.ownerDocument;
+                if (doc.activeElement !== field || isShortcutsHeld() || overlayAbove(field, doc) ||
+                  field.closest("[inert], [hidden], [aria-hidden=true], fieldset[disabled]")) return;
                 e.preventDefault();
-                e.currentTarget.blur();
+                e.stopPropagation();
+                if (ready && !busy && !window.personaDesktop) run.current?.focus();
+                else field.blur();
               }}
               placeholder={label}
               aria-label={label}
@@ -180,6 +205,27 @@ function handoffStarts(kind: HandoffLauncherKind, launcher: string): string {
     case "provider": return t("chat-interactions.secret_handoff_starts_provider", { name: launcher });
     case "claude": return t("chat-interactions.secret_handoff_starts_claude");
   }
+}
+
+type HandoffVariable = ReturnType<typeof secretHandoffInput>["variables"][number];
+
+/**
+ * Each variable and the item it comes from. On a card narrower than 24rem the name takes a line of its own and the
+ * item follows, as on iOS and Android; beside it, a name up to 80 characters may take most of the line, so it is capped
+ * and wraps instead of leaving the item a one-character column. The list is a container: a chat card can be narrow on a
+ * wide window too.
+ */
+function SecretVariables({ variables }: { variables: HandoffVariable[] }) {
+  return (
+    <ul className="@container flex min-w-0 flex-col gap-1">
+      {variables.map((v) => (
+        <li key={v.name} data-handoff-variable className="flex min-w-0 flex-col gap-0.5 @min-[24rem]:flex-row @min-[24rem]:items-baseline @min-[24rem]:gap-2">
+          <code className="min-w-0 max-w-full break-all font-mono text-label text-ink @min-[24rem]:max-w-[55%] @min-[24rem]:shrink-0">{v.name}</code>
+          <span className="min-w-0 break-words text-meta text-ink-2">{v.title ? `${v.provider} › ${v.title}` : v.provider}</span>
+        </li>
+      ))}
+    </ul>
+  );
 }
 
 export function SecretHandoffCard({ ix }: { ix: Interaction }) {
@@ -236,14 +282,16 @@ export function SecretHandoffCard({ ix }: { ix: Interaction }) {
         <p className="text-meta leading-relaxed text-ink">{store ? ix.summary : machine || fill ? lead : t("chat-interactions.secret_handoff_lead_bare")}</p>
         {starts && <p data-handoff-launcher className="text-meta leading-snug break-words text-ink-2">{starts}</p>}
         {app && appId && <p data-handoff-app-id className="font-mono text-label leading-snug break-all text-ink-2">{appId}</p>}
-        <ul className="flex flex-col gap-1">
-          {variables.map((v) => (
-            <li key={v.name} data-handoff-variable className="flex min-w-0 items-baseline gap-2">
-              <code className="shrink-0 font-mono text-label text-ink">{v.name}</code>
-              <span className="min-w-0 break-words text-meta text-ink-2">{v.title ? `${v.provider} › ${v.title}` : v.provider}</span>
-            </li>
-          ))}
-        </ul>
+        {variables.length > 0 && (
+          // Nothing scrolls inside a card: a long list folds after a few rows and Details holds all of it (#24195).
+          <CardFold
+            id={`${ix.id}:variables`}
+            title={ix.tool_title || t("chat-interactions.secret_handoff_title")}
+            whole={<SecretVariables variables={variables} />}
+          >
+            <SecretVariables variables={variables} />
+          </CardFold>
+        )}
         {!fill && (cwd || prompt) && (
           <div className="flex flex-col gap-0.5 text-label leading-snug text-ink-3">
             {cwd && <span data-handoff-cwd className="truncate font-mono">{cwd}</span>}

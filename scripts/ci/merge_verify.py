@@ -7,7 +7,7 @@ scripts/hooks/merge-pr.sh runs this while holding persona-pr-merge.lock:
 
 It sweeps stale merge-verify-* worktrees whose owner PID is dead (skipping live owners and killing orphan child
 process groups recorded by dead owners), creates a detached temporary worktree at <base>, merges <head> into it
-(with commit signing and signature verification disabled), and verifies what the PR touches with credential
+(with git hooks, commit signing, and signature verification disabled), and verifies what the PR touches with credential
 environment variables stripped (reusing scripts/test/server_test_env.py's isolation rules, POSIX umask 0022,
 isolated HOME/TMPDIR under resolved /tmp or resolved PERSONA_MERGE_VERIFY_TMPDIR, GOWORK=off, GOTOOLCHAIN=local,
 and controlled GOFLAGS):
@@ -21,7 +21,8 @@ and controlled GOFLAGS):
      (`GOOS=windows GOARCH=amd64 go vet`) over changed package groups and direct importers (matching CI's `_vet_group`;
      importers come from both the host's and a `GOOS=windows` `go list`, so `_windows.go`-only importers count),
      and cross-GOOS `go vet` for changed platform-specific files (`_windows.go`/`_darwin.go`/`_linux.go` or
-     `//go:build` expressions such as `!linux` excluding the host OS). The base note on a vet failure requires base to
+     `//go:build` expressions excluding the host OS, preferring Darwin or Linux). Extensions declaring only Unix
+     targets skip broad Windows vet but retain explicit Windows checks. The base note on a vet failure requires base to
      report every merged diagnostic (file and message), not just a non-zero exit.
   2. Fail-closed `go list -test ./...` (resolving TestImports/XTestImports).
   3. Full-module test compilation (`go test -vet=off -run=^$ -exec=... ./...`), catching compile breaks in
@@ -70,7 +71,7 @@ import hashlib
 import importlib.util
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import platform
 import re
 import shlex
@@ -88,12 +89,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import go_failure_compare as gfc  # noqa: E402
 
 WINDOWS = os.name == "nt"
+# No git hook runs: a relative core.hooksPath (scripts/hooks) would run the hooks of the tree git works in, the merge's.
+NO_HOOKS = ("-c", "core.hooksPath=" + os.devnull)
 
 SKIP_ENV = "PERSONA_MERGE_SKIP_VERIFY"
 BUILD_TIMEOUT_ENV = "PERSONA_MERGE_VERIFY_BUILD_TIMEOUT"
 TEST_TIMEOUT_ENV = "PERSONA_MERGE_VERIFY_TEST_TIMEOUT"
 WEB_TIMEOUT_ENV = "PERSONA_MERGE_VERIFY_WEB_TIMEOUT"
 TOTAL_TIMEOUT_ENV = "PERSONA_MERGE_VERIFY_TIMEOUT"
+BASE_COMPARE_TIMEOUT_ENV = "PERSONA_MERGE_VERIFY_BASE_COMPARE_TIMEOUT"
 MAX_IMPORTERS_ENV = "PERSONA_MERGE_VERIFY_MAX_IMPORTERS"
 MAX_TOTAL_IMPORTERS_ENV = "PERSONA_MERGE_VERIFY_MAX_TOTAL_IMPORTERS"
 GOCACHE_ENV = "PERSONA_MERGE_VERIFY_GOCACHE"
@@ -101,6 +105,11 @@ WEB_CACHE_ENV = "PERSONA_MERGE_VERIFY_WEB_CACHE"
 EPHEMERAL_CACHE_ENV = "PERSONA_MERGE_VERIFY_EPHEMERAL_CACHE"
 GOFLAGS_ENV = "PERSONA_MERGE_VERIFY_GOFLAGS"
 GOTOOLCHAIN_ENV = "PERSONA_MERGE_VERIFY_GOTOOLCHAIN"
+CI_HOST_ENV = "PERSONA_CI_HOST"
+CI_HOST_MARKER_ENV = "PERSONA_CI_HOST_MARKER"
+CI_SLOT_ENV = "PERSONA_CI_SLOT"
+ALLOW_CI_HOST_ENV = "PERSONA_MERGE_VERIFY_ALLOW_CI_HOST"
+DEFAULT_CI_HOST_MARKER = "/etc/persona-ci-host"
 DATABASE_FILE_ENV = "PERSONA_MERGE_VERIFY_DATABASE_FILE"
 TMPDIR_ENV = "PERSONA_MERGE_VERIFY_TMPDIR"
 
@@ -114,6 +123,7 @@ DEFAULT_BASE_COMPARE_TIMEOUT = 90
 CLEANUP_RESERVE_SECONDS = 30
 DEFAULT_MAX_REVERSE_IMPORTERS = 15
 DEFAULT_MAX_TOTAL_IMPORTERS = 25
+MAX_GO_PARALLEL = 2
 MAX_BASE_COMPARE_TESTS = 20
 MAX_BASE_COMPARE_PACKAGES = 3
 MAX_WEB_CACHE_ENTRIES = 2
@@ -165,6 +175,7 @@ TS_ERROR_FILE_RE = re.compile(r"^([^\s:(][^:(]*\.(?:[cm]?[jt]sx?|json))\(\d+,\d+
 REPLACE_BLOCK_OPEN_RE = re.compile(r"^replace\s*\($")
 REPLACE_LINE_RE = re.compile(r"^\s*(?:replace\s+)?(\S+)\s+(?:\S+\s+)?=>\s+(\S+)\s*$")
 GO_BUILD_CONSTRAINT_RE = re.compile(r"^//go:build\s+(.+)$")
+PLATFORM_RE = re.compile(r"^(linux|darwin|windows)-(?:amd64|arm64)$")
 # npm ci failures caused by the PR's package.json / package-lock.json content: always a code refusal.
 NPM_LOCK_ERROR_RE = re.compile(
     r"(?:EUSAGE|EINTEGRITY|"
@@ -362,6 +373,11 @@ def env_positive_float(name, default):
     return value
 
 
+def base_compare_deadline(deadline, now):
+    """The shared comparison budget, with its own optional timeout but never beyond the overall deadline."""
+    return min(deadline, now + env_positive_float(BASE_COMPARE_TIMEOUT_ENV, DEFAULT_BASE_COMPARE_TIMEOUT))
+
+
 def env_nonneg_int(name, default):
     raw = os.environ.get(name)
     if raw is None or not raw.strip():
@@ -518,9 +534,10 @@ def _git_subcommand(args):
 
 def git(cwd, *args, timeout=DEFAULT_GIT_TIMEOUT, check=True):
     subcmd = _git_subcommand(args)
+    cmd = ["git", *NO_HOOKS, "-C", str(cwd), *args]
     try:
         code, stdout, stderr = run_bounded(
-            ["git", "-C", str(cwd), *args],
+            cmd,
             cwd=cwd,
             timeout=timeout,
             label=f"git {subcmd}",
@@ -528,7 +545,7 @@ def git(cwd, *args, timeout=DEFAULT_GIT_TIMEOUT, check=True):
         )
     except TimeoutError:
         raise VerifyError(f"merge verify: git {subcmd} timed out after {timeout:.0f}s") from None
-    result = subprocess.CompletedProcess(["git", "-C", str(cwd), *args], code, stdout, stderr)
+    result = subprocess.CompletedProcess(cmd, code, stdout, stderr)
     if check and code != 0:
         detail = (stderr or stdout).strip()
         raise VerifyError(f"merge verify: git {subcmd} failed: {detail}")
@@ -785,13 +802,13 @@ def resolve_web_cache_root(root, base_env):
 
 
 def resolve_host_go_paths(base_env, timeout=30):
-    """Resolve GOMODCACHE and GOPATH from the host environment or `go env` BEFORE isolating HOME."""
+    """Resolve Go paths and the host GOFLAGS before isolating HOME."""
     values = {}
-    for key in ("GOMODCACHE", "GOPATH", "GOROOT"):
+    for key in ("GOMODCACHE", "GOPATH", "GOROOT", "GOFLAGS"):
         val = (base_env.get(key) or "").strip()
         if val:
             values[key] = val
-    if "GOMODCACHE" in values and "GOPATH" in values:
+    if all(key in values for key in ("GOMODCACHE", "GOPATH", "GOFLAGS")):
         return values
     if shutil.which("go", path=base_env.get("PATH")) is None:
         return values
@@ -799,7 +816,7 @@ def resolve_host_go_paths(base_env, timeout=30):
     lookup_env["GOWORK"] = "off"
     try:
         code, stdout, _ = run_bounded(
-            ["go", "env", "-json", "GOMODCACHE", "GOPATH", "GOROOT"],
+            ["go", "env", "-json", "GOMODCACHE", "GOPATH", "GOROOT", "GOFLAGS"],
             cwd=Path.cwd(),
             timeout=timeout,
             env=lookup_env,
@@ -814,7 +831,7 @@ def resolve_host_go_paths(base_env, timeout=30):
         except ValueError:
             parsed = {}
         if isinstance(parsed, dict):
-            for key in ("GOMODCACHE", "GOPATH", "GOROOT"):
+            for key in ("GOMODCACHE", "GOPATH", "GOROOT", "GOFLAGS"):
                 if key not in values and isinstance(parsed.get(key), str) and parsed[key].strip():
                     values[key] = parsed[key].strip()
     return values
@@ -838,10 +855,69 @@ def resolve_host_npm_cache(root, base_env):
     return None
 
 
-def _controlled_goflags(base_env):
-    """Use controlled GOFLAGS with -trimpath (via server_test_env.with_trimpath when available)."""
+def _goflags_tokens(goflags):
+    """Split GOFLAGS like Go's quoted.Split; malformed quotes fall back to whitespace."""
+    try:
+        return shlex.split(goflags or "", posix=True)
+    except ValueError:
+        return (goflags or "").split()
+
+
+def _go_parallel_value(token, next_token=None):
+    match = re.fullmatch(r"-{1,2}p(?:=(.*))?", token)
+    if not match:
+        return None, False
+    raw = match.group(1)
+    separate = raw is None
+    if separate:
+        raw = next_token
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return None, separate
+    return (value if value > 0 else None), separate
+
+
+def _go_parallel_values(*flag_sets):
+    values = []
+    for flags in flag_sets:
+        tokens = _goflags_tokens(flags)
+        for i, token in enumerate(tokens):
+            value, _ = _go_parallel_value(token, tokens[i + 1] if i + 1 < len(tokens) else None)
+            if value is not None:
+                values.append(value)
+    return values
+
+
+def _with_go_parallel(goflags, limit):
+    """Replace every -p form, including a separate value, with one bounded token."""
+    tokens = _goflags_tokens(goflags)
+    kept = []
+    skip_next = False
+    for i, token in enumerate(tokens):
+        if skip_next:
+            skip_next = False
+            continue
+        if re.fullmatch(r"-{1,2}p(?:=.*)?", token):
+            if "=" not in token and i + 1 < len(tokens):
+                skip_next = True
+            continue
+        kept.append(token)
+    kept.append(f"-p={limit}")
+    return shlex.join(kept)
+
+
+def _controlled_goflags(base_env, host_goflags=""):
+    """Use controlled GOFLAGS with -trimpath and a bounded package parallelism.
+
+    The explicit merge-verify value, the process GOFLAGS and `go env GOFLAGS` may all carry -p. The smallest
+    positive value wins and no source can raise it above MAX_GO_PARALLEL, so a host's low-memory limit is never
+    silently discarded.
+    """
     explicit = (base_env.get(GOFLAGS_ENV) or "").strip()
     raw = explicit if explicit else "-gcflags=all=-dwarf=false -ldflags=-w"
+    limit = min([MAX_GO_PARALLEL] + _go_parallel_values(explicit, base_env.get("GOFLAGS"), host_goflags))
+    raw = _with_go_parallel(raw, limit)
     ste = _load_server_test_env()
     if ste is not None and hasattr(ste, "with_trimpath"):
         return ste.with_trimpath(raw)
@@ -852,10 +928,56 @@ def _controlled_goflags(base_env):
 
 
 def _goflags_for_vet(goflags):
-    """Strip -ldflags entries for `go vet` (which does not accept -ldflags in GOFLAGS)."""
-    kept = [tok for tok in goflags.split()
-            if tok.lstrip("-").split("=", 1)[0] != "ldflags"]
-    return " ".join(kept)
+    """Strip -ldflags entries for `go vet` while preserving quoted values and -p."""
+    tokens = _goflags_tokens(goflags)
+    kept = []
+    skip_next = False
+    for token in tokens:
+        if skip_next:
+            skip_next = False
+            continue
+        key = token.lstrip("-").split("=", 1)[0]
+        if key == "ldflags":
+            if "=" not in token:
+                skip_next = True
+            continue
+        kept.append(token)
+    return shlex.join(kept)
+
+
+def _truthy_env(value):
+    return (value or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def controlled_ci_host_reason(base_env):
+    """Return why this process is on a controlled CI host, or None outside one.
+
+    A scheduled gate ticket already supplies its own resource admission and is allowed through. The marker is
+    configurable and defaults to a generic system file; no machine-specific path belongs in this repository.
+    """
+    if (base_env.get(CI_SLOT_ENV) or "").strip() or (base_env.get("PERSONA_CI_TICKET") or "").strip():
+        return None
+    host = (base_env.get(CI_HOST_ENV) or "").strip()
+    if host and host.lower() not in {"0", "false", "no", "off"}:
+        return CI_HOST_ENV
+    marker = (base_env.get(CI_HOST_MARKER_ENV) or DEFAULT_CI_HOST_MARKER).strip()
+    if marker and os.path.isfile(marker):
+        return CI_HOST_MARKER_ENV
+    return None
+
+
+def enforce_controlled_ci_host(base_env):
+    """Refuse an unadmitted build/vet on a host that requires scheduled gate tickets."""
+    if _truthy_env(base_env.get(ALLOW_CI_HOST_ENV)):
+        return
+    reason = controlled_ci_host_reason(base_env)
+    if reason:
+        raise VerifyError(
+            "merge verify: refusing an uncontrolled Go/web build or typecheck on a controlled CI host "
+            f"({reason}); submit the work through the scheduled gate queue so memory admission and package "
+            "parallelism are enforced. For an attended recovery with the queue idle, set "
+            f"{ALLOW_CI_HOST_ENV}=1 for this invocation only."
+        )
 
 
 def _load_test_database_url(base_env):
@@ -920,7 +1042,7 @@ def build_sandbox_env(base_env, temp_dir, gocache_dir, go_paths, *, allow_proxy=
         "GOCACHE": str(gocache_dir),
         "GOTMPDIR": str(gotmp),
         "GOWORK": "off",
-        "GOFLAGS": _controlled_goflags(base_env),
+        "GOFLAGS": _controlled_goflags(base_env, go_paths.get("GOFLAGS", "")),
         "GOTOOLCHAIN": (base_env.get(GOTOOLCHAIN_ENV) or "local").strip() or "local",
     }
     if WINDOWS:
@@ -1268,13 +1390,81 @@ def _eval_go_build_expr(expr, target_os):
     return result
 
 
+def extension_declared_goos(mod_dir, mod_root):
+    """Return the Go targets from scripts/extensions/package.sh declarations, or None to retain Windows vet."""
+    if not isinstance(mod_dir, str) or "\\" in mod_dir:
+        return None
+    parts = PurePosixPath(mod_dir).parts
+    if any(p in ("", ".", "..", "/") for p in parts):
+        return None
+    if not ((len(parts) == 2 and parts[0] == "extensions") or
+            (len(parts) == 3 and parts[0] == "sdk" and parts[1] in ("examples", "templates"))):
+        return None
+
+    def unique_object(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate manifest key")
+        return obj
+
+    def reject_constant(value):
+        raise ValueError(f"invalid JSON constant: {value}")
+
+    manifest_path = Path(mod_root) / "persona-extension.json"
+    try:
+        if manifest_path.is_symlink() or not manifest_path.is_file():
+            return None
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"), object_pairs_hook=unique_object,
+                              parse_constant=reject_constant)
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(manifest, dict):
+        return None
+
+    maps = []
+    for key in ("runtime", "node"):
+        section = manifest.get(key)
+        if section is None:
+            continue
+        if not isinstance(section, dict):
+            return None
+        if "command" in section:
+            maps.append(section["command"])
+
+    contributes = manifest.get("contributes")
+    if contributes is not None and not isinstance(contributes, dict):
+        return None
+    skills = (contributes or {}).get("skills")
+    if skills is not None and not isinstance(skills, list):
+        return None
+    for skill in skills or []:
+        if not isinstance(skill, dict):
+            return None
+        programs = skill.get("programs")
+        if programs is not None:
+            if not isinstance(programs, dict):
+                return None
+            maps.extend(programs.values())
+
+    targets = set()
+    for commands in maps:
+        if not isinstance(commands, dict) or not commands:
+            return None
+        for platform_name, cmd_path in commands.items():
+            match = PLATFORM_RE.fullmatch(platform_name)
+            if not match or not isinstance(cmd_path, str) or not cmd_path.strip():
+                return None
+            targets.add(match.group(1))
+    return frozenset(targets) if targets else None
+
+
 def detect_cross_goos_targets(tree, mod_dir, go_paths):
     """Return {target_goos: sorted_rel_pkgs} for changed `.go` files targeting a non-host GOOS."""
     host = _host_goos()
     mod_prefix = "" if mod_dir == "." else mod_dir + "/"
     targets = {}
-    # Prefer darwin before windows for generic `!linux` constraints (POSIX-friendly), while `windows`/`!unix` picks windows.
-    candidates = [c for c in ("darwin", "windows", "linux") if c != host]
+    # Prefer a POSIX target for !darwin and !linux. Windows and !unix still select Windows.
+    candidates = [c for c in ("darwin", "linux", "windows") if c != host]
     for rel_path in go_paths:
         if not rel_path.endswith(".go"):
             continue
@@ -1421,7 +1611,7 @@ def select_packages_to_test(
     return selected, heavy_direct, notes
 
 
-_VET_GROUP_TOP_DIRS = frozenset({"internal", "cmd", "plugins", "scripts"})
+_VET_GROUP_TOP_DIRS = frozenset({"internal", "cmd", "scripts"})
 
 
 def select_windows_vet_patterns(
@@ -1437,7 +1627,7 @@ def select_windows_vet_patterns(
 ):
     """Compute (whole_module, group_prefixes, exact_pkgs) for `GOOS=windows GOARCH=amd64 go vet` (P2-3 / V3).
 
-    Matches scripts/ci/check_fast_map.py `_vet_group` (<top>/<name> for `{internal,cmd,plugins,scripts}/<name>`,
+    Matches scripts/ci/check_fast_map.py `_vet_group` (<top>/<name> for `{internal,cmd,scripts}/<name>`,
     `.` whole-module for other paths in the module) and also includes direct importers of API-changed packages
     and any explicitly detected Windows-specific changed packages.
     """
@@ -1979,7 +2169,7 @@ def _compare_light_failures_on_base(
     if len(grouped) > MAX_BASE_COMPARE_PACKAGES or total_tests > MAX_BASE_COMPARE_TESTS:
         return BaseComparison()
 
-    compare_deadline = min(deadline, time.monotonic() + DEFAULT_BASE_COMPARE_TIMEOUT)
+    compare_deadline = base_compare_deadline(deadline, time.monotonic())
     mod_root = Path(tree) if mod_dir == "." else Path(tree) / mod_dir
 
     cache_dir = state_root_dir(root) / "base-failures"
@@ -1997,7 +2187,7 @@ def _compare_light_failures_on_base(
         if remaining <= 0:
             raise VerifyError(
                 f"merge verify: base comparison in {mod_dir} timed out before worktree add; merge refused "
-                f"(adjust {TOTAL_TIMEOUT_ENV} or set {SKIP_ENV}=1)"
+                f"(adjust {BASE_COMPARE_TIMEOUT_ENV}/{TOTAL_TIMEOUT_ENV} or set {SKIP_ENV}=1)"
             )
         bt = Path(temp_dir) / "base-tree"
         git(root, "worktree", "add", "-q", "--detach", str(bt), base_sha,
@@ -2012,7 +2202,7 @@ def _compare_light_failures_on_base(
         if budget <= 0:
             raise VerifyError(
                 f"merge verify: {label} timed out (base comparison budget exhausted); merge refused "
-                f"(adjust {TOTAL_TIMEOUT_ENV} or set {SKIP_ENV}=1)"
+                f"(adjust {BASE_COMPARE_TIMEOUT_ENV}/{TOTAL_TIMEOUT_ENV} or set {SKIP_ENV}=1)"
             )
         go_timeout_s = max(1, int(budget) - 5) if budget > 10 else max(1, int(budget))
         cmd = ["go", "test", "-count=1", f"-timeout={go_timeout_s}s"]
@@ -2029,14 +2219,14 @@ def _compare_light_failures_on_base(
         except TimeoutError:
             raise VerifyError(
                 f"merge verify: {label} timed out after {budget:.0f}s; merge refused "
-                f"(adjust {TOTAL_TIMEOUT_ENV} or set {SKIP_ENV}=1)"
+                f"(adjust {BASE_COMPARE_TIMEOUT_ENV}/{TOTAL_TIMEOUT_ENV} or set {SKIP_ENV}=1)"
             ) from None
         parsed = gfc.GoTestJSONRun(raw_out) if json_output else None
         text = parsed.text if parsed is not None else raw_out
         if code != 0 and gfc.is_timeout_panic(parsed.failure_text() if parsed is not None else raw_out):
             raise VerifyError(
                 f"merge verify: {label} hit internal -timeout panic; merge refused "
-                f"(adjust {TOTAL_TIMEOUT_ENV} or set {SKIP_ENV}=1)"
+                f"(adjust {BASE_COMPARE_TIMEOUT_ENV}/{TOTAL_TIMEOUT_ENV} or set {SKIP_ENV}=1)"
             )
         return code, text, parsed
 
@@ -2489,17 +2679,25 @@ def verify_go(
                 f"passed ({time.monotonic() - started:.1f}s)")
 
         if _host_goos() != "windows":
-            whole_mod, win_groups, win_exact = select_windows_vet_patterns(
-                mod_dir, go_paths, mod_direct, mod_api, cross_module_api_imports,
-                dir_to_import, import_to_rel, reverse_importers,
-                explicit_windows_pkgs=explicit_win_pkgs,
-            )
-            remaining = deadline - time.monotonic()
-            win_api_imports = {dir_to_import[p] for p in mod_api if p in dir_to_import} | cross_module_api_imports
-            win_targets, win_skip_note = _resolve_windows_vet_targets(
-                mod_dir, mod_root, vet_env, whole_mod, win_groups, win_exact,
-                timeout=min(build_timeout, remaining), api_imports=win_api_imports, api_rel_pkgs=mod_api,
-            )
+            declared_goos = extension_declared_goos(mod_dir, mod_root)
+            run_module_windows_vet = declared_goos is None or "windows" in declared_goos
+            win_skip_note = None
+            if run_module_windows_vet:
+                whole_mod, win_groups, win_exact = select_windows_vet_patterns(
+                    mod_dir, go_paths, mod_direct, mod_api, cross_module_api_imports,
+                    dir_to_import, import_to_rel, reverse_importers,
+                    explicit_windows_pkgs=explicit_win_pkgs,
+                )
+                remaining = deadline - time.monotonic()
+                win_api_imports = {dir_to_import[p] for p in mod_api if p in dir_to_import} | cross_module_api_imports
+                win_targets, win_skip_note = _resolve_windows_vet_targets(
+                    mod_dir, mod_root, vet_env, whole_mod, win_groups, win_exact,
+                    timeout=min(build_timeout, remaining), api_imports=win_api_imports, api_rel_pkgs=mod_api,
+                )
+            else:
+                out(f"merge verify: module-wide GOOS=windows go vet skipped in {mod_dir}: "
+                    f"persona-extension.json targets only {', '.join(sorted(declared_goos))}")
+                win_targets = list(explicit_win_pkgs)
             if win_skip_note:
                 out(f"merge verify: {win_skip_note}")
             elif win_targets:
@@ -3260,6 +3458,8 @@ def check(root, base, head, out=print):
     test_timeout = env_positive_float(TEST_TIMEOUT_ENV, DEFAULT_TEST_TIMEOUT)
     web_timeout = env_positive_float(WEB_TIMEOUT_ENV, DEFAULT_WEB_TIMEOUT)
     total_timeout = env_positive_float(TOTAL_TIMEOUT_ENV, DEFAULT_TOTAL_TIMEOUT)
+    # Validate the comparison budget at startup too, before builds or test work begin.
+    env_positive_float(BASE_COMPARE_TIMEOUT_ENV, DEFAULT_BASE_COMPARE_TIMEOUT)
     max_per_pkg = env_nonneg_int(MAX_IMPORTERS_ENV, DEFAULT_MAX_REVERSE_IMPORTERS)
     max_total = env_nonneg_int(MAX_TOTAL_IMPORTERS_ENV, DEFAULT_MAX_TOTAL_IMPORTERS)
 
@@ -3289,6 +3489,9 @@ def check(root, base, head, out=print):
     if not go_paths and not web_paths:
         out("merge verify: the PR changes no Go or web files; skipped")
         return
+    # Documentation-only changes never build. Gate this only after deciding verification is needed, so a controlled
+    # host does not refuse a PR that has nothing to compile or typecheck.
+    enforce_controlled_ci_host(base_env)
 
     temp_dir = None
     worktrees_to_clean = []

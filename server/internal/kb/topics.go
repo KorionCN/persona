@@ -12,6 +12,7 @@ package kb
 //   - summary.md: the points as Markdown, written from points.json after every change (what search and the assistant read).
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"slices"
@@ -67,6 +68,10 @@ type Topic struct {
 	SummaryOrigin string    `json:"summary_origin,omitempty"`
 	Created       time.Time `json:"created"`
 	Updated       time.Time `json:"updated"`
+	// Waiting and WaitingSince: how many candidates wait for the merge, and since when the oldest of them has (the
+	// merge's batch rule, pacing.go). Zero on a topic written before them: its candidates are merged as before.
+	Waiting      int       `json:"waiting,omitempty"`
+	WaitingSince time.Time `json:"waiting_since,omitempty"`
 	Tagging
 }
 
@@ -88,8 +93,24 @@ func (s *Store) Topic(slug string) (*Topic, bool) {
 }
 
 func (s *Store) Topics() []*Topic {
+	out, _ := s.TopicsContext(context.Background())
+	return out
+}
+
+// TopicsContext lists topics with cancellation between metadata files.
+func (s *Store) TopicsContext(ctx context.Context) ([]*Topic, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	ids, _ := s.entityIDs(KindTopic)
 	var out []*Topic
-	for _, id := range s.IDs(KindTopic) {
+	for _, id := range ids {
+		if err := ctx.Err(); err != nil {
+			return out, err
+		}
 		if strings.HasPrefix(id, ".") { // the organizing log (topic_organize_log.go) is no topic; SafeID would read ".organize" as "organize"
 			continue
 		}
@@ -97,7 +118,7 @@ func (s *Store) Topics() []*Topic {
 			out = append(out, t)
 		}
 	}
-	return out
+	return out, nil
 }
 
 // topicFile reads a topic's points.json (empty when it has none yet). Callers hold topicMu.
@@ -131,12 +152,20 @@ func (s *Store) writeTopic(t *Topic, f topicFile, now time.Time) error {
 	if err := writeFile(s.path(KindTopic, t.Slug, topicPointsFile), append(raw, '\n')); err != nil {
 		return err
 	}
-	if err := s.writeTopicSummary(t, f.Points); err != nil {
+	if err := s.saveTopicSummary(t, f.Points); err != nil {
 		return err
 	}
 	t.Points = len(f.Points)
 	t.Projects, t.Chats = topicLinks(f.Points)
 	t.Dirty = len(f.Pending) > 0
+	// The oldest candidate's time stays while any wait: a merge that takes the oldest batch leaves newer ones, so the
+	// rest is merged at the oldest's wait at the latest, never later.
+	switch t.Waiting = len(f.Pending); {
+	case t.Waiting == 0:
+		t.WaitingSince = time.Time{}
+	case t.WaitingSince.IsZero():
+		t.WaitingSince = now
+	}
 	t.SummaryOrigin = OriginAgent
 	t.Updated = now
 	if t.Created.IsZero() {
@@ -147,17 +176,30 @@ func (s *Store) writeTopic(t *Topic, f topicFile, now time.Time) error {
 			t.Importance, t.Relevance, t.TaggedAt = imp, rel, now
 		}
 	}
-	return s.putEntity(KindTopic, t.Slug, t, &t.Tagging, false)
+	if err := s.putEntity(KindTopic, t.Slug, t, &t.Tagging, false); err != nil {
+		return err
+	}
+	return s.publishPrivateSummary(KindTopic, t.Slug)
 }
 
 // writeTopicSummary writes summary.md from the points when it changes.
 func (s *Store) writeTopicSummary(t *Topic, points []TopicPoint) error {
+	if err := s.saveTopicSummary(t, points); err != nil {
+		return err
+	}
+	return s.publishPrivateSummary(KindTopic, t.Slug)
+}
+
+func (s *Store) saveTopicSummary(t *Topic, points []TopicPoint) error {
 	path := s.path(KindTopic, t.Slug, "summary.md")
 	next := topicSummary(t, points)
 	if old, _ := os.ReadFile(path); string(old) == next {
 		return nil
 	}
-	if err := writeFile(path, []byte(next)); err != nil {
+	s.metaMu.Lock()
+	err := writeFile(path, []byte(next))
+	s.metaMu.Unlock()
+	if err != nil {
 		return err
 	}
 	s.notify(KindTopic, t.Slug, "summary")
@@ -340,26 +382,41 @@ func mergeSources(into []TopicSource, from ...TopicSource) []TopicSource {
 
 // topicEntry is a topic as lists show it: Extra is how many points it holds.
 func topicEntry(t *Topic) Entry {
-	return Entry{Kind: KindTopic, ID: t.Slug, Name: t.Name, OneLine: t.Note, Importance: t.Importance, Relevance: t.Relevance,
+	en := Entry{Kind: KindTopic, ID: t.Slug, Name: t.Name, OneLine: t.Note, Importance: t.Importance, Relevance: t.Relevance,
 		Tags: t.Tags, Updated: t.Updated, Extra: strconv.Itoa(t.Points)}
+	sens, cat := SensitivityOfTagging(t.Tagging)
+	applyEntrySensitivity(&en, sens, cat)
+	return en
 }
 
 // listTopics are the topics that hold points, those with the most first (they have no importance of their own).
 func (e *Engine) listTopics(has func([]string) bool) []Entry {
-	var topics []*Topic
-	for _, t := range e.Store.Topics() {
+	out, _ := e.listTopicsContext(context.Background(), has)
+	return out
+}
+
+func (e *Engine) listTopicsContext(ctx context.Context, has func([]string) bool) ([]Entry, error) {
+	topics, err := e.Store.TopicsContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var kept []*Topic
+	for _, t := range topics {
 		if t.Points > 0 && has(t.Tags) {
-			topics = append(topics, t)
+			kept = append(kept, t)
 		}
 	}
-	sort.SliceStable(topics, func(i, j int) bool {
-		if topics[i].Points != topics[j].Points {
-			return topics[i].Points > topics[j].Points
+	sort.SliceStable(kept, func(i, j int) bool {
+		if kept[i].Points != kept[j].Points {
+			return kept[i].Points > kept[j].Points
 		}
-		return topics[i].Updated.After(topics[j].Updated)
+		return kept[i].Updated.After(kept[j].Updated)
 	})
-	out := make([]Entry, 0, len(topics))
-	for _, t := range topics {
+	out := make([]Entry, 0, len(kept))
+	for _, t := range kept {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		entry := topicEntry(t)
 		if entry.Importance == "" && entry.Relevance == 0 && !t.Locked {
 			if imp, rel, ok := e.Store.deriveTopicTagging(t); ok {
@@ -368,7 +425,7 @@ func (e *Engine) listTopics(has func([]string) bool) []Entry {
 		}
 		out = append(out, entry)
 	}
-	return out
+	return out, nil
 }
 
 // forgetTopicSources takes deleted sources out of the knowledge points: the forgotten chats, and the timelines of the
@@ -378,6 +435,10 @@ func (e *Engine) listTopics(has func([]string) bool) []Entry {
 // a group (topic_organize_group.go), which stays with nothing in it; the slug of a topic removed is returned so its
 // index row goes too. Callers hold neither topicMu nor metaMu.
 func (e *Engine) forgetTopicSources(chats, projects []string, unindex func(string, []string) error) ([]string, error) {
+	return e.forgetTopicSourcesWithPurge(chats, projects, unindex, false)
+}
+
+func (e *Engine) forgetTopicSourcesWithPurge(chats, projects []string, unindex func(string, []string) error, purge bool) ([]string, error) {
 	if len(chats) == 0 && len(projects) == 0 {
 		return nil, nil
 	}
@@ -387,6 +448,7 @@ func (e *Engine) forgetTopicSources(chats, projects []string, unindex func(strin
 	gone := func(src TopicSource) bool {
 		return src.Kind == KindChat && slices.Contains(chats, src.ID) || src.Kind == KindProject && slices.Contains(projects, src.ID)
 	}
+	reset := map[TopicSource]bool{}
 	strip := func(list []TopicPoint) ([]TopicPoint, bool) {
 		changed := false
 		var out []TopicPoint
@@ -394,6 +456,14 @@ func (e *Engine) forgetTopicSources(chats, projects []string, unindex func(strin
 			kept := slices.DeleteFunc(slices.Clone(p.Sources), gone)
 			if len(kept) != len(p.Sources) {
 				changed = true
+				if purge {
+					// The text of a merged point can contain claims
+					// from either source. Redistill the surviving ones.
+					for _, src := range kept {
+						reset[src] = true
+					}
+					continue
+				}
 			}
 			if len(kept) > 0 {
 				p.Sources = kept
@@ -415,6 +485,20 @@ func (e *Engine) forgetTopicSources(chats, projects []string, unindex func(strin
 		if !a && !b {
 			continue
 		}
+		for src := range reset {
+			if err := s.putTopicMark(src.Kind, src.ID, topicMark{}); err != nil {
+				return removed, err
+			}
+		}
+		clear(reset)
+		if purge && !taggingFieldLocked(&t.Tagging, "note") {
+			t.Note = ""
+		}
+		if purge && unindex != nil {
+			if err := unindex(KindTopic, []string{t.Slug}); err != nil {
+				return removed, err
+			}
+		}
 		if len(f.Points) == 0 && len(f.Pending) == 0 {
 			if heldBy(&t.Tagging, groupField) != "" { // a group stays with nothing in it: topics sit under it (topic_organize_group.go)
 				if err := s.writeTopic(t, f, now); err != nil {
@@ -428,6 +512,9 @@ func (e *Engine) forgetTopicSources(chats, projects []string, unindex func(strin
 				}
 			}
 			if err := os.RemoveAll(s.path(KindTopic, t.Slug)); err != nil {
+				return removed, err
+			}
+			if err := s.publishPrivateSummary(KindTopic, t.Slug); err != nil {
 				return removed, err
 			}
 			removed = append(removed, t.Slug)

@@ -1,14 +1,16 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
 	"context"
 	"encoding/json"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -28,17 +30,14 @@ func TestCodexAssistantAliasDeliversNativeEffort(t *testing.T) {
 			probedLaunchers(t, map[string]string{"cx_test": "codex"})
 			withFakeHub(t, n)
 			cwd := t.TempDir()
-			p, c, f := newFakeCodex(t, n, cwd)
+			execution := modelExecution{Effort: tc.configured, UseEffort: true, Fingerprint: "configured-effort"}
+			p, c, f := newFakeCodex(t, n, cwd, startedToRun(n, execution))
 			f.results["thread/start"] = map[string]any{"thread": map[string]any{"id": testThread}, "model": "example"}
 			f.results["turn/start"] = map[string]any{"turn": map[string]any{"id": "turn-1", "status": "inProgress"}}
-			if err := c.start(context.Background(), "", cwd, false); err != nil {
+			if err := n.openAssistantCodex(context.Background(), c, "", cwd, false); err != nil {
 				t.Fatal(err)
 			}
-			execution := modelExecution{Effort: tc.configured, UseEffort: true, Fingerprint: "configured-effort"}
-			p.model = execution
-			p.cmd = &exec.Cmd{}
-			p.fingerprint = n.executionFingerprint("cx_test", p.model)
-			n.spare = p
+			n.processes.KeepSpare(p)
 			id, err := n.assistantSend(context.Background(), "", cwd, "cx_test", "hello", nil, proto.ModeBypass, tc.explicit,
 				execution)
 			if err != nil || id != testThread {
@@ -62,9 +61,7 @@ func TestCodexAssistantAliasDeliversNativeEffort(t *testing.T) {
 				t.Fatal(err)
 			}
 			waitFor(t, "first turn completed", func() bool {
-				p.mu.Lock()
-				defer p.mu.Unlock()
-				return !p.busy && c.turn() == ""
+				return !p.Turning() && c.Turn() == ""
 			})
 			// A follow-up inherits both the custom launcher and effort from the saved conversation.
 			if id, err := n.assistantSend(context.Background(), testThread, cwd, "", "Continue", nil, "", ""); err != nil || id != testThread {
@@ -117,12 +114,12 @@ func TestCodexAssistantAliasColdSpawnAndWarmAcceptUltra(t *testing.T) {
 			withFakeHub(t, n)
 			cwd := t.TempDir()
 			execution := modelExecution{Effort: "ultra", UseEffort: true, Fingerprint: "configured-effort"}
-			var p *assistantProc
+			var p *nodeassistant.Process
 			var err error
 			if warm {
 				err = n.assistantWarm(cwd, "cx_test", execution)
 				n.mu.Lock()
-				p = n.spare
+				p = n.processes.Spare()
 				n.mu.Unlock()
 			} else {
 				p, err = n.spawnCodexWithMode("", cwd, "cx_test", false, false, proto.ModeBypass, execution)
@@ -130,9 +127,9 @@ func TestCodexAssistantAliasColdSpawnAndWarmAcceptUltra(t *testing.T) {
 			if err != nil || p == nil {
 				t.Fatalf("spawn: %v, process %v", err, p != nil)
 			}
-			t.Cleanup(p.stop)
-			if p.agent != "codex" || p.model.Effort != "ultra" || p.id != testThread {
-				t.Fatalf("native process: agent=%q effort=%q id=%q", p.agent, p.model.Effort, p.id)
+			t.Cleanup(p.Stop)
+			if p.StartedWith().Agent != "codex" || nowOf(p).Model.Effort != "ultra" || p.ID() != testThread {
+				t.Fatalf("native process: agent=%q effort=%q id=%q", p.StartedWith().Agent, nowOf(p).Model.Effort, p.ID())
 			}
 		})
 	}
@@ -160,17 +157,14 @@ func TestCodexAssistantSetModesAcceptsMinimalAndUltra(t *testing.T) {
 	if err := os.MkdirAll(cwd, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	p, c, f := newFakeCodex(t, n, cwd)
+	execution := modelExecution{Effort: "high", UseEffort: true, Fingerprint: "configured-effort"}
+	p, c, f := newFakeCodex(t, n, cwd, startedToRun(n, execution))
 	f.results["thread/start"] = map[string]any{"thread": map[string]any{"id": testThread}, "model": "example"}
 	f.results["turn/start"] = map[string]any{"turn": map[string]any{"id": "turn-1", "status": "inProgress"}}
-	if err := c.start(context.Background(), "", cwd, false); err != nil {
+	if err := n.openAssistantCodex(context.Background(), c, "", cwd, false); err != nil {
 		t.Fatal(err)
 	}
-	execution := modelExecution{Effort: "high", UseEffort: true, Fingerprint: "configured-effort"}
-	p.model = execution
-	p.cmd = &exec.Cmd{}
-	p.fingerprint = n.executionFingerprint("cx_test", p.model)
-	n.spare = p
+	n.processes.KeepSpare(p)
 	id, err := n.assistantSend(context.Background(), "", cwd, "cx_test", "hello", nil, proto.ModeBypass, "high", execution)
 	if err != nil || id != testThread {
 		t.Fatalf("start: id %q err %v", id, err)
@@ -183,9 +177,7 @@ func TestCodexAssistantSetModesAcceptsMinimalAndUltra(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitFor(t, turnID+" completed", func() bool {
-			p.mu.Lock()
-			defer p.mu.Unlock()
-			return !p.busy && c.turn() == ""
+			return !p.Turning() && c.Turn() == ""
 		})
 	}
 	finishTurn("turn-1")
@@ -270,87 +262,5 @@ func TestStoppedAssistantSetModesUpdatesModelEffort(t *testing.T) {
 	}
 	if st, _ := n.state.get(claudeID); st.AppEffort != "high" || st.ModelEffort != "high" {
 		t.Fatalf("stopped Claude assistant after setModes(high): AppEffort=%q ModelEffort=%q", st.AppEffort, st.ModelEffort)
-	}
-}
-
-func TestTraeAssistantSetModesAcceptsMinimalAndUltraWhenLiveAndStopped(t *testing.T) {
-	n := codexTestNode(t)
-	withFakeHub(t, n)
-	cwd := filepath.Join(n.dir, "assistant")
-	if err := os.MkdirAll(cwd, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	p, c, f := newFakeCodex(t, n, cwd)
-	p.agent = traexAgent
-	p.launcher = traexAgent
-	p.id = testThread
-	p.cmd = &exec.Cmd{}
-	p.model = modelExecution{Effort: "high", UseEffort: true, Fingerprint: "trae-fp"}
-	p.fingerprint = n.executionFingerprint(traexAgent, p.model)
-	wantApproval, _ := codexPolicy(proto.ModeDefault)
-	f.results["thread/start"] = map[string]any{
-		"thread":         map[string]any{"id": testThread},
-		"model":          "example",
-		"approvalPolicy": wantApproval,
-		"sandbox":        codexSandboxPolicy(proto.ModeDefault, ""),
-	}
-	if err := c.start(context.Background(), "", cwd, false); err != nil {
-		t.Fatal(err)
-	}
-	n.mu.Lock()
-	n.processes.Register(testThread, "", p)
-	n.mu.Unlock()
-	n.state.put(testThread, sessionState{
-		Launcher:         traexAgent,
-		Cwd:              cwd,
-		ModelEffort:      "high",
-		ModelFingerprint: "trae-fp",
-		AppEffort:        "high",
-		OriginKnown:      true,
-	})
-
-	for i, want := range []string{"ultra", "minimal"} {
-		if err := n.setModes(context.Background(), testThread, "", want); err != nil {
-			t.Fatalf("live TRAE setModes(%q): %v", want, err)
-		}
-		if st, _ := n.state.get(testThread); st.AppEffort != want || st.ModelEffort != want {
-			t.Fatalf("after live TRAE setModes(%q): AppEffort=%q ModelEffort=%q", want, st.AppEffort, st.ModelEffort)
-		}
-		turnID := "trae-turn-" + string(rune('1'+i))
-		f.mu.Lock()
-		f.results["turn/start"] = map[string]any{"turn": map[string]any{"id": turnID, "status": "inProgress"}}
-		f.mu.Unlock()
-		if err := c.deliver(context.Background(), "", "next "+want, nil); err != nil {
-			t.Fatalf("live TRAE deliver %q: %v", want, err)
-		}
-		turns := f.sent("turn/start")
-		var turn map[string]any
-		if err := json.Unmarshal(turns[len(turns)-1].Params, &turn); err != nil {
-			t.Fatal(err)
-		}
-		if turn["effort"] != want {
-			t.Fatalf("live TRAE turn/start effort after setModes(%q) = %v, want %q", want, turn["effort"], want)
-		}
-		if err := f.push(map[string]any{"method": "turn/completed", "params": map[string]any{
-			"threadId": testThread, "turn": map[string]any{"id": turnID, "status": "completed"},
-		}}); err != nil {
-			t.Fatal(err)
-		}
-		waitFor(t, turnID+" completed", func() bool { return c.turn() == "" })
-	}
-
-	if err := n.setModes(context.Background(), testThread, "", "made-up"); err == nil || refusalCode(err) != "bad_request" {
-		t.Fatalf("unknown effort on live TRAE assistant: %v, want bad_request", err)
-	}
-
-	// Stopped TRAE assistant keeps the same behavior.
-	n.mu.Lock()
-	n.processes.Forget(testThread, "", n.processes.Session(testThread))
-	n.mu.Unlock()
-	if err := n.setModes(context.Background(), testThread, "", "ultra"); err != nil {
-		t.Fatalf("stopped TRAE setModes(ultra): %v", err)
-	}
-	if st, _ := n.state.get(testThread); st.AppEffort != "ultra" || st.ModelEffort != "ultra" {
-		t.Fatalf("after stopped TRAE setModes(ultra): AppEffort=%q ModelEffort=%q", st.AppEffort, st.ModelEffort)
 	}
 }

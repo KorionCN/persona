@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,19 +14,61 @@ import (
 
 	"github.com/nwverse/persona/server/internal/hub"
 	"github.com/nwverse/persona/server/internal/hubedge"
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/update"
 )
 
-// exitNoEdge: nothing to switch on (no edge answers, or one older than this binary's protocol): the caller restarts
-// the hub's service instead (scripts/deploy/hub-systemd.sh).
+// exitNoEdge: nothing to switch on (no edge answers, one older than this binary's protocol, or an edge predating a
+// requested switch override): the caller restarts the hub's service instead (scripts/deploy/hub-systemd.sh).
 const exitNoEdge = 3
+
+type exitNoEdgeError struct{ msg string }
+
+func (e exitNoEdgeError) Error() string { return e.msg }
 
 // runHubSwitch is `personad hub switch`: the running edge starts a binary next to the hub serving and switches to it
 // once it is up (docs/operations/hub-restart.md "Blue-green switching: the hub's edge"). One line per phase, then one with the outcome.
-func runHubSwitch(args []string) error {
-	return runHubSwitchWith(args, hub.SyncLocalNode)
+func runHubSwitch(args []string, build update.Build) error {
+	err := runHubSwitchWith(args, switchNodeSync(build, os.Stderr, hub.SyncLocalNode))
+	var ne exitNoEdgeError
+	if errors.As(err, &ne) {
+		fmt.Println(ne)
+		os.Exit(exitNoEdge)
+	}
+	return err
 }
 
-func runHubSwitchWith(args []string, syncNode func(context.Context, string, int64) error) error {
+func switchNodeSync(build update.Build, out io.Writer, notify func(context.Context, update.Build) error) func(context.Context, string, string, int64) error {
+	deferred := func() error {
+		fmt.Fprintln(out, i18n.T(i18n.Terminal(), "hub-cli.switch_node_deferred"))
+		return nil
+	}
+	return func(ctx context.Context, binary, version string, number int64) error {
+		// The edge reports no channel. Only the deploy that switched to this
+		// very executable knows it. Otherwise let the serving Hub's watcher sync.
+		if binary == "" || version != build.Version || number != build.Number {
+			return deferred()
+		}
+		self, err := os.Executable()
+		if err != nil {
+			return err
+		}
+		current, err := os.Stat(self)
+		if err != nil {
+			return err
+		}
+		target, err := os.Stat(binary)
+		if err != nil {
+			return err
+		}
+		if !os.SameFile(current, target) {
+			return deferred()
+		}
+		return notify(ctx, build)
+	}
+}
+
+func runHubSwitchWith(args []string, syncNode func(context.Context, string, string, int64) error) error {
 	fs := flag.NewFlagSet("hub switch", flag.ContinueOnError)
 	binary := fs.String("binary", "", "the binary to switch to (default: the program the hub runs now; with nothing serving, personad)")
 	prev := fs.String("prev", "", "the binary to go back to if the new one fails while taking over")
@@ -34,6 +77,7 @@ func runHubSwitchWith(args []string, syncNode func(context.Context, string, int6
 	unhold := fs.Bool("unhold", false, "resume routing to the active slot if an external switch aborts before stop")
 	status := fs.Bool("status", false, "only say what serves now")
 	hubOnly := fs.Bool("hub-only", false, "skip the local resident node's idle reload")
+	allowClientIncompat := fs.Bool("allow-client-incompat", false, "allow switching even when registered devices run apps too old for this build")
 	within := fs.Duration("timeout", 8*time.Minute, "give up waiting after this long (the edge finishes the switch by itself)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -67,13 +111,12 @@ func runHubSwitchWith(args []string, syncNode func(context.Context, string, int6
 			return err
 		}
 	}
-	if *to != "" && (*binary != "" || *prev != "") {
-		return errors.New("hub switch --to cannot be combined with --binary or --prev")
+	if *to != "" && (*binary != "" || *prev != "" || *allowClientIncompat) {
+		return errors.New("hub switch --to cannot be combined with --binary, --prev or --allow-client-incompat")
 	}
 	st, err := hubedge.Status(hub.ControlPath())
 	if err != nil {
-		fmt.Printf("hub switch: no edge here (%v)\n", err)
-		os.Exit(exitNoEdge)
+		return exitNoEdgeError{fmt.Sprintf("hub switch: no edge here (%v)", err)}
 	}
 	if *status {
 		if st.Slot == "" && st.ExternalSlots {
@@ -87,8 +130,7 @@ func runHubSwitchWith(args []string, syncNode func(context.Context, string, int6
 		return nil
 	}
 	if st.Proto < hubedge.Proto {
-		fmt.Printf("hub switch: the edge speaks protocol %d, this binary %d: restart the hub's service instead\n", st.Proto, hubedge.Proto)
-		os.Exit(exitNoEdge)
+		return exitNoEdgeError{fmt.Sprintf("hub switch: the edge speaks protocol %d, this binary %d: restart the hub's service instead", st.Proto, hubedge.Proto)}
 	}
 	if *hold {
 		done, err := hubedge.Hold(hub.ControlPath())
@@ -115,7 +157,7 @@ func runHubSwitchWith(args []string, syncNode func(context.Context, string, int6
 		if !*hubOnly {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 			defer cancel()
-			if err := syncNode(ctx, done.Version, done.Build); err != nil {
+			if err := syncNode(ctx, "", done.Version, done.Build); err != nil {
 				fmt.Fprintf(os.Stderr, "hub switch: local node reload: %v\n", err)
 			}
 		}
@@ -137,10 +179,13 @@ func runHubSwitchWith(args []string, syncNode func(context.Context, string, int6
 			*p = abs
 		}
 	}
-	if err := hub.AdmitDirectSwitch(context.Background(), *binary); err != nil {
+	if err := hub.AdmitDirectSwitch(context.Background(), *binary, *allowClientIncompat); err != nil {
 		return fmt.Errorf("hub switch: %w", err)
 	}
-	done, err := hubedge.Switch(hub.ControlPath(), *binary, *prev, *within, func(phase string) { fmt.Printf("hub switch: %s\n", phase) })
+	if *allowClientIncompat && st.RecoveryGate && !st.ClientCompatOverride {
+		return exitNoEdgeError{"hub switch: the running edge predates --allow-client-incompat: restart the hub's service instead"}
+	}
+	done, err := hubedge.SwitchDeploy(hub.ControlPath(), *binary, *prev, *allowClientIncompat, *within, func(phase string) { fmt.Printf("hub switch: %s\n", phase) })
 	if err != nil {
 		return fmt.Errorf("hub switch: %w (serving: %s, build %d)", err, done.Version, done.Build)
 	}
@@ -148,7 +193,7 @@ func runHubSwitchWith(args []string, syncNode func(context.Context, string, int6
 	if !*hubOnly {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		if err := syncNode(ctx, done.Version, done.Build); err != nil {
+		if err := syncNode(ctx, *binary, done.Version, done.Build); err != nil {
 			fmt.Fprintf(os.Stderr, "hub switch: local node reload: %v\n", err)
 		}
 	}

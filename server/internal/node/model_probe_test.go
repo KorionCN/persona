@@ -1,3 +1,5 @@
+//go:build !node_shard || node_runtime
+
 package node
 
 import (
@@ -6,9 +8,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
 )
 
 func TestModelProbeVerifiesForwardingAfterEnvironmentUnset(t *testing.T) {
@@ -40,16 +44,9 @@ fixed_both() { command claude --model requested-model --model fixed-model "$@" }
 		if !ok {
 			t.Fatal("probe did not run")
 		}
-		if err := forwardedModel(probe, "requested-model"); (err == nil) != tc.valid {
+		if err := modelswitch.ForwardedModel(probe.Agent, probe.Args, "requested-model"); (err == nil) != tc.valid {
 			t.Fatalf("%s: %+v %v", tc.name, probe.Args, err)
 		}
-	}
-}
-
-func TestManagedModelOverrideRemovesDuplicateFlags(t *testing.T) {
-	got := withoutModelArgs([]string{"--model=old", "--verbose", "--model", "old", "--permission-mode", "acceptEdits"})
-	if !slices.Equal(got, []string{"--verbose", "--permission-mode", "acceptEdits"}) {
-		t.Fatalf("%v", got)
 	}
 }
 
@@ -81,13 +78,13 @@ func TestModelCheckOfALauncherThroughAScript(t *testing.T) {
 	home := scriptLauncherHome(t)
 	n, _ := testNode(t)
 	n.home = home
-	if _, err := n.launcherProbe(context.Background(), "scriptcc"); !errors.Is(err, errProbeUnseen) {
+	if _, err := n.launcherProbe(context.Background(), "scriptcc"); !errors.Is(err, usagequota.ErrProbeUnseen) {
 		t.Fatalf("probe: %v", err)
 	}
 	if agent, err := n.launcherModelCheck(context.Background(), "scriptcc", "m-1"); err == nil || agent != "" || !strings.Contains(err.Error(), "probe did not answer") {
 		t.Fatalf("check: %q %v", agent, err)
 	}
-	if d := n.launcherProbeCached(context.Background(), "scriptcc"); d.Agent != "claude" || !strings.Contains(d.Error, "看不出") {
+	if d, _ := n.launcherProbeCached(context.Background(), "scriptcc"); d.Agent != "claude" || !strings.Contains(d.Error, "看不出") {
 		t.Fatalf("page %+v", d)
 	}
 	if _, err := n.launcherModelCheck(context.Background(), "fixedcc", "m-1"); err == nil || !strings.Contains(err.Error(), "固定了模型") {

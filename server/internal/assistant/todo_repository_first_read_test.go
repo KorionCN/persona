@@ -11,23 +11,20 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
 func TestTodoRepositoriesFirstLegacyReadReturnsCommittedLinks(t *testing.T) {
 	for _, entry := range []string{"GET", "todo_get"} {
 		t.Run(entry, func(t *testing.T) {
-			database, err := db.Open(t.Context(), newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer database.Close()
+			database := managerDB(t)
 			const id = "legacy-first-read"
 			urls := []string{"https://github.com/example/web/pull/7", "https://github.com/example/web/pull/8", "https://gitlab.example.com/team/api/-/merge_requests/7"}
 			if err := database.CreateTodo(t.Context(), db.TodoRow{ID: id, Title: "Historic work", CreatedAt: time.Now(), UpdatedAt: time.Now()}); err != nil {
 				t.Fatal(err)
 			}
-			if err := database.PutSetting(t.Context(), reportStagesKey, map[string]todoStage{id: {Stage: "review", PR: urls[1], PRs: []string{urls[0], urls[2]}}}); err != nil {
+			if err := database.PutSetting(t.Context(), stages.Key, map[string]stages.TodoStage{id: {Stage: "review", PR: urls[1], PRs: []string{urls[0], urls[2]}}}); err != nil {
 				t.Fatal(err)
 			}
 			before, err := repositorystore.New(database).TodoRepositories(t.Context(), id)

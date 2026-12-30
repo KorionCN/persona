@@ -260,12 +260,17 @@ final class RecordingSync {
     /// Whether the hub's recording module is on (`RecordingModule.allowance`, #15214). Off, nothing is uploaded or
     /// reconciled (those routes are gone with the module); deletes still go, through the knowledge base's own route.
     @ObservationIgnored private let recording: () -> RecordingAllowance
+    /// Whether an explicit background catch-up pass may refresh hub settings (`GET /api/v1/recordings`) before a live
+    /// `hello` arrives (`RecordingModule.backlog.offersCatchUp`). Never permits meeting uploads or setting changes.
+    @ObservationIgnored private let catchUpReconcile: () -> Bool
     @ObservationIgnored private let file: URL
     @ObservationIgnored private let now: () -> Date
     /// All-day recordings go their own way (`RecordingDaySync`): this hands them over.
     @ObservationIgnored private let daySync: () -> RecordingDaySync
     /// The hub's audio retention changed: the watch is told how long it may keep audio (`recordingDayKeepDays`).
     @ObservationIgnored private let audioDaysChanged: (Int) -> Void
+    /// The hub's day audio staging capability and remote opt-in toggle changed (`GET /api/v1/recordings`).
+    @ObservationIgnored private let dayAudioStagingChanged: (Bool, Bool?) -> Void
     @ObservationIgnored private var worker: Task<Void, Never>?
     @ObservationIgnored private var again = false
     /// `worker` is only waiting out a backoff: a new reason to sync cuts it short.
@@ -274,18 +279,87 @@ final class RecordingSync {
     @ObservationIgnored private var debouncing = false
     @ObservationIgnored private var failures = 0
     @ObservationIgnored private var lastReconcile: Date?
+    /// Set when a forced reconcile is requested (e.g. remote settings change or background catch-up), ensuring even a
+    /// request arriving mid-reconcile triggers a fresh `GET /api/v1/recordings` pass.
+    @ObservationIgnored private var reconcileRequested = false
+    /// Set when `reconcileNow(allowRemembered: true)` is called from background catch-up so `pass()` may refresh
+    /// `GET /api/v1/recordings` settings under a remembered grant while still withholding meeting uploads.
+    @ObservationIgnored private var catchUpReconcileRequested = false
     @ObservationIgnored private var started = false
+    /// True once the initial off-main-actor `sync.json` read has completed and hydrated `store`.
+    private(set) var isLoaded = false
+    @ObservationIgnored private var loadTask: Task<Void, Never>?
+    /// Mutations recorded before `sync.json` finishes loading so background hydration never clobbers them.
+    @ObservationIgnored private var pendingDeletesAdded: Set<UUID> = []
+    @ObservationIgnored private var pendingDeletesRemoved: Set<UUID> = []
+    @ObservationIgnored private var pendingDeletedDays: Set<UUID> = []
+    @ObservationIgnored private var pendingClearedSynced: Set<UUID> = []
+    @ObservationIgnored private var pendingClearedRejected: Set<UUID> = []
+    @ObservationIgnored private var pendingDayParts: [UUID: [UUID]] = [:]
+    @ObservationIgnored private var pendingSaveAfterLoad = false
 
     init(library: RecordingLibrary = .shared, api: @escaping () -> APIClient? = { AppModel.shared.api },
          now: @escaping () -> Date = { .now }, daySync: @escaping () -> RecordingDaySync = { RecordingDaySync.shared },
          audioDaysChanged: @escaping (Int) -> Void = { RecordingDayPhoneCapabilities.shared.audioDaysChanged($0) },
+         dayAudioStagingChanged: @escaping (Bool, Bool?) -> Void = { RecordingDayAudioSync.shared.stagingChanged(enabled: $0, remoteUploadEnabled: $1) },
          hubFeatures: @escaping () -> Set<String> = { AppModel.shared.hubFeatures },
-         recording: @escaping () -> RecordingAllowance = { RecordingModule.allowance }) {
+         recording: @escaping () -> RecordingAllowance = { RecordingModule.allowance },
+         catchUpReconcile: @escaping () -> Bool = { RecordingModule.backlog.offersCatchUp }) {
         self.library = library; self.api = api; self.now = now; self.daySync = daySync; self.hubFeatures = hubFeatures
         self.recording = recording
+        self.catchUpReconcile = catchUpReconcile
         self.audioDaysChanged = audioDaysChanged
+        self.dayAudioStagingChanged = dayAudioStagingChanged
         file = library.root.appendingPathComponent("sync.json")
-        store = (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode(Store.self, from: $0) } ?? Store()
+        store = Store()
+        let syncFile = file
+        loadTask = Task { [weak self] in
+            let loaded = await Task.detached(priority: .userInitiated) {
+                RecordingSync.loadStore(from: syncFile)
+            }.value
+            self?.applyDiskStore(loaded)
+        }
+    }
+
+    /// Awaits completion of the initial off-main-actor `sync.json` load.
+    func waitForLoad() async {
+        await loadTask?.value
+    }
+
+    private nonisolated static func loadStore(from file: URL) -> Store? {
+        guard let data = try? Data(contentsOf: file) else { return nil }
+        return try? JSONDecoder().decode(Store.self, from: data)
+    }
+
+    private func applyDiskStore(_ loaded: Store?) {
+        isLoaded = true
+        if var disk = loaded {
+            for id in pendingClearedSynced { disk.synced[id] = nil }
+            for id in pendingClearedRejected { disk.rejected[id] = nil }
+            for id in pendingDeletedDays {
+                disk.deletes.formUnion(disk.dayParts?[id] ?? [])
+                disk.dayParts?[id] = nil
+            }
+            disk.deletes.formUnion(pendingDeletesAdded)
+            disk.deletes.subtract(pendingDeletesRemoved)
+            if !pendingDayParts.isEmpty {
+                var parts = disk.dayParts ?? [:]
+                for (day, hubIDs) in pendingDayParts where !pendingDeletedDays.contains(day) {
+                    parts[day] = hubIDs
+                }
+                disk.dayParts = parts
+            }
+            store = disk
+        }
+        let shouldSave = pendingSaveAfterLoad
+        pendingDeletesAdded.removeAll()
+        pendingDeletesRemoved.removeAll()
+        pendingDeletedDays.removeAll()
+        pendingClearedSynced.removeAll()
+        pendingClearedRejected.removeAll()
+        pendingDayParts.removeAll()
+        pendingSaveAfterLoad = false
+        if shouldSave { save() }
     }
 
     /// From `PhoneRecordingReceiver.start`: every save is a reason to sync, and so is coming back to the foreground.
@@ -306,8 +380,13 @@ final class RecordingSync {
         NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { @Sendable _ in
             Task { @MainActor in RecordingSync.shared.kick(reconcile: true) }
         }
-        purgeExpired()
-        kick(reconcile: true)
+        Task { [weak self] in
+            guard let self else { return }
+            await self.waitForLoad()
+            await self.library.waitForLoad()
+            self.purgeExpired()
+            self.kick(reconcile: true)
+        }
     }
 
     func status(_ entry: RecordingEntry) -> Status {
@@ -357,6 +436,7 @@ final class RecordingSync {
     /// The hub doesn't have this recording with its attendance (`recording_not_found`, `not_attending`): it goes again now,
     /// even if this phone thinks it was stored.
     func reupload(_ id: UUID) {
+        if !isLoaded { pendingClearedSynced.insert(id) }
         store.synced[id] = nil
         attendanceStored[id] = nil
         attendanceChanged(id)
@@ -380,6 +460,10 @@ final class RecordingSync {
         // would leave the hub a tombstone that later deletes every replay while it plays.
         if ReplayedMeeting.holds(id) {
             try library.remove(id)
+            if !isLoaded {
+                pendingDeletesRemoved.insert(id)
+                pendingDeletesAdded.remove(id)
+            }
             store.deletes.remove(id)
             forget(id)
             save()
@@ -387,6 +471,11 @@ final class RecordingSync {
         }
         let day = isDay || library.entry(id)?.isDay == true
         try library.remove(id)
+        if !isLoaded {
+            pendingDeletesAdded.insert(id)
+            pendingDeletesRemoved.remove(id)
+            if day { pendingDeletedDays.insert(id) }
+        }
         store.deletes.insert(id)
         if day {
             store.deletes.formUnion(store.dayParts?[id] ?? [])
@@ -401,6 +490,7 @@ final class RecordingSync {
     /// A day's hub ids past its first part (`RecordingDaySync` starts one on `413 day_full`), kept for `delete`.
     func noteDayParts(_ day: UUID, _ hubIDs: [UUID]) {
         guard store.dayParts?[day] != hubIDs else { return }
+        if !isLoaded { pendingDayParts[day] = hubIDs }
         var parts = store.dayParts ?? [:]
         parts[day] = hubIDs
         store.dayParts = parts
@@ -408,11 +498,18 @@ final class RecordingSync {
     }
 
     /// Runs a pass soon (several saves in a row become one upload). `reconcile`: also ask the hub what it has, at most
-    /// every ten minutes.
-    func kick(reconcile: Bool = false, now immediately: Bool = false) {
-        if reconcile, automaticRetryPaused { automaticRetryPaused = false; lastReconcile = nil }
+    /// every ten minutes unless `forceReconcile` is true (used by remote settings-changed events and background catch-up).
+    func kick(reconcile: Bool = false, now immediately: Bool = false, forceReconcile: Bool = false) {
+        if reconcile || forceReconcile, automaticRetryPaused {
+            automaticRetryPaused = false
+            lastReconcile = nil
+            reconcileRequested = true
+        }
         guard !automaticRetryPaused else { return }
-        if reconcile, lastReconcile.map({ now().timeIntervalSince($0) > 600 }) ?? true { lastReconcile = nil }
+        if forceReconcile || (reconcile && (lastReconcile.map({ now().timeIntervalSince($0) > 600 }) ?? true)) {
+            lastReconcile = nil
+            reconcileRequested = true
+        }
         if backingOff { worker?.cancel(); worker = nil; backingOff = false }
         // Waiting out the save debounce: now is now (a pass already under way takes the urgent ones next).
         if immediately, debouncing { worker?.cancel(); worker = nil; debouncing = false }
@@ -430,6 +527,22 @@ final class RecordingSync {
     func syncNow(retryPaused: Bool = false) async {
         if retryPaused { automaticRetryPaused = false; lastReconcile = nil }
         await pass()
+    }
+
+    /// Called when the hub emits `assistant_settings_changed`: bypasses the 10-minute reconcile throttle and save
+    /// debounce so remote changes to `assistant.recording_day_audio_upload` take effect immediately.
+    func assistantSettingsChanged() {
+        kick(reconcile: true, now: true, forceReconcile: true)
+    }
+
+    /// Forces a fresh `GET /api/v1/recordings` reconcile pass serialized through `worker` (used by `RecordingDayCatchUp`
+    /// to pick up remote hub staging/upload toggle changes while charging in the background without overlapping an
+    /// active foreground pass). When `allowRemembered` is true, a cold background launch with a remembered grant
+    /// (`RecordingModule.backlog.offersCatchUp`) refreshes settings without enabling meeting uploads.
+    func reconcileNow(allowRemembered: Bool = false) async {
+        if allowRemembered { catchUpReconcileRequested = true }
+        kick(reconcile: true, now: true, forceReconcile: true)
+        await worker?.value
     }
 
     private func runPasses() async {
@@ -458,6 +571,8 @@ final class RecordingSync {
     }
 
     private func pass() async {
+        await waitForLoad()
+        await library.waitForLoad()
         guard !automaticRetryPaused else { return }
         purgeExpired()
         guard let api = api(), !api.config.isDemo else {
@@ -466,16 +581,28 @@ final class RecordingSync {
         }
         // The hub's recording module is off (#15214): its routes (the list, uploads) answer 404, so nothing is asked of
         // them and no "sync isn't supported" problem is shown. What the user deletes still leaves the knowledge base.
+        // Exception: explicit background catch-up (`reconcileNow(allowRemembered: true)`) under a remembered grant may
+        // refresh `GET /api/v1/recordings` settings before a live `hello`, still without uploading meetings.
         guard recording().offersWrites else {
+            if catchUpReconcileRequested {
+                catchUpReconcileRequested = false
+                reconcileRequested = false
+                if catchUpReconcile() {
+                    guard await reconcile(api) else { return }
+                    if !reconcileRequested { lastReconcile = now() }
+                }
+            }
             for id in store.deletes.sorted(by: { $0.uuidString < $1.uuidString }) {
                 guard await sendDelete(id, api) else { return }
             }
             lastProblem = nil
             return
         }
-        if lastReconcile == nil {
+        catchUpReconcileRequested = false
+        if lastReconcile == nil || reconcileRequested {
+            reconcileRequested = false
             guard await reconcile(api) else { return }
-            lastReconcile = now()
+            if !reconcileRequested { lastReconcile = now() }
         }
         // A meeting whose attendance the hub doesn't have yet goes first, also between the others: its live lines and
         // questions wait for it.
@@ -509,6 +636,7 @@ final class RecordingSync {
             // An older hub sends no text_days: its days is the text window too. A partial response still falls back to
             // the legacy field rather than borrowing the exact audio window.
             store.textDays = Self.retentionDays(answer.textDays) ?? Self.legacyDays(answer.days)
+            dayAudioStagingChanged(answer.dayAudioStaging == true, answer.dayAudioUpload)
             let rows = answer.recordings ?? []
             let have = Dictionary(rows.filter { $0.kind != "day" }.compactMap { r in UUID(uuidString: r.id).map { ($0, r.revision) } },
                                   uniquingKeysWith: max)
@@ -599,12 +727,26 @@ final class RecordingSync {
         var days: Int?
         var audioDays: Int?
         var textDays: Int?
+        var dayAudioStaging: Bool?
+        var dayAudioUpload: Bool?
         var recordings: [Row]?
         var deleted: [String]?
 
         private nonisolated enum CodingKeys: String, CodingKey {
             case days, recordings, deleted
             case audioDays = "audio_days", textDays = "text_days"
+            case dayAudioStaging = "day_audio_staging", dayAudioUpload = "day_audio_upload"
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            days = try? c.decodeIfPresent(Int.self, forKey: .days)
+            audioDays = try? c.decodeIfPresent(Int.self, forKey: .audioDays)
+            textDays = try? c.decodeIfPresent(Int.self, forKey: .textDays)
+            dayAudioStaging = try? c.decodeIfPresent(Bool.self, forKey: .dayAudioStaging)
+            dayAudioUpload = try? c.decodeIfPresent(Bool.self, forKey: .dayAudioUpload)
+            recordings = try c.decodeIfPresent([Row].self, forKey: .recordings)
+            deleted = try? c.decodeIfPresent([String].self, forKey: .deleted)
         }
     }
 
@@ -643,6 +785,7 @@ final class RecordingSync {
     }
 
     private func upload(_ entry: RecordingEntry, _ api: APIClient) async -> Bool {
+        guard recording().offersWrites else { return false }
         struct Answer: Decodable {
             var revision: Int64?; var status: String?; var attendance: String?; var attendanceProblem: String?
             enum CodingKeys: String, CodingKey { case revision, status, attendance, attendanceProblem = "attendance_problem" }
@@ -846,6 +989,10 @@ final class RecordingSync {
     }
 
     private func forget(_ id: UUID) {
+        if !isLoaded {
+            pendingClearedSynced.insert(id)
+            pendingClearedRejected.insert(id)
+        }
         store.synced[id] = nil
         store.rejected[id] = nil
         attendanceStored[id] = nil
@@ -879,6 +1026,15 @@ final class RecordingSync {
     }
 
     private func save() {
-        do { try JSONEncoder().encode(store).write(to: file, options: .atomic) } catch { lastProblem = String(localized: "Sync record wasn't saved") }
+        guard isLoaded else {
+            pendingSaveAfterLoad = true
+            return
+        }
+        do {
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try JSONEncoder().encode(store).write(to: file, options: .atomic)
+        } catch {
+            lastProblem = String(localized: "Sync record wasn't saved")
+        }
     }
 }

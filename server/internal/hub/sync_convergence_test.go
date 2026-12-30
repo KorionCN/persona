@@ -60,7 +60,7 @@ func (a *resumeApp) take(t *testing.T, h *Hub, b []byte) {
 		a.seq = e.EventSeq
 		a.rereads++
 		a.cards = map[string]bool{}
-		for _, ix := range h.pendingInteractions() {
+		for _, ix := range pendingCardsOf(h) {
 			a.cards[ix.ID] = true
 		}
 		return
@@ -104,7 +104,7 @@ func resumeRun(t *testing.T, seed int64) {
 	}
 	check := func(when string) {
 		var want []string
-		for _, ix := range h.pendingInteractions() {
+		for _, ix := range pendingCardsOf(h) {
 			want = append(want, ix.ID)
 		}
 		var got []string
@@ -122,7 +122,7 @@ func resumeRun(t *testing.T, seed int64) {
 	check("first connection")
 	next := 0
 	for step := 0; step < 400; step++ {
-		pending := h.pendingInteractions()
+		pending := pendingCardsOf(h)
 		switch r := rng.Intn(100); {
 		case r < 30:
 			next++
@@ -198,8 +198,8 @@ func TestSessionDeltasConvergeToTheList(t *testing.T) {
 		have := map[string][]byte{}
 		app := map[string]string{}
 		for _, s := range shown {
-			have[s.id] = s.raw
-			app[s.id] = string(s.raw)
+			have[s.ID] = s.Raw
+			app[s.ID] = string(s.Raw)
 		}
 		for step := range 200 {
 			mutate()
@@ -232,8 +232,8 @@ func TestSessionDeltasConvergeToTheList(t *testing.T) {
 				}
 			}
 			for _, s := range encodeSessions(list) {
-				if got, ok := app[s.id]; (ok || !s.history) && got != string(s.raw) {
-					t.Fatalf("seed %d step %d: session %s is %q on the app, %q on the machine", seed, step, s.id, got, s.raw)
+				if got, ok := app[s.ID]; (ok || !s.History) && got != string(s.Raw) {
+					t.Fatalf("seed %d step %d: session %s is %q on the app, %q on the machine", seed, step, s.ID, got, s.Raw)
 				}
 			}
 		}

@@ -1,4 +1,4 @@
-//go:build !windows
+//go:build !windows && (!node_shard || node_extgate)
 
 package node
 
@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -58,7 +59,7 @@ func TestExternalInventoryCapabilityIsDynamicAndReadOnly(t *testing.T) {
 	if slices.Contains(nodeproto.Announced, nodeproto.ExternalLauncherInventory) || slices.Contains(nodeproto.Required, nodeproto.ExternalLauncherInventory) {
 		t.Fatal("an optional local registration became a default or required capability")
 	}
-	for _, node := range []*Node{{}, {keeper: newAssistantKeeper()}} {
+	for _, node := range []*Node{{}, {keeperState: newAssistantKeeper()}} {
 		if slices.Contains(node.capabilities(), nodeproto.ExternalLauncherInventory) {
 			t.Fatal("a node without a trusted registration advertised external inventory")
 		}
@@ -199,15 +200,7 @@ func TestExternalInventoryScopedListDoesNotReadBadOrSlowRC(t *testing.T) {
 
 func TestExternalInventoryListKeepsOrdinaryFailureSeparate(t *testing.T) {
 	f, launcher, _, _ := externalAssistantFixture(t)
-	launcherCache.Lock()
-	oldAt, oldList := launcherCache.at, launcherCache.list
-	launcherCache.at, launcherCache.list = time.Time{}, nil
-	launcherCache.Unlock()
-	t.Cleanup(func() {
-		launcherCache.Lock()
-		launcherCache.at, launcherCache.list = oldAt, oldList
-		launcherCache.Unlock()
-	})
+	shellLaunchersOf(t) // no list: the shell is read
 	writeFile(t, filepath.Join(os.Getenv("ZDOTDIR"), ".zshrc"), "exit 1\n")
 	if _, err := nodeCall(t, f.n, "launchers.list", map[string]any{}); err == nil {
 		t.Fatal("a warm external catalog hid the ordinary shell failure")
@@ -225,15 +218,7 @@ func TestExternalInventoryListNeverMutatesOrdinaryCache(t *testing.T) {
 	backing[0] = proto.Launcher{Name: "ordinary-provider", Source: "zshrc"}
 	backing[1] = proto.Launcher{Name: "unused-capacity-sentinel"}
 	before := slices.Clone(backing)
-	launcherCache.Lock()
-	oldAt, oldList := launcherCache.at, launcherCache.list
-	launcherCache.at, launcherCache.list = time.Now(), backing[:1]
-	launcherCache.Unlock()
-	t.Cleanup(func() {
-		launcherCache.Lock()
-		launcherCache.at, launcherCache.list = oldAt, oldList
-		launcherCache.Unlock()
-	})
+	shellLaunchersOf(t, backing[:1]...)
 	if _, err := nodeCall(t, f.n, "launchers.list", map[string]any{"source": "external", "refresh": true}); err != nil {
 		t.Fatal(err)
 	}
@@ -284,8 +269,8 @@ func TestExternalInventoryModelIDUsesSharedRuleAndExactArg(t *testing.T) {
 	}
 	execution.Model = model
 	p := externalMergeStart(t, f, launcher, t.TempDir(), execution)
-	for i, arg := range p.cmd.Args {
-		if arg == "--model" && (i+1 >= len(p.cmd.Args) || p.cmd.Args[i+1] != model) {
+	for i, arg := range nowOf(p).Cmd.Args {
+		if arg == "--model" && (i+1 >= len(nowOf(p).Cmd.Args) || nowOf(p).Cmd.Args[i+1] != model) {
 			t.Fatal("an external model identity changed between the inventory and raw native arguments")
 		}
 	}
@@ -326,14 +311,10 @@ func TestExternalInventorySwitchKeepsCompactionAndAcceptedQueue(t *testing.T) {
 						t.Fatal(err)
 					}
 					cliWait(t, "the native accepted queue", func() bool {
-						p.mu.Lock()
-						defer p.mu.Unlock()
-						return !p.busy && slices.Contains(queuedTexts(p.queuedLocked()), "accepted queued input")
+						return !p.Turning() && slices.Contains(nodeassistant.QueueTexts(p.Queued()), "accepted queued input")
 					})
 				}
-				p.mu.Lock()
-				workingWithoutTurn := !p.busy && p.workingLocked()
-				p.mu.Unlock()
+				workingWithoutTurn := !p.Turning() && p.Working()
 				if !workingWithoutTurn {
 					t.Fatal("the fixture did not isolate work outside busy/tasks")
 				}
@@ -346,7 +327,7 @@ func TestExternalInventorySwitchKeepsCompactionAndAcceptedQueue(t *testing.T) {
 				}
 				_, err := nodeCall(t, f.n, "session.send", params)
 				requireExternalCode(t, err, "adapter_busy")
-				if f.proc(id) != p || !p.alive() || f.file("external-stdin") != before || f.file("cli-argv") != "" {
+				if f.proc(id) != p || !p.Alive() || f.file("external-stdin") != before || f.file("cli-argv") != "" {
 					t.Fatal("a switch stopped active native work, delivered input, or started another source")
 				}
 			})

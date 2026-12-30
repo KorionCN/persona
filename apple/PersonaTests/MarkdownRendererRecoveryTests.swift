@@ -30,13 +30,13 @@ struct MarkdownRendererRecoveryTests {
         }
 
         func render(_ kind: MarkdownRenderer.Kind, _ source: String, dark: Bool, points: CGFloat,
-                    completion: @escaping (Result<CGRect, MarkdownRenderer.Failure>) -> Void) {
+                    completion: @escaping (Result<MarkdownRenderer.Drawing, MarkdownRenderer.Failure>) -> Void) {
             renderSources.append(source)
             if let firstFailure {
                 self.firstFailure = nil
                 completion(.failure(firstFailure))
             } else {
-                completeOrHold(.render) { completion(.success(CGRect(x: 0, y: 0, width: 2, height: 2))) }
+                completeOrHold(.render) { completion(.success(.init(rect: CGRect(x: 0, y: 0, width: 2, height: 2)))) }
             }
         }
 
@@ -160,6 +160,25 @@ struct MarkdownRendererRecoveryTests {
             #expect(!error.isRetryable)
         }
         #expect(page.renderSources == [source])
+    }
+
+    @Test func clearMemoryDropsCachedImagesAndPermanentFailures() async throws {
+        let syntax = MarkdownRenderer.Failure(message: "Syntax error", isRetryable: false)
+        let page = Page(firstFailure: syntax)
+        let renderer = renderer(pages: [page])
+        let brokenSource = "graph TD; A--"
+        let okSource = "graph TD; A-->B"
+
+        _ = try await failure(of: Attempt(renderer, brokenSource))
+        _ = try await result(of: Attempt(renderer, okSource)).get()
+        #expect(renderer.cached(.mermaid, okSource, dark: false, points: 14) != nil)
+
+        renderer.clearMemory()
+
+        #expect(renderer.cached(.mermaid, okSource, dark: false, points: 14) == nil)
+        let recovered = try await result(of: Attempt(renderer, brokenSource)).get()
+        #expect(recovered === page.image)
+        #expect(page.renderSources == [brokenSource, okSource, brokenSource])
     }
 
     @Test func cancellingAWaitingBlockDoesNotRenderItOrInterruptTheActiveDraw() async throws {

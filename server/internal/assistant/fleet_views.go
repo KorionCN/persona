@@ -1,24 +1,45 @@
 package assistant
 
-import "github.com/nwverse/persona/server/internal/proto"
+import (
+	"time"
 
-// attachViews puts each row of machine's list its five-phase view (Session.view, docs/protocol/agent-states.md "Five
-// phases", #15397) before the list is told: fleetcount's Agents list over the rows and the pending cards the apps see
-// decides which count in Needs you, and agentview the phase, reason and rank. The rows are the list's own copies; a
-// view is written copy-on-write (Session.SetView). A child folded under a row on another computer is decided with its
-// own computer's rows, as each machine's list is told on its own. sentMu is held (publishList).
-func (s *Service) attachViews(machine string, list []proto.Session) {
+	"github.com/nwverse/persona/server/internal/assistant/fleetcount/fleetcountadapt"
+	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
+	"github.com/nwverse/persona/server/internal/proto"
+)
+
+// Only full publications reuse the view caches under sentMu. Live rows may need a timed republish.
+func (s *Service) attachViews(views *fleetcountadapt.Views, machine string, list []proto.Session, archived bool) time.Time {
 	cards, _ := s.visiblePendingCards()
-	s.fleet.views.Attach(list, func(sess *proto.Session) bool {
-		return s.mutedAs(machine, sess.SessionID, sess.SpaceName)
+	if archived {
+		views.Attach(list, func(sess *proto.Session) bool { return s.mutedAs(machine, sess.SessionID, sess.SpaceName) }, cards)
+		return time.Time{}
+	}
+	now := time.Now()
+	snoozeDue := s.agentPrefs().ApplySnoozes(machine, list, now)
+	s.projectSupervision(list)
+	views.Attach(list, func(sess *proto.Session) bool {
+		return s.mutedAs(machine, sess.SessionID, sess.SpaceName) || sess.IsSnoozedAt(now)
 	}, cards)
+	cfg, cfgOK := s.cachedSettingsRead()
+	settleDue := s.agentPrefs().ProjectQuietUnread(machine, list, now, func(id string) (time.Time, bool) {
+		return s.engagementPoint(machine, id)
+	}, func(id string) (bool, bool) {
+		s.fleet.rep.mu.RLock()
+		defer s.fleet.rep.mu.RUnlock()
+		v, inBook := s.fleet.rep.sessions[id]
+		_, ow := s.fleet.rep.originWork[id]
+		return fleetinventory.AssistantProtected(id, cfg.Main, cfg.BackgroundSupervisor, mainTitle, cfg.Lists.Pins(), s.fleet.rep.profile, s.fleet.rep.got && !s.fleet.rep.stalePartial, cfgOK, inBook, s.fleet.rep.inbox[id], ow, v)
+	})
+	return fleetinventory.EarliestDue(snoozeDue, settleDue)
 }
 
-// attachArchivedViews is attachViews for the archived rows told apart from the list (tellArchived): a hub that takes
-// them apart shows them with the same views as one that gets them in the list. sentMu is held.
 func (s *Service) attachArchivedViews(machine string, rows []proto.Session) {
-	cards, _ := s.visiblePendingCards()
-	s.fleet.archViews.Attach(rows, func(sess *proto.Session) bool {
-		return s.mutedAs(machine, sess.SessionID, sess.SpaceName)
-	}, cards)
+	s.attachViews(&s.fleet.archViews, machine, rows, true)
+}
+
+func (s *Service) projectSupervision(list []proto.Session) {
+	s.fleet.rep.mu.RLock()
+	fleetinventory.ProjectSupervision(list, s.fleet.rep.originWork, s.fleet.rep.sessions)
+	s.fleet.rep.mu.RUnlock()
 }

@@ -25,6 +25,7 @@ vi.mock("../../ui/atoms", async (original) => ({ ...(await original<typeof impor
 
 import { initI18n } from "../../i18n";
 import type { LauncherHealthRecord } from "../../lib/machine-alerts";
+import { resetManagerChoice, setRosterDefault } from "../../lib/manager-choice";
 import type { ModelConfigurationBody, ModelProvider, ModelPurpose } from "../../lib/model-config";
 import type { ModelProfile } from "../../lib/model-profiles";
 import { getState, reset } from "../../lib/store";
@@ -101,6 +102,7 @@ beforeEach(async () => {
   await initI18n("en");
   managerState.current = "assistant";
   localStorage.clear();
+  resetManagerChoice();
   reset();
   Object.assign(getState(), { loaded: true, features: [], machines: tenMachines(), sessions: {}, assistant: null });
   host = document.createElement("div");
@@ -113,6 +115,7 @@ afterEach(async () => {
   host.remove();
   vi.unstubAllGlobals();
   localStorage.clear();
+  resetManagerChoice();
   reset();
   await initI18n("zh-Hans");
 });
@@ -325,6 +328,39 @@ describe("Default launcher fleet health in ModelConfiguration and ModelProfiles"
     await flush();
 
     expect(host.querySelector('[data-testid="default-launcher-health-note"]')).toBeNull();
+  });
+
+  it("recomputes banner machine scope when the roster default changes", async () => {
+    const fresh = new Date().toISOString();
+    Object.assign(getState(), {
+      machines: [
+        { id: "d1", name: "Default", online: true },
+        { id: "a1", name: "A", online: true, manager: "mgr-a" },
+      ],
+    });
+    const records: LauncherHealthRecord[] = [
+      { machine: "d1", launcher: "l1", state: "blocked", kind: "auth", checked_at: fresh },
+      { machine: "a1", launcher: "l1", state: "ok", checked_at: fresh },
+    ];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const path = String(input).split("?")[0];
+      if (path.endsWith("/model-config")) {
+        return json({ purposes: [makeMainPurpose(), makeCodingPurpose("launcher.l1")], providers });
+      }
+      if (path.endsWith("/launchers/health")) return json({ records });
+      return json({});
+    }));
+
+    await act(async () => root.render(<DefaultLauncherHealthBanner manager="mgr-a" />));
+    await flush();
+    expect(host.querySelector('[data-testid="default-launcher-health-note"]')).toBeNull();
+
+    await act(async () => setRosterDefault("mgr-a"));
+    await flush();
+
+    const note = host.querySelector<HTMLElement>('[data-testid="default-launcher-health-note"]');
+    expect(note?.dataset.launcherHealthState).toBe("partial_blocked");
+    expect(note?.textContent).toContain("1/2");
   });
 
   it("shows restrained orange notice for partial blocked machines and zero noise when all healthy", async () => {
@@ -542,7 +578,7 @@ describe("Default launcher fleet health in AgentsPage and AgentSettings", () => 
       if (path.endsWith("/model-config")) return json({ purposes: [makeMainPurpose(), coding], providers });
       if (path.endsWith("/launchers/health")) return json({ records });
       if (path.includes("-settings")) return json({ settings: [{ key: "model", title: "Model", detail: "", type: "string", value: "m1" }] });
-      if (path.endsWith("/claude-live-replies")) return json({ on: true });
+      if (path.endsWith("/live-replies")) return json({ on: true });
       if (path.endsWith("/claude-dirs") || path.endsWith("/agent-dirs/hidden")) return json({ dirs: [], rules: [], blocked: [], live: true, home: "/home/u" });
       if (path.endsWith("/herdr/sessions")) return json({ sessions: [], blocked: [], live: true });
       if (path.endsWith("/workspace-board")) return json({ enabled: false, can_write: true });

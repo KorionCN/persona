@@ -7,6 +7,7 @@ export interface AssistantCardSpan {
   complete: boolean;
   valid: boolean;
   fallback: string;
+  recoveredTail?: string;
 }
 
 export class AssistantMessagePart {
@@ -26,6 +27,7 @@ export function assistantMessageParts(text: string, spans: AssistantCardSpan[], 
     if (span.start > cursor) result.push(new AssistantMessagePart('text:' + String(cursor), text.slice(cursor, span.start)));
     if (span.complete && span.valid) result.push(new AssistantMessagePart('card:' + span.key, '', span.key));
     else result.push(new AssistantMessagePart('fallback:' + span.key, span.fallback || unavailable));
+    if (!span.complete && span.recoveredTail) result.push(new AssistantMessagePart('tail:' + span.key, span.recoveredTail));
     cursor = span.end;
   }
   if (cursor < text.length) result.push(new AssistantMessagePart('text:' + String(cursor), text.slice(cursor)));
@@ -1063,7 +1065,9 @@ export function safeVisualPreviewUrl(raw: string): string {
 
 /**
  * Extracts up to 4 sanitized visual evidence screenshots from `ask.visual_evidence.screenshots` (`#24067`),
- * validating the authenticated Hub todo image path `/api/v1/todos/{id}/images/decision-...` and safe preview URLs.
+ * validating the authenticated Hub decision-image path under either the legacy
+ * `/api/v1/todos/{id}/images/decision-...` prefix or the Core twin
+ * `/api/v1/tasks/{id}/images/decision-...` (the server now emits `/tasks/` URLs, #34278), and safe preview URLs.
  */
 export function extractVisualEvidenceScreenshots(
   ask: Object | null | undefined,
@@ -1075,16 +1079,24 @@ export function extractVisualEvidenceScreenshots(
   const rawShots = asArr(ve?.['screenshots']).slice(0, 4);
   if (rawShots.length === 0) return [];
   const cleanId = (todoId || '').trim();
-  const prefix = cleanId ? `/api/v1/todos/${encodeURIComponent(cleanId)}/images/decision-` : '';
+  const prefixes: string[] = cleanId
+    ? [
+        `/api/v1/todos/${encodeURIComponent(cleanId)}/images/decision-`,
+        `/api/v1/tasks/${encodeURIComponent(cleanId)}/images/decision-`
+      ]
+    : [];
   const out: VisualEvidenceScreenshot[] = [];
 
   for (let i = 0; i < rawShots.length; i++) {
     const ss = asObj(rawShots[i]);
     if (!ss) continue;
     const rawImageUrl = asStr(ss['image_url']).trim();
-    const validApiPath = Boolean(prefix) &&
-      rawImageUrl.startsWith(prefix) &&
-      /^[-0-9T:.Z]+$/.test(rawImageUrl.slice(prefix.length));
+    let matchedPrefix = '';
+    let suffix = '';
+    for (const prefix of prefixes) {
+      if (rawImageUrl.startsWith(prefix)) { matchedPrefix = prefix; suffix = rawImageUrl.slice(prefix.length); break; }
+    }
+    const validApiPath = Boolean(matchedPrefix) && /^[-0-9T:.Z]+$/.test(suffix);
     const previewUrl = safeVisualPreviewUrl(asStr(ss['preview_url']));
     const label = asStr(ss['label']).trim() || defaultLabelFormat.replace('{n}', String(i + 1));
     const caption = asStr(ss['caption']).trim();

@@ -94,7 +94,7 @@ const waitFor = async (check: () => void) => {
 
 // Cold-transform the i18n/manager/Sidebar graph outside the per-test 5s budget (docs/lessons/testing.md); each test still resets modules and re-imports.
 beforeAll(async () => {
-  await Promise.all([import("../i18n"), import("../lib/manager-choice"), import("./Sidebar")]);
+  await Promise.all([import("../i18n"), import("../lib/manager-choice"), import("./shell/navigation/Sidebar")]);
 }, 60_000);
 
 beforeEach(async () => {
@@ -177,6 +177,8 @@ describe("Sidebar nav_page and NavPageIcon per-assistant isolation", () => {
       if (scheme === "dark") document.documentElement.classList.add("dark");
       const { initI18n } = await import("../i18n");
       await initI18n("en");
+      const { restoreLocalEnabledNavPages } = await import("../lib/sidebar-display");
+      restoreLocalEnabledNavPages(["p:example-home/today", "p:example-brand/home"]);
       const managers = await import("../lib/manager-choice");
       managers.resetManagerChoice();
       managers.setRosterDefault("home");
@@ -186,7 +188,7 @@ describe("Sidebar nav_page and NavPageIcon per-assistant isolation", () => {
         work: () => new Promise((resolve) => { releaseWork = resolve; }),
       };
 
-      const { Sidebar } = await import("./Sidebar");
+      const { Sidebar } = await import("./shell/navigation/Sidebar");
       await act(async () => {
         root.render(<Sidebar route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />);
       });
@@ -215,6 +217,8 @@ describe("Sidebar nav_page and NavPageIcon per-assistant isolation", () => {
   it("fetches NavPageIcon from the owning assistant when both assistants share the same nav_icon_url", async () => {
     const { initI18n } = await import("../i18n");
     await initI18n("en");
+    const { restoreLocalEnabledNavPages } = await import("../lib/sidebar-display");
+    restoreLocalEnabledNavPages(["p:example-home/today", "p:example-brand/home"]);
     const managers = await import("../lib/manager-choice");
     managers.resetManagerChoice();
     managers.setRosterDefault("home");
@@ -223,7 +227,7 @@ describe("Sidebar nav_page and NavPageIcon per-assistant isolation", () => {
       work: [SHARED_BRAND("Work Brand", "5")],
     };
 
-    const { Sidebar, SidebarRail } = await import("./Sidebar");
+    const { Sidebar, SidebarRail } = await import("./shell/navigation/Sidebar");
     await act(async () => {
       root.render(
         <>

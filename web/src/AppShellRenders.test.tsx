@@ -11,7 +11,7 @@ vi.hoisted(() => {
 });
 // every render of the shell draws its sidebar: these stand-ins count them and read nothing from the store themselves
 const drawn = vi.hoisted(() => ({ sidebar: 0, home: 0 }));
-vi.mock("./views/Sidebar", () => ({
+vi.mock("./views/shell/navigation/Sidebar", () => ({
   Sidebar: () => {
     drawn.sidebar++;
     return null;
@@ -24,11 +24,11 @@ vi.mock("./views/Home", () => ({
     return null;
   },
 }));
-vi.mock("./views/Palette", () => ({ Palette: () => null }));
+vi.mock("./views/shell/overlays/Palette", () => ({ Palette: () => null }));
 vi.mock("./views/NewAgent", () => ({ NewAgent: () => null }));
-vi.mock("./views/NewWorktreeHost", () => ({ NewWorktreeHost: () => null }));
-vi.mock("./views/SidePanel", () => ({ SidePanel: () => null }));
-vi.mock("./views/ShortcutHelp", () => ({ ShortcutHelp: () => null }));
+vi.mock("./views/shell/overlays/NewWorktreeHost", () => ({ NewWorktreeHost: () => null }));
+vi.mock("./views/shell/overlays/SidePanel", () => ({ SidePanel: () => null }));
+vi.mock("./views/shell/overlays/ShortcutHelp", () => ({ ShortcutHelp: () => null }));
 vi.mock("./lib/store", async (load) => ({ ...(await load<typeof import("./lib/store")>()), connect: () => {}, disconnect: () => {} }));
 import { getState, refresh, reset, upsertSession } from "./lib/store";
 import { setToken } from "./lib/api";
@@ -76,7 +76,8 @@ describe("a sessions push", () => {
   it("leaves the shell alone and still counts 需要你 in the tab title", async () => {
     await act(() => refresh());
     act(() => root.render(<App />));
-    await flush();
+    // Finish loading the shell before measuring renders caused by session pushes.
+    await act(async () => { await vi.dynamicImportSettled(); });
     expect(drawn.sidebar).toBeGreaterThan(0);
     expect(document.title).not.toMatch(/^\(\d+\)/);
     const sidebar = drawn.sidebar, home = drawn.home;

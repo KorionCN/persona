@@ -157,7 +157,7 @@ func newQuietSweep(t *testing.T, st *quietSweepStore, ids ...string) *quietSweep
 		return map[string]any{"summary": "summary"}, nil
 	})
 	q.start()
-	if m, ok := q.s.fleetMachine("server"); !ok || !m.isAssistant(q.sessions[0]) {
+	if m, ok := q.s.fleetMachine("server"); !ok || !fleetIsAssistant(m, q.sessions[0]) {
 		t.Fatalf("precondition: the listed sessions must be Assistant conversations (machine known: %v)", ok)
 	}
 	return q
@@ -167,7 +167,7 @@ func newQuietSweep(t *testing.T, st *quietSweepStore, ids ...string) *quietSweep
 func (q *quietSweep) start() {
 	q.t.Helper()
 	q.s = withSettings(q.t, q.f, New(Options{Hub: q.f, Store: func() Store { return q.st }, Logf: testLogf(q.t)}))
-	q.s.devs = &logicalDevices{Devices: q.physical, s: q.s}
+	q.s.devs = logicalTestDevices(q.physical, q.s)
 	q.s.logicalChanged()
 	durablehistory.UseClock(q.s.durableHistory(), func() time.Time {
 		q.mu.Lock()
@@ -178,12 +178,7 @@ func (q *quietSweep) start() {
 
 // setDown takes the computer off the hub (down) or brings it back.
 func (q *quietSweep) setDown(down bool) {
-	q.f.mu.Lock()
-	defer q.f.mu.Unlock()
-	if q.f.down == nil {
-		q.f.down = map[string]bool{}
-	}
-	q.f.down["server"] = down
+	q.f.setMachineDown(q.s, "server", down)
 }
 
 // tell is the node telling the manager of new lines in id (a session.items event).

@@ -3,6 +3,7 @@ package inboxview
 import (
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/externalbinding/externalbindingadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -19,7 +20,7 @@ func ExtractTerminalEntityState(
 	threadState string,
 	tags []connector.Tag,
 ) (assistantwire.ExternalRef, assistantwire.ExternalEntityState, bool) {
-	if len(path) == 0 || path[0].Item.ID == "" {
+	if len(path) == 0 || path[0].Provider == "" || path[0].Item.ID == "" {
 		return assistantwire.ExternalRef{}, "", false
 	}
 	ref := path[0]
@@ -116,6 +117,15 @@ func EntityTerminalChainText(lang i18n.Lang, state assistantwire.ExternalEntityS
 	})
 }
 
+// EntityFollowState reads the current wait eligibility for a terminal event.
+func EntityFollowState(follow *assistantwire.InboxFollow, now time.Time) (assistantwire.InboxFollowTargetKind, string, bool) {
+	if follow == nil {
+		return "", "", false
+	}
+	pending := follow.CheckAt != nil && follow.CheckAt.After(now) || follow.CheckAt == nil && !follow.Due
+	return follow.TargetKind, string(follow.ExternalRef), pending
+}
+
 // EntityCandidate snapshots the visibility, handling, and follow state of one Inbox item
 // for deterministic terminal-entity reconciliation.
 type EntityCandidate struct {
@@ -183,7 +193,7 @@ func PlanEntityStateReconciliation(
 	state assistantwire.ExternalEntityState,
 	candidates []EntityCandidate,
 ) EntityReconciliationPlan {
-	if target.Item.ID == "" || !state.IsTerminal() {
+	if target.Provider == "" || target.Item.ID == "" || !state.IsTerminal() {
 		return EntityReconciliationPlan{}
 	}
 	normTarget := normalizeEntityRef(target)
@@ -236,7 +246,7 @@ func isReviewNotificationKind(kind string) bool {
 // Host/channel boundaries are enforced via externalbindingadapt normalization, and GitLab strictly
 // separates merge requests ('!') from issues ('#').
 func MatchesExternalEntityRef(raw string, target assistantwire.ExternalRef) bool {
-	if target.Item.ID == "" {
+	if target.Provider == "" || target.Item.ID == "" {
 		return false
 	}
 	trimmed := strings.TrimSpace(raw)
@@ -244,7 +254,7 @@ func MatchesExternalEntityRef(raw string, target assistantwire.ExternalRef) bool
 		return false
 	}
 	normTarget := normalizeEntityRef(target)
-	if strings.HasPrefix(trimmed, "http://") || strings.HasPrefix(trimmed, "https://") {
+	if hasHTTPPrefix(trimmed) {
 		var parsed assistantwire.ExternalRef
 		switch normTarget.Provider {
 		case assistantwire.ExternalProviderGitHub:
@@ -276,21 +286,24 @@ func MatchesExternalEntityRef(raw string, target assistantwire.ExternalRef) bool
 			return false
 		}
 	}
-	wantContainer := strings.ToLower(string(normTarget.Container.ID))
-	wantItem := strings.ToLower(string(normTarget.Item.ID))
 	if prefix, after, hasSlash := strings.Cut(rest, "/"); hasSlash && matchesEntityKindPrefix(prefix, normTarget.Item.Kind) {
 		rest = after
 	}
-	restLower := strings.ToLower(rest)
-	if wantContainer == "" {
-		return restLower == wantItem
+	return slices.Contains(entityShorthands(normTarget), strings.ToLower(rest))
+}
+
+func entityShorthands(target assistantwire.ExternalRef) []string {
+	container := strings.ToLower(string(target.Container.ID))
+	item := strings.ToLower(string(target.Item.ID))
+	if container == "" {
+		return []string{item}
 	}
-	for _, sep := range allowedEntitySeparators(normTarget.Provider, normTarget.Item.Kind) {
-		if restLower == wantContainer+sep+wantItem {
-			return true
-		}
+	separators := allowedEntitySeparators(target.Provider, target.Item.Kind)
+	keys := make([]string, 0, len(separators))
+	for _, sep := range separators {
+		keys = append(keys, container+sep+item)
 	}
-	return false
+	return keys
 }
 
 func allowedEntitySeparators(provider assistantwire.ExternalProvider, kind assistantwire.ExternalRefKind) []string {
@@ -327,6 +340,11 @@ func sameConcreteEntity(a, b assistantwire.ExternalRef) bool {
 		return false
 	}
 	return strings.EqualFold(string(a.Channel), string(b.Channel))
+}
+
+func hasHTTPPrefix(s string) bool {
+	return len(s) >= 7 && strings.EqualFold(s[:7], "http://") ||
+		len(s) >= 8 && strings.EqualFold(s[:8], "https://")
 }
 
 func matchesEntityKindPrefix(prefix string, kind assistantwire.ExternalRefKind) bool {

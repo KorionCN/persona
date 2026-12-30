@@ -391,7 +391,9 @@ struct ConnectorSignInSteps: View {
                     Text(e).font(Theme.Font.label).foregroundStyle(Theme.danger)
                         .accessibilityIdentifier("connector.signInError")
                 }
-                if p.isDeviceCode || p.isPairCode {
+                if p.isOAuth2 {
+                    OAuthAuthorizationCard(prompt: p)
+                } else if p.isDeviceCode || p.isPairCode {
                     deviceCode(p)
                 } else if p.isQRCode {
                     qrCode(p)
@@ -411,7 +413,9 @@ struct ConnectorSignInSteps: View {
                 if await model.waitForAuthorization() { await reload() }
             }
             Section {
-                if p.isDeviceCode {
+                if p.isOAuth2 {
+                    EmptyView()
+                } else if p.isDeviceCode {
                     if let s = p.url, let url = URL(string: s) {
                         Link(destination: url) {
                             Label("Open \(name) to Enter Code", systemImage: Theme.Icon.openExternal).lineLimit(1).frame(maxWidth: .infinity)
@@ -554,7 +558,6 @@ struct ConnectorSignInSteps: View {
     @ViewBuilder private func input(_ f: ConnectorPrompt.Field) -> some View {
         let text = Binding(get: { model.values[f.name] ?? "" }, set: { model.values[f.name] = $0 })
         let prompt = Text(f.placeholder ?? f.label)
-        #if os(iOS) || os(visionOS)
         if f.secret == true {
             // A token, an API hash, another service's password: never offered to the system's passwords (#1598).
             SecretField(f.placeholder ?? f.label, filled: String(localized: "Filled in"), text: text, identifier: "connector.field." + f.name)
@@ -565,19 +568,6 @@ struct ConnectorSignInSteps: View {
                 .autocorrectionDisabled()
                 .accessibilityIdentifier("connector.field." + f.name)
         }
-        #else
-        Group {
-            if f.secret == true {
-                SecureField(f.label, text: text, prompt: prompt)
-            } else {
-                TextField(f.label, text: text, prompt: prompt)
-                    .keyboardType(Self.keyboard(f.name))
-            }
-        }
-        .textInputAutocapitalization(.never)
-        .autocorrectionDisabled()
-        .accessibilityIdentifier("connector.field." + f.name)
-        #endif
     }
 
     /// Whether a field's label and placeholder together are wider than a phone's row holds on one line, in widths of a

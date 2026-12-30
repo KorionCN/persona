@@ -7,7 +7,7 @@ import { Markdown } from "../../ui/Markdown";
 import { closePanel, getPanel } from "../../lib/panel";
 import { addContext, getContexts, registerComposer, removeContext } from "../../lib/links";
 import { ChatActionsContext, liveValue, type ChatActions } from "./chat-actions";
-import { MessageActions, messageContextActions } from "./MessageActions";
+import { MessageActions, messageContextActions } from "../shell/chat/MessageActions";
 import { onDraftEvent } from "../../lib/drafts";
 import type { Item } from "../../lib/types";
 
@@ -396,7 +396,7 @@ describe("message context interaction paths", () => {
     act(() => host.querySelector<HTMLButtonElement>('button[aria-label="更多"]')!.click());
     const menu = document.querySelector('[role="menu"]')!;
     expect([...menu.querySelectorAll('[role="menuitem"]')].map((item) => item.textContent?.trim())).toEqual([
-      "转发", "作为上下文", "回退到这里", "保存为常用提示词…",
+      "转发", "作为上下文", "保存为常用提示词…", "回退到这里",
     ]);
     expect(menu.querySelectorAll('[role="separator"]')).toHaveLength(1);
   });

@@ -1,10 +1,14 @@
 package assistant
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
+	"image"
+	"image/color"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -19,17 +23,27 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Test helpers of the repo_pr tests that tests in other files also use. A testkit_*_test.go file
-// holds helpers only (no Test, Benchmark, Fuzz or Example functions) and carries no shard
-// build tag, so every shard build of this package compiles it.
+// Test helpers of the repo_pr tests that tests in other files also use. A testkit_*_test.go file holds helpers only (no Test, Benchmark, Fuzz or Example functions) and carries no shard build tag, so every shard build of this package compiles it.
 
-// fakeForge is GitHub as a deploy check sees it: one PR (merged or not, its merge commit) and which hub commits
-// contain it.
+func visualTestPNG(t *testing.T) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, 4, 4))
+	img.Set(0, 0, color.RGBA{R: 20, G: 130, B: 240, A: 255})
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("png.Encode: %v", err)
+	}
+	return buf.Bytes()
+}
+
+// fakeForge is GitHub as a deploy check sees it: one PR (merged or not, its merge commit) and which hub commits contain it.
 type fakeForge struct {
 	mu            sync.Mutex
 	merged        bool
@@ -41,19 +55,8 @@ type fakeForge struct {
 	issueState    string            // default issue state ("open" when empty)
 	issueStates   map[string]string // optional per-issue states keyed by "owner/repo#number"
 	issueStateErr error
-	// ownedPRs maps "owner/repo#number" to whether the viewer opened it; a missing key means ownership is unknown
-	// (known=false), so the gate keeps its conservative delivery default.
-	ownedPRs     map[string]bool
-	calls        int
-	compareCalls int
-}
-
-// PROwnedByViewer backs prOwnershipForge in tests; a missing key reads as unknown, never foreign.
-func (f *fakeForge) PROwnedByViewer(_ context.Context, repo string, number int) (bool, bool, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	owned, known := f.ownedPRs[repo+"#"+strconv.Itoa(number)]
-	return owned, known, nil
+	calls         int
+	compareCalls  int
 }
 
 func (f *fakeForge) IssueState(_ context.Context, repo string, number int) (string, error) {
@@ -124,8 +127,7 @@ const (
 	mergeSHA = "bbbbbbb2222222222222222222222222222222bb"
 )
 
-// deployService is acceptService (owner-asked tasks are only the big ones) with the hub running oldHub and PR 9 of o/r
-// merged as mergeSHA, in newHub and not in oldHub.
+// deployService is acceptService (owner-asked tasks are only the big ones) with the hub running oldHub and PR 9 of o/r merged as mergeSHA, in newHub and not in oldHub.
 func deployService(t *testing.T) (*Service, *fakeHub, func() []string, *runningHub, *fakeForge) {
 	t.Helper()
 	s, f, posts := acceptService(t, repositorystore.New(todoTestDB(t)))
@@ -293,6 +295,17 @@ func turnPREventsRouteOn(t *testing.T, s *Service) {
 	setSettings(t, s, func(v *Settings) { on := true; v.PREventsRouteToAgent = &on })
 }
 
+// prWorker is a PR task's Agent: a Claude worker on box in /code/app, idle, or stopped for the cause given.
+func prWorker(id string, stopped ...proto.StopCause) proto.Session {
+	c := proto.Session{SessionID: id, MachineID: "box", Cwd: "/code/app", Agent: "claude", Title: "worker",
+		Status: proto.StatusIdle, State: proto.StateIdle, UpdatedAt: time.Now()}
+	for _, cause := range stopped {
+		c.Status, c.State, c.ReadOnlyReason = proto.StatusOffline, proto.StateOffline, "stopped"
+		c.Capabilities = &proto.SessionCapabilities{Read: true, Terminal: true, StopCause: cause}
+	}
+	return c
+}
+
 func newBoundPRTask(t *testing.T, st Store, agentSession proto.Session) (*Service, *fakeHub, Todo) {
 	t.Helper()
 	s, f := newQuietServiceOn(t, st)
@@ -372,12 +385,12 @@ func (s *feedbackTestFaultStore) UpdateSetting(ctx context.Context, key string, 
 
 type statusForge struct {
 	fakeForge
-	status      TodoPRStatus
+	status      stages.TodoPRStatus
 	statusErr   error
 	statusCalls int
 }
 
-func (f *statusForge) PRStatus(context.Context, string, int) (TodoPRStatus, error) {
+func (f *statusForge) PRStatus(context.Context, string, int) (stages.TodoPRStatus, error) {
 	f.statusCalls++
 	return f.status, f.statusErr
 }
@@ -407,10 +420,7 @@ func newPRConflictTask(t *testing.T, st Store) (*Service, *fakeHub, Todo) {
 	s, f := newQuietServiceOn(t, st)
 	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
 	ctx := context.Background()
-	task, err := s.createTodo(ctx, "Resolve merge conflicts", "Keep the current task PR mergeable.", "conv1", "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	task := mustCreateTodo(t, ctx, s, "Resolve merge conflicts", "Keep the current task PR mergeable.")
 	s.superviseTodo(ctx, task.ID, "conv1", []string{"The task PR is merged."}, 0)
 	s.setTaskStage(ctx, task.ID, "review", "https://github.com/example/app/pull/12")
 	return s, f, todoNow(s, task.ID)
@@ -441,7 +451,7 @@ func sendPendingPRConflicts(t testing.TB, s *Service) {
 	clear(b.batch)
 	for id, g := range b.pending {
 		g.batchTo, g.batchUntil = "", time.Time{}
-		g.At = time.Now().Add(-2 * time.Hour)
+		g.At, g.hold = time.Now().Add(-2*time.Hour), superviseSignal{}.hold // past any put-back's hold too
 		b.pending[id] = g
 	}
 	b.last = time.Time{}
@@ -453,11 +463,11 @@ func sendPendingPRConflicts(t testing.TB, s *Service) {
 // prsForge answers each PR from its own facts, by number.
 type prsForge struct {
 	fakeForge
-	byNumber map[int]TodoPRStatus
+	byNumber map[int]stages.TodoPRStatus
 	calls    map[int]int
 }
 
-func (f *prsForge) PRStatus(_ context.Context, _ string, n int) (TodoPRStatus, error) {
+func (f *prsForge) PRStatus(_ context.Context, _ string, n int) (stages.TodoPRStatus, error) {
 	if f.calls == nil {
 		f.calls = map[int]int{}
 	}
@@ -486,8 +496,7 @@ func repositoryAddCall(ctx context.Context, s *Service, name, args string) proto
 
 const acmeProviderID = "ext:acme-code/acme"
 
-// acmeProvider is a repository provider extension on code.acme.test (ssh.acme.test for git): it answers like the
-// extensions' manager does, re-checking its own answers, and records every call.
+// acmeProvider is a repository provider extension on code.acme.test (ssh.acme.test for git): it answers like the extensions' manager does, re-checking its own answers, and records every call.
 type acmeProvider struct {
 	mu        sync.Mutex
 	installed bool
@@ -614,4 +623,24 @@ func todoRepositoriesOf(t *testing.T, s *Service, id string) repository.TaskSet 
 		t.Fatalf("%d %s", w.Code, w.Body)
 	}
 	return set
+}
+
+// linkPRs links the PRs to task id in role (delivery or reference).
+func linkPRs(t *testing.T, store *repositorystore.Store, id, role string, urls ...string) {
+	var links []repository.LinkInput
+	for _, u := range urls {
+		links = append(links, repository.LinkInput{URL: u, Role: role})
+	}
+	if _, _, err := store.ImportTodoRepositoryLinkDetails(t.Context(), id, links, "explicit"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// waitOnPR puts task id's Agent in its own wait on pr, from since.
+func waitOnPR(s *Service, id, pr string, since time.Time) {
+	s.todos.mu.Lock()
+	defer s.todos.mu.Unlock()
+	w := s.todos.todos[id]
+	w.Phase, w.runtimeAt = assistantwire.TaskPhaseWaiting, since
+	w.WaitState = &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal, Target: assistantwire.TaskWaitTarget{Kind: "pr", Ref: pr}}
 }

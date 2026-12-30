@@ -3,11 +3,14 @@
 // or more (one anr warning per page load, lib/freeze-watch.ts). Sent only while the hub's hello `features` has
 // `error_reports`; kept in localStorage until a 2xx (at most 50, at most 7 days); dropped as soon as a hello says the
 // feature is off. Nothing the user wrote goes in: an error's name, message and stack (with URLs cut to their path), a
-// freeze's script paths, and breadcrumbs of code-chosen text (a route's name, a failed request's method, path pattern and status).
+// freeze's script paths, and breadcrumbs of code-chosen text (a route's name, a failed request's method, path pattern and status,
+// an operation's name and outcome), with the running operation's name and trace id start as tags (lib/rum/rum.ts).
 // Reporting never throws and never reports itself.
 
 import type { ErrorBreadcrumb, ErrorException, ErrorFrame, ErrorLevel, ErrorReport } from "./extension-wire";
-import { listenForWindowErrors, setErrorSink, type ErrorSink } from "./error-hook";
+import { listenForWindowErrors, setErrorSink, urlPath, type ErrorSink } from "./error-hook";
+
+export { urlPath };
 
 export const ERROR_REPORTS_FEATURE = "error_reports";
 export const QUEUE_KEY = "persona.errorReports";
@@ -24,14 +27,6 @@ const MAX_FRAMES = 50;
 
 // ── scrubbing ──────────────────────────────────────────
 
-/** A URL (or a path) cut to its path: no scheme, host, query or fragment. Anything that isn't one stays as it is. */
-export function urlPath(raw: string): string {
-  const s = raw.trim();
-  const m = /^[a-z][a-z0-9+.-]*:\/\/[^/?#\s]*([^?#\s]*)/i.exec(s);
-  if (m) return m[1] || "/";
-  return s.replace(/[?#].*$/s, "");
-}
-
 /** First-pass scrub of free text (an error message): URLs become their path, queries and fragments go, so do e-mail
  *  addresses. The hub scrubs again. */
 export function scrubText(text: string): string {
@@ -45,16 +40,19 @@ const truncate = (s: string, n: number) => (s.length > n ? s.slice(0, n - 1) + "
 
 // The words of the hub's API paths; any other segment (a machine, session, item id, a name) becomes `:id`.
 const API_WORDS = new Set(
-  ("accounts agents archive assistant attach auth auto-upgrade before bind binding blob blocked botmux bots browser bulk catalog " +
-    "channels chats check claude-dirs close code comments computer config connectors contributions conversations convert create " +
-    "current data days decisions deploy diff dirs discover dismiss doc doctor documents done draft enabled engine error-reports " +
-    "events extensions file files find fix flags fork fresh fs full git health herdr history hub image import inbox info install " +
-    "interactions interrupt items kb kb-search lark launchers log login logout looks machines mail managers markets memory messages " +
-    "metrics missing model-config modes moments move mutes notify oauth owner pair pair-codes panes people personas pinned pins posts " +
-    "prefs prepare presets preview providers purposes queue quick quota raw reactions read reconnect refresh reject rename replies " +
-    "reply resolve restore retry rewind route run runs screen secrets seen send sessions settings show skills spaces split start " +
-    "status step suggestion tabs task-plans tasks thread thumb today todos token tokens translate trash tree triage ui unarchive " +
-    "update upgrade upgrades usage windows workspace-board workspaces worktree").split(" "),
+  ("accept accounts agents agy-profiles ai-search archive assistant attach auth auto-upgrade before bind binding blob blocked " +
+    "board bookings botmux bots browser bulk catalog channels chats check claude-dirs close code comments computer config " +
+    "connectors contributions conversations convert create current data days decisions deliverables deploy diff directions dirs " +
+    "discover dismiss display-settings doc doctor documents done draft enabled engine error-reports events extensions feed file " +
+    "files find fix flags fork fresh from-inbox fs full git handoff health herdr history hub image import inbox info install " +
+    "interactions interrupt items join kb kb-search lark launchers log login logout looks machines mail managers markets meetings " +
+    "memory merge messages metrics missing mode-changes model-config model-roles modes modules moments move mutes notifications " +
+    "notify oauth owner pair pair-codes panes people personal-todos personas pinned pins posts prefs prepare presets preview " +
+    "projects providers purposes queue quick quota quotas raw reactions read reconnect recordings refresh reject rename replies " +
+    "reply resolve restore retry revision rewind route run runs screen search secrets seen segments send sessions settings show " +
+    "skills spaces split start stats status step stop suggestion swarm tabs task-plans task-workspace tasks thread thumb today " +
+    "todo todos token tokens translate trash tree triage ui unarchive upcoming update upgrade upgrades usage windows " +
+    "workspace-board workspaces worktree write-approval").split(" "),
 );
 
 /** An API path as a pattern: no query, every segment that isn't one of the API's own words `:id`. */
@@ -185,7 +183,12 @@ export interface ReporterDeps {
   platform: { os?: string; os_version?: string };
   setTimer: (fn: () => void, ms: number) => unknown;
   clearTimer: (t: unknown) => void;
+  /** The page's operation when it happened (lib/rum/rum.ts): its name and the start of its trace id, as tags. */
+  context?: () => Record<string, string> | null;
 }
+
+// The tags an operation may add, each in the only shape it has (lib/rum/names.ts, lib/rum/trace.ts).
+const CONTEXT_TAGS: Record<string, RegExp> = { op: /^[a-z][a-z_]*(?:\.[a-z_]+)?$/, trace: /^[0-9a-f]{16}$/ };
 
 type Gate = "unknown" | "on" | "off";
 
@@ -271,7 +274,9 @@ export class ErrorReporter {
         exceptions: [exception],
       };
       if (this.crumbs.length) report.breadcrumbs = this.crumbs.slice();
-      if (hit.mechanism === "long-animation-frame" || hit.mechanism === "longtask") report.tags = { mechanism: hit.mechanism };
+      const tags = this.contextTags();
+      if (hit.mechanism === "long-animation-frame" || hit.mechanism === "longtask") tags.mechanism = hit.mechanism;
+      if (Object.keys(tags).length) report.tags = tags;
       const key = `anr|${text}|${topFrame(report)}`;
       const now = this.deps.now();
       for (const [k, at] of this.recent) if (now - at > DEDUPE_MS) this.recent.delete(k);
@@ -406,8 +411,26 @@ export class ErrorReporter {
       exceptions,
     };
     if (this.crumbs.length) report.breadcrumbs = this.crumbs.slice();
-    if (mechanism) report.tags = { mechanism };
+    const tags = this.contextTags();
+    if (mechanism) tags.mechanism = mechanism;
+    if (Object.keys(tags).length) report.tags = tags;
     return report;
+  }
+
+  /** The operation's tags, only those in CONTEXT_TAGS' shapes. */
+  private contextTags(): Record<string, string> {
+    const tags: Record<string, string> = {};
+    let ctx: Record<string, string> | null | undefined;
+    try {
+      ctx = this.deps.context?.();
+    } catch {
+      ctx = null;
+    }
+    for (const [key, shape] of Object.entries(CONTEXT_TAGS)) {
+      const value = ctx?.[key];
+      if (typeof value === "string" && shape.test(value)) tags[key] = value;
+    }
+    return tags;
   }
 
   private trim() {
@@ -475,6 +498,20 @@ function safeString(v: unknown): string {
 
 let reporter: ErrorReporter | null = null;
 
+/** Where the page's errors go instead while the Sentry SDK runs (lib/sentry/sentry-start.ts): reported there once, and
+ *  not to the server's error reports. A frozen page is still reported here: the SDK has no such report. */
+export interface SdkReporter {
+  capture(error: unknown, how: { mechanism?: string; level?: "fatal" | "error" | "warning"; componentStack?: string | null }): void;
+  crumb(category: string, message: string, level: "info" | "warning"): void;
+}
+
+let sdk: SdkReporter | null = null;
+
+/** The Sentry SDK takes the page's errors from now on (null: the error reports take them again). */
+export function setSdkReporter(r: SdkReporter | null) {
+  sdk = r;
+}
+
 // The page's calls (lib/error-hook.ts, which the first screen carries instead of this module, #23420): they reach the
 // reporter once it has started and can take the errors buffered during startup.
 const pageSink: ErrorSink = {
@@ -489,13 +526,29 @@ const pageSink: ErrorSink = {
     reporter.breadcrumb("http", `${method.toUpperCase()} ${pattern} ${status || "network"}`, status >= 500 || status === 0 ? "error" : "warning");
   },
   boundary(error, boundary, chunk, componentStack) {
-    reporter?.capture(error, { level: chunk ? "warning" : "fatal", mechanism: boundary, componentStack });
+    if (sdk) sdk.capture(error, { level: chunk ? "warning" : "fatal", mechanism: boundary, componentStack });
+    else reporter?.capture(error, { level: chunk ? "warning" : "fatal", mechanism: boundary, componentStack });
   },
-  error(error, mechanism) {
-    reporter?.capture(error, { mechanism });
+  error(error, mechanism, level) {
+    if (sdk) sdk.capture(error, { mechanism, level });
+    else reporter?.capture(error, { mechanism, level });
   },
+  pathPattern,
 };
 export { navigationCrumb, reportBoundary, reportError, requestCrumb } from "./error-hook";
+
+/** Breadcrumb: one of the page's operations ended (lib/rum/rum.ts), by its name and how. */
+export function opCrumb(name: string, status: string) {
+  reporter?.breadcrumb("ui.op", `${name} ${status}`, status === "failed" ? "warning" : "info");
+  sdk?.crumb("ui.op", `${name} ${status}`, status === "failed" ? "warning" : "info");
+}
+
+let operationContext: (() => Record<string, string> | null) | null = null;
+
+/** What the page is doing, for the tags of the next report (lib/rum/rum.ts); null: nothing more. */
+export function setErrorContext(fn: (() => Record<string, string> | null) | null) {
+  operationContext = fn;
+}
 
 /** A frozen page, through the page's reporter. `false` when reporting is off or nothing was queued. */
 export function reportFreeze(hit: { durationMs: number; mechanism: string; frames: ErrorFrame[]; startedAt?: number }): boolean {
@@ -531,6 +584,7 @@ export function startErrorReports(opts: {
     platform: osOf(nav.userAgent ?? "", nav.userAgentData?.platform),
     setTimer: (fn, ms) => setTimeout(fn, ms),
     clearTimer: (t) => clearTimeout(t as ReturnType<typeof setTimeout>),
+    context: () => operationContext?.() ?? null,
   });
   // The sink takes over from the temporary listeners before the permanent ones are attached.
   setErrorSink(pageSink);

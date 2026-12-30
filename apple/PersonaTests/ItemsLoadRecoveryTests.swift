@@ -113,7 +113,7 @@ struct ItemsLoadRecoveryTests {
         #expect(httpResp.fallback == true)
 
         let wsJSON = #"{"type":"items","machine_id":"m1","session_id":"s1","items":[],"backlog":true,"has_more":false,"fallback":true}"#
-        guard case .items(_, _, true, false, _, false, _, true) = ServerEvent.decode(Data(wsJSON.utf8)) else {
+        guard case .items(_, _, true, false, _, false, _, true, false) = ServerEvent.decode(Data(wsJSON.utf8)) else {
             Issue.record("Expected ServerEvent.items with fallback == true")
             return
         }
@@ -255,5 +255,268 @@ struct ItemsLoadRecoveryTests {
         #expect(hub.sent("GET", path).count == 5)
         #expect(store.anchored)
         #expect(!store.shouldShowItemsLoadError)
+    }
+
+    @Test func loadInitialRespectsStableCoveredAndSkipsAfterSeqOnZeroWatermarkOrFallback() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "items-load-watermark-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        let hub = FakeHub()
+        let model = AppModel(stateFolder: folder, readHubRegistry: { .registry(HubRegistry()) })
+        model.forgetRestoredForTests()
+        model.apiForTests = hub.client
+
+        // 1. Store with committed prefix (1..2) and live synthetic tail (3..4, committedToSeq=2):
+        // loadInitial must anchor its incremental sync on stableCovered (after_seq=2), not inflated covered (4).
+        let syntheticKey = SessionKey(machineID: "box", sessionID: "wm-partial-" + UUID().uuidString)
+        let syntheticPath = "/api/v1/sessions/box/\(syntheticKey.sessionID)/items"
+        let syntheticStore = model.chat(syntheticKey)
+        defer {
+            #if DEBUG && os(iOS)
+            ProductionContinuityShadow.shared.close(syntheticStore)
+            #endif
+            syntheticStore.stopCaching()
+        }
+        _ = syntheticStore.apply([
+            item(1, text: "Committed 1"),
+            item(2, text: "Committed 2"),
+            Item(id: "3@live#0", seq: 3, ts: Date(timeIntervalSince1970: 1_700_000_003),
+                 role: "assistant", kind: .thinking, text: "Live 3",
+                 toolUseID: nil, toolName: nil, toolInput: nil, isError: nil, image: nil),
+            Item(id: "4@live#0", seq: 4, ts: Date(timeIntervalSince1970: 1_700_000_004),
+                 role: "assistant", kind: .text, text: "Live 4",
+                 toolUseID: nil, toolName: nil, toolInput: nil, isError: nil, image: nil),
+        ], span: ItemSpan(history: "h1", from: 0, to: 4, committedToSeq: 2), backlog: false)
+        #expect(syntheticStore.covered == 4 && syntheticStore.committedToSeq == 2 && syntheticStore.stableCovered == 2)
+        hub.on("GET", syntheticPath, json: #"{"items":[{"id":"3@disk#0","seq":3,"role":"assistant","kind":"thinking","text":"Disk 3"},{"id":"4@disk#0","seq":4,"role":"assistant","kind":"text","text":"Disk 4"}],"more_after":false,"history":"h1","from_seq":2,"to_seq":4}"#)
+        await model.loadInitial(syntheticKey)
+        let syntheticReqs = hub.sent("GET", syntheticPath)
+        #expect(syntheticReqs.count == 1)
+        #expect(syntheticReqs.first?.query["after_seq"] == "2")
+        #expect(syntheticStore.items.map(\.id) == ["1#0", "2#0", "3@disk#0", "4@disk#0"])
+        #expect(syntheticStore.committedToSeq == nil && syntheticStore.anchored && syntheticStore.loadedOnce)
+
+        // 2. Store with only uncommitted synthetic items (committedToSeq=0, covered=2):
+        // stableCovered is 0, so loadInitial skips after_seq and fetches the authoritative latest page.
+        let zeroKey = SessionKey(machineID: "box", sessionID: "wm-zero-" + UUID().uuidString)
+        let zeroPath = "/api/v1/sessions/box/\(zeroKey.sessionID)/items"
+        let zeroStore = model.chat(zeroKey)
+        defer {
+            #if DEBUG && os(iOS)
+            ProductionContinuityShadow.shared.close(zeroStore)
+            #endif
+            zeroStore.stopCaching()
+        }
+        _ = zeroStore.apply([
+            Item(id: "1@live#0", seq: 1, ts: Date(timeIntervalSince1970: 1_700_000_001),
+                 role: "user", kind: .text, text: "Prompt",
+                 toolUseID: nil, toolName: nil, toolInput: nil, isError: nil, image: nil),
+            Item(id: "2@live#0", seq: 2, ts: Date(timeIntervalSince1970: 1_700_000_002),
+                 role: "assistant", kind: .text, text: "Draft",
+                 toolUseID: nil, toolName: nil, toolInput: nil, isError: nil, image: nil),
+        ], span: ItemSpan(history: "h1", from: 0, to: 2, committedToSeq: 0), backlog: false)
+        #expect(zeroStore.covered == 2 && zeroStore.committedToSeq == 0 && zeroStore.stableCovered == 0)
+        hub.on("GET", zeroPath, json: #"{"items":[{"id":"1@disk#0","seq":1,"role":"user","kind":"text","text":"Prompt"},{"id":"2@disk#0","seq":2,"role":"assistant","kind":"text","text":"Final"}],"has_more":false,"history":"h1","to_seq":2}"#)
+        await model.loadInitial(zeroKey)
+        let zeroReqs = hub.sent("GET", zeroPath)
+        #expect(zeroReqs.count == 1)
+        #expect(zeroReqs.first?.query["after_seq"] == nil)
+        #expect(zeroStore.items.map(\.id) == ["1@disk#0", "2@disk#0"])
+        #expect(zeroStore.committedToSeq == nil && zeroStore.anchored && zeroStore.loadedOnce)
+
+        // 3. Store holding degraded fallback rows skips after_seq and replaces whole from latest page.
+        let fallbackKey = SessionKey(machineID: "box", sessionID: "wm-fallback-" + UUID().uuidString)
+        let fallbackPath = "/api/v1/sessions/box/\(fallbackKey.sessionID)/items"
+        let fallbackStore = model.chat(fallbackKey)
+        defer {
+            #if DEBUG && os(iOS)
+            ProductionContinuityShadow.shared.close(fallbackStore)
+            #endif
+            fallbackStore.stopCaching()
+        }
+        fallbackStore.replace(with: [
+            Item(id: "1#fb", seq: 1, ts: Date(timeIntervalSince1970: 1_700_000_001),
+                 role: "assistant", kind: .text, text: "Degraded",
+                 toolUseID: nil, toolName: nil, toolInput: nil, isError: nil, image: nil),
+        ], hasMore: true, span: ItemSpan(history: "h1", from: nil, to: 1), fallback: true)
+        #expect(fallbackStore.hasFallbackItems && fallbackStore.partial)
+        hub.on("GET", fallbackPath, json: #"{"items":[{"id":"1#0","seq":1,"role":"assistant","kind":"text","text":"Healthy"}],"has_more":false,"history":"h1","to_seq":1}"#)
+        await model.loadInitial(fallbackKey)
+        let fallbackReqs = hub.sent("GET", fallbackPath)
+        #expect(fallbackReqs.count == 1)
+        #expect(fallbackReqs.first?.query["after_seq"] == nil)
+        #expect(fallbackStore.items.map(\.id) == ["1#0"])
+        #expect(!fallbackStore.hasFallbackItems && !fallbackStore.partial && fallbackStore.anchored)
+    }
+
+    @Test func historyNotFoundKeepsBannerAndManualRetryWithoutAutoRetry() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "items-notfound-retry-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        let hub = FakeHub()
+        let key = SessionKey(machineID: "box", sessionID: "missing-" + UUID().uuidString)
+        let path = "/api/v1/sessions/box/\(key.sessionID)/items"
+        let sentence = "Persona can't find the record of this conversation on the computer it's on."
+        hub.on("GET", path) { _ in
+            throw APIError(status: 404, message: sentence, fields: ["code": "not_found", "reason": "no_transcript"])
+        }
+
+        let model = AppModel(stateFolder: folder, readHubRegistry: { .registry(HubRegistry()) })
+        model.forgetRestoredForTests()
+        model.apiForTests = hub.client
+        model.itemsRetryDelaysForTests = [0.01, 0.01, 0.01]
+
+        await model.loadInitial(key)
+        try? await Task.sleep(for: .milliseconds(50))
+        let store = model.chat(key)
+        #expect(hub.sent("GET", path).count == 1)
+        #expect(store.historyNotFound)
+        #expect(store.error == sentence)
+        #expect(store.pageError == sentence)
+        #expect(store.pageErrorKind == .unavailable)
+        #expect(store.shouldShowItemsLoadError)
+        #expect(!store.autoRetryPending)
+
+        // Reload hitting 404 not_found keeps the same banner state without enabling auto-retry.
+        await model.reload(key)
+        #expect(hub.sent("GET", path).count == 2)
+        #expect(store.historyNotFound)
+        #expect(store.pageError == sentence)
+        #expect(store.pageErrorKind == .unavailable)
+        #expect(store.shouldShowItemsLoadError)
+        #expect(!store.autoRetryPending)
+
+        // Manual Retry re-runs the initial read and clears historyNotFound once history recovers.
+        hub.on("GET", path, json: #"{"items":[{"id":"1#0","seq":1,"role":"assistant","kind":"text","text":"Back"}],"has_more":false,"history":"h1","to_seq":1}"#)
+        model.retryLoadItems(key)
+        for _ in 0..<60 where !store.anchored {
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(hub.sent("GET", path).count == 3)
+        #expect(store.anchored)
+        #expect(!store.historyNotFound)
+        #expect(!store.shouldShowItemsLoadError)
+        #expect(store.items.count == 1)
+    }
+
+    @Test func historyNotFoundHintDistinguishesComposableAndReadOnlyChats() throws {
+        func decodeSession(_ json: String) throws -> Session {
+            try JSON.decoder.decode(Session.self, from: Data(json.utf8))
+        }
+
+        let writable = try decodeSession("""
+        {"machine_id":"m1","session_id":"s1","title":"Chat","cwd":"/repo","status":"idle","capabilities":{"read":true,"send":true}}
+        """)
+        let readOnly = try decodeSession("""
+        {"machine_id":"m1","session_id":"s2","title":"Read-only","cwd":"/repo","status":"idle","source_kind":"codex_history","capabilities":{"read":true,"send":false}}
+        """)
+        let archived = try decodeSession("""
+        {"machine_id":"m1","session_id":"s3","title":"Archived","cwd":"/repo","status":"idle","archived":true,"capabilities":{"read":true,"send":true}}
+        """)
+        let stopped = try decodeSession("""
+        {"machine_id":"m1","session_id":"s4","title":"Stopped","cwd":"/repo","status":"stopped","capabilities":{"read":true,"send":false}}
+        """)
+        var unlisted = writable
+        unlisted.unlisted = true
+
+        #expect(ItemsLoadErrorHintView.canCompose(
+            backgroundActivity: false, viewingSubagent: false, viewingHistory: false,
+            session: writable, canAutoResumeStopped: false
+        ))
+        #expect(ItemsLoadErrorHintView.canCompose(
+            backgroundActivity: false, viewingSubagent: false, viewingHistory: false,
+            session: stopped, canAutoResumeStopped: true
+        ))
+        #expect(!ItemsLoadErrorHintView.canCompose(
+            backgroundActivity: false, viewingSubagent: false, viewingHistory: false,
+            session: stopped, canAutoResumeStopped: false
+        ))
+        #expect(!ItemsLoadErrorHintView.canCompose(
+            backgroundActivity: false, viewingSubagent: false, viewingHistory: false,
+            session: readOnly, canAutoResumeStopped: false
+        ))
+        #expect(!ItemsLoadErrorHintView.canCompose(
+            backgroundActivity: false, viewingSubagent: false, viewingHistory: false,
+            session: archived, canAutoResumeStopped: false
+        ))
+        #expect(!ItemsLoadErrorHintView.canCompose(
+            backgroundActivity: false, viewingSubagent: false, viewingHistory: false,
+            session: unlisted, canAutoResumeStopped: false
+        ))
+        #expect(!ItemsLoadErrorHintView.canCompose(
+            backgroundActivity: false, viewingSubagent: false, viewingHistory: true,
+            session: writable, canAutoResumeStopped: false
+        ))
+        #expect(!ItemsLoadErrorHintView.canCompose(
+            backgroundActivity: true, viewingSubagent: false, viewingHistory: false,
+            session: writable, canAutoResumeStopped: false
+        ))
+        #expect(!ItemsLoadErrorHintView.canCompose(
+            backgroundActivity: false, viewingSubagent: true, viewingHistory: false,
+            session: writable, canAutoResumeStopped: false
+        ))
+        #expect(!ItemsLoadErrorHintView.canCompose(
+            backgroundActivity: false, viewingSubagent: false, viewingHistory: false,
+            session: nil, canAutoResumeStopped: false
+        ))
+
+        let composeCopy = ItemsLoadErrorHintView.message(canCompose: true)
+        let readOnlyCopy = ItemsLoadErrorHintView.message(canCompose: false)
+        #expect(composeCopy == String(localized: "The earlier messages didn't load. You can still send a message below."))
+        #expect(readOnlyCopy == String(localized: "The earlier messages didn't load."))
+        #expect(composeCopy != readOnlyCopy)
+    }
+
+    @Test func wsHistoryNotFoundErrorFrameDecodesCodeReasonAndSkipsAutoRetry() async throws {
+        let sentence = "Persona can't find the record of this conversation on the computer it's on."
+        let json = """
+        {"type":"error","machine_id":"box","session_id":"ws-missing","code":"not_found","reason":"no_transcript","error":"\(sentence)","backlog":true,"incomplete":true,"retryable":false}
+        """
+        let decoded = try #require(ServerEvent.decode(Data(json.utf8)))
+        guard case .error(let decodedKey, let decodedMsg, let decodedCode, let decodedReason) = decoded else {
+            Issue.record("Expected ServerEvent.error")
+            return
+        }
+        #expect(decodedKey == SessionKey(machineID: "box", sessionID: "ws-missing"))
+        #expect(decodedMsg == sentence)
+        #expect(decodedCode == "not_found")
+        #expect(decodedReason == "no_transcript")
+
+        let grouped = decoded.stamped("work")
+        guard case .error(let groupedKey, _, let groupedCode, let groupedReason) = grouped else {
+            Issue.record("Expected grouped ServerEvent.error")
+            return
+        }
+        #expect(groupedKey == SessionKey(group: "work", machineID: "box", sessionID: "ws-missing"))
+        #expect(groupedCode == "not_found")
+        #expect(groupedReason == "no_transcript")
+
+        let folder = FileManager.default.temporaryDirectory.appending(path: "items-ws-notfound-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let hub = FakeHub()
+        let key = SessionKey(machineID: "box", sessionID: "ws-missing-" + UUID().uuidString)
+        let path = "/api/v1/sessions/box/\(key.sessionID)/items"
+        hub.on("GET", path) { _ in throw URLError(.timedOut) }
+
+        let model = AppModel(stateFolder: folder, readHubRegistry: { .registry(HubRegistry()) })
+        model.forgetRestoredForTests()
+        model.itemsRetryDelaysForTests = [0.01, 0.01, 0.01]
+
+        let owner = UUID()
+        defer { model.unsubscribe(key, by: owner) }
+        model.subscribe(key, by: owner)
+        await Task.yield()
+        model.apiForTests = hub.client
+
+        model.handle(.error(key, sentence, code: "not_found", reason: "no_transcript"), group: "")
+        try? await Task.sleep(for: .milliseconds(50))
+        let store = model.chat(key)
+        #expect(model.isSubscribed(key))
+        #expect(store.historyNotFound)
+        #expect(store.pageError == sentence)
+        #expect(store.pageErrorKind == .unavailable)
+        #expect(store.shouldShowItemsLoadError)
+        #expect(!store.autoRetryPending)
+        #expect(hub.sent("GET", path).isEmpty)
     }
 }

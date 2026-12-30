@@ -1,17 +1,15 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"slices"
 	"time"
-
-	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 )
 
 // supervisorRelayEscalateAfter bounds how long an actionable supervision relay waits for an assigned Assistant
-// conversation that is not in the node's session inventory. Working conversations are present and keep their queue;
-// tried or doubtful sends keep the existing transcript-reconciliation path instead of risking a duplicate.
 var supervisorRelayEscalateAfter = 30 * time.Minute
 
 type staleSupervisorRelay struct {
@@ -20,44 +18,28 @@ type staleSupervisorRelay struct {
 }
 
 // escalateStaleSupervisorRelays covers queues whose recipient cannot appear in an ordinary session-list drain.
-// Rechecking the original signal before replacing it drops resolved work, while the queue rewrite moves every affected
-// signal and removes its source atomically. No task ownership changes: main is asked to handle the undeliverable notice.
 func (s *Service) escalateStaleSupervisorRelays(ctx context.Context, now time.Time) {
 	here := s.settings(ctx)
 	if here.Main == "" || here.MachineID == "" {
 		return
 	}
-	b := &s.relays
-	b.mu.Lock()
-	if !s.relayLocked(ctx) {
-		b.mu.Unlock()
-		return
-	}
 	var stale []staleSupervisorRelay
-	for to, queue := range b.st.Queue {
-		if to == here.Main || to == here.BackgroundSupervisor || b.draining[to] || b.replacing[to] {
-			continue
+	b, held := &s.relays, relayQueues{s}.Held
+	s.superviseOutbox().Read(ctx, func(queues map[string][]relayMsg, _ map[string]superviseSignal) {
+		for msg, signals := range queuedSupervision(queues) {
+			if to := msg.to; to != here.Main && to != here.BackgroundSupervisor && !held(to) {
+				if msg.Withdrawn || !msg.TriedAt.IsZero() || !msg.DoubtedAt.IsZero() || msg.Looks != 0 || !msg.LookAfter.IsZero() || msg.Due.After(now) || b.tries.InDoubt(relayMsgID(to, msg.relayMsg)) ||
+					!slices.ContainsFunc(signals, func(g superviseSignal) bool { return g.waitsOnDecision() }) {
+					continue // informational-only messages never become a new decision for main
+				}
+				queuedAt := cmp.Or(msg.QueuedAt, msg.At) // queues written before QueuedAt was persisted still have their original timestamp
+				if queuedAt.IsZero() || now.Sub(queuedAt) < supervisorRelayEscalateAfter {
+					continue
+				}
+				stale = append(stale, staleSupervisorRelay{to: to, msg: msg.relayMsg})
+			}
 		}
-		for _, msg := range queue {
-			if msg.Tool != superviseTool || msg.Withdrawn || !msg.TriedAt.IsZero() || !msg.DoubtedAt.IsZero() ||
-				msg.Looks != 0 || !msg.LookAfter.IsZero() || msg.Due.After(now) || !b.doubted[relayMsgID(to, msg)].IsZero() {
-				continue
-			}
-			signals, structured := decodeDigestSignals(msg.Signals)
-			if !structured || len(signals) == 0 || !slices.ContainsFunc(signals, func(g superviseSignal) bool { return g.waitsOnDecision() }) {
-				continue // informational-only messages never become a new decision for main
-			}
-			queuedAt := msg.QueuedAt
-			if queuedAt.IsZero() {
-				queuedAt = msg.At // queues written before QueuedAt was persisted still have their original timestamp
-			}
-			if queuedAt.IsZero() || now.Sub(queuedAt) < supervisorRelayEscalateAfter {
-				continue
-			}
-			stale = append(stale, staleSupervisorRelay{to: to, msg: msg})
-		}
-	}
-	b.mu.Unlock()
+	})
 	if len(stale) == 0 {
 		return
 	}
@@ -74,7 +56,7 @@ func (s *Service) escalateStaleSupervisorRelays(ctx context.Context, now time.Ti
 	})
 	changed := false
 	for _, candidate := range stale {
-		if !missing[candidate.to] {
+		if !missing[candidate.to] && !s.refusalCloses(ctx, s.conversationMachine(ctx, candidate.to, ""), candidate.to) {
 			continue
 		}
 		to := candidate.to
@@ -85,14 +67,12 @@ func (s *Service) escalateStaleSupervisorRelays(ctx context.Context, now time.Ti
 			if s.recheckDigestTarget(ctx, here, g) != to {
 				return g, false // a reassignment follows current routing, not the old recipient's timeout
 			}
-			why := fmt.Sprintf("Its assigned supervisor conversation %s could not receive this supervision within %s; take over the worker's follow-up (%s: %s).",
-				short(to), supervisorRelayEscalateAfter, g.Kind, clip(oneLine(g.Detail), 300))
+			why := fmt.Sprintf("Its assigned supervisor conversation %s could not receive this supervision within %s; take over the worker's follow-up (%s: %s).", short(to), supervisorRelayEscalateAfter, g.Kind, clip(oneLine(g.Detail), 300))
 			seat, _ := s.activeSupervisor(ctx, to)
 			if s.privateSupervisor(ctx, seat.Space) {
 				why = sigDecide
 			}
-			return superviseSignal{Todo: g.Todo, SpaceSlug: seat.Space, RaisedBy: to, Kind: sigDecide, To: here.Main, Unreachable: true, Recipient: to,
-				Key: "supervisor-unreachable@" + g.Todo + "@" + g.Kind + "@" + g.Key, Detail: why, At: g.At}, true
+			return superviseSignal{Todo: g.Todo, SpaceSlug: seat.Space, RaisedBy: to, Kind: sigDecide, To: here.Main, Unreachable: true, Recipient: to, Key: "supervisor-unreachable@" + g.Todo + "@" + g.Kind + "@" + g.Key, Detail: why, At: g.At}, true
 		})
 		changed = changed || !keep
 	}

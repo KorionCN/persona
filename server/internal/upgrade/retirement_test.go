@@ -41,12 +41,28 @@ type retirement struct {
 	} `json:"requires"`
 	Providers []provider `json:"providers"`
 	Consumers []selector `json:"consumers"`
-	Evidence  []struct {
+	// FallbackConsumers are client call points that intentionally still speak a
+	// legacy route to an older Hub. They are not residual consumers of the
+	// server Provider being removed while their declared Hub-protocol window is
+	// still legal for this build; they stay visible in the report.
+	FallbackConsumers []fallbackConsumer `json:"fallback_consumers"`
+	Evidence          []struct {
 		Check string `json:"check"`
 		URL   string `json:"url"`
 	} `json:"evidence"`
 	State     string `json:"state"`
 	RemovedIn string `json:"removed_in"`
+}
+
+// fallbackConsumer pairs a consumer selector with the lowest Hub protocol
+// generation for which that legacy-Hub fallback is still retained, and the
+// explicit reviewed files where the fallback call point lives. A zero window or
+// an empty file scope is rejected: neither the generation nor the call-site
+// scope may default to a blanket exemption.
+type fallbackConsumer struct {
+	selector
+	MinSupportedHubProtocol int      `json:"min_supported_hub_protocol"`
+	Files                   []string `json:"files"`
 }
 
 type selector struct {
@@ -55,6 +71,11 @@ type selector struct {
 }
 
 type provider struct {
+	providerSite
+	MovedFrom *providerSite `json:"moved_from,omitempty"`
+}
+
+type providerSite struct {
 	selector
 	File   string `json:"file"`
 	Type   string `json:"type"`
@@ -82,6 +103,19 @@ func (s selector) valid() bool {
 }
 
 func decodeRetirements(data []byte) (retirementLedger, error) {
+	return decodeRetirementsWithScope(data, true)
+}
+
+// decodeRetirementsBase reads the merge-base ledger for the monotonicity check.
+// It keeps unknown-field and structural validation but does not apply a scope
+// requirement introduced after that base was recorded: the previous release may
+// carry the earlier unscoped fallback shape, and the base is compared, not
+// audited, so its historical exemption cannot weaken the current gate.
+func decodeRetirementsBase(data []byte) (retirementLedger, error) {
+	return decodeRetirementsWithScope(data, false)
+}
+
+func decodeRetirementsWithScope(data []byte, requireFallbackFiles bool) (retirementLedger, error) {
 	var l retirementLedger
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
@@ -111,6 +145,16 @@ func decodeRetirements(data []byte) (retirementLedger, error) {
 		for _, s := range r.Consumers {
 			if !s.valid() {
 				return l, fmt.Errorf("%s: invalid consumer %+v", r.ID, s)
+			}
+		}
+		for _, f := range r.FallbackConsumers {
+			if !f.valid() || f.MinSupportedHubProtocol < 1 || (requireFallbackFiles && len(f.Files) == 0) {
+				return l, fmt.Errorf("%s: invalid fallback consumer %+v", r.ID, f)
+			}
+			for _, file := range f.Files {
+				if !fs.ValidPath(file) {
+					return l, fmt.Errorf("%s: invalid fallback scope file %q", r.ID, file)
+				}
 			}
 		}
 		targets = append(targets, r.Providers...)
@@ -226,7 +270,7 @@ func configKey(text, key string) []sourceSpan {
 	}
 }
 
-func (p provider) find(src retirementSource) []sourceSpan {
+func (p providerSite) find(src retirementSource) []sourceSpan {
 	var hits []sourceSpan
 	if p.Type != "" || p.Symbol != "" {
 		for _, f := range src.fields {
@@ -239,7 +283,21 @@ func (p provider) find(src retirementSource) []sourceSpan {
 	if p.Match == "config-key" {
 		return configKey(src.text, p.Value)
 	}
-	for _, loc := range p.pattern(false).FindAllStringIndex(src.text, -1) {
+	pattern := p.pattern(false)
+	if p.Match == "literal" {
+		// Adjacent occurrences can share a delimiter. Count and mask only
+		// the captured literal, leaving its trailing delimiter for the next hit.
+		for offset := 0; offset < len(src.text); {
+			loc := pattern.FindStringSubmatchIndex(src.text[offset:])
+			if loc == nil {
+				break
+			}
+			hits = append(hits, sourceSpan{offset + loc[2], offset + loc[3]})
+			offset += loc[3]
+		}
+		return hits
+	}
+	for _, loc := range pattern.FindAllStringIndex(src.text, -1) {
 		hits = append(hits, sourceSpan{loc[0], loc[1]})
 	}
 	return hits
@@ -262,13 +320,13 @@ func (s selector) pattern(consumer bool) *regexp.Regexp {
 	case "literal":
 		// Allow gofmt alignment between a field and its value.
 		value = strings.ReplaceAll(value, " ", `[ \t]+`)
-		return regexp.MustCompile(`(?:^|[^\w.-])` + value + `(?:$|[^\w-])`)
+		return regexp.MustCompile(`(?:^|[^\w.-])(` + value + `)(?:$|[^\w-])`)
 	default: // symbol
 		return regexp.MustCompile(`\b` + value + `\b`)
 	}
 }
 
-var productionRoots = []string{"apple", "android", "harmony", "web", "desktop", "browser-extension", "server/internal", "server/cmd", "server/extensions", "sdk", "scripts"}
+var productionRoots = []string{"apple", "android", "harmony", "web", "desktop", "browser-extension", "extensions", "pluginkit", "tools", "integrations", "server/internal", "server/cmd", "server/extensions", "sdk", "scripts"}
 
 func productionFile(file string) bool {
 	// Generated codecs and templates ship. Exclude only known non-production paths.
@@ -313,7 +371,7 @@ func retirementBase(t *testing.T, root string) retirementLedger {
 	if retirementGit(t, root, "ls-tree", base, "--", retirementFile) == "" {
 		return retirementLedger{}
 	}
-	l, err := decodeRetirements([]byte(retirementGit(t, root, "show", base+":"+retirementFile)))
+	l, err := decodeRetirementsBase([]byte(retirementGit(t, root, "show", base+":"+retirementFile)))
 	if err != nil {
 		t.Fatalf("merge base %s: %v", base, err)
 	}
@@ -356,15 +414,22 @@ func retirementSources(t *testing.T, root string, l retirementLedger) retirement
 	t.Helper()
 	files := map[string]bool{}
 	args := []string{"grep", "-I", "-l", "-z", "-F", "--untracked", "--exclude-standard"}
-	for _, p := range l.Keep {
-		files[p.File] = true
-	}
-	for _, r := range l.Items {
-		for _, p := range r.Providers {
+	addProviders := func(targets []provider) {
+		for _, p := range targets {
 			files[p.File] = true
+			if p.MovedFrom != nil {
+				files[p.MovedFrom.File] = true
+			}
 		}
+	}
+	addProviders(l.Keep)
+	for _, r := range l.Items {
+		addProviders(r.Providers)
 		for _, s := range r.Consumers {
 			args = append(args, "-e", s.needle())
+		}
+		for _, f := range r.FallbackConsumers {
+			args = append(args, "-e", f.needle())
 		}
 	}
 	// Git narrows the search to text candidates, including new unstaged files.
@@ -422,10 +487,130 @@ func routeUse(method, line, rest string, loc []int) bool {
 	return strings.Contains(line[loc[0]:loc[1]], "/api/v1/") || strings.Contains(before, "request(") || strings.Contains(before, "fetch(")
 }
 
+// selectorHit is one selector match with the identity of the selector that
+// produced it. Locations alone are not enough to subtract an exemption: two
+// selectors can match the same line or, for config keys, the same file.
+type selectorHit struct {
+	location string // file:line, or the bare file for config-key hits
+	selector selector
+}
+
+// exemptionKey pairs the reported location with the exact selector identity.
+// A fallback declaration protects only the consumer hit it actually matched.
+func (h selectorHit) exemptionKey() string {
+	return h.location + "\x00" + h.selector.Match + "\x00" + h.selector.Value
+}
+
+func hitLocations(hits []selectorHit) []string {
+	if len(hits) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(hits))
+	for _, h := range hits {
+		out = append(out, h.location)
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
 func (r retirement) consumers(tree retirementTree, excluded map[string][]sourceSpan) []string {
-	var hits []string
-	patterns := make([]*regexp.Regexp, len(r.Consumers))
-	for i, s := range r.Consumers {
+	return hitLocations(r.consumerHits(tree, excluded))
+}
+
+func (r retirement) consumerHits(tree retirementTree, excluded map[string][]sourceSpan) []selectorHit {
+	return r.scanSelectorHits(tree, excluded, r.Consumers)
+}
+
+// fallbackHits returns the provenance-tagged locations matched by fallback
+// selectors whose declared Hub-protocol window is still legal for this build.
+// Each declaration is scanned only inside its explicitly reviewed Files scope,
+// so a new occurrence in an undeclared file is never exempted. A declaration
+// above the current protocol, or below the baseline, protects nothing.
+func (r retirement) fallbackHits(tree retirementTree, excluded map[string][]sourceSpan, policy releasePolicy) []selectorHit {
+	var hits []selectorHit
+	for _, f := range r.FallbackConsumers {
+		if !fallbackWindowActive(f.MinSupportedHubProtocol, policy) {
+			continue
+		}
+		scoped := make(retirementTree, len(f.Files))
+		for _, file := range f.Files {
+			if src, ok := tree[file]; ok {
+				scoped[file] = src
+			}
+		}
+		hits = append(hits, r.scanSelectorHits(scoped, excluded, []selector{f.selector})...)
+	}
+	return dedupSelectorHits(hits)
+}
+
+// validateFallbackScopes fails closed when a declared reviewed file is absent
+// from the scanned tree: a typo or a deleted call-site file must not silently
+// shrink the exemption to nothing while the declaration still claims coverage.
+func (r retirement) validateFallbackScopes(tree retirementTree) error {
+	for _, f := range r.FallbackConsumers {
+		for _, file := range f.Files {
+			if _, ok := tree[file]; !ok {
+				return fmt.Errorf("%s: fallback scope file %q contains no scanned %s call site", r.ID, file, f.Match)
+			}
+		}
+	}
+	return nil
+}
+
+// fallbackWindowActive reports whether minHubProtocol is a Hub generation this
+// build still speaks: the baseline is protocol 1 and policy.Protocol is the
+// current generation. A window that starts above the current generation is a
+// future declaration and must not exempt residual code today.
+func fallbackWindowActive(minHubProtocol int, policy releasePolicy) bool {
+	return minHubProtocol >= 1 && policy.Protocol >= minHubProtocol
+}
+
+// subtractFallback returns the unique blocking locations of consumer hits that
+// no active fallback declaration protects at the same location with the same
+// selector identity. A different selector on the same line or file, or the same
+// route in an out-of-scope file, stays blocking.
+func subtractFallback(consumers, protected []selectorHit) []string {
+	if len(protected) == 0 {
+		return hitLocations(consumers)
+	}
+	guard := make(map[string]bool, len(protected))
+	for _, p := range protected {
+		guard[p.exemptionKey()] = true
+	}
+	seen := make(map[string]bool, len(consumers))
+	var out []string
+	for _, h := range consumers {
+		if guard[h.exemptionKey()] || seen[h.location] {
+			continue
+		}
+		seen[h.location] = true
+		out = append(out, h.location)
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+func dedupSelectorHits(hits []selectorHit) []selectorHit {
+	slices.SortFunc(hits, func(a, b selectorHit) int {
+		if c := strings.Compare(a.location, b.location); c != 0 {
+			return c
+		}
+		if c := strings.Compare(a.selector.Match, b.selector.Match); c != 0 {
+			return c
+		}
+		return strings.Compare(a.selector.Value, b.selector.Value)
+	})
+	return slices.CompactFunc(hits, func(a, b selectorHit) bool { return a.exemptionKey() == b.exemptionKey() })
+}
+
+func (r retirement) scanSelectors(tree retirementTree, excluded map[string][]sourceSpan, selectors []selector) []string {
+	return hitLocations(r.scanSelectorHits(tree, excluded, selectors))
+}
+
+func (r retirement) scanSelectorHits(tree retirementTree, excluded map[string][]sourceSpan, selectors []selector) []selectorHit {
+	var hits []selectorHit
+	patterns := make([]*regexp.Regexp, len(selectors))
+	for i, s := range selectors {
 		patterns[i] = s.pattern(true)
 	}
 	for file, src := range tree {
@@ -437,14 +622,14 @@ func (r retirement) consumers(tree retirementTree, excluded map[string][]sourceS
 			}
 			text = string(b)
 		}
-		for i, s := range r.Consumers {
+		for i, s := range selectors {
 			needle := s.needle()
 			if !strings.Contains(text, needle) {
 				continue
 			}
 			if s.Match == "config-key" {
 				if len(configKey(text, s.Value)) != 0 {
-					hits = append(hits, file)
+					hits = append(hits, selectorHit{location: file, selector: s})
 				}
 				continue
 			}
@@ -473,14 +658,13 @@ func (r retirement) consumers(tree retirementTree, excluded map[string][]sourceS
 					if s.Match == "route" && !routeUse(strings.Fields(s.Value)[0], line, tail, loc) {
 						continue
 					}
-					hits = append(hits, fmt.Sprintf("%s:%d", file, number))
+					hits = append(hits, selectorHit{location: fmt.Sprintf("%s:%d", file, number), selector: s})
 					break
 				}
 			}
 		}
 	}
-	slices.Sort(hits)
-	return slices.Compact(hits)
+	return dedupSelectorHits(hits)
 }
 
 func retains[T comparable](now, old []T) bool {
@@ -501,8 +685,41 @@ func (l retirementLedger) byID(id string) retirement {
 	return retirement{}
 }
 
+// Match each base target once within keep or the same retirement ID.
+// After a move lands, its destination is the next merge base's protected site.
+func retainsProviders(now, old []provider, removed bool) bool {
+	pending := make(map[providerSite]*providerSite, len(old))
+	for _, p := range old {
+		pending[p.providerSite] = p.MovedFrom
+	}
+	seen := map[providerSite]bool{}
+	for _, p := range now {
+		dst := p.providerSite
+		dst.Count = max(1, dst.Count)
+		if seen[dst] {
+			return false
+		}
+		seen[dst] = true
+
+		from, previous := p.MovedFrom, pending[p.providerSite]
+		if from == nil || previous != nil && *previous == *from {
+			delete(pending, p.providerSite)
+			continue
+		}
+		if _, ok := pending[*from]; !ok || removed || max(from.Count, 1) != dst.Count {
+			return false
+		}
+		if (from.Match == "route" || from.Match == "config-key" || from.Match == "json-key") && p.selector != from.selector ||
+			from.Match == "json-key" && p.Symbol != from.Symbol {
+			return false
+		}
+		delete(pending, *from)
+	}
+	return len(pending) == 0
+}
+
 func (l retirementLedger) checkBase(base retirementLedger) error {
-	if !retains(l.Keep, base.Keep) {
+	if !retainsProviders(l.Keep, base.Keep, false) {
 		return fmt.Errorf("lost permanent compatibility target")
 	}
 	for _, old := range base.Items {
@@ -514,17 +731,22 @@ func (l retirementLedger) checkBase(base retirementLedger) error {
 			old.Requires.VerifiedBridge && !r.Requires.VerifiedBridge ||
 			!retains(r.Requires.After, old.Requires.After) || !retains(r.Requires.Evidence, old.Requires.Evidence):
 			return fmt.Errorf("%s: weakened retirement requirements", old.ID)
-		case !retains(r.Providers, old.Providers) || !retains(r.Consumers, old.Consumers):
+		case !retains(r.Consumers, old.Consumers):
 			return fmt.Errorf("%s: lost retirement target", old.ID)
 		case old.State == "removed" && (r.State != "removed" || r.RemovedIn != old.RemovedIn || !retains(r.Evidence, old.Evidence)):
 			return fmt.Errorf("%s: changed removal record", old.ID)
+		}
+	}
+	for _, r := range l.Items {
+		if !retainsProviders(r.Providers, base.byID(r.ID).Providers, r.State == "removed") {
+			return fmt.Errorf("%s: lost retirement target", r.ID)
 		}
 	}
 	return nil
 }
 
 type retirementReport struct {
-	protected, manual, consumers []string
+	protected, manual, consumers, fallback []string
 }
 
 func (r retirement) report(l retirementLedger, p releasePolicy, consumers []string) retirementReport {
@@ -562,6 +784,15 @@ func (a retirementReport) ready() bool {
 // contain a caller, or a value explicitly retained for rollback.
 func checkProviders(tree retirementTree, targets []provider, removed bool, exclude map[string][]sourceSpan) error {
 	for _, p := range targets {
+		if from := p.MovedFrom; from != nil {
+			src, ok := tree[from.File]
+			if !ok {
+				return fmt.Errorf("missing source file for move from %s", from)
+			}
+			if hits := from.find(src); len(hits) != 0 {
+				return fmt.Errorf("moved from %s found %d, want 0", from, len(hits))
+			}
+		}
 		hits := p.find(tree[p.File])
 		want := max(p.Count, 1)
 		if removed {
@@ -575,7 +806,7 @@ func checkProviders(tree retirementTree, targets []provider, removed bool, exclu
 	return nil
 }
 
-func (p provider) String() string {
+func (p providerSite) String() string {
 	name := strings.Trim(p.Type+"."+p.Symbol, ".")
 	return strings.TrimSpace(fmt.Sprintf("%s %s %q %s", p.File, p.Match, p.Value, name))
 }
@@ -594,11 +825,18 @@ func (l retirementLedger) audit(tree retirementTree, policy releasePolicy, show 
 		if err := checkProviders(tree, r.Providers, removed, excluded); err != nil {
 			return fmt.Errorf("%s: %w", r.ID, err)
 		}
-		hits := r.consumers(tree, excluded)
+		if err := r.validateFallbackScopes(tree); err != nil {
+			return err
+		}
+		consumerHits := r.consumerHits(tree, excluded)
+		fallback := r.fallbackHits(tree, excluded, policy)
+		blocking := subtractFallback(consumerHits, fallback)
+		hits := hitLocations(consumerHits)
 		if show != nil {
 			show(r, hits)
 		}
-		a := r.report(l, policy, hits)
+		a := r.report(l, policy, blocking)
+		a.fallback = hitLocations(fallback)
 		if removed && !a.ready() {
 			return fmt.Errorf("%s: removal blocked: %+v", r.ID, a)
 		}
@@ -655,7 +893,11 @@ func TestRetirementInventory(t *testing.T) {
 	p := inventoryPolicy(t, real)
 	t.Logf("Minimum client protocol %d, verified bridge %q, %d retirements, %d permanent targets", p.MinClientProtocol, p.RecommendedBridge, len(l.Items), len(l.Keep))
 	show := func(r retirement, hits []string) {
-		a := r.report(l, p, hits)
+		consumerHits := r.consumerHits(tree, nil)
+		fallback := r.fallbackHits(tree, nil, p)
+		blocking := subtractFallback(consumerHits, fallback)
+		a := r.report(l, p, blocking)
+		a.fallback = hitLocations(fallback)
 		t.Logf("%s (%s)", r.ID, r.Kind)
 		for _, target := range r.Providers {
 			t.Logf("  Provider: %s", target)
@@ -671,8 +913,11 @@ func TestRetirementInventory(t *testing.T) {
 		if len(a.manual) > 0 {
 			t.Logf("  Manual verification required: %s", strings.Join(a.manual, ", "))
 		}
-		if len(hits) > 0 {
-			t.Logf("  Blocked by consumer candidates (%d):\n    %s", len(hits), strings.Join(hits, "\n    "))
+		if len(a.fallback) > 0 {
+			t.Logf("  Legacy-Hub fallback consumers inside the supported window (%d):\n    %s", len(a.fallback), strings.Join(a.fallback, "\n    "))
+		}
+		if len(blocking) > 0 {
+			t.Logf("  Blocked by residual consumer candidates (%d):\n    %s", len(blocking), strings.Join(blocking, "\n    "))
 		}
 	}
 	if err := l.audit(tree, real, show); err != nil {
@@ -723,7 +968,7 @@ func TestRetirementFieldIdentity(t *testing.T) {
 		return retirementTree{file: s}
 	}
 	key := selector{"json-key", "todos_v2"}
-	field := provider{File: file, selector: key, Type: "View", Symbol: "TodosV2"}
+	field := provider{providerSite: providerSite{File: file, selector: key, Type: "View", Symbol: "TodosV2"}}
 	keep := field
 	keep.Type = "Settings"
 	l := exampleLedger(t)
@@ -799,7 +1044,7 @@ const list = "GET /api/v1/todos"`)
 	}
 	wantRejection(t, current.checkBase(base), "missing retirement record")
 	originalLedger := exampleLedger(t)
-	originalLedger.Keep = []provider{{File: original, selector: selector{"symbol", "ChannelExpectedRevision"}}}
+	originalLedger.Keep = []provider{{providerSite: providerSite{File: original, selector: selector{"symbol", "ChannelExpectedRevision"}}}}
 	wantRejection(t, base.checkBase(originalLedger), "lost permanent")
 	originalLedger = exampleLedger(t)
 	originalLedger.Items[0].State, originalLedger.Items[0].RemovedIn = "removed", "v1.1.0"
@@ -865,7 +1110,7 @@ func TestRetirementProductionScan(t *testing.T) {
 	retirementGit(t, dir, "add", "scripts/list.sh")
 	wantRejection(t, l.audit(retirementSources(t, dir, l), p, nil), "scripts/list.sh:1")
 	writeRetirementFile(t, dir, "scripts/list.sh", `curl -X POST "$HUB/api/v1/todos"`)
-	for _, name := range []string{"apple/Generated/List.swift", "android/generated/List.kt", "harmony/list.ets", "web/src/list.ts", "desktop/main.js", "browser-extension/run.js", "server/internal/app/list.go", "server/cmd/cli.go", "server/extensions/list.js", "sdk/templates/list.tmpl", "scripts/check.sh"} {
+	for _, name := range []string{"apple/Generated/List.swift", "android/generated/List.kt", "harmony/list.ets", "web/src/list.ts", "desktop/main.js", "browser-extension/run.js", "extensions/example/list.go", "pluginkit/example/list.js", "tools/example/list.sh", "integrations/example/list.mjs", "server/internal/app/list.go", "server/cmd/cli.go", "server/extensions/list.js", "sdk/templates/list.tmpl", "scripts/check.sh"} {
 		t.Run(name, func(t *testing.T) {
 			writeRetirementFile(t, dir, name, `call("GET", "/api/v1/todos?limit=1")`)
 			wantRejection(t, l.audit(retirementSources(t, dir, l), p, nil), name+":1")
@@ -940,9 +1185,10 @@ func TestRetirementSelectors(t *testing.T) {
 		{"config-key", "assistant.legacy.enabled", `{"assistant":{"other":{"enabled":true}},"assistant.legacy.enabled":1}`, 0},
 		{"symbol", "TodosV2", "OldTodosV2 TodosV2 TodosV2QuietHours", 1},
 		{"literal", "--old-mode", "--old-mode-extra --old-mode=off", 1},
+		{"literal", "v.decode()", "v.decode()\nv.decode()", 2},
 		{"route", "GET /api/v1/todos", `"POST /api/v1/todos" "GET /api/v1/todos" "GET /api/v1/todos/places"`, 1},
 	} {
-		p := provider{selector: selector{tc.match, tc.value}}
+		p := providerSite{selector: selector{tc.match, tc.value}}
 		if n := len(p.find(retirementSource{text: tc.text})); n != tc.count {
 			t.Errorf("%+v: got %d", tc, n)
 		}

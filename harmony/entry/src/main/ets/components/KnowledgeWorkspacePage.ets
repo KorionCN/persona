@@ -1,9 +1,66 @@
 import { MeetingAttendanceRow } from './MeetingAttendanceRow';
-import { MeetingsBookingSection } from './MeetingsBookingSection';
+import { ScrollPerfSession } from '../platform/ScrollPerfSession';
 import { MeetingsBookingModel } from '../models/MeetingsBookingModel';
-import { isMeetingsJoinSupported } from '../core/MeetingsBooking';
+import { MeetingsAutoJoinRulesModel } from '../models/MeetingsAutoJoinRulesModel';
+import { MeetingsSessionCoordinator, type MeetingsLifecycleContext } from '../models/MeetingsSessionCoordinator';
+import {
+  canCancelMeetingBooking,
+  canSkipMeetingBookingCard,
+  formatMeetingTimestampWith,
+  formatProviderLabel,
+  isSafeExternalGrantUrl,
+  isValidBookingStartIso,
+  meetingActiveJoinRenderKey,
+  meetingBookingRowRenderKey,
+  MEETINGS_PASSCODE_MAX_LENGTH,
+  MEETINGS_UPCOMING_VISIBLE_STEP,
+  meetingJoinStatusStringKey,
+  meetingOccurrenceKey,
+  meetingProviderRowRenderKey,
+  meetingsErrorStringKey,
+  meetingUpcomingRowRenderKey,
+  needsBookingOverlapNotice,
+  normalizeBookingStartInput,
+  normalizeSafeExternalGrantUrl,
+  resolveGrantResumeLink,
+  resolveUpcomingOccurrenceAction,
+  shouldOfferCalendarGrant,
+  visibleUpcomingWindow,
+  type MeetingBookingRepeatValue,
+  type MeetingBookingSourceValue,
+  type MeetingBookingView,
+  type MeetingJoinView,
+  type MeetingOccurrenceView,
+  type MeetingProviderView,
+  type MeetingUpcomingActionDescriptor
+} from '../core/MeetingsBooking';
+import {
+  canShowNoMatchedRuleBookings,
+  decideRuleKeywordSave,
+  decideTitleRuleToggleAction,
+  dispatchRuleKeywordSave,
+  filterRuleBookings,
+  hasAnyAutoJoinRuleEnabled,
+  hasStructuredRuleDraft,
+  hasUnknownMeetingRuleKind,
+  isStructuredRuleDraftConflicted,
+  isTitleKeywordEditBroadening,
+  isUntouchedStructuredRuleDraft,
+  meetingRuleErrorStringKey,
+  reconcileRuleDraftStateOnConfirmed,
+  resolveStructuredRuleDraftText,
+  settleRuleKeywordSaveState,
+  shouldBlockRuleBroadeningForExcludeDraft,
+  shouldShowRuleTitleEditor,
+  withoutStructuredRuleDraft,
+  withStructuredRuleDraft,
+  type InFlightRuleKeywordSave,
+  type MeetingRuleKeywordDraft,
+  type MeetingRuleSetView,
+  type RuleKeywordDraftSettlementState
+} from '../core/MeetingsAutoJoinRules';
 import { ProjectMemoryCard } from './MemoryDreamingCard';
-import { phoneWhenText } from '../core/PhoneDate';
+import { phoneDueDate, phoneWhenText } from '../core/PhoneDate';
 import { isMeaningfulTime } from '../core/TimeRule';
 import { MinutesWaitResult, resolveMinutesWait } from '../core/MinutesWait';
 import { isKnownDebateStatus, MinutesDebateItem, MinutesDebatePosition, parseMinutesDebates } from '../core/MinutesDebates';
@@ -21,12 +78,19 @@ import {
   TranscriptViewData
 } from '../core/TranscriptSearch';
 import {
-  artifactAnchorId,
+  activeRecordingRepeatKey,
+  localRecordingRepeatKey,
+  transcriptRowRepeatKey
+} from '../core/KnowledgeRepeatKeys';
+import {
+  DEFAULT_DETAIL_MEMO_CAPACITY,
+  KnowledgeDetailRenderCache
+} from '../core/WorkspaceRenderCache';
+import {
   demoSampleArtifactsForRecording,
   evaluateMeetingLiveArtifactsEvent,
   evictMissingArtifactImageKeys,
   parseKBRecordingMeta,
-  parseMinutesReferences,
   parsePositiveArtifactRef,
   parseRecordingArtifacts,
   parseRecordingMinutesCitations,
@@ -41,7 +105,6 @@ import type {
   KBRecordingMeta,
   MinutesBoldPart,
   MinutesCitationLine,
-  MinutesOverview,
   MinutesReference,
   MinutesStructuredItem,
   MinutesTopic,
@@ -53,12 +116,13 @@ import { image } from '@kit.ImageKit';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { toastCenter } from '../models/ToastCenter';
 import { KBChatInboxPage, KBChatInboxPiece, KBInboxItem, kbInboxLine, kbInboxTier, parseChatInboxPage } from '../core/KBChatInbox';
-import { isHubPageHidden } from '../core/HubModules';
-import { PersonaSectionLabel, PersonaStatusPill, PersonaStatusTone } from '../design/NormalizedPrimitives';
+import { hasExtensionManagerFeature, isHubPageHidden } from '../core/HubModules';
+import { PersonaSectionLabel, PersonaStatusPill } from '../design/NormalizedPrimitives';
 import { i18n } from '@kit.LocalizationKit';
-import { KnowledgeLandingMenu, knowledgeInk, knowledgePriorityTone, knowledgeRelevanceTone, knowledgeWash } from '../models/KnowledgeListPresentation';
+import { KnowledgeLandingMenu, knowledgeInk, knowledgePriorityTone, knowledgeWash } from '../models/KnowledgeListPresentation';
 import { IconActions } from '../design/IconActions';
 import { Symbols } from '../design/Symbols';
+import { EdgeFadeScroller } from './EdgeFade';
 import { PhoneSectionTitle, PhoneStyle } from '../design/PhoneStyle';
 import { Motion } from '../design/Motion';
 import { PhoneOutlineIcon } from '../design/PhoneOutlineIcon';
@@ -89,7 +153,6 @@ import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironm
 import { nativeReadAloud, NativeReadAloudController } from '../platform/NativeReadAloud';
 import { PhoneMeetingOptions, meetingCaptureHeight, meetingDefaultTitle, meetingPlaceholderVp } from '../models/PhoneMeetingOptions';
 import { PhoneMeetingTranscription } from '../models/PhoneMeetingTranscription';
-import { SpeechSetupSheet } from './SpeechSetupSheet';
 import { MeetingHubChoice } from '../models/MeetingHubAudio';
 import { meetingAudioNetwork } from '../platform/MeetingAudioNetwork';
 import { ActiveRecordingsStore, activeRecordingsStore } from '../models/ActiveRecordingsStore';
@@ -101,24 +164,26 @@ import { ReviewCenterStore, reviewCenterStore } from '../models/ReviewCenterStor
 import { ReviewCenterPage } from './ReviewCenterPage';
 import { ReviewShareSheet } from './ReviewShareSheet';
 import type { Binding } from '@kit.ArkUI';
-
-const KB_KINDS: string[] = ['projects', 'topics', 'chats', 'people', 'docs', 'meetings', 'events'];
-// The iPhone's caption symbols have different advances and optical bounds; ArkUI's glyphs use a square em.
-// Express their native measurements in em, so the same proportions apply to every width and font setting.
-class KindSymbolMetrics {
-  advance: number;
-  size: number;
-  horizontalScale: number;
-  constructor(advance: number, size: number, horizontalScale: number) {
-    this.advance = advance; this.size = size; this.horizontalScale = horizontalScale;
-  }
-}
-const KIND_SYMBOLS: Map<string, KindSymbolMetrics> = new Map<string, KindSymbolMetrics>([
-  ['projects', new KindSymbolMetrics(1.28, 1.20, 1.00)], ['topics', new KindSymbolMetrics(1.30, 1.15, 1.22)],
-  ['chats', new KindSymbolMetrics(1.70, 1.32, 1.23)], ['people', new KindSymbolMetrics(2.14, 1.18, 1.55)],
-  ['docs', new KindSymbolMetrics(1.11, 1.15, 0.95)], ['meetings', new KindSymbolMetrics(1.46, 1.34, 0.96)],
-  ['events', new KindSymbolMetrics(1.26, 1.04, 1.11)], ['recordings', new KindSymbolMetrics(1.26, 1.15, 1.00)]
-]);
+import {
+  buildArtifactCacheKey, buildArtifactRowKey, buildFactsOwnerKey, buildKbDetailShareMarkdown, buildKbShareReviewDraft,
+  buildMeetingStateScopeKey, buildRecordingScopeKey, buildRowBindingScope, buildTagOptionLabels, buildTopicRowKey,
+  bumpRuleFieldRevisionMap, canMutateBookingActionFlag, canMutateProviderRulesFlag, computeArtifactDecodeTargetSize,
+  computeArtifactJumpTargetY, computeFittedTags, computeKindsLayoutMode, computeKindSymbolPointSize,
+  computeNextArtifactsRev, computeUpcomingReconcilePlan, computeVisibleKnowledgeKinds, computeVisibleProjectSections,
+  filterDemoRecordingEntries, filterVisibleLocalRecordings, findMeetingRuleKeywords, findMeetingRuleOn,
+  findMinutesRefByNumber, findRecordingArtifactByNumber, formatClockTimeHHMM, formatLocalDateTime,
+  formatMeetingDisplayTitle, formatMinutesFactsLine, formatProjectBadgeSummary, formatRecordingClock,
+  getRuleFieldRevision, hasAnyMinutesContentFlag, hasStructuredMinutesCards, hasVisibleKBRecordingMeta,
+  isFactsTextChanged, isProjectListMode, isRecordingTrimmedMeta, isRepairPasscodeEditorBound,
+  isRuleTitleEditorOpenInMap, KB_KINDS, kbInboxTierLabelKey, kbInboxTierTone, KIND_SYMBOLS, KindSymbolMetrics,
+  knowledgeKindIconToken, knowledgeKindLabelKey, knowledgeSectionLabelKey, localizedRuleKindKey, meetingSourceBadgeKey,
+  planArtifactBytesInsert, planArtifactThumbInsert, removeCacheOrderKey, resolveActiveRecordingId,
+  resolveBookingNextEventId, resolveCitationBadgeKind, resolveCitationBadgeRawUrl, resolveCitationBadgeTitleSource,
+  resolveEditSaveKey, resolveKbSourceItemId, resolveRoomRole, resolveSelectedTagByIndex, sanitizeSafeHttpUrl,
+  shouldClearRepairPasscodeTarget, shouldSeparateTagLine, toggleExpandedArtifactExcerptList, toggleStringSelection,
+  upcomingActionNeedsBookingsReconcile, upcomingActionNeedsRulesReconcile, validateQuickMeetingSubmit,
+  withRuleTitleEditorOpen
+} from '../core/KnowledgeWorkspaceHelpers';
 
 @ComponentV2
 struct KnowledgeLibraryRow {
@@ -140,20 +205,18 @@ struct KnowledgeLibraryRow {
     return ctx.px2vp(ctx.getMeasureUtils().measureText({textContent:label,fontSize:String(points*scale)+'vp',fontWeight:bold ? FontWeight.Bold : FontWeight.Medium}));
   }
   @Computed get fittedTags():string[] {
-    const pills:string[]=[];
-    if (this.entry.priority) pills.push(this.entry.priority);
-    if (this.entry.duration) pills.push(tr(this.entry.duration==='long' ? 'knowledge_project_long' : 'knowledge_project_short'));
-    if (this.entry.relevance>0) pills.push(tr('kb_relevance_value').replace('{n}',String(this.entry.relevance)));
-    let used=0;
-    for (const label of pills) used+=this.textWidth(label,12,label===this.entry.priority)+12+(used ? 6 : 0);
-    const tags:string[]=[];
-    for (const tag of this.entry.tags.slice(0,2)) {
-      const width=this.textWidth('#'+tag,12,false)+(used ? 6 : 0);
-      if (used+width>this.badgesWidth) break; used+=width;tags.push(tag);
-    }
-    return tags;
+    const durationLabel = this.entry.duration ? tr(this.entry.duration==='long' ? 'knowledge_project_long' : 'knowledge_project_short') : '';
+    const relevanceLabel = this.entry.relevance>0 ? tr('kb_relevance_value').replace('{n}',String(this.entry.relevance)) : '';
+    return computeFittedTags(this.badgesWidth, this.entry.priority, durationLabel, relevanceLabel, this.entry.tags,
+      (label:string,points:number,bold:boolean):number => this.textWidth(label,points,bold));
   }
   private priority():string { return knowledgePriorityTone(this.entry.priority); }
+  private priorityInk(tone: string): ResourceColor {
+    return this.entry.priority === 'P0' && tone === 'attention' ? Colors.danger : knowledgeInk(tone, this.environment.dark);
+  }
+  private priorityWash(tone: string): ResourceColor {
+    return this.entry.priority === 'P0' && tone === 'attention' ? Colors.dangerWash : knowledgeWash(tone, this.environment.dark);
+  }
   private rowLineHeight(ordinary:number,largest:number):string {
     return PhoneStyle.settingsExampleLineHeight(ordinary,largest,this.environment.fontScale);
   }
@@ -163,14 +226,14 @@ struct KnowledgeLibraryRow {
       .fontFeature(Tokens.tabularNumerals)
       .fontWeight(bold ? FontWeight.Bold : FontWeight.Medium)
       .lineHeight(this.rowLineHeight(14.33,21.67))
-      .maxLines(1).fontColor(knowledgeInk(tone,nativeEnvironment.dark)).padding({left:6,right:6,top:2,bottom:2})
-      .borderRadius(Tokens.radiusCapsule).backgroundColor(knowledgeWash(tone,nativeEnvironment.dark)).flexShrink(0)
+      .maxLines(1).fontColor(this.priorityInk(tone)).padding({left:6,right:6,top:2,bottom:2})
+      .borderRadius(Tokens.radiusCapsule).backgroundColor(this.priorityWash(tone)).flexShrink(0)
   }
   build() {
     Row({space:12}) {
       Stack() {
-        Rect().width(36).height(36).radius(Tokens.radiusControl).fill(knowledgeWash(this.priority(),nativeEnvironment.dark))
-        SymbolGlyph(this.symbol).fontSize('16vp').fontWeight(FontWeight.Medium).fontColor([knowledgeInk(this.priority(),nativeEnvironment.dark)])
+        Rect().width(36).height(36).radius(Tokens.radiusControl).fill(this.priorityWash(this.priority()))
+        SymbolGlyph(this.symbol).fontSize('16vp').fontWeight(FontWeight.Medium).fontColor([this.priorityInk(this.priority())])
       }.width(36).height(36).flexShrink(0)
       Column({space:4}) {
         Flex({direction:FlexDirection.Row,alignItems:ItemAlign.Baseline,space:{main:LengthMetrics.vp(6)}}) {
@@ -196,12 +259,20 @@ struct KnowledgeLibraryRow {
           .textOverflow({overflow:TextOverflow.Ellipsis})
         Flex({wrap:FlexWrap.Wrap,alignItems:ItemAlign.Center,alignContent:FlexAlign.Center,space:{main:LengthMetrics.vp(6),cross:LengthMetrics.vp(4)}}) {
           if (this.entry.priority) this.badge(this.entry.priority,this.priority(),true)
-          if (this.entry.duration) this.badge(tr(this.entry.duration==='long' ? 'knowledge_project_long' : 'knowledge_project_short'),this.entry.duration==='long' ? 'blue' : 'neutral')
-          if (this.entry.relevance>0) this.badge(tr('kb_relevance_value').replace('{n}',String(this.entry.relevance)),knowledgeRelevanceTone(this.entry.relevance))
+          if (this.entry.duration || this.entry.relevance > 0) {
+            Text(formatProjectBadgeSummary(
+              this.entry.duration ? tr(this.entry.duration==='long' ? 'knowledge_project_long' : 'knowledge_project_short') : '',
+              this.entry.relevance > 0 ? tr('kb_relevance_value').replace('{n}', String(this.entry.relevance)) : ''
+            ))
+              .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label'))
+              .fontFeature(Tokens.tabularNumerals)
+              .lineHeight(this.rowLineHeight(14.33,21.67)).fontColor(Colors.secondary).maxLines(1)
+          }
           ForEach(this.fittedTags,(tag:string)=>{
             Text('#'+tag).fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
               .minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label'))
-              .lineHeight(this.rowLineHeight(14.33,21.67)).fontColor(Colors.secondary).maxLines(1)
+              .lineHeight(this.rowLineHeight(14.33,21.67)).fontColor(Colors.tertiary).maxLines(1)
           },(tag:string)=>tag)
         }.width('100%').padding({top:1}).onAreaChange((_previous:Area,area:Area)=>{ const width=Number(area.width);if (this.badgesWidth!==width) this.badgesWidth=width; })
       }.layoutWeight(1).alignItems(HorizontalAlign.Start)
@@ -240,6 +311,8 @@ struct RecordingProfileCard {
       .shadow(PhoneStyle.cardElevation(this.environment.dark)).id('knowledge.summary')
   }
 }
+
+const EMPTY_TRANSCRIPT_MATCH_IDS: ReadonlySet<string> = new Set<string>();
 
 @ComponentV2
 export struct KnowledgeWorkspacePage {
@@ -306,26 +379,145 @@ export struct KnowledgeWorkspacePage {
   @Local meetingPreferences:MeetingPreferences = new MeetingPreferences();
   @Local meetingSpeech:PhoneMeetingTranscription = new PhoneMeetingTranscription();
   @Local meetingsBooking:MeetingsBookingModel = new MeetingsBookingModel();
+  @Local meetingsAutoJoinRules:MeetingsAutoJoinRulesModel = new MeetingsAutoJoinRulesModel();
+  @Local private meetingComposeMode: 'join' | 'book' = 'join';
+  @Local private meetingLinkInput: string = '';
+  @Local private meetingStartIsoInput: string = '';
+  @Local private meetingPasscodeInput: string = '';
+  @Local private meetingRetryPasscodeInput: string = '';
+  @Local private repairPasscodeBookingId: string = '';
+  @Local private repairPasscodeProvider: string = '';
+  @Local private repairPasscodeRepeat: MeetingBookingRepeatValue = 'once';
+  @Local private repairPasscodeEventId: string = '';
+  @Local private repairPasscodeDraft: string = '';
+  private repairPasscodeDraftRevision: number = 0;
+  @Local private meetingComposeError: string = '';
+  @Local private visibleUpcomingCount: number = MEETINGS_UPCOMING_VISIBLE_STEP;
+  @Local private ruleTitleEditors: Record<string, boolean> = {};
+  @Local private ruleTitleDrafts: Record<string, MeetingRuleKeywordDraft> = {};
+  @Local private ruleExcludeDrafts: Record<string, MeetingRuleKeywordDraft> = {};
+  private meetingComposeRevision: number = 0;
+  private meetingPasscodeBoundTarget: string = '';
+  private ruleFieldRevisions: Record<string, number> = {};
+  private inFlightRuleSave: InFlightRuleKeywordSave | null = null;
+  private meetingsCoordinator: MeetingsSessionCoordinator =
+    new MeetingsSessionCoordinator(this.meetingsBooking, this.meetingsAutoJoinRules);
   @Local meetingNetworkReady:boolean=false;
   @Local selectedAudioOwner:string='';
-  @Local private speechSetupOpen:boolean=false;
   private confirmVersion:number=0;
   private stopMeetingEvents:(()=>void)|undefined;
   @Local invitationOverride:string='';
   @Local privateMeeting:boolean=false;
   private canInvite():boolean { return this.model.connected && this.model.features.includes('meeting_attendance') && this.model.features.includes('meeting_conversation'); }
-  private roomRole():string {
-    if (this.meetingKind!=='meeting' || !this.canInvite() || this.invitationOverride==='off') return 'off';
-    if (!this.invitationOverride) return this.meetingPreferences.role;
-    return this.meetingPreferences.role==='participant' ? 'participant' : 'listener';
+  private roomRole():string { return resolveRoomRole(this.meetingKind, this.canInvite(), this.invitationOverride, this.meetingPreferences.role); }
+  private meetingLifecycleContext(): MeetingsLifecycleContext {
+    return {
+      pageAvailable: this.pageAvailable,
+      visible: this.visible,
+      isRecordingsRoot: this.initialKind === 'recordings' && !this.row,
+      scopeKey: buildMeetingStateScopeKey(this.model.connected, this.model.demo, this.model.connectionGeneration(), this.model.scope())
+    };
   }
+  private clearTransientMeetingDrafts(): void {
+    this.meetingComposeRevision += 1;
+    this.ruleFieldRevisions = {};
+    this.meetingPasscodeInput = '';
+    this.meetingPasscodeBoundTarget = '';
+    this.meetingRetryPasscodeInput = '';
+    this.clearRepairPasscodeEditor();
+    this.meetingComposeError = '';
+    this.visibleUpcomingCount = MEETINGS_UPCOMING_VISIBLE_STEP;
+    this.ruleTitleEditors = {};
+    this.ruleTitleDrafts = {};
+    this.ruleExcludeDrafts = {};
+  }
+  private clearAllMeetingDrafts(): void {
+    this.meetingComposeMode = 'join';
+    this.meetingLinkInput = '';
+    this.meetingStartIsoInput = '';
+    this.visibleUpcomingCount = MEETINGS_UPCOMING_VISIBLE_STEP;
+    this.inFlightRuleSave = null;
+    this.clearTransientMeetingDrafts();
+  }
+  private teardownMeetingSessionState(): void {
+    this.meetingsCoordinator.teardown(() => {
+      this.clearAllMeetingDrafts();
+    });
+  }
+  private suspendMeetingSessionForHide(): void {
+    this.meetingsCoordinator.suspendForHide(() => {
+      this.clearTransientMeetingDrafts();
+    });
+  }
+  @Monitor('meetingsBooking.activeJoinAttemptId', 'meetingsBooking.retryTargetRevision')
+  clearRetryPasscodeOnJoinChange(): void {
+    this.meetingRetryPasscodeInput = '';
+  }
+  @Monitor('meetingsBooking.hiddenByError')
+  clearMeetingPasscodesOnAuthHide(): void {
+    if (!this.meetingsBooking.hiddenByError) return;
+    this.meetingComposeRevision += 1;
+    this.meetingPasscodeInput = '';
+    this.meetingPasscodeBoundTarget = '';
+    this.meetingRetryPasscodeInput = '';
+    this.clearRepairPasscodeEditor();
+    this.meetingComposeError = '';
+  }
+  @Monitor('meetingsBooking.activeJoin')
+  meetingActiveJoinChanged(): void {
+    this.meetingsCoordinator.syncWaitingJoinPoll(this.model, () => this.meetingLifecycleContext());
+  }
+  @Monitor('meetingsAutoJoinRules.reconcileRequired')
+  meetingRulesReconcileStateChanged(): void {
+    this.meetingsCoordinator.onRulesReconcileStateChanged();
+  }
+  @Monitor('meetingsAutoJoinRules.reconciledRevision')
+  meetingRulesReconciled(): void {
+    this.meetingsCoordinator.onRulesReconciled(this.model, this.meetingLifecycleContext());
+  }
+
+  private captureRuleDraftState(): RuleKeywordDraftSettlementState {
+    return {
+      titleDrafts: this.ruleTitleDrafts,
+      excludeDrafts: this.ruleExcludeDrafts,
+      titleEditors: this.ruleTitleEditors,
+      inFlightSave: this.inFlightRuleSave
+    };
+  }
+
+  private applyRuleDraftState(next: RuleKeywordDraftSettlementState): void {
+    this.ruleTitleDrafts = next.titleDrafts;
+    this.ruleExcludeDrafts = next.excludeDrafts;
+    this.ruleTitleEditors = next.titleEditors;
+    this.inFlightRuleSave = next.inFlightSave;
+  }
+
+  @Monitor('meetingsAutoJoinRules.confirmedDataRevision')
+  reconcileRuleDraftsOnConfirmedChange(): void {
+    this.applyRuleDraftState(
+      reconcileRuleDraftStateOnConfirmed(
+        this.captureRuleDraftState(),
+        this.meetingsAutoJoinRules.confirmedRuleSets(),
+        this.meetingsAutoJoinRules.baselineCurrent,
+        this.meetingsAutoJoinRules.savingProvider
+      )
+    );
+  }
+
   @Monitor('model.features') meetingFeaturesChanged():void {
     this.stopMeetingEvents?.();this.stopMeetingEvents=undefined;this.resetMeetingMode();
     if (!this.model.features.includes('meeting_conversation')) this.privateMeeting=false;
-    if (!this.pageAvailable || !this.visible || this.initialKind!=='recordings' || this.row) return;
+    const ctx = this.meetingLifecycleContext();
+    this.meetingsCoordinator.syncLifecycle(
+      this.model,
+      ctx,
+      () => { this.clearTransientMeetingDrafts(); },
+      () => { this.clearAllMeetingDrafts(); },
+      () => this.meetingLifecycleContext()
+    );
+    if (!ctx.pageAvailable || !ctx.visible || !ctx.isRecordingsRoot) return;
     this.meetingPreferences.open(this.model);
     this.meetingSpeech.open(this.model);
-    void this.meetingsBooking.refresh(this.model);
     const model=this.model;
     if (model.connected && !model.demo) this.stopMeetingEvents=model.observeEvents((raw:string):void => {
       if (!this.pageAvailable || !this.visible || this.model!==model || raw.length>2*1024*1024) return;
@@ -341,6 +533,1877 @@ export struct KnowledgeWorkspacePage {
     }).catch(()=>{});
   }
 
+  private async openExternalMeetingGrant(rawUrl: string): Promise<void> {
+    const safeUrl = normalizeSafeExternalGrantUrl(rawUrl);
+    if (!safeUrl) {
+      throw new Error('unsafe_grant_url');
+    }
+    const host = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    if (!host) {
+      throw new Error('missing_host_context');
+    }
+    await host.openLink(safeUrl);
+  }
+
+  private launchCalendarGrant(status: MeetingProviderView): void {
+    void this.meetingsCoordinator.launchCalendarGrant(
+      this.model,
+      status,
+      () => this.meetingLifecycleContext(),
+      async (link: string): Promise<void> => {
+        await this.openExternalMeetingGrant(link);
+      }
+    );
+  }
+
+  private ruleFieldRevision(provider: string, field: 'title' | 'exclude'): number { return getRuleFieldRevision(this.ruleFieldRevisions, provider, field); }
+  private bumpRuleFieldRevision(provider: string, field: 'title' | 'exclude'): number {
+    const bumped = bumpRuleFieldRevisionMap(this.ruleFieldRevisions, provider, field);
+    this.ruleFieldRevisions = bumped.next;
+    return bumped.value;
+  }
+
+  private meetingLocale(): string {
+    return this.model.language === 'default' ? i18n.System.getSystemLanguage() : this.model.language;
+  }
+
+  private formatMeetingTime(iso: string): string {
+    return formatMeetingTimestampWith(iso, Date.now(), this.meetingLocale(), phoneDueDate);
+  }
+
+  private meetingJoinStatusLabel(state: string, joinId: string = ''): string {
+    const key = meetingJoinStatusStringKey(state, joinId);
+    return key ? tr(key) : '';
+  }
+
+  private meetingDisplayTitle(title: string, display: string, provider: string): string { return formatMeetingDisplayTitle(title, display, formatProviderLabel(provider)); }
+
+  private meetingOccurrenceUiKey(ev: MeetingOccurrenceView): string {
+    return meetingOccurrenceKey(ev.provider, ev.eventId);
+  }
+
+  private upcomingOccurrenceAction(ev: MeetingOccurrenceView): MeetingUpcomingActionDescriptor {
+    return resolveUpcomingOccurrenceAction(
+      ev,
+      this.meetingsBooking.bookingsByIdMap(),
+      this.meetingsBooking.bookingsSnapshotCurrent && this.meetingsBooking.upcomingSnapshotCurrent,
+      this.meetingsBooking.ruleBookingsCurrent,
+      this.meetingsAutoJoinRules.reconcileRequired,
+      this.meetingsBooking.bookingsByOccurrenceMap()
+    );
+  }
+
+  private canMutateBookingAction(isRuleBooking: boolean, requireUpcoming: boolean = false): boolean {
+    return canMutateBookingActionFlag({
+      canMutateBookings: this.meetingsBooking.canMutateBookings(),
+      bookingsSnapshotCurrent: this.meetingsBooking.bookingsSnapshotCurrent,
+      upcomingSnapshotCurrent: this.meetingsBooking.upcomingSnapshotCurrent,
+      loading: this.meetingsBooking.loading,
+      isRuleBooking: isRuleBooking,
+      requireUpcoming: requireUpcoming,
+      ruleBookingsCurrent: this.meetingsBooking.ruleBookingsCurrent,
+      rulesHiddenByError: this.meetingsAutoJoinRules.hiddenByError,
+      rulesSupported: !this.meetingsAutoJoinRules.unsupported,
+      rulesBaselineCurrent: this.meetingsAutoJoinRules.baselineCurrent,
+      rulesReconcileRequired: this.meetingsAutoJoinRules.reconcileRequired,
+      rulesSavingProvider: this.meetingsAutoJoinRules.savingProvider
+    });
+  }
+
+  private canMutateMeetingRules(): boolean {
+    return this.meetingsAutoJoinRules.canMutate();
+  }
+
+  private canMutateProviderRules(set: MeetingRuleSetView): boolean {
+    return canMutateProviderRulesFlag(this.canMutateMeetingRules(), this.meetingsAutoJoinRules.canMutateProvider(set.provider), hasUnknownMeetingRuleKind(set));
+  }
+
+  private switchMeetingComposeMode(mode: 'join' | 'book'): void {
+    if (this.meetingComposeMode === mode) return;
+    this.meetingComposeMode = mode;
+    this.meetingComposeRevision += 1;
+    this.meetingPasscodeInput = '';
+    this.meetingPasscodeBoundTarget = '';
+    this.meetingComposeError = '';
+  }
+
+  private bookingPanelErrorText(): string {
+    if (this.meetingsBooking.hiddenByError) return '';
+    if (this.meetingsBooking.waitStorageFailed) return tr('storage_unavailable');
+    if (this.meetingsBooking.waitRecovery === 'unconfirmed') return tr('meetings_err_join_unconfirmed');
+    // Suppress the generic banner when the dedicated dismissible unconfirmed-join notice displays the same message.
+    if (this.meetingsBooking.joinUnconfirmedNotice && this.meetingsBooking.lastErrorCode === 'join_unconfirmed') {
+      return '';
+    }
+    const key = meetingsErrorStringKey(this.meetingsBooking.lastErrorCode);
+    return key ? tr(key) : '';
+  }
+
+  private activeJoinDisplayLabel(): string {
+    if (this.meetingsBooking.activeJoinPrivate) {
+      return tr('meetings_private_fallback_title');
+    }
+    return this.meetingsBooking.activeJoinLabel || tr('meetings_join_typed_fallback_label');
+  }
+
+  private openJoinedRecording(join: MeetingJoinView): void {
+    if (!this.pageAvailable || !this.visible || this.initialKind !== 'recordings' || this.row ||
+      join.state !== 'joined' || !join.recordingId || !this.meetingsBooking.ownsJoinCard(this.model, join)) return;
+    const target = new ResourceRow(join.recordingId, this.activeJoinDisplayLabel(), 'knowledge');
+    target.path = 'recordings';
+    target.group = this.model.profile.id;
+    target.manager = this.model.profile.manager;
+    this.onOpenResource(target);
+  }
+
+  private rulesPanelErrorText(): string {
+    if (this.meetingsAutoJoinRules.hiddenByError || this.meetingsAutoJoinRules.unsupported) return '';
+    const key = meetingRuleErrorStringKey(this.meetingsAutoJoinRules.validationError, this.meetingsAutoJoinRules.lastErrorCode);
+    return key ? tr(key) : '';
+  }
+
+  private submitQuickMeetingForm(): void {
+    const startIso = this.meetingStartIsoInput.trim();
+    const normalizedStart = this.meetingComposeMode === 'book' && startIso ? normalizeBookingStartInput(startIso) : '';
+    const check = validateQuickMeetingSubmit(this.meetingComposeMode, this.meetingLinkInput, startIso,
+      normalizedStart, normalizedStart ? isValidBookingStartIso(normalizedStart) : false);
+    if (check.errorKey) {
+      this.meetingComposeError = tr(check.errorKey);
+      return;
+    }
+    const raw = check.link;
+    this.meetingComposeError = '';
+    const pass = this.meetingComposeMode === 'book' ? this.meetingPasscodeInput : '';
+    this.meetingPasscodeInput = '';
+    this.meetingPasscodeBoundTarget = '';
+    const rev = ++this.meetingComposeRevision;
+    Haptics.tap();
+    if (this.meetingComposeMode === 'join') {
+      void this.meetingsBooking.joinByInput(this.model, raw).then((res: MeetingJoinView | null) => {
+        if (res && res.state !== 'failed' && this.meetingComposeRevision === rev) {
+          this.meetingLinkInput = '';
+        }
+      });
+      return;
+    }
+    void this.meetingsBooking.bookTyped(this.model, raw, check.normalizedStart, pass).then((created: MeetingBookingView | null) => {
+      if (created && this.meetingComposeRevision === rev) {
+        this.meetingLinkInput = '';
+        this.meetingStartIsoInput = '';
+      }
+    });
+  }
+
+  private confirmedRuleTitleKeywords(set: MeetingRuleSetView): readonly string[] {
+    const confirmed = this.meetingsAutoJoinRules.confirmedRuleSetForProvider(set.provider);
+    return findMeetingRuleKeywords(confirmed || set, 'title');
+  }
+
+  private confirmedRuleExcludeKeywords(set: MeetingRuleSetView): readonly string[] {
+    const confirmed = this.meetingsAutoJoinRules.confirmedRuleSetForProvider(set.provider);
+    return (confirmed || set).excludeKeywords;
+  }
+
+  private resolvedRuleTitleDraft(set: MeetingRuleSetView): string {
+    return resolveStructuredRuleDraftText(this.ruleTitleDrafts, set.provider, this.confirmedRuleTitleKeywords(set));
+  }
+
+  private resolvedRuleExcludeDraft(set: MeetingRuleSetView): string {
+    return resolveStructuredRuleDraftText(this.ruleExcludeDrafts, set.provider, this.confirmedRuleExcludeKeywords(set));
+  }
+
+  private hasRuleTitleDraft(set: MeetingRuleSetView): boolean {
+    return hasStructuredRuleDraft(this.ruleTitleDrafts, set.provider);
+  }
+
+  private isRuleTitleDraftConflicted(set: MeetingRuleSetView): boolean {
+    return isStructuredRuleDraftConflicted(this.ruleTitleDrafts, set.provider, this.confirmedRuleTitleKeywords(set));
+  }
+
+  private isRuleExcludeDraftConflicted(set: MeetingRuleSetView): boolean {
+    return isStructuredRuleDraftConflicted(this.ruleExcludeDrafts, set.provider, this.confirmedRuleExcludeKeywords(set));
+  }
+
+  private discardTitleRuleDraft(set: MeetingRuleSetView): void {
+    this.bumpRuleFieldRevision(set.provider, 'title');
+    this.ruleTitleDrafts = withoutStructuredRuleDraft(this.ruleTitleDrafts, set.provider);
+    this.meetingsAutoJoinRules.clearValidationError();
+    this.meetingsAutoJoinRules.bumpProviderUiRevision(set.provider);
+  }
+
+  private discardExcludeRuleDraft(set: MeetingRuleSetView): void {
+    if (this.meetingsAutoJoinRules.savingProvider === set.provider) return;
+    this.bumpRuleFieldRevision(set.provider, 'exclude');
+    this.ruleExcludeDrafts = withoutStructuredRuleDraft(this.ruleExcludeDrafts, set.provider);
+    this.meetingsAutoJoinRules.clearValidationError();
+    this.meetingsAutoJoinRules.bumpProviderUiRevision(set.provider);
+  }
+
+  private findRuleOn(set: MeetingRuleSetView, kind: string): boolean { return findMeetingRuleOn(set, kind); }
+
+  private cancelTitleRuleEdit(set: MeetingRuleSetView): void {
+    this.ruleTitleEditors = withRuleTitleEditorOpen(this.ruleTitleEditors, set.provider, false);
+    this.bumpRuleFieldRevision(set.provider, 'title');
+    this.ruleTitleDrafts = withoutStructuredRuleDraft(this.ruleTitleDrafts, set.provider);
+    this.meetingsAutoJoinRules.clearValidationError();
+    this.meetingsAutoJoinRules.bumpProviderUiRevision(set.provider);
+  }
+
+  private blockRuleBroadeningIfExcludeDraftDirty(set: MeetingRuleSetView, isBroadening: boolean): boolean {
+    if (!shouldBlockRuleBroadeningForExcludeDraft(isBroadening, this.ruleExcludeDrafts, set.provider)) {
+      return false;
+    }
+    this.meetingsAutoJoinRules.bumpProviderUiRevision(set.provider);
+    Haptics.attention();
+    try {
+      this.getUIContext().getPromptAction().showToast({
+        message: tr(this.isRuleExcludeDraftConflicted(set) ? 'meetings_rule_draft_conflicted' : 'meetings_rule_save_exclusions_first')
+      });
+    } catch (_err) {
+      // Ignore detached UIContext toast errors during teardown.
+    }
+    return true;
+  }
+
+  private toggleRuleSwitch(set: MeetingRuleSetView, baselineRev: number, kind: string, nextOn: boolean): void {
+    if (!this.canMutateProviderRules(set)) {
+      this.meetingsAutoJoinRules.bumpProviderUiRevision(set.provider);
+      return;
+    }
+    const existingKeywords = findMeetingRuleKeywords(set, kind);
+    if (kind === 'title') {
+      const action = decideTitleRuleToggleAction(
+        this.findRuleOn(set, 'title'),
+        existingKeywords,
+        nextOn,
+        this.hasRuleTitleDraft(set),
+        this.isRuleTitleDraftConflicted(set)
+      );
+      if (action === 'open_pending_editor') {
+        if (!isRuleTitleEditorOpenInMap(this.ruleTitleEditors, set.provider)) {
+          this.ruleTitleEditors = withRuleTitleEditorOpen(this.ruleTitleEditors, set.provider, true);
+          this.bumpRuleFieldRevision(set.provider, 'title');
+        }
+        // Re-key the row so Toggle snaps back to OFF while preserving any existing draft and conflict state.
+        this.meetingsAutoJoinRules.bumpProviderUiRevision(set.provider);
+        return;
+      }
+      if (action === 'cancel_pending_editor') {
+        this.cancelTitleRuleEdit(set);
+        return;
+      }
+      if (action === 'block_conflicted_draft') {
+        this.meetingsAutoJoinRules.bumpProviderUiRevision(set.provider);
+        // Notify visual and screen-reader users when toggling an inactive conflicted title rule.
+        Haptics.attention();
+        try {
+          this.getUIContext().getPromptAction().showToast({ message: tr('meetings_rule_draft_conflicted') });
+        } catch (_err) {
+          // Ignore detached UIContext toast errors during teardown.
+        }
+        return;
+      }
+    }
+    if (this.blockRuleBroadeningIfExcludeDraftDirty(set, nextOn)) {
+      return;
+    }
+    const lifecycleRev = this.meetingsCoordinator.lifecycleRevision;
+    const fieldRev = this.ruleFieldRevision(set.provider, 'title');
+    void this.meetingsAutoJoinRules.setRuleEnabled(this.model, set.provider, baselineRev, kind, nextOn, existingKeywords)
+      .then((saved: MeetingRuleSetView | null) => {
+        if (saved) {
+          if (kind === 'title' && !nextOn &&
+            !this.isRuleTitleDraftConflicted(set) &&
+            this.meetingsCoordinator.lifecycleRevision === lifecycleRev &&
+            this.ruleFieldRevision(set.provider, 'title') === fieldRev) {
+            this.ruleTitleEditors = withRuleTitleEditorOpen(this.ruleTitleEditors, set.provider, false);
+            this.ruleTitleDrafts = withoutStructuredRuleDraft(this.ruleTitleDrafts, set.provider);
+          }
+          this.meetingsCoordinator.onRulesSaved(this.model, this.meetingLifecycleContext());
+        }
+      });
+  }
+
+  private finishRuleKeywordSave(
+    save: InFlightRuleKeywordSave,
+    saved: MeetingRuleSetView | null
+  ): void {
+    const nextState = settleRuleKeywordSaveState(
+      this.captureRuleDraftState(),
+      save,
+      this.meetingsCoordinator.lifecycleRevision,
+      this.ruleFieldRevision(save.provider, save.field),
+      saved,
+      this.meetingsAutoJoinRules.confirmedRevisionForProvider(save.provider),
+      this.meetingsAutoJoinRules.confirmedRuleSets(),
+      this.meetingsAutoJoinRules.baselineCurrent,
+      this.meetingsAutoJoinRules.savingProvider
+    );
+    this.applyRuleDraftState(nextState);
+    if (saved) {
+      this.meetingsCoordinator.onRulesSaved(this.model, this.meetingLifecycleContext());
+    }
+  }
+
+  private saveTitleRuleKeywords(set: MeetingRuleSetView, baselineRev: number): void {
+    const confirmedWords = this.confirmedRuleTitleKeywords(set).slice();
+    const decision = decideRuleKeywordSave(
+      this.canMutateProviderRules(set),
+      this.ruleTitleDrafts,
+      set.provider,
+      confirmedWords
+    );
+    if (decision.action === 'invalid_quoting') {
+      this.meetingsAutoJoinRules.reportValidationError('invalid_quoting');
+      return;
+    }
+    if (decision.action !== 'save') {
+      return;
+    }
+    if (this.blockRuleBroadeningIfExcludeDraftDirty(
+      set,
+      isTitleKeywordEditBroadening(this.findRuleOn(set, 'title'), confirmedWords, decision.words)
+    )) {
+      return;
+    }
+    // Keep `on: true` so saving an enabled/open title editor with zero keywords surfaces `title_keywords_required`.
+    const save: InFlightRuleKeywordSave = {
+      provider: set.provider,
+      field: 'title',
+      expectedBaseline: confirmedWords,
+      lifecycleRev: this.meetingsCoordinator.lifecycleRevision,
+      fieldRev: this.ruleFieldRevision(set.provider, 'title')
+    };
+    this.inFlightRuleSave = save;
+    Haptics.tap();
+    void this.meetingsAutoJoinRules.setRuleEnabled(this.model, set.provider, baselineRev, 'title', true, decision.words)
+      .then((saved: MeetingRuleSetView | null) => {
+        this.finishRuleKeywordSave(save, saved);
+      });
+  }
+
+  private saveRuleExclusions(set: MeetingRuleSetView, baselineRev: number): void {
+    const confirmedWords = this.confirmedRuleExcludeKeywords(set).slice();
+    dispatchRuleKeywordSave(
+      this.canMutateProviderRules(set),
+      this.ruleExcludeDrafts,
+      set.provider,
+      confirmedWords,
+      () => {
+        this.meetingsAutoJoinRules.reportValidationError('invalid_quoting');
+      },
+      (words: readonly string[]) => {
+        const save: InFlightRuleKeywordSave = {
+          provider: set.provider,
+          field: 'exclude',
+          expectedBaseline: confirmedWords,
+          lifecycleRev: this.meetingsCoordinator.lifecycleRevision,
+          fieldRev: this.ruleFieldRevision(set.provider, 'exclude')
+        };
+        this.inFlightRuleSave = save;
+        Haptics.tap();
+        void this.meetingsAutoJoinRules.setExclusionKeywords(this.model, set.provider, baselineRev, words)
+          .then((saved: MeetingRuleSetView | null) => {
+            this.finishRuleKeywordSave(save, saved);
+          });
+      }
+    );
+  }
+
+  private toggleRuleExclusionFlag(set: MeetingRuleSetView, baselineRev: number, field: 'private' | 'unanswered', nextSkip: boolean): void {
+    if (!this.canMutateProviderRules(set)) {
+      this.meetingsAutoJoinRules.bumpProviderUiRevision(set.provider);
+      return;
+    }
+    if (this.blockRuleBroadeningIfExcludeDraftDirty(set, !nextSkip)) {
+      return;
+    }
+    void this.meetingsAutoJoinRules.setExclusionFlag(this.model, set.provider, baselineRev, field, nextSkip)
+      .then((saved: MeetingRuleSetView | null) => {
+        if (saved) {
+          this.meetingsCoordinator.onRulesSaved(this.model, this.meetingLifecycleContext());
+        }
+      });
+  }
+
+  @Builder
+  private meetingsBookingActiveJoinCard(join: MeetingJoinView) {
+    Column({ space: 8 }) {
+      Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(6) } }) {
+        Text(formatProviderLabel(join.provider))
+          .fontSize(Tokens.typeSize('label', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('label'))
+          .maxFontScale(Tokens.typeMaxScale('label'))
+          .fontWeight(FontWeight.Medium)
+          .fontColor(Colors.link)
+          .padding({ left: 8, right: 8, top: 2, bottom: 2 })
+          .borderRadius(Tokens.radiusCapsule)
+          .backgroundColor(Colors.accentWell)
+        Text(join.state === 'waiting'
+          ? tr('meetings_join_state_waiting')
+          : join.state === 'joined'
+            ? tr('meetings_join_state_joined')
+            : join.state === 'cancelled'
+              ? tr('meetings_join_state_cancelled')
+              : tr('meetings_join_state_failed'))
+          .fontSize(Tokens.typeSize('bodyUi', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('bodyUi'))
+          .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+          .fontWeight(FontWeight.Medium)
+          .fontColor(join.state === 'failed' ? Colors.danger : Colors.ink)
+          .flexBasis(120)
+          .flexGrow(1)
+        if (join.joinId && (join.state === 'waiting' || (join.state === 'joined' && !join.recordingId))) {
+          Button(tr('meetings_refresh_action'), { type: ButtonType.Capsule })
+            .constraintSize({ minHeight: 44 })
+            .padding({ left: 12, right: 12 })
+            .accessibilityText(tr('meetings_refresh_action') + ' · ' + this.activeJoinDisplayLabel() + ' · ' + formatProviderLabel(join.provider))
+            .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
+            .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+            .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+            .fontColor(Colors.link)
+            .backgroundColor(Colors.v35Wash)
+            .enabled(!this.meetingsBooking.isJoinBusy())
+            .onClick(() => {
+              Haptics.tap();
+              void this.meetingsBooking.pollActiveJoin(this.model);
+            })
+            .id('meetings.join.poll')
+        }
+      }.width('100%')
+
+      Text(this.activeJoinDisplayLabel())
+        .fontSize(Tokens.typeSize('secondary', this.listCompact()))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
+        .fontWeight(FontWeight.Medium)
+        .fontColor(Colors.ink)
+        .maxLines(2)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .width('100%')
+        .id('meetings.join.active_label')
+
+      if (join.message || join.state === 'failed') {
+        Text(join.message || tr('meetings_generic_failed'))
+          .fontSize(Tokens.typeSize('secondary', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor(join.state === 'failed' ? Colors.danger : Colors.secondary)
+          .width('100%')
+      }
+
+      if (join.state === 'joined' && this.meetingsBooking.activeJoinCancelLate) {
+        Text(tr('meetings_cancel_late'))
+          .fontSize(Tokens.typeSize('caption', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontColor(Colors.secondary)
+          .width('100%')
+          .id('meetings.join.cancel_late')
+      }
+
+      if (join.state === 'waiting' && join.giveUpAt) {
+        Text(tr('meetings_join_waiting_until').replace('{time}', this.formatMeetingTime(join.giveUpAt)))
+          .fontSize(Tokens.typeSize('caption', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontFeature(Tokens.tabularNumerals)
+          .fontColor(Colors.secondary)
+          .width('100%')
+      }
+
+      if (join.state === 'failed' && join.action === 'passcode' && this.meetingsBooking.hasRetryTarget()) {
+        Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(6) } }) {
+          TextInput({ text: this.meetingRetryPasscodeInput, placeholder: tr('meetings_passcode_placeholder') })
+            .type(InputType.Password)
+            .maxLength(MEETINGS_PASSCODE_MAX_LENGTH)
+            .accessibilityText(tr('meetings_passcode_placeholder') + ' · ' + this.activeJoinDisplayLabel() + ' · ' + formatProviderLabel(join.provider))
+            .flexBasis(160)
+            .flexGrow(1)
+            .constraintSize({ minHeight: 44 })
+            .fontSize(Tokens.typeSize('secondary', this.listCompact()))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .onChange((val: string) => { this.meetingRetryPasscodeInput = val; })
+            .id('meetings.join.retry_passcode')
+          Button(tr('meetings_join_now_button'), { type: ButtonType.Capsule })
+            .constraintSize({ minHeight: 44 })
+            .padding({ left: 14, right: 14 })
+            .accessibilityText(tr('meetings_join_now_button') + ' · ' + this.activeJoinDisplayLabel() + ' · ' + formatProviderLabel(join.provider))
+            .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
+            .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+            .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+            .fontColor(Colors.link)
+            .backgroundColor(Colors.accentWell)
+            .enabled(this.meetingsBooking.canRetryLastJoin())
+            .onClick(() => {
+              const pass = this.meetingRetryPasscodeInput;
+              this.meetingRetryPasscodeInput = '';
+              Haptics.tap();
+              void this.meetingsBooking.retryLastJoin(this.model, pass);
+            })
+            .id('meetings.join.retry_with_passcode')
+        }.width('100%')
+      }
+
+      Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(6) } }) {
+        if (join.state === 'failed' && join.retryable && join.action !== 'passcode' && this.meetingsBooking.hasRetryTarget()) {
+          Button(tr('meetings_try_again'), { type: ButtonType.Capsule })
+            .constraintSize({ minHeight: 44 })
+            .padding({ left: 14, right: 14 })
+            .accessibilityText(tr('meetings_try_again') + ' · ' + this.activeJoinDisplayLabel() + ' · ' + formatProviderLabel(join.provider))
+            .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
+            .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+            .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+            .fontColor(Colors.link)
+            .backgroundColor(Colors.accentWell)
+            .enabled(this.meetingsBooking.canRetryLastJoin())
+            .onClick(() => {
+              Haptics.tap();
+              void this.meetingsBooking.retryLastJoin(this.model);
+            })
+            .id('meetings.join.try_again')
+        }
+        if (join.state === 'waiting' && join.joinId) {
+          Button(tr('meetings_stop_waiting'), { type: ButtonType.Capsule })
+            .constraintSize({ minHeight: 44 })
+            .padding({ left: 14, right: 14 })
+            .accessibilityText(tr('meetings_stop_waiting') + ' · ' + this.activeJoinDisplayLabel() + ' · ' + formatProviderLabel(join.provider))
+            .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
+            .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+            .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+            .fontColor(Colors.danger)
+            .backgroundColor(Colors.dangerWash)
+            .enabled(!this.meetingsBooking.isJoinBusy())
+            .onClick(() => {
+              Haptics.attention();
+              void this.meetingsBooking.cancelActiveJoin(this.model, join);
+            })
+            .id('meetings.join.cancel')
+        }
+        if (join.state === 'joined' && join.recordingId) {
+          Button(tr('meetings_open_recording'), { type: ButtonType.Capsule })
+            .constraintSize({ minHeight: 44 })
+            .padding({ left: 14, right: 14 })
+            .accessibilityText(tr('meetings_open_recording') + ' · ' + this.activeJoinDisplayLabel() + ' · ' + formatProviderLabel(join.provider))
+            .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
+            .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+            .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+            .fontColor(Colors.link)
+            .backgroundColor(Colors.accentWell)
+            .onClick(() => {
+              Haptics.tap();
+              this.openJoinedRecording(join);
+            })
+            .id('meetings.join.open_recording')
+        }
+      }.width('100%')
+
+      if (join.state === 'failed' && join.action === 'provider_settings') {
+        Text(tr('meetings_provider_settings_hint'))
+          .fontSize(Tokens.typeSize('caption', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontColor(Colors.secondary)
+          .width('100%')
+          .id('meetings.join.provider_settings_hint')
+      }
+    }
+    .width('100%')
+    .padding(14)
+    .borderRadius(PhoneStyle.cardRadius)
+    .backgroundColor(Colors.surface)
+    .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
+    .shadow(PhoneStyle.cardElevation(this.environment.dark))
+    .id('meetings.join.active_card')
+  }
+
+  @Builder
+  private meetingsCalendarGrantRow(status: MeetingProviderView) {
+    Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(10), cross: LengthMetrics.vp(8) } }) {
+      Column({ space: 2 }) {
+        Text(formatProviderLabel(status.provider) + ' · ' + tr('meetings_calendar_access_title'))
+          .fontSize(Tokens.typeSize('bodyUi', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('bodyUi'))
+          .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+          .fontWeight(FontWeight.Medium)
+          .fontColor(Colors.ink)
+        Text(status.grantPending ? tr('meetings_calendar_grant_pending') : tr('meetings_calendar_grant_needed'))
+          .fontSize(Tokens.typeSize('caption', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontColor(Colors.secondary)
+      }.flexBasis(180).flexGrow(1).alignItems(HorizontalAlign.Start)
+
+      if (isSafeExternalGrantUrl(resolveGrantResumeLink(status)) ||
+        isSafeExternalGrantUrl(this.meetingsBooking.retainedGrantLinkForProvider(status.provider))) {
+        Button(tr('meetings_calendar_open_link'), { type: ButtonType.Capsule })
+          .constraintSize({ minHeight: 44 })
+          .padding({ left: 14, right: 14 })
+          .accessibilityText(tr('meetings_calendar_open_link') + ' · ' + formatProviderLabel(status.provider))
+          .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+          .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+          .fontColor(Colors.link)
+          .backgroundColor(Colors.accentWell)
+          .enabled(this.meetingsBooking.providersSnapshotCurrent && !this.meetingsBooking.loading)
+          .onClick(() => {
+            this.launchCalendarGrant(status);
+          })
+          .id('meetings.grant.open.' + status.provider)
+        Button(tr('meetings_refresh_action'), { type: ButtonType.Capsule })
+          .constraintSize({ minHeight: 44 })
+          .padding({ left: 14, right: 14 })
+          .accessibilityText(tr('meetings_refresh_action') + ' · ' + formatProviderLabel(status.provider))
+          .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+          .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+          .fontColor(Colors.link)
+          .backgroundColor(Colors.v35Wash)
+          .enabled(!this.meetingsBooking.loading)
+          .onClick(() => {
+            Haptics.tap();
+            void this.meetingsBooking.refresh(this.model);
+          })
+          .id('meetings.grant.refresh.' + status.provider)
+      } else if (shouldOfferCalendarGrant(status)) {
+        Button(tr('meetings_calendar_allow'), { type: ButtonType.Capsule })
+          .constraintSize({ minHeight: 44 })
+          .padding({ left: 14, right: 14 })
+          .accessibilityText(tr('meetings_calendar_allow') + ' · ' + formatProviderLabel(status.provider))
+          .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+          .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+          .fontColor(Colors.link)
+          .backgroundColor(Colors.accentWell)
+          .enabled(this.meetingsBooking.providersSnapshotCurrent && !this.meetingsBooking.loading)
+          .onClick(() => {
+            this.launchCalendarGrant(status);
+          })
+          .id('meetings.grant.allow.' + status.provider)
+      } else if (status.grantPending) {
+        Button(tr('meetings_refresh_action'), { type: ButtonType.Capsule })
+          .constraintSize({ minHeight: 44 })
+          .padding({ left: 14, right: 14 })
+          .accessibilityText(tr('meetings_refresh_action') + ' · ' + formatProviderLabel(status.provider))
+          .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+          .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+          .fontColor(Colors.link)
+          .backgroundColor(Colors.accentWell)
+          .enabled(!this.meetingsBooking.loading)
+          .onClick(() => {
+            Haptics.tap();
+            void this.meetingsBooking.refresh(this.model);
+          })
+          .id('meetings.grant.refresh.' + status.provider)
+      }
+    }
+    .width('100%')
+    .padding(14)
+    .borderRadius(PhoneStyle.cardRadius)
+    .backgroundColor(Colors.surface)
+    .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
+    .id('meetings.grant.row.' + status.provider)
+  }
+
+  @Monitor('meetingsBooking.collectionRevision', 'meetingsBooking.dataRevision', 'meetingsBooking.submittingBooking')
+  repairPasscodeTargetChanged(): void {
+    if (this.repairPasscodeBookingId === '' || !this.meetingsBooking.bookingsSnapshotCurrent || this.meetingsBooking.submittingBooking) return;
+    if (shouldClearRepairPasscodeTarget(this.meetingsBooking.bookings, this.repairPasscodeBookingId, this.repairPasscodeProvider, this.repairPasscodeRepeat, this.repairPasscodeEventId)) {
+      this.clearRepairPasscodeEditor();
+    }
+  }
+
+  private clearRepairPasscodeEditor(): void {
+    this.repairPasscodeBookingId = '';
+    this.repairPasscodeProvider = '';
+    this.repairPasscodeRepeat = 'once';
+    this.repairPasscodeEventId = '';
+    this.repairPasscodeDraft = '';
+    this.repairPasscodeDraftRevision += 1;
+  }
+
+  private isRepairEditorBoundTo(booking: MeetingBookingView): boolean {
+    return isRepairPasscodeEditorBound(this.repairPasscodeBookingId, this.repairPasscodeProvider, this.repairPasscodeRepeat, this.repairPasscodeEventId, booking);
+  }
+
+  @Builder
+  private meetingsBookingCard(booking: MeetingBookingView) {
+    Column({ space: 6 }) {
+      Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(6), cross: LengthMetrics.vp(4) } }) {
+        Text(this.meetingDisplayTitle(booking.title, booking.meetingDisplay, booking.provider))
+          .fontSize(Tokens.typeSize('bodyUi', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('bodyUi'))
+          .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+          .fontWeight(FontWeight.Medium)
+          .fontColor(Colors.ink)
+          .maxLines(2)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .flexBasis(150)
+          .flexGrow(1)
+        if (booking.isPrivate) {
+          SymbolGlyph($r('sys.symbol.lock'))
+            .fontSize(Tokens.interfaceFontVp(Tokens.typeSize('label', this.listCompact()), this.environment.fontScale))
+            .fontColor([Colors.secondary])
+            .accessibilityText(tr('meetings_private_fallback_title'))
+        }
+        if (this.meetingsBooking.effectiveBookingJoinStatusKey(booking) !== '') {
+          Text(tr(this.meetingsBooking.effectiveBookingJoinStatusKey(booking)))
+            .fontSize(Tokens.typeSize('label', this.listCompact()))
+            .minFontScale(Tokens.typeMinScale('label'))
+            .maxFontScale(Tokens.typeMaxScale('label'))
+            .fontColor(booking.next !== null && booking.next.joinState === 'failed' ? Colors.danger : Colors.link)
+            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+            .borderRadius(Tokens.radiusCapsule)
+            .backgroundColor(booking.next !== null && booking.next.joinState === 'failed' ? Colors.dangerWash : Colors.accentWell)
+            .id('meetings.booking.join_state.' + booking.id)
+        }
+        Text(booking.repeat === 'series' ? tr('meetings_repeat_series') : tr('meetings_repeat_once'))
+          .fontSize(Tokens.typeSize('label', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('label'))
+          .maxFontScale(Tokens.typeMaxScale('label'))
+          .fontColor(Colors.link)
+          .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+          .borderRadius(Tokens.radiusCapsule)
+          .backgroundColor(Colors.accentWell)
+        Text(tr(meetingSourceBadgeKey(booking.source)))
+          .fontSize(Tokens.typeSize('label', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('label'))
+          .maxFontScale(Tokens.typeMaxScale('label'))
+          .fontColor(Colors.secondary)
+          .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+          .borderRadius(Tokens.radiusCapsule)
+          .backgroundColor(Colors.v35Wash)
+      }.width('100%')
+
+      Text([formatProviderLabel(booking.provider), booking.meetingDisplay, this.formatMeetingTime(booking.next?.start || ''), booking.rule ? tr('meetings_rule_matched_label').replace('{rule}', tr(localizedRuleKindKey(booking.rule))) : ''].filter((s: string) => !!s).join(' · '))
+        .fontSize(Tokens.typeSize('caption', this.listCompact()))
+        .minFontScale(Tokens.typeMinScale('caption'))
+        .maxFontScale(Tokens.typeMaxScale('caption'))
+        .fontFeature(Tokens.tabularNumerals)
+        .fontColor(Colors.secondary)
+        .width('100%')
+
+      if (booking.passcodeUnreadable) {
+        Text(tr('meetings_booking_passcode_unreadable'))
+          .fontSize(Tokens.typeSize('caption', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontColor(Colors.danger)
+          .width('100%')
+        if (booking.next !== null && booking.next.eventId !== '' && booking.source !== 'rule') {
+          Text(tr(booking.repeat === 'series'
+            ? 'meetings_booking_series_passcode_repair_guidance'
+            : 'meetings_booking_passcode_repair_guidance'))
+            .fontSize(Tokens.typeSize('caption', this.listCompact()))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor(Colors.secondary)
+            .width('100%')
+            .id('meetings.booking.passcode_guidance.' + booking.id)
+          if (this.isRepairEditorBoundTo(booking)) {
+            Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(6) } }) {
+              TextInput({ text: this.repairPasscodeDraft, placeholder: tr('meetings_passcode_placeholder') })
+                .type(InputType.Password)
+                .maxLength(MEETINGS_PASSCODE_MAX_LENGTH)
+                .accessibilityText(tr('meetings_passcode_placeholder') + ' · ' + this.meetingDisplayTitle(booking.title, booking.meetingDisplay, booking.provider))
+                .flexBasis(140)
+                .flexGrow(1)
+                .constraintSize({ minHeight: 44 })
+                .fontSize(Tokens.typeSize('secondary', this.listCompact()))
+                .minFontScale(Tokens.typeMinScale('secondary'))
+                .maxFontScale(Tokens.typeMaxScale('secondary'))
+                .enabled(!this.meetingsBooking.submittingBooking)
+                .onChange((val: string) => {
+                  this.repairPasscodeDraft = val;
+                  this.repairPasscodeDraftRevision += 1;
+                })
+                .id('meetings.booking.repair_passcode_input.' + booking.id)
+              Button(tr('meetings_booking_save_passcode'), { type: ButtonType.Capsule })
+                .constraintSize({ minHeight: 44 })
+                .padding({ left: 14, right: 14 })
+                .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
+                .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+                .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+                .fontColor(Colors.link)
+                .backgroundColor(Colors.accentWell)
+                .enabled(this.repairPasscodeDraft.trim().length > 0 &&
+                  this.meetingsBooking.canRepairBookingPasscode(
+                    this.repairPasscodeBookingId,
+                    this.repairPasscodeProvider,
+                    this.repairPasscodeRepeat,
+                    this.repairPasscodeEventId
+                  ))
+                .onClick(() => {
+                  const capturedId = this.repairPasscodeBookingId;
+                  const capturedProvider = this.repairPasscodeProvider;
+                  const capturedRepeat = this.repairPasscodeRepeat;
+                  const capturedEventId = this.repairPasscodeEventId;
+                  const nextPass = this.repairPasscodeDraft;
+                  const capturedRev = this.repairPasscodeDraftRevision;
+                  Haptics.tap();
+                  void this.meetingsBooking.repairCalendarBookingPasscode(
+                    this.model,
+                    capturedId,
+                    capturedProvider,
+                    capturedRepeat,
+                    capturedEventId,
+                    nextPass
+                  ).then((repaired: MeetingBookingView | null) => {
+                    if ((repaired !== null || this.meetingsBooking.lastErrorCode === 'booking_rebooked') &&
+                      this.repairPasscodeDraftRevision === capturedRev) {
+                      this.clearRepairPasscodeEditor();
+                    }
+                  }).catch(() => {
+                    // `repairCalendarBookingPasscode()` catches all HTTP errors internally into `lastErrorCode`.
+                  });
+                })
+                .id('meetings.booking.repair_passcode_save.' + booking.id)
+              Button(tr('meetings_rule_cancel_edit'), { type: ButtonType.Capsule })
+                .constraintSize({ minHeight: 44 })
+                .padding({ left: 12, right: 12 })
+                .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
+                .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+                .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+                .fontColor(Colors.secondary)
+                .backgroundColor(Colors.v35Wash)
+                .onClick(() => {
+                  this.clearRepairPasscodeEditor();
+                })
+                .id('meetings.booking.repair_passcode_cancel.' + booking.id)
+            }.width('100%')
+          } else {
+            Button(tr('meetings_booking_repair_passcode'), { type: ButtonType.Capsule })
+              .constraintSize({ minHeight: 44 })
+              .padding({ left: 14, right: 14 })
+              .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
+              .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+              .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+              .fontColor(Colors.link)
+              .backgroundColor(Colors.accentWell)
+              .enabled(this.meetingsBooking.canRepairBookingPasscode(booking.id, booking.provider, booking.repeat, resolveBookingNextEventId(booking)))
+              .onClick(() => {
+                Haptics.tap();
+                this.repairPasscodeBookingId = booking.id;
+                this.repairPasscodeProvider = booking.provider;
+                this.repairPasscodeRepeat = booking.repeat;
+                this.repairPasscodeEventId = resolveBookingNextEventId(booking);
+                this.repairPasscodeDraft = '';
+                this.repairPasscodeDraftRevision += 1;
+              })
+              .id('meetings.booking.repair_passcode.' + booking.id)
+          }
+        }
+      }
+
+      if (needsBookingOverlapNotice(booking.overlaps, booking.overlapFirst)) {
+        Text(tr('meetings_booking_overlap_deferred'))
+          .fontSize(Tokens.typeSize('caption', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontColor(Colors.secondary)
+          .width('100%')
+      }
+
+      Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(6) } }) {
+        if (canSkipMeetingBookingCard(booking)) {
+          Button(booking.source === 'rule' ? tr('meetings_rule_skip_once') : tr('meetings_booking_skip_next'), { type: ButtonType.Capsule })
+            .constraintSize({ minHeight: 44 })
+            .padding({ left: 14, right: 14 })
+            .accessibilityText((booking.source === 'rule' ? tr('meetings_rule_skip_once') : tr('meetings_booking_skip_next')) + ' · ' + this.meetingDisplayTitle(booking.title, booking.meetingDisplay, booking.provider))
+            .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
+            .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+            .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+            .fontColor(Colors.link)
+            .backgroundColor(Colors.v35Wash)
+            .enabled(this.canMutateBookingAction(booking.source === 'rule'))
+            .onClick(() => {
+              Haptics.tap();
+              void this.meetingsBooking.skipRenderedBooking(
+                this.model,
+                booking.id,
+                booking.repeat,
+                booking.source,
+                booking.source === 'rule' && booking.repeat === 'once' ? '' : (booking.next?.eventId || ''),
+                booking.provider,
+                booking.next?.eventId || '',
+                booking.source === 'rule' && booking.repeat === 'once' ? 'rule' : 'next'
+              );
+            })
+            .id('meetings.booking.skip.' + booking.id)
+        }
+        if (canCancelMeetingBooking(booking)) {
+          Button(booking.repeat === 'series' ? tr('meetings_booking_cancel_series') : tr('meetings_booking_cancel_once'), { type: ButtonType.Capsule })
+            .constraintSize({ minHeight: 44 })
+            .padding({ left: 14, right: 14 })
+            .accessibilityText((booking.repeat === 'series' ? tr('meetings_booking_cancel_series') : tr('meetings_booking_cancel_once')) + ' · ' + this.meetingDisplayTitle(booking.title, booking.meetingDisplay, booking.provider))
+            .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
+            .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+            .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+            .fontColor(Colors.danger)
+            .backgroundColor(Colors.dangerWash)
+            .enabled(this.canMutateBookingAction(false))
+            .onClick(() => {
+              Haptics.attention();
+              void this.meetingsBooking.cancelRenderedBooking(
+                this.model,
+                booking.id,
+                booking.repeat,
+                booking.provider,
+                booking.next?.eventId || '',
+                false
+              );
+            })
+            .id('meetings.booking.cancel.' + booking.id)
+        }
+      }.width('100%')
+    }
+    .width('100%')
+    .padding(14)
+    .borderRadius(PhoneStyle.cardRadius)
+    .backgroundColor(Colors.surface)
+    .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
+    .id('meetings.booking.row.' + booking.id)
+  }
+
+  @Builder
+  private meetingsUpcomingCancelActions(
+    ev: MeetingOccurrenceView,
+    bookingId: string,
+    bookingRepeat: MeetingBookingRepeatValue,
+    bookingSource: MeetingBookingSourceValue
+  ) {
+    if (bookingRepeat === 'series') {
+      Button(tr('meetings_booking_skip_this_occurrence'), { type: ButtonType.Capsule })
+        .constraintSize({ minHeight: 44 })
+        .padding({ left: 14, right: 14 })
+        .accessibilityText(tr('meetings_booking_skip_this_occurrence') + ' · ' + this.meetingDisplayTitle(ev.title, ev.meetingDisplay, ev.provider))
+        .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
+        .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+        .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+        .fontColor(Colors.link)
+        .backgroundColor(Colors.v35Wash)
+        .enabled(this.canMutateBookingAction(false, true))
+        .onClick(() => {
+          Haptics.tap();
+          void this.meetingsBooking.skipRenderedBooking(
+            this.model,
+            bookingId,
+            bookingRepeat,
+            bookingSource,
+            ev.eventId,
+            ev.provider,
+            ev.eventId,
+            'occurrence'
+          );
+        })
+        .id('meetings.upcoming.skip_once.' + this.meetingOccurrenceUiKey(ev))
+    }
+    Button(bookingRepeat === 'series' ? tr('meetings_booking_cancel_series') : tr('meetings_booking_cancel_once'), { type: ButtonType.Capsule })
+      .constraintSize({ minHeight: 44 })
+      .padding({ left: 14, right: 14 })
+      .accessibilityText((bookingRepeat === 'series' ? tr('meetings_booking_cancel_series') : tr('meetings_booking_cancel_once')) + ' · ' + this.meetingDisplayTitle(ev.title, ev.meetingDisplay, ev.provider))
+      .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
+      .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+      .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+      .fontColor(Colors.danger)
+      .backgroundColor(Colors.dangerWash)
+      .enabled(this.canMutateBookingAction(false, true))
+      .onClick(() => {
+        Haptics.attention();
+        void this.meetingsBooking.cancelRenderedBooking(this.model, bookingId, bookingRepeat, ev.provider, ev.eventId, true);
+      })
+      .id('meetings.upcoming.cancel.' + this.meetingOccurrenceUiKey(ev))
+  }
+
+  private upcomingNeedsRulesReconcile(action: MeetingUpcomingActionDescriptor): boolean {
+    return upcomingActionNeedsRulesReconcile(action.matched?.source, this.meetingsAutoJoinRules.reconcileRequired);
+  }
+  private upcomingNeedsBookingsReconcile(action: MeetingUpcomingActionDescriptor): boolean {
+    return upcomingActionNeedsBookingsReconcile(this.meetingsBooking.bookingsSnapshotCurrent, this.meetingsBooking.reconcileRequired,
+      action.matched !== null, action.matched?.source, this.meetingsBooking.ruleBookingsCurrent);
+  }
+  private triggerUpcomingReconcileRefresh(action: MeetingUpcomingActionDescriptor): void {
+    const plan = computeUpcomingReconcilePlan(this.upcomingNeedsRulesReconcile(action), this.upcomingNeedsBookingsReconcile(action),
+      this.meetingsAutoJoinRules.loading, this.meetingsAutoJoinRules.savingProvider, this.meetingsBooking.loading, this.meetingsBooking.isBookingBusy());
+    if (plan.refreshRules) void this.meetingsAutoJoinRules.refresh(this.model);
+    if (plan.refreshBookings) void this.meetingsBooking.refresh(this.model, 14, true);
+  }
+
+  @Builder
+  private meetingsUpcomingActionButtons(ev: MeetingOccurrenceView, action: MeetingUpcomingActionDescriptor) {
+    if (action.kind === 'skip') {
+      Button(tr('meetings_rule_skip_once'), { type: ButtonType.Capsule })
+        .constraintSize({ minHeight: 44 })
+        .padding({ left: 14, right: 14 })
+        .accessibilityText(tr('meetings_rule_skip_once') + ' · ' + this.meetingDisplayTitle(ev.title, ev.meetingDisplay, ev.provider))
+        .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
+        .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+        .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+        .fontColor(Colors.link)
+        .backgroundColor(Colors.v35Wash)
+        .enabled(this.canMutateBookingAction(true, true))
+        .onClick(() => {
+          Haptics.tap();
+          void this.meetingsBooking.skipRenderedBooking(
+            this.model,
+            ev.bookingId,
+            action.repeat,
+            action.source,
+            action.repeat === 'series' ? ev.eventId : '',
+            ev.provider,
+            ev.eventId,
+            action.repeat === 'series' ? 'occurrence' : 'rule_occurrence'
+          );
+        })
+        .id('meetings.upcoming.skip.' + this.meetingOccurrenceUiKey(ev))
+    } else if (action.kind === 'cancel') {
+      this.meetingsUpcomingCancelActions(ev, ev.bookingId, action.repeat, action.source)
+    } else if (action.kind === 'reconcile') {
+      Button(tr('meetings_refresh_action'), { type: ButtonType.Capsule })
+        .constraintSize({ minHeight: 44 })
+        .padding({ left: 14, right: 14 })
+        .accessibilityText(tr('meetings_refresh_action') + ' · ' + this.meetingDisplayTitle(ev.title, ev.meetingDisplay, ev.provider))
+        .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
+        .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+        .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+        .fontColor(Colors.link)
+        .backgroundColor(Colors.v35Wash)
+        .enabled((this.upcomingNeedsRulesReconcile(action) &&
+          !this.meetingsAutoJoinRules.loading &&
+          this.meetingsAutoJoinRules.savingProvider === '') ||
+          ((this.upcomingNeedsBookingsReconcile(action) || !this.upcomingNeedsRulesReconcile(action)) &&
+            !this.meetingsBooking.loading &&
+            !this.meetingsBooking.isBookingBusy()))
+        .onClick(() => {
+          Haptics.tap();
+          this.triggerUpcomingReconcileRefresh(action);
+        })
+        .id('meetings.upcoming.reconcile.' + this.meetingOccurrenceUiKey(ev))
+    } else {
+      Button(tr('meetings_book_once_button'), { type: ButtonType.Capsule })
+        .constraintSize({ minHeight: 44 })
+        .padding({ left: 14, right: 14 })
+        .accessibilityText(tr('meetings_book_once_button') + ' · ' + (ev.title || ev.meetingDisplay || formatProviderLabel(ev.provider)))
+        .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
+        .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+        .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+        .fontColor(Colors.link)
+        .backgroundColor(Colors.v35Wash)
+        .enabled(this.meetingsBooking.canBookOccurrence(ev.provider, ev.eventId, 'once'))
+        .onClick(() => {
+          Haptics.tap();
+          void this.meetingsBooking.bookOccurrence(this.model, ev.provider, ev.eventId, 'once');
+        })
+        .id('meetings.upcoming.book_once.' + this.meetingOccurrenceUiKey(ev))
+      if (ev.repeating) {
+        Button(tr('meetings_book_series_button'), { type: ButtonType.Capsule })
+          .constraintSize({ minHeight: 44 })
+          .padding({ left: 14, right: 14 })
+          .accessibilityText(tr('meetings_book_series_button') + ' · ' + (ev.title || ev.meetingDisplay || formatProviderLabel(ev.provider)))
+          .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+          .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+          .fontColor(Colors.link)
+          .backgroundColor(Colors.v35Wash)
+          .enabled(this.meetingsBooking.canBookOccurrence(ev.provider, ev.eventId, 'series'))
+          .onClick(() => {
+            Haptics.tap();
+            void this.meetingsBooking.bookOccurrence(this.model, ev.provider, ev.eventId, 'series');
+          })
+          .id('meetings.upcoming.book_series.' + this.meetingOccurrenceUiKey(ev))
+      }
+    }
+  }
+
+  @Builder
+  private meetingsUpcomingCard(ev: MeetingOccurrenceView) {
+    Column({ space: 6 }) {
+      Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(6), cross: LengthMetrics.vp(4) } }) {
+        Text(this.meetingDisplayTitle(ev.title, ev.meetingDisplay, ev.provider))
+          .fontSize(Tokens.typeSize('bodyUi', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('bodyUi'))
+          .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+          .fontWeight(FontWeight.Medium)
+          .fontColor(Colors.ink)
+          .maxLines(2)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .flexBasis(160)
+          .flexGrow(1)
+        if (ev.isPrivate) {
+          SymbolGlyph($r('sys.symbol.lock'))
+            .fontSize(Tokens.interfaceFontVp(Tokens.typeSize('label', this.listCompact()), this.environment.fontScale))
+            .fontColor([Colors.secondary])
+            .accessibilityText(tr('meetings_private_fallback_title'))
+        }
+        if (ev.joinState && this.meetingJoinStatusLabel(ev.joinState)) {
+          Text(this.meetingJoinStatusLabel(ev.joinState))
+            .fontSize(Tokens.typeSize('label', this.listCompact()))
+            .minFontScale(Tokens.typeMinScale('label'))
+            .maxFontScale(Tokens.typeMaxScale('label'))
+            .fontColor(ev.joinState === 'failed' ? Colors.danger : Colors.link)
+            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+            .borderRadius(Tokens.radiusCapsule)
+            .backgroundColor(ev.joinState === 'failed' ? Colors.dangerWash : Colors.accentWell)
+            .id('meetings.upcoming.join_state.' + this.meetingOccurrenceUiKey(ev))
+        }
+        Text(formatProviderLabel(ev.provider))
+          .fontSize(Tokens.typeSize('label', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('label'))
+          .maxFontScale(Tokens.typeMaxScale('label'))
+          .fontColor(Colors.secondary)
+          .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+          .borderRadius(Tokens.radiusCapsule)
+          .backgroundColor(Colors.v35Wash)
+      }.width('100%')
+
+      Text([this.formatMeetingTime(ev.start), ev.meetingDisplay, ev.organizerName].filter((s: string) => !!s).join(' · '))
+        .fontSize(Tokens.typeSize('caption', this.listCompact()))
+        .minFontScale(Tokens.typeMinScale('caption'))
+        .maxFontScale(Tokens.typeMaxScale('caption'))
+        .fontFeature(Tokens.tabularNumerals)
+        .fontColor(Colors.secondary)
+        .width('100%')
+
+      if (needsBookingOverlapNotice(ev.overlaps, ev.overlapFirst)) {
+        Text(tr('meetings_booking_overlap_deferred'))
+          .fontSize(Tokens.typeSize('caption', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontColor(Colors.secondary)
+          .width('100%')
+      }
+
+      Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(6) } }) {
+        if (ev.joinState !== 'waiting' && ev.joinState !== 'joined') {
+          Button(tr('meetings_join_now_button'), { type: ButtonType.Capsule })
+            .constraintSize({ minHeight: 44 })
+            .padding({ left: 14, right: 14 })
+            .accessibilityText(tr('meetings_join_now_button') + ' · ' + this.meetingDisplayTitle(ev.title, ev.meetingDisplay, ev.provider))
+            .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
+            .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+            .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+            .fontColor(Colors.link)
+            .backgroundColor(Colors.accentWell)
+            .enabled(this.meetingsBooking.canStartOccurrenceJoin(ev.provider, ev.eventId))
+            .onClick(() => {
+              Haptics.tap();
+              void this.meetingsBooking.joinOccurrence(this.model, ev.provider, ev.eventId);
+            })
+            .id('meetings.upcoming.join.' + this.meetingOccurrenceUiKey(ev))
+        }
+        this.meetingsUpcomingActionButtons(ev, this.upcomingOccurrenceAction(ev))
+      }.width('100%')
+    }
+    .width('100%')
+    .padding(14)
+    .borderRadius(PhoneStyle.cardRadius)
+    .backgroundColor(Colors.surface)
+    .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
+    .id('meetings.upcoming.row.' + this.meetingOccurrenceUiKey(ev))
+  }
+
+  @Builder
+  private meetingsBookingInteractivePanel() {
+    Column({ space: 10 }) {
+      Row({ space: 8 }) {
+        Column() {
+          PhoneSectionTitle({ text: tr('meetings_booking_section_title') })
+        }.layoutWeight(1)
+        Button({ type: ButtonType.Circle }) {
+          SymbolGlyph(IconActions.symbol('refresh')).fontSize(Tokens.interfaceFontVp(Tokens.typeSize('secondary', this.listCompact()), this.environment.fontScale)).fontColor([Colors.secondary])
+        }
+        .width(Math.max(44, Tokens.controlCompact))
+        .height(Math.max(44, Tokens.controlCompact))
+        .backgroundColor(Colors.v35Wash)
+        .accessibilityText(tr('meetings_refresh_action'))
+        .onClick(() => {
+          Haptics.tap();
+          void this.meetingsBooking.refresh(this.model);
+          void this.meetingsAutoJoinRules.refresh(this.model);
+        })
+        .id('meetings.booking.refresh')
+      }.width('100%').alignItems(VerticalAlign.Center)
+
+      if (this.bookingPanelErrorText()) {
+        Text(this.bookingPanelErrorText())
+          .fontSize(Tokens.typeSize('secondary', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor(Colors.danger)
+          .padding({ left: 14, right: 14, top: 8, bottom: 8 })
+          .width('100%')
+          .borderRadius(Tokens.radiusControl)
+          .backgroundColor(Colors.dangerWash)
+          .id('meetings.booking.error')
+      }
+
+      if (!this.meetingsBooking.hiddenByError && this.meetingsBooking.joinUnconfirmedNotice) {
+        Row({ space: 8 }) {
+          Text(tr('meetings_err_join_unconfirmed'))
+            .fontSize(Tokens.typeSize('secondary', this.listCompact()))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontColor(Colors.danger)
+            .accessibilityText(tr('meetings_err_join_unconfirmed'))
+            .layoutWeight(1)
+          Button(tr('hub_compat_dismiss'), { type: ButtonType.Capsule })
+            .constraintSize({ minHeight: 44 })
+            .padding({ left: 10, right: 10 })
+            .accessibilityText(tr('hub_compat_dismiss') + ' · ' + tr('meetings_err_join_unconfirmed'))
+            .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
+            .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+            .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+            .fontColor(Colors.danger)
+            .backgroundColor(Colors.surface)
+            .onClick(() => {
+              Haptics.tap();
+              this.meetingsBooking.dismissJoinUnconfirmedNotice();
+            })
+            .id('meetings.join.unconfirmed_notice.dismiss')
+        }
+        .alignItems(VerticalAlign.Center)
+        .padding({ left: 14, right: 8, top: 6, bottom: 6 })
+        .borderRadius(Tokens.radiusControl)
+        .backgroundColor(Colors.dangerWash)
+        .width('100%')
+        .id('meetings.join.unconfirmed_notice')
+      }
+
+      if ((this.meetingsBooking.reconcileRequired || this.meetingsBooking.joinReconcileRequired) && !this.meetingsBooking.loading) {
+        Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(6) } }) {
+          Button(this.meetingsBooking.reconcileRequired ? tr('meetings_try_again') : tr('meetings_refresh_action'), { type: ButtonType.Capsule })
+            .constraintSize({ minHeight: 44 })
+            .padding({ left: 14, right: 14 })
+            .accessibilityText(this.meetingsBooking.reconcileRequired ? tr('meetings_try_again') : tr('meetings_refresh_action'))
+            .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
+            .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+            .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+            .fontColor(Colors.link)
+            .backgroundColor(Colors.accentWell)
+            .onClick(() => {
+              Haptics.tap();
+              void this.meetingsBooking.refresh(this.model);
+            })
+            .id('meetings.booking.reconcile_retry')
+          if (this.meetingsBooking.canReleaseUnavailableJoinReconcile()) {
+            Button(tr('meetings_join_unlock_other_providers'), { type: ButtonType.Capsule })
+              .constraintSize({ minHeight: 44 })
+              .padding({ left: 14, right: 14 })
+              .accessibilityText(tr('meetings_join_unlock_other_providers'))
+              .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
+              .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+              .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+              .fontColor(Colors.secondary)
+              .backgroundColor(Colors.v35Wash)
+              .onClick(() => {
+                Haptics.attention();
+                this.meetingsBooking.acknowledgeUnavailableJoinReconcile();
+              })
+              .id('meetings.join.reconcile_unlock')
+          }
+        }.width('100%')
+      }
+
+      ForEach(this.meetingsBooking.providers.filter((p: MeetingProviderView) => p.calendar === 'needs_grant'),
+        (status: MeetingProviderView) => {
+          this.meetingsCalendarGrantRow(status);
+        }, (status: MeetingProviderView) =>
+          meetingProviderRowRenderKey(status) + ':' + (this.meetingsBooking.retainedGrantLinkForProvider(status.provider) ? '1' : '0'))
+
+      ForEach(
+        this.meetingsBooking.activeJoin ? [this.meetingsBooking.activeJoin] : [],
+        (join: MeetingJoinView) => {
+          this.meetingsBookingActiveJoinCard(join);
+        },
+        (join: MeetingJoinView) => meetingActiveJoinRenderKey(
+          join,
+          this.meetingsBooking.activeJoinAttemptId,
+          this.meetingsBooking.activeJoinPrivate ? 'p:' : ('l:' + this.meetingsBooking.activeJoinLabel)
+        )
+      )
+
+      Column({ space: 8 }) {
+        Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(6) } }) {
+          Button(tr('meetings_mode_join_now'), { type: ButtonType.Capsule })
+            .constraintSize({ minHeight: 44 })
+            .padding({ left: 14, right: 14 })
+            .accessibilityStateDescription(tr(this.meetingComposeMode === 'join' ? 'meetings_state_selected' : 'meetings_state_unselected'))
+            .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
+            .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+            .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+            .fontColor(this.meetingComposeMode === 'join' ? Colors.link : Colors.secondary)
+            .backgroundColor(this.meetingComposeMode === 'join' ? Colors.accentWell : Colors.v35Wash)
+            .onClick(() => { this.switchMeetingComposeMode('join'); })
+            .id('meetings.compose.mode_join')
+          Button(tr('meetings_mode_book_ahead'), { type: ButtonType.Capsule })
+            .constraintSize({ minHeight: 44 })
+            .padding({ left: 14, right: 14 })
+            .accessibilityStateDescription(tr(this.meetingComposeMode === 'book' ? 'meetings_state_selected' : 'meetings_state_unselected'))
+            .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
+            .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+            .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+            .fontColor(this.meetingComposeMode === 'book' ? Colors.link : Colors.secondary)
+            .backgroundColor(this.meetingComposeMode === 'book' ? Colors.accentWell : Colors.v35Wash)
+            .onClick(() => { this.switchMeetingComposeMode('book'); })
+            .id('meetings.compose.mode_book')
+        }.width('100%')
+
+        if (this.meetingComposeError) {
+          Text(this.meetingComposeError)
+            .fontSize(Tokens.typeSize('caption', this.listCompact()))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor(Colors.danger)
+            .width('100%')
+            .id('meetings.booking.compose_error')
+        }
+
+        TextInput({ text: this.meetingLinkInput, placeholder: tr('meetings_input_placeholder') })
+          .accessibilityText(tr('meetings_input_placeholder'))
+          .constraintSize({ minHeight: 44 })
+          .fontSize(Tokens.typeSize('secondary', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .onChange((val: string) => {
+            this.meetingLinkInput = val;
+            if (this.meetingPasscodeInput !== '' && val.trim() !== this.meetingPasscodeBoundTarget) {
+              this.meetingPasscodeInput = '';
+              this.meetingPasscodeBoundTarget = '';
+            }
+            this.meetingComposeRevision += 1;
+            if (this.meetingComposeError) this.meetingComposeError = '';
+          })
+          .id('meetings.booking.input')
+
+        if (this.meetingComposeMode === 'book') {
+          TextInput({ text: this.meetingStartIsoInput, placeholder: tr('meetings_start_placeholder') })
+            .accessibilityText(tr('meetings_start_placeholder'))
+            .constraintSize({ minHeight: 44 })
+            .fontSize(Tokens.typeSize('secondary', this.listCompact()))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .onChange((val: string) => {
+              this.meetingStartIsoInput = val;
+              this.meetingComposeRevision += 1;
+              if (this.meetingComposeError) this.meetingComposeError = '';
+            })
+            .id('meetings.booking.start')
+        }
+
+        Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(6) } }) {
+          if (this.meetingComposeMode === 'book') {
+            TextInput({ text: this.meetingPasscodeInput, placeholder: tr('meetings_passcode_placeholder') })
+              .type(InputType.Password)
+              .maxLength(MEETINGS_PASSCODE_MAX_LENGTH)
+              .accessibilityText(tr('meetings_passcode_placeholder'))
+              .flexBasis(160)
+              .flexGrow(1)
+              .constraintSize({ minHeight: 44 })
+              .fontSize(Tokens.typeSize('secondary', this.listCompact()))
+              .minFontScale(Tokens.typeMinScale('secondary'))
+              .maxFontScale(Tokens.typeMaxScale('secondary'))
+              .onChange((val: string) => {
+                this.meetingPasscodeInput = val;
+                this.meetingPasscodeBoundTarget = val ? this.meetingLinkInput.trim() : '';
+                this.meetingComposeRevision += 1;
+              })
+              .id('meetings.booking.passcode')
+          }
+          Button(this.meetingComposeMode === 'join' ? tr('meetings_join_now_button') : tr('meetings_book_now_button'), { type: ButtonType.Capsule })
+            .constraintSize({ minHeight: 44 })
+            .padding({ left: 16, right: 16 })
+            .accessibilityText(this.meetingComposeMode === 'join' ? tr('meetings_join_now_button') : tr('meetings_book_now_button'))
+            .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
+            .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+            .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+            .fontColor(Colors.link)
+            .backgroundColor(Colors.accentWell)
+            .enabled(this.meetingComposeMode === 'join' ? this.meetingsBooking.canStartJoin() : this.meetingsBooking.canMutateBookings())
+            .onClick(() => { this.submitQuickMeetingForm(); })
+            .id('meetings.booking.submit')
+        }.width('100%')
+      }
+      .width('100%')
+      .padding(14)
+      .borderRadius(Tokens.radiusPanel)
+      .backgroundColor(Colors.surface)
+      .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: Tokens.radiusPanel })
+      .shadow(PhoneStyle.cardElevation(this.environment.dark))
+
+      if (this.meetingsBooking.bookings.length > 0) {
+        Text(tr('meetings_booked_heading'))
+          .fontSize(Tokens.typeSize('caption', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontWeight(FontWeight.Medium)
+          .fontColor(Colors.secondary)
+          .padding({ left: 4, top: 4 })
+          .width('100%')
+        ForEach(this.meetingsBooking.bookings, (booking: MeetingBookingView) => {
+          this.meetingsBookingCard(booking);
+        }, (booking: MeetingBookingView) =>
+          meetingBookingRowRenderKey(booking) + ':' + this.meetingsBooking.effectiveBookingJoinStatusKey(booking))
+      }
+
+      if (this.meetingsBooking.events.length > 0) {
+        Text(tr('meetings_upcoming_heading'))
+          .fontSize(Tokens.typeSize('caption', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontWeight(FontWeight.Medium)
+          .fontColor(Colors.secondary)
+          .padding({ left: 4, top: 4 })
+          .width('100%')
+        ForEach(visibleUpcomingWindow(this.meetingsBooking.events, this.visibleUpcomingCount), (ev: MeetingOccurrenceView) => {
+          this.meetingsUpcomingCard(ev);
+        }, (ev: MeetingOccurrenceView) => meetingUpcomingRowRenderKey(ev, this.upcomingOccurrenceAction(ev)))
+      }
+
+      if (this.meetingsBooking.events.length > this.visibleUpcomingCount) {
+        Button(tr('meetings_load_more'), { type: ButtonType.Capsule })
+          .constraintSize({ minHeight: 44 })
+          .padding({ left: 16, right: 16 })
+          .accessibilityText(tr('meetings_load_more'))
+          .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+          .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+          .fontColor(Colors.link)
+          .backgroundColor(Colors.v35Wash)
+          .onClick(() => {
+            Haptics.tap();
+            this.visibleUpcomingCount += MEETINGS_UPCOMING_VISIBLE_STEP;
+          })
+          .id('meetings.upcoming.show_more')
+      } else if (this.meetingsBooking.until) {
+        // Rendered only when events.length <= visibleUpcomingCount (local reveal uses meetings.upcoming.show_more above).
+        Button(tr('meetings_load_more'), { type: ButtonType.Capsule })
+          .constraintSize({ minHeight: 44 })
+          .padding({ left: 16, right: 16 })
+          .accessibilityText(tr('meetings_load_more'))
+          .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+          .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+          .fontColor(Colors.link)
+          .backgroundColor(Colors.v35Wash)
+          .enabled(this.meetingsBooking.canLoadMoreUpcoming())
+          .onClick(() => {
+            Haptics.tap();
+            this.visibleUpcomingCount = Math.min(
+              this.visibleUpcomingCount + MEETINGS_UPCOMING_VISIBLE_STEP,
+              this.meetingsBooking.events.length + MEETINGS_UPCOMING_VISIBLE_STEP
+            );
+            if (this.visibleUpcomingCount > this.meetingsBooking.events.length &&
+              this.meetingsBooking.canLoadMoreUpcoming()) {
+              void this.meetingsBooking.loadMoreUpcoming(this.model);
+            }
+          })
+          .id('meetings.upcoming.load_more')
+      }
+
+      if (this.meetingsBooking.upcomingWindowTruncated) {
+        Text(tr('meetings_upcoming_truncated'))
+          .fontSize(Tokens.typeSize('caption', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontColor(Colors.secondary)
+          .padding({ left: 4, right: 4 })
+          .width('100%')
+          .id('meetings.upcoming.truncated_notice')
+      }
+
+      if (this.meetingsAutoJoinRules.isAvailable(this.model) &&
+        (this.meetingsAutoJoinRules.ruleSets.length > 0 || this.rulesPanelErrorText() !== '')) {
+        this.meetingsAutoJoinRulesPanel()
+      }
+    }.width('100%').id('meetings.booking.section')
+  }
+
+  @Builder
+  private meetingsRuleProviderCard(ruleSet: MeetingRuleSetView, baselineRev: number) {
+    Column({ space: 8 }) {
+      Text(formatProviderLabel(ruleSet.provider))
+        .fontSize(Tokens.typeSize('bodyUi', this.listCompact()))
+        .minFontScale(Tokens.typeMinScale('bodyUi'))
+        .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+        .fontWeight(FontWeight.Medium)
+        .fontColor(Colors.ink)
+        .width('100%')
+
+      if (hasUnknownMeetingRuleKind(ruleSet)) {
+        Text(tr('meetings_rule_err_unsupported_kind'))
+          .fontSize(Tokens.typeSize('caption', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontColor(Colors.secondary)
+          .width('100%')
+          .id('meetings.rules.unsupported_kind.' + ruleSet.provider)
+      }
+
+      Row({ space: 8 }) {
+        Text(tr('meetings_rule_organizer'))
+          .fontSize(Tokens.typeSize('secondary', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor(Colors.ink)
+          .layoutWeight(1)
+        Toggle({ type: ToggleType.Switch, isOn: this.findRuleOn(ruleSet, 'organizer') })
+          .accessibilityText(tr('meetings_rule_organizer') + ' · ' + formatProviderLabel(ruleSet.provider))
+          .constraintSize({ minWidth: 44, minHeight: 44 })
+          .enabled(this.canMutateProviderRules(ruleSet))
+          .onChange((isOn: boolean) => { this.toggleRuleSwitch(ruleSet, baselineRev, 'organizer', isOn); })
+          .id('meetings.rules.organizer.' + ruleSet.provider)
+      }.width('100%').alignItems(VerticalAlign.Center)
+
+      Row({ space: 8 }) {
+        Text(tr('meetings_rule_title'))
+          .fontSize(Tokens.typeSize('secondary', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor(Colors.ink)
+          .layoutWeight(1)
+        Toggle({ type: ToggleType.Switch, isOn: this.findRuleOn(ruleSet, 'title') })
+          .accessibilityText(tr('meetings_rule_title') + ' · ' + formatProviderLabel(ruleSet.provider))
+          .accessibilityStateDescription(tr((isRuleTitleEditorOpenInMap(this.ruleTitleEditors, ruleSet.provider) || this.hasRuleTitleDraft(ruleSet)) && !this.findRuleOn(ruleSet, 'title')
+            ? 'meetings_rule_title_pending'
+            : this.findRuleOn(ruleSet, 'title') ? 'meetings_state_selected' : 'meetings_state_unselected'))
+          .constraintSize({ minWidth: 44, minHeight: 44 })
+          .enabled(this.canMutateProviderRules(ruleSet))
+          .onChange((isOn: boolean) => { this.toggleRuleSwitch(ruleSet, baselineRev, 'title', isOn); })
+          .id('meetings.rules.title.' + ruleSet.provider)
+      }.width('100%').alignItems(VerticalAlign.Center)
+
+      if (shouldShowRuleTitleEditor(ruleSet, this.ruleTitleEditors, this.ruleTitleDrafts)) {
+        if (!this.findRuleOn(ruleSet, 'title')) {
+          Text(tr('meetings_rule_title_pending'))
+            .fontSize(Tokens.typeSize('caption', this.listCompact()))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor(Colors.secondary)
+            .width('100%')
+            .id('meetings.rules.title_pending.' + ruleSet.provider)
+        }
+        Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(6) } }) {
+          TextInput({
+            text: this.resolvedRuleTitleDraft(ruleSet),
+            placeholder: tr('meetings_rule_keywords_placeholder')
+          })
+            .accessibilityText(tr('meetings_rule_keywords_placeholder') + ' · ' + formatProviderLabel(ruleSet.provider))
+            .flexBasis(180)
+            .flexGrow(1)
+            .constraintSize({ minHeight: 44 })
+            .fontSize(Tokens.typeSize('secondary', this.listCompact()))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .enabled(this.meetingsAutoJoinRules.savingProvider !== ruleSet.provider && !hasUnknownMeetingRuleKind(ruleSet))
+            .onChange((val: string) => {
+              const confirmedTitleWords = this.confirmedRuleTitleKeywords(ruleSet);
+              if (isUntouchedStructuredRuleDraft(this.ruleTitleDrafts, ruleSet.provider, val, confirmedTitleWords)) {
+                return;
+              }
+              this.bumpRuleFieldRevision(ruleSet.provider, 'title');
+              this.ruleTitleDrafts = withStructuredRuleDraft(this.ruleTitleDrafts, ruleSet.provider, val, baselineRev, confirmedTitleWords);
+            })
+            .id('meetings.rules.title_keywords.' + ruleSet.provider)
+          Button(tr('meetings_rule_save_keywords'), { type: ButtonType.Capsule })
+            .constraintSize({ minHeight: 44 })
+            .padding({ left: 14, right: 14 })
+            .accessibilityText(tr('meetings_rule_save_keywords') + ' · ' + formatProviderLabel(ruleSet.provider))
+            .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
+            .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+            .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+            .fontColor(Colors.link)
+            .backgroundColor(Colors.accentWell)
+            .enabled(this.canMutateProviderRules(ruleSet) && !this.isRuleTitleDraftConflicted(ruleSet))
+            .onClick(() => { this.saveTitleRuleKeywords(ruleSet, baselineRev); })
+            .id('meetings.rules.save_keywords.' + ruleSet.provider)
+          if (this.isRuleTitleDraftConflicted(ruleSet)) {
+            Button(tr('meetings_rule_discard_draft'), { type: ButtonType.Capsule })
+              .constraintSize({ minHeight: 44 })
+              .padding({ left: 14, right: 14 })
+              .accessibilityText(tr('meetings_rule_discard_draft') + ' · ' + formatProviderLabel(ruleSet.provider))
+              .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
+              .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+              .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+              .fontColor(Colors.danger)
+              .backgroundColor(Colors.dangerWash)
+              .onClick(() => { this.discardTitleRuleDraft(ruleSet); })
+              .id('meetings.rules.discard_title.' + ruleSet.provider)
+          }
+          if (!this.findRuleOn(ruleSet, 'title') && !this.isRuleTitleDraftConflicted(ruleSet)) {
+            Button(tr('meetings_rule_cancel_edit'), { type: ButtonType.Capsule })
+              .constraintSize({ minHeight: 44 })
+              .padding({ left: 14, right: 14 })
+              .accessibilityText(tr('meetings_rule_cancel_edit') + ' · ' + formatProviderLabel(ruleSet.provider))
+              .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
+              .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+              .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+              .fontColor(Colors.secondary)
+              .backgroundColor(Colors.v35Wash)
+              .enabled(this.canMutateProviderRules(ruleSet))
+              .onClick(() => { this.cancelTitleRuleEdit(ruleSet); })
+              .id('meetings.rules.cancel_title.' + ruleSet.provider)
+          }
+        }.width('100%')
+        if (this.isRuleTitleDraftConflicted(ruleSet)) {
+          Text(tr('meetings_rule_draft_conflicted'))
+            .fontSize(Tokens.typeSize('caption', this.listCompact()))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor(Colors.danger)
+            .width('100%')
+            .id('meetings.rules.title_conflict.' + ruleSet.provider)
+        }
+      }
+
+      Row({ space: 8 }) {
+        Text(tr('meetings_rule_accepted'))
+          .fontSize(Tokens.typeSize('secondary', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor(Colors.ink)
+          .layoutWeight(1)
+        Toggle({ type: ToggleType.Switch, isOn: this.findRuleOn(ruleSet, 'accepted') })
+          .accessibilityText(tr('meetings_rule_accepted') + ' · ' + formatProviderLabel(ruleSet.provider))
+          .constraintSize({ minWidth: 44, minHeight: 44 })
+          .enabled(this.canMutateProviderRules(ruleSet))
+          .onChange((isOn: boolean) => { this.toggleRuleSwitch(ruleSet, baselineRev, 'accepted', isOn); })
+          .id('meetings.rules.accepted.' + ruleSet.provider)
+      }.width('100%').alignItems(VerticalAlign.Center)
+
+      Row({ space: 8 }) {
+        Text(tr('meetings_rule_skip_private'))
+          .fontSize(Tokens.typeSize('secondary', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor(Colors.ink)
+          .layoutWeight(1)
+        Toggle({ type: ToggleType.Switch, isOn: !ruleSet.includePrivate })
+          .accessibilityText(tr('meetings_rule_skip_private') + ' · ' + formatProviderLabel(ruleSet.provider))
+          .constraintSize({ minWidth: 44, minHeight: 44 })
+          .enabled(this.canMutateProviderRules(ruleSet))
+          .onChange((skip: boolean) => { this.toggleRuleExclusionFlag(ruleSet, baselineRev, 'private', skip); })
+          .id('meetings.rules.skip_private.' + ruleSet.provider)
+      }.width('100%').alignItems(VerticalAlign.Center)
+
+      Row({ space: 8 }) {
+        Text(tr('meetings_rule_skip_unanswered'))
+          .fontSize(Tokens.typeSize('secondary', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor(Colors.ink)
+          .layoutWeight(1)
+        Toggle({ type: ToggleType.Switch, isOn: !ruleSet.includeUnanswered })
+          .accessibilityText(tr('meetings_rule_skip_unanswered') + ' · ' + formatProviderLabel(ruleSet.provider))
+          .constraintSize({ minWidth: 44, minHeight: 44 })
+          .enabled(this.canMutateProviderRules(ruleSet))
+          .onChange((skip: boolean) => { this.toggleRuleExclusionFlag(ruleSet, baselineRev, 'unanswered', skip); })
+          .id('meetings.rules.skip_unanswered.' + ruleSet.provider)
+      }.width('100%').alignItems(VerticalAlign.Center)
+
+      Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(6) } }) {
+        TextInput({
+          text: this.resolvedRuleExcludeDraft(ruleSet),
+          placeholder: tr('meetings_rule_exclude_placeholder')
+        })
+          .accessibilityText(tr('meetings_rule_exclude_placeholder') + ' · ' + formatProviderLabel(ruleSet.provider))
+          .flexBasis(180)
+          .flexGrow(1)
+          .constraintSize({ minHeight: 44 })
+          .fontSize(Tokens.typeSize('secondary', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .enabled(this.meetingsAutoJoinRules.savingProvider !== ruleSet.provider && !hasUnknownMeetingRuleKind(ruleSet))
+          .onChange((val: string) => {
+            const confirmedExcludeWords = this.confirmedRuleExcludeKeywords(ruleSet);
+            if (isUntouchedStructuredRuleDraft(this.ruleExcludeDrafts, ruleSet.provider, val, confirmedExcludeWords)) {
+              return;
+            }
+            this.bumpRuleFieldRevision(ruleSet.provider, 'exclude');
+            this.ruleExcludeDrafts = withStructuredRuleDraft(this.ruleExcludeDrafts, ruleSet.provider, val, baselineRev, confirmedExcludeWords);
+          })
+          .id('meetings.rules.exclude_keywords.' + ruleSet.provider)
+        Button(tr('meetings_rule_save_exclusions'), { type: ButtonType.Capsule })
+          .constraintSize({ minHeight: 44 })
+          .padding({ left: 14, right: 14 })
+          .accessibilityText(tr('meetings_rule_save_exclusions') + ' · ' + formatProviderLabel(ruleSet.provider))
+          .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+          .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+          .fontColor(Colors.link)
+          .backgroundColor(Colors.v35Wash)
+          .enabled(this.canMutateProviderRules(ruleSet) && !this.isRuleExcludeDraftConflicted(ruleSet))
+          .onClick(() => { this.saveRuleExclusions(ruleSet, baselineRev); })
+          .id('meetings.rules.save_exclusions.' + ruleSet.provider)
+        if (hasStructuredRuleDraft(this.ruleExcludeDrafts, ruleSet.provider)) {
+          Button(tr('meetings_rule_discard_draft'), { type: ButtonType.Capsule })
+            .constraintSize({ minHeight: 44 })
+            .padding({ left: 14, right: 14 })
+            .accessibilityText(tr('meetings_rule_discard_draft') + ' · ' + formatProviderLabel(ruleSet.provider))
+            .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
+            .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+            .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+            .fontColor(this.isRuleExcludeDraftConflicted(ruleSet) ? Colors.danger : Colors.secondary)
+            .backgroundColor(this.isRuleExcludeDraftConflicted(ruleSet) ? Colors.dangerWash : Colors.v35Wash)
+            .enabled(this.meetingsAutoJoinRules.savingProvider !== ruleSet.provider)
+            .onClick(() => { this.discardExcludeRuleDraft(ruleSet); })
+            .id('meetings.rules.discard_exclude.' + ruleSet.provider)
+        }
+      }.width('100%')
+      if (this.isRuleExcludeDraftConflicted(ruleSet)) {
+        Text(tr('meetings_rule_draft_conflicted'))
+          .fontSize(Tokens.typeSize('caption', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontColor(Colors.danger)
+          .width('100%')
+          .id('meetings.rules.exclude_conflict.' + ruleSet.provider)
+      }
+
+      if (hasAnyAutoJoinRuleEnabled(ruleSet)) {
+        if (filterRuleBookings(this.meetingsBooking.bookings, ruleSet.provider).length === 0) {
+          if (canShowNoMatchedRuleBookings(
+            ruleSet.provider,
+            this.meetingsBooking.providers,
+            this.meetingsBooking.bookingsLoaded,
+            this.meetingsBooking.bookingsSnapshotCurrent && this.meetingsBooking.upcomingSnapshotCurrent && this.meetingsBooking.ruleBookingsCurrent,
+            this.meetingsBooking.loading,
+            this.meetingsBooking.lastErrorCode,
+            this.meetingsAutoJoinRules.reconcileRequired,
+            this.meetingsAutoJoinRules.savingProvider,
+            this.meetingsAutoJoinRules.baselineCurrent,
+            this.meetingsAutoJoinRules.loading
+          )) {
+            Text(tr('meetings_rule_none_matched'))
+              .fontSize(Tokens.typeSize('caption', this.listCompact()))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.secondary)
+              .width('100%')
+          }
+        } else {
+          Text(tr('meetings_rule_coming_up'))
+            .fontSize(Tokens.typeSize('caption', this.listCompact()))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Colors.secondary)
+            .width('100%')
+          ForEach(filterRuleBookings(this.meetingsBooking.bookings, ruleSet.provider), (matched: MeetingBookingView) => {
+            Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(4) } }) {
+              Column({ space: 2 }) {
+                Row({ space: 6 }) {
+                  Text(this.meetingDisplayTitle(matched.title, matched.meetingDisplay, matched.provider))
+                    .fontSize(Tokens.typeSize('secondary', this.listCompact()))
+                    .minFontScale(Tokens.typeMinScale('secondary'))
+                    .maxFontScale(Tokens.typeMaxScale('secondary'))
+                    .fontColor(Colors.ink)
+                    .maxLines(2)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .layoutWeight(1)
+                  if (matched.isPrivate) {
+                    SymbolGlyph($r('sys.symbol.lock'))
+                      .fontSize(Tokens.interfaceFontVp(Tokens.typeSize('label', this.listCompact()), this.environment.fontScale))
+                      .fontColor([Colors.secondary])
+                      .accessibilityText(tr('meetings_private_fallback_title'))
+                  }
+                }.width('100%').alignItems(VerticalAlign.Center)
+                Text([this.formatMeetingTime(matched.next?.start || ''), matched.rule ? tr('meetings_rule_matched_label').replace('{rule}', tr(localizedRuleKindKey(matched.rule))) : ''].filter((s: string) => !!s).join(' · '))
+                  .fontSize(Tokens.typeSize('caption', this.listCompact()))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .fontFeature(Tokens.tabularNumerals)
+                  .fontColor(Colors.secondary)
+              }.flexBasis(180).flexGrow(1).alignItems(HorizontalAlign.Start)
+              if (canSkipMeetingBookingCard(matched)) {
+                Button(tr('meetings_rule_skip_once'), { type: ButtonType.Capsule })
+                  .constraintSize({ minHeight: 44 })
+                  .padding({ left: 12, right: 12 })
+                  .accessibilityText(tr('meetings_rule_skip_once') + ' · ' + this.meetingDisplayTitle(matched.title, matched.meetingDisplay, matched.provider))
+                  .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
+                  .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+                  .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+                  .fontColor(Colors.link)
+                  .backgroundColor(Colors.v35Wash)
+                  .enabled(this.canMutateBookingAction(true))
+                  .onClick(() => {
+                    Haptics.tap();
+                    void this.meetingsBooking.skipRenderedBooking(
+                      this.model,
+                      matched.id,
+                      matched.repeat,
+                      matched.source,
+                      matched.repeat === 'once' ? '' : (matched.next?.eventId || ''),
+                      matched.provider,
+                      matched.next?.eventId || '',
+                      matched.repeat === 'once' ? 'rule' : 'next'
+                    );
+                  })
+                  .id('meetings.rules.skip.' + ruleSet.provider + '.' + matched.id)
+              }
+            }.width('100%')
+          }, (matched: MeetingBookingView) => meetingBookingRowRenderKey(matched))
+        }
+      }
+    }
+    .width('100%')
+    .padding(14)
+    .borderRadius(PhoneStyle.cardRadius)
+    .backgroundColor(Colors.surface)
+    .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
+    .id('meetings.rules.card.' + ruleSet.provider)
+  }
+
+  @Builder
+  private meetingsAutoJoinRulesPanel() {
+    Column({ space: 8 }) {
+      PhoneSectionTitle({ text: tr('meetings_rules_section_title') })
+      Text(tr('meetings_rules_summary'))
+        .fontSize(Tokens.typeSize('caption', this.listCompact()))
+        .minFontScale(Tokens.typeMinScale('caption'))
+        .maxFontScale(Tokens.typeMaxScale('caption'))
+        .fontColor(Colors.secondary)
+        .width('100%')
+
+      if (this.rulesPanelErrorText()) {
+        Text(this.rulesPanelErrorText())
+          .fontSize(Tokens.typeSize('secondary', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor(Colors.danger)
+          .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+          .width('100%')
+          .borderRadius(Tokens.radiusControl)
+          .backgroundColor(Colors.dangerWash)
+          .id('meetings.rules.error')
+      }
+
+      if ((this.meetingsAutoJoinRules.reconcileRequired ||
+        (!this.meetingsAutoJoinRules.baselineCurrent && this.rulesPanelErrorText() !== '')) &&
+        !this.meetingsAutoJoinRules.loading) {
+        Button(tr('meetings_try_again'), { type: ButtonType.Capsule })
+          .constraintSize({ minHeight: 44 })
+          .padding({ left: 14, right: 14 })
+          .accessibilityText(tr('meetings_try_again'))
+          .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+          .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+          .fontColor(Colors.link)
+          .backgroundColor(Colors.accentWell)
+          .onClick(() => {
+            Haptics.tap();
+            void this.meetingsAutoJoinRules.refresh(this.model);
+          })
+          .id('meetings.rules.reconcile_retry')
+      }
+
+      ForEach(this.meetingsAutoJoinRules.ruleSets, (ruleSet: MeetingRuleSetView) => {
+        this.meetingsRuleProviderCard(ruleSet, this.meetingsAutoJoinRules.confirmedRevisionForProvider(ruleSet.provider));
+      }, (ruleSet: MeetingRuleSetView) => ruleSet.provider + ':' + String(this.meetingsAutoJoinRules.resetEpoch) + ':' + String(this.meetingsAutoJoinRules.revisionForProvider(ruleSet.provider)))
+    }.width('100%').padding({ top: 6 }).id('meetings.rules.section')
+  }
+
   private resetMeetingMode():void { this.confirmVersion++; this.selectedAudioOwner=''; }
   private readyForHub():boolean {
     return this.meetingKind==='meeting' && this.pageAvailable && this.visible && this.model.connected && !this.model.demo &&
@@ -354,9 +2417,6 @@ export struct KnowledgeWorkspacePage {
   private pickedHub():boolean { return this.readyForHub() && this.selectedAudioOwner===this.modeOwner(); }
   private chooseMode(hub:boolean):void { this.confirmVersion++; this.selectedAudioOwner=hub && this.readyForHub() ? this.modeOwner() : ''; }
   private hubService():string { return this.meetingSpeech.serviceName() || tr('persona'); }
-  private hasMeetingSpeechSetupOffer():boolean {
-    return this.meetingKind==='meeting' && !this.readyForHub() && !!this.meetingSpeech.setupOffer && this.model.connected && !this.model.demo;
-  }
   private hubUnavailable():boolean {
     return this.meetingKind==='meeting' && this.meetingSpeech.offered && this.meetingSpeech.mode==='hub' && !this.readyForHub();
   }
@@ -390,10 +2450,8 @@ export struct KnowledgeWorkspacePage {
   @Local showIgnored: boolean = false;
   @Local refreshing: boolean = false;
   @Local filterWidth:number=0;
-  private separateTagLine():boolean {
-    return this.filterWidth>0 && this.filterWidth<215*Math.min(nativeEnvironment.fontScale,Tokens.interfaceScaleFor(14));
-  }
   @Event onAllMeetings: () => void = () => { this.localMeetings = true; this.workspace.setKind('meetings'); };
+  @Event onOpenExtensionMarket: () => void = () => {};
   private localOwner: string = '';
   private localOpening: Promise<void> | undefined;
   @Event onOpenResource: (row: ResourceRow) => void = (_row: ResourceRow) => {};
@@ -413,8 +2471,13 @@ export struct KnowledgeWorkspacePage {
   @Local private activeRecordings: ActiveRecordingsStore = activeRecordingsStore;
   @Local private recordingClockNow: number = Date.now();
   private recordingClockTimer: number = -1;
+  private recordingViewEntered: boolean = false;
+  private releaseRecordingView: (() => void) | undefined = undefined;
   private recordingScroller: Scroller = new Scroller();
   private detailScroller: Scroller = new Scroller();
+  private transcriptScroller: Scroller = new Scroller();
+  private detailRenderCache: KnowledgeDetailRenderCache<TranscriptViewData, ParsedMinutesCitations, MinutesDebateItem, TranscriptRow> =
+    new KnowledgeDetailRenderCache<TranscriptViewData, ParsedMinutesCitations, MinutesDebateItem, TranscriptRow>(DEFAULT_DETAIL_MEMO_CAPACITY);
   @Local private litArtifact: number = -1;
   private litArtifactToken: number = 0;
   @Local private expandedArtifactExcerpts: number[] = [];
@@ -445,6 +2508,9 @@ export struct KnowledgeWorkspacePage {
   @Local private reviewTargetId: string = '';
   @Local private reviewDraft: ReviewShareDraft = { title: '', markdown: '' };
   private releaseReviewStore: (() => void) | undefined = undefined;
+  private readonly knowledgeScrollPerf: ScrollPerfSession = new ScrollPerfSession('knowledge');
+  private readonly recordingsScrollPerf: ScrollPerfSession = new ScrollPerfSession('recordings');
+  private readonly transcriptScrollPerf: ScrollPerfSession = new ScrollPerfSession('meeting_transcript');
 
   private menuCurrent():boolean { return this.pageAvailable && this.visible && !this.row && (!this.initialKind || this.initialKind === 'meetings'); }
   @Monitor('workspace.tags','workspace.tag','workspace.query','model.profile','model.connected','visible','row','landingMenu')
@@ -454,6 +2520,26 @@ export struct KnowledgeWorkspacePage {
       this.landingMenu?.bind(this.workspace,()=>this.menuCurrent() && this.model.owns(generation,scope),()=>this.onOpenMap());
     } else this.landingMenu?.clear(this.workspace);
   }
+  private isRecordingViewActive(): boolean {
+    return this.pageAvailable && this.visible && !this.row &&
+      (this.initialKind === 'recordings' || this.workspace.kind === 'recordings');
+  }
+  private releaseRecordingViewReservation(): void {
+    if (!this.recordingViewEntered) return;
+    this.recordingViewEntered = false;
+    const release = this.releaseRecordingView;
+    this.releaseRecordingView = undefined;
+    release?.();
+  }
+  private syncRecordingViewReservation(): void {
+    const active = this.isRecordingViewActive();
+    if (active && !this.recordingViewEntered) {
+      this.recordingViewEntered = true;
+      this.releaseRecordingView = this.activeRecordings.enterRecordingView();
+    } else if (!active && this.recordingViewEntered) {
+      this.releaseRecordingViewReservation();
+    }
+  }
   aboutToAppear(): void {
     this.pageAvailable = true; this.syncMeetingOptions();this.syncLandingMenu(); this.meetingFeaturesChanged(); this.lastVisible = this.visible; this.syncRowBindings(); this.openWorkspace();
     this.releaseReviewStore = this.reviewStore.attach(this.model);
@@ -461,24 +2547,27 @@ export struct KnowledgeWorkspacePage {
     if (!this.row || this.initialKind === 'recordings') {
       this.activeRecordings.configure(this.model);
     }
+    this.syncRecordingViewReservation();
     this.syncRecordingClockTimer();
     if (this.initialKind === 'recordings' && !this.row) {
       this.loadRecordings().catch(() => undefined);
-      this.activeRecordings.refresh(this.model).catch(() => undefined);
     }
   }
   aboutToDisappear(): void {
+    this.knowledgeScrollPerf.dispose();
+    this.recordingsScrollPerf.dispose();
+    this.transcriptScrollPerf.dispose();
     if (this.releaseReviewStore) {
       this.releaseReviewStore();
       this.releaseReviewStore = undefined;
     }
     if (this.recordingClockTimer !== -1) { clearInterval(this.recordingClockTimer); this.recordingClockTimer = -1; }
     this.landingMenu?.clear(this.workspace);
-    this.pageAvailable=false;this.options().clear(this.recording);this.stopMeetingEvents?.();this.stopMeetingEvents=undefined;
+    this.pageAvailable=false;this.syncRecordingViewReservation();this.detailRenderCache.clear();this.options().clear(this.recording);this.stopMeetingEvents?.();this.stopMeetingEvents=undefined;
     this.stopRecordingArtifactEvents?.(); this.stopRecordingArtifactEvents = undefined;
     this.litArtifactToken++; this.litArtifact = -1;
     this.releaseAllArtifactImages();
-    this.resetMeetingMode(); this.meetingSpeech.close(); this.meetingPreferences.close(); this.calendarRequest++; this.localOwner=''; this.localOpening=undefined; this.openSerial++; this.workspaceOpening=false; this.queuedRefresh=false;
+    this.resetMeetingMode(); this.teardownMeetingSessionState(); this.meetingSpeech.close(); this.meetingPreferences.close(); this.calendarRequest++; this.localOwner=''; this.localOpening=undefined; this.openSerial++; this.workspaceOpening=false; this.queuedRefresh=false;
     this.workspace.hide(); this.recording.dispose().catch(() => undefined);
   }
 
@@ -489,28 +2578,42 @@ export struct KnowledgeWorkspacePage {
     this.metadataSheet=this.workspace.editOpen;
   }
   @Monitor('workspace.editOpen') metadataChanged():void { if (!this.workspace.editOpen) this.metadataSheet=false; }
+  @Monitor('initialKind', 'workspace.kind') recordingKindChanged(): void {
+    this.syncRecordingViewReservation();
+  }
   @Monitor('row') rowChanged(): void {
     this.metadataSheet=false; this.facts.close(); this.removedFacts=''; this.removedFactsOwner=''; this.recordingTools=false; this.transcriptReviewOpen=false; this.transcriptSearchQuery=''; this.transcriptSelectedId=''; this.transcriptBookmarksOnly=false; this.chatInboxDoneShown=false;
     this.resetRecordingArtifactUiState();
     this.syncRecordingArtifactObserver();
-    this.syncRowBindings(); this.openWorkspace();
-  }
-
-  @Monitor('model.profile') profileChanged(): void {
-    this.reviewStore.configure(this.model);
     if (!this.row || this.initialKind === 'recordings') {
       this.activeRecordings.configure(this.model);
     }
+    this.syncRecordingViewReservation();
+    this.syncRowBindings(); this.openWorkspace();
+  }
+
+  @Monitor('model', 'model.profile') profileChanged(): void {
+    this.detailRenderCache.clear();
+    this.reviewStore.configure(this.model);
+    this.releaseRecordingViewReservation();
+    if (!this.row || this.initialKind === 'recordings') {
+      this.activeRecordings.configure(this.model);
+    }
+    this.syncRecordingViewReservation();
     this.options().clear(this.recording);
     this.metadataSheet=false; this.facts.close(); this.removedFacts=''; this.removedFactsOwner=''; this.recordingTools=false; this.transcriptReviewOpen=false; this.transcriptSearchQuery=''; this.transcriptSelectedId=''; this.transcriptBookmarksOnly=false; this.chatInboxDoneShown=false; this.showIgnored=false; this.recordingOpen = false;
     this.resetRecordingArtifactUiState();
     this.selectedCalendarEvent=''; this.calendarRequest++; this.calendarEvents=[]; this.calendarState=''; this.meetingTitle=''; this.meetingKind='meeting';
-    this.privateMeeting=false; this.invitationOverride='';this.syncMeetingOptions();this.meetingFeaturesChanged(); this.localMeetings = false; this.localOwner = ''; this.localOpening = undefined;
+    this.privateMeeting=false; this.invitationOverride=''; this.teardownMeetingSessionState(); this.syncMeetingOptions();this.meetingFeaturesChanged(); this.localMeetings = false; this.localOwner = ''; this.localOpening = undefined;
     this.recording.stopForBackground().catch(() => undefined); this.syncRecordingArtifactObserver(); this.syncRowBindings(); this.openWorkspace();
     if (this.initialKind === 'recordings' && !this.row) this.loadRecordings().catch(() => undefined);
   }
   @Monitor('model.connected') connectionChanged(): void {
     this.reviewStore.configure(this.model);
+    if (!this.model.connected ||
+      (this.meetingsCoordinator.scopeOwner && this.meetingsCoordinator.scopeOwner !== buildMeetingStateScopeKey(this.model.connected, this.model.demo, this.model.connectionGeneration(), this.model.scope()))) {
+      this.teardownMeetingSessionState();
+    }
     this.meetingFeaturesChanged();
     this.syncRecordingArtifactObserver();
     if (this.model.connected) {
@@ -530,6 +2633,7 @@ export struct KnowledgeWorkspacePage {
       this.stopMeetingEvents?.();this.stopMeetingEvents=undefined;
       this.stopRecordingArtifactEvents?.(); this.stopRecordingArtifactEvents = undefined;
       this.resetMeetingMode();
+      this.suspendMeetingSessionForHide();
     } else if (becameVisible && this.pageAvailable) {
       this.syncRecordingArtifactObserver();
       if (this.initialKind === 'recordings') {
@@ -539,6 +2643,7 @@ export struct KnowledgeWorkspacePage {
         }
       }
     }
+    this.syncRecordingViewReservation();
     this.syncRecordingClockTimer();
     if (becameVisible && this.pageAvailable && !this.row) this.refreshWhenReady();
   }
@@ -571,7 +2676,7 @@ export struct KnowledgeWorkspacePage {
   }
 
   private syncRowBindings(): void {
-    const scope = JSON.stringify([this.model.scope(), this.model.profile.id, this.model.profile.manager, this.row?.key() || 'list']);
+    const scope = buildRowBindingScope(this.model.scope(), this.model.profile.id, this.model.profile.manager, this.row?.key() || '');
     this.entryRowBindings = reconcileBoundRows(this.entryRowBindings, this.workspace.entries, (row: ResourceRow) => row.key(),
       this.rowBindingOwner, this.model, this.rowBindingScope, scope);
     this.resultRowBindings = reconcileBoundRows(this.resultRowBindings, this.workspace.results, (hit: KnowledgeSearchHit) => hit.entry.key(),
@@ -581,9 +2686,7 @@ export struct KnowledgeWorkspacePage {
     this.rowBindingOwner = this.model; this.rowBindingScope = scope;
   }
 
-  private recordingScope(): string {
-    return JSON.stringify([this.model.scope(),this.model.pairingRevision(),this.row?.manager || this.model.profile.manager]);
-  }
+  private recordingScope(): string { return buildRecordingScopeKey(this.model.scope(), this.model.pairingRevision(), this.row?.manager || this.model.profile.manager); }
   private async loadRecordings(): Promise<boolean> {
     const context = this.getUIContext().getHostContext(), key = this.recordingScope();
     if (!this.pageAvailable || !context || this.model.demo || !this.model.profile.id) return false;
@@ -725,9 +2828,7 @@ export struct KnowledgeWorkspacePage {
       .width('100%').height('100%').align(Alignment.TopStart).backgroundColor(Colors.grouped)
   }
 
-  private visibleKinds(): string[] {
-    return this.model.canPreviewDemoRecordings() ? KB_KINDS.concat(['recordings']) : KB_KINDS;
-  }
+  private visibleKinds(): string[] { return computeVisibleKnowledgeKinds(this.model.canPreviewDemoRecordings()); }
 
   @Local kindsWidth: number = 0;
   @Computed get kindLabelWidths(): Map<string, number> {
@@ -741,82 +2842,59 @@ export struct KnowledgeWorkspacePage {
     }
     return widths;
   }
-  private kindSymbolPointSize(): number {
-    return 13 * Math.min(nativeEnvironment.fontScale, Tokens.interfaceScaleFor(13));
-  }
+  private kindSymbolPointSize(): number { return computeKindSymbolPointSize(nativeEnvironment.fontScale, Tokens.interfaceScaleFor(13)); }
   @Computed get kindsLayout(): number {
     const context = this.getUIContext();
     const width = this.kindsWidth || (nativeEnvironment.windowWidthPx ? context.px2vp(nativeEnvironment.windowWidthPx)-32 : 360);
-    const kinds = this.visibleKinds();
-    let labels = 0, symbols = 0;
-    for (const kind of kinds) {
-      labels += this.kindLabelWidths.get(kind) || 0;
-      symbols += this.kindSymbolPointSize() * KIND_SYMBOLS.get(kind)!.advance;
-    }
-    const count = kinds.length;
-    if (labels + symbols + count*28 + (count-1)*8 <= width) return 0;
-    if (labels + count*24 + (count-1)*6 <= width) return 1;
-    if (labels + count*16 + (count-1)*4 <= width) return 2;
-    return 3;
+    return computeKindsLayoutMode(width, this.visibleKinds(), this.kindLabelWidths, this.kindSymbolPointSize());
   }
-  private kindLabel(kind: string): string { return tr(kind==='people' ? 'kb_people' : kind==='events' ? 'kb_events' : 'knowledge_kind_' + kind); }
+  private kindLabel(kind: string): string { return tr(knowledgeKindLabelKey(kind)); }
   private kindIcon(kind: string): Resource {
-    if (kind === 'projects') return $r('sys.symbol.square_stack_3d');
-    if (kind === 'chats') return $r('sys.symbol.text_bubble_left_2');
-    if (kind === 'people') return $r('sys.symbol.person_3');
-    if (kind === 'meetings') return $r('sys.symbol.video');
-    if (kind === 'events') return Symbols.calendar;
-    if (kind === 'recordings') return $r('sys.symbol.mic');
-    return kind === 'topics' ? $r('sys.symbol.lightbulb') : Symbols.document;
+    const token = knowledgeKindIconToken(kind);
+    if (token === 'projects') return $r('sys.symbol.square_stack_3d');
+    if (token === 'chats') return $r('sys.symbol.text_bubble_left_2');
+    if (token === 'people') return $r('sys.symbol.person_3');
+    if (token === 'meetings') return $r('sys.symbol.video');
+    if (token === 'events') return Symbols.calendar;
+    if (token === 'recordings') return $r('sys.symbol.mic');
+    return token === 'topics' ? $r('sys.symbol.lightbulb') : Symbols.document;
   }
-  private clock(seconds: number): string {
-    const whole = Number.isFinite(seconds) ? Math.max(0,Math.floor(seconds)) : 0;
-    return String(Math.floor(whole / 60)) + ':' + String(whole % 60).padStart(2,'0');
-  }
-  private clockTime(ms:number): string {
-    const date=new Date(ms);
-    return String(date.getHours()).padStart(2,'0')+':'+String(date.getMinutes()).padStart(2,'0');
-  }
+  private clock(seconds: number): string { return formatRecordingClock(seconds); }
+  private clockTime(ms:number): string { return formatClockTimeHHMM(ms); }
   private localDate(raw:string): string {
     if (!isMeaningfulTime(raw, Date.now(), false)) return '';
-    const date = new Date(raw);
-    return Number.isFinite(date.getTime()) ? date.toLocaleDateString() + ' ' + String(date.getHours()).padStart(2,'0') + ':' + String(date.getMinutes()).padStart(2,'0') : '';
+    return formatLocalDateTime(raw);
+  }
+  @Computed get projectRowsBySection(): Map<string, BoundRow<ResourceRow>[]> {
+    const grouped = new Map<string, BoundRow<ResourceRow>[]>();
+    for (let i = 0; i < this.entryRowBindings.length; i++) {
+      const binding = this.entryRowBindings[i];
+      const sec = new KnowledgeListEntry(binding.value).section;
+      let list = grouped.get(sec);
+      if (!list) {
+        list = [];
+        grouped.set(sec, list);
+      }
+      list.push(binding);
+    }
+    return grouped;
   }
   private projectRows(section: string): BoundRow<ResourceRow>[] {
-    return this.entryRowBindings.filter((binding: BoundRow<ResourceRow>) => new KnowledgeListEntry(binding.value).section === section);
+    return this.projectRowsBySection.get(section) || [];
   }
-  @Computed get visibleProjectSections():string[] {
-    return ['focus','active','done','ignored'].filter((section:string)=>this.projectRows(section).length>0);
-  }
-  private sectionLabel(section: string): string {
-    if (section === 'focus') return tr('knowledge_focus');
-    if (section === 'active') return tr(this.projectRows('focus').length ? 'knowledge_other_active' : 'knowledge_status_active');
-    if (section === 'ignored') return tr('knowledge_not_project');
-    return tr('knowledge_status_done');
-  }
-  private isProjectList(): boolean { return this.workspace.kind === 'projects' && !this.workspace.query.trim(); }
-
-  private visibleLocal(): KnowledgeRecordingEntry[] {
-    const q = this.workspace.query.trim().toLowerCase();
-    return this.recording.entries.filter((v:KnowledgeRecordingEntry) =>
-      v.uploadState !== 'stored' && (!q || [v.title,v.startedAt,v.transcript].join(' ').toLowerCase().includes(q)));
-  }
-
-  private tagOptions(): SelectOption[] {
-    const options: SelectOption[] = [{ value: tr('knowledge_all_tags') }];
-    this.workspace.tags.forEach((tag: string) => options.push({ value: '#' + tag }));
-    return options;
-  }
-
-
-  private selectTag(index: number): void { this.workspace.setTag(index === 0 ? '' : this.workspace.tags[index - 1] || ''); }
+  @Computed get visibleProjectSections():string[] { return computeVisibleProjectSections((section: string) => this.projectRows(section).length); }
+  private visibleLocal(): KnowledgeRecordingEntry[] { return filterVisibleLocalRecordings(this.recording.entries, this.workspace.query); }
+  @Computed get visibleLocalEntries(): KnowledgeRecordingEntry[] { return this.visibleLocal(); }
+  @Computed get demoRecordings(): ResourceRow[] { return this.demoRecordingEntries(); }
+  @Computed get activeOtherRecordings(): ActiveHubRecording[] { return this.otherActiveRecordings(); }
+  private tagOptions(): SelectOption[] { return buildTagOptionLabels(this.workspace.tags, tr('knowledge_all_tags')).map((value: string): SelectOption => ({ value: value })); }
 
   @Builder knowledgeFilters() {
     Menu() {
       if (!this.workspace.query.trim()) MenuItemGroup({ header: tr('knowledge_filter_tag') }) {
         ForEach(this.tagOptions(), (option: SelectOption, index: number) => {
           MenuItem({ content: option.value }).selected((this.workspace.tag ? '#' + this.workspace.tag : tr('knowledge_all_tags')) === option.value).selectIcon(true)
-            .onClick(() => this.selectTag(index))
+            .onClick(() => this.workspace.setTag(resolveSelectedTagByIndex(this.workspace.tags, index)))
         }, (option: SelectOption) => String(option.value))
       }
     }.width(Tokens.popupWidth)
@@ -833,7 +2911,7 @@ export struct KnowledgeWorkspacePage {
   }
 
   @Builder searchField(meetings:boolean) {
-    Search({value:this.workspace.query,placeholder:tr(meetings ? 'phone_record_search' : 'kb_search_profiles')})
+    Search({value:this.workspace.query,placeholder:tr(meetings ? 'phone_record_search' : 'knowledge_search')})
       .textFont({size:Tokens.cappedFontVp('bodyUi', this.environment.fontScale, this.listCompact())})
       .placeholderFont({size:Tokens.cappedFontVp('bodyUi', this.environment.fontScale, this.listCompact())})
       .minFontScale(Tokens.typeMinScale('bodyUi'))
@@ -845,60 +2923,148 @@ export struct KnowledgeWorkspacePage {
       .shadow(PhoneStyle.cardElevation(this.environment.dark))
       .onChange((value:string) => this.workspace.setQuery(value)).id('knowledge.search')
   }
-  @Builder libraryRow(row: ResourceRow, cardSurface: boolean = false) {
-    KnowledgeLibraryRow({row:row, language:this.model.language, symbol:this.kindIcon(row.path), cardSurface:cardSurface, open:():void => {
-      this.workspace.openEntry(row).then((next:ResourceRow) => this.onOpenResource(next)).catch(() => undefined);
-    }})
+  @Builder libraryRowItem(entry: RepeatItem<BoundRow<ResourceRow>>) {
+    KnowledgeLibraryRow({
+      row: entry.item.value,
+      language: this.model.language,
+      symbol: this.kindIcon(entry.item.value.path),
+      cardSurface: this.knowledgeColumns() > 1,
+      open: (): void => {
+        const current = entry.item.value;
+        this.workspace.openEntry(current).then((next: ResourceRow) => this.onOpenResource(next)).catch(() => undefined);
+      }
+    })
   }
-  @Builder searchHit(hit:KnowledgeSearchHit) {
+  @Builder demoRecordingRowItem(entry: RepeatItem<ResourceRow>) {
+    KnowledgeLibraryRow({
+      row: entry.item,
+      language: this.model.language,
+      symbol: this.kindIcon(entry.item.path),
+      cardSurface: true,
+      open: (): void => {
+        const current = entry.item;
+        this.workspace.openEntry(current).then((next: ResourceRow) => this.onOpenResource(next)).catch(() => undefined);
+      }
+    })
+  }
+  @Builder searchHitItem(entry: RepeatItem<BoundRow<KnowledgeSearchHit>>) {
     Column({space:4}) {
-      Text(hit.entry.title || hit.entry.id).fontSize(Tokens.typeSize('cardTitle', this.listCompact()))
+      Text(entry.item.value.entry.title || entry.item.value.entry.id).fontSize(Tokens.typeSize('cardTitle', this.listCompact()))
         .minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle')).fontWeight(600).fontColor(Colors.ink).maxLines(2)
-      Text(this.kindLabel(hit.entry.path) + ' · ' + String(hit.count)).fontSize(Tokens.typeSize('label', this.listCompact()))
+      Text(this.kindLabel(entry.item.value.entry.path) + ' · ' + String(entry.item.value.count)).fontSize(Tokens.typeSize('label', this.listCompact()))
         .minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
-      ForEach(hit.hits.slice(0,2), (line:string,index:number) => Text(line).fontSize(Tokens.typeSize('secondary', this.listCompact()))
-        .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.secondary)
-        .maxLines(2).textOverflow({overflow:TextOverflow.Ellipsis}), (line:string,index:number) => String(index) + ':' + line)
+      ForEach(entry.item.value.hits.slice(0,2), (line:string,_index:number): void => {
+        Text(line).fontSize(Tokens.typeSize('secondary', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.secondary)
+          .maxLines(2).textOverflow({overflow:TextOverflow.Ellipsis})
+      }, (line:string,index:number): string => String(index) + ':' + line)
     }.width('100%').padding(14).alignItems(HorizontalAlign.Start).backgroundColor(Colors.surface).borderRadius(PhoneStyle.cardRadius)
       .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.cardBorder(this.environment.dark),radius:PhoneStyle.cardRadius})
       .shadow(PhoneStyle.cardElevation(this.environment.dark))
-      .onClick(() => { Haptics.tap(); this.workspace.openEntry(hit.entry).then((next:ResourceRow) => this.onOpenResource(next)).catch(() => undefined); })
-      .id('knowledge.hit.' + hit.entry.path + '.' + hit.entry.id)
+      .onClick(() => {
+        Haptics.tap();
+        const current = entry.item.value.entry;
+        this.workspace.openEntry(current).then((next:ResourceRow) => this.onOpenResource(next)).catch(() => undefined);
+      })
+      .id('knowledge.hit.' + entry.item.value.entry.path + '.' + entry.item.value.entry.id)
   }
   @Builder sectionEntries() {
     if (this.workspace.query.trim()) {
-      ForEach(this.resultRowBindings, (binding:BoundRow<KnowledgeSearchHit>) => {
-        ListItem() { this.searchHit(binding.value) }
-      }, (binding:BoundRow<KnowledgeSearchHit>) => binding.key)
+      Repeat(this.resultRowBindings)
+        .each((entry: RepeatItem<BoundRow<KnowledgeSearchHit>>) => {
+          ListItem() { this.searchHitItem(entry) }
+        })
+        .template('search_hit', (entry: RepeatItem<BoundRow<KnowledgeSearchHit>>) => {
+          ListItem() { this.searchHitItem(entry) }
+        }, { cachedCount: 8 })
+        .templateId((): string => 'search_hit')
+        .key((binding: BoundRow<KnowledgeSearchHit>): string => binding.key)
+        .virtualScroll({
+          totalCount: this.resultRowBindings.length,
+          reusable: true,
+          memoryOptimizationStrategy: RepeatMemOptStrategy.ENABLE_AUTO_CACHE_OPTIMIZATION
+        })
     } else {
-      ForEach(this.entryRowBindings, (binding:BoundRow<ResourceRow>) => {
-        ListItem() { this.libraryRow(binding.value) }
-      }, (binding:BoundRow<ResourceRow>) => binding.key)
+      Repeat(this.entryRowBindings)
+        .each((entry: RepeatItem<BoundRow<ResourceRow>>) => {
+          ListItem() { this.libraryRowItem(entry) }
+        })
+        .template('library_row', (entry: RepeatItem<BoundRow<ResourceRow>>) => {
+          ListItem() { this.libraryRowItem(entry) }
+        }, { cachedCount: 8 })
+        .templateId((): string => 'library_row')
+        .key((binding: BoundRow<ResourceRow>): string => binding.key)
+        .virtualScroll({
+          totalCount: this.entryRowBindings.length,
+          reusable: true,
+          memoryOptimizationStrategy: RepeatMemOptStrategy.ENABLE_AUTO_CACHE_OPTIMIZATION
+        })
     }
   }
+  @Builder listStatusHeader() {
+    Column() {
+      if (this.workspace.error) {
+        Row({space:8}) {
+          Text(tr(this.workspace.error)).fontSize(Tokens.typeSize('secondary', this.listCompact()))
+            .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.secondary).layoutWeight(1)
+          Button(tr('retry'),{buttonStyle:ButtonStyleMode.TEXTUAL})
+            .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
+            .minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+            .constraintSize({minHeight:Tokens.controlBar}).fontColor(Colors.link).onClick(() => this.workspace.refresh()).id('knowledge.retry')
+        }.width('100%').padding(10)
+      }
+      if (this.workspace.loading && !this.workspace.entries.length && !this.workspace.results.length) {
+        LoadingProgress().width(26).height(26).margin(10)
+      }
+      if (!this.workspace.loading && !this.workspace.error && (this.initialKind !== 'recordings' || !this.visibleLocal().length) && (this.workspace.query.trim() ? !this.workspace.results.length : !this.workspace.entries.length)) {
+        Text(tr(this.workspace.query.trim() ? 'knowledge_no_results' : this.workspace.kind === 'recordings' ? 'phone_read_only_recording' : 'knowledge_empty'))
+          .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor(Colors.secondary).padding(10).width('100%')
+      }
+    }.width('100%').alignItems(HorizontalAlign.Start)
+  }
   @Builder listStatus() {
-    if (this.workspace.error) ListItem() {
-      Row({space:8}) {
-        Text(tr(this.workspace.error)).fontSize(Tokens.typeSize('secondary', this.listCompact()))
-          .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.secondary).layoutWeight(1)
-        Button(tr('retry'),{buttonStyle:ButtonStyleMode.TEXTUAL})
-          .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
-          .minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
-          .constraintSize({minHeight:Tokens.controlBar}).fontColor(Colors.link).onClick(() => this.workspace.refresh()).id('knowledge.retry')
-      }.width('100%').padding(10)
+    if (this.workspace.error ||
+      (this.workspace.loading && !this.workspace.entries.length && !this.workspace.results.length) ||
+      (!this.workspace.loading && !this.workspace.error && (this.initialKind !== 'recordings' || !this.visibleLocal().length) &&
+        (this.workspace.query.trim() ? !this.workspace.results.length : !this.workspace.entries.length))) {
+      ListItemGroup({ header: () => this.listStatusHeader() }) {}
     }
-    if (this.workspace.loading && !this.workspace.entries.length && !this.workspace.results.length)
-      ListItem() { LoadingProgress().width(26).height(26).margin(10) }
-    if (!this.workspace.loading && !this.workspace.error && (this.initialKind !== 'recordings' || !this.visibleLocal().length) && (this.workspace.query.trim() ? !this.workspace.results.length : !this.workspace.entries.length))
-      ListItem() { Text(tr(this.workspace.query.trim() ? 'knowledge_no_results' : this.workspace.kind === 'recordings' ? 'phone_read_only_recording' : 'knowledge_empty'))
-        .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
-        .fontColor(Colors.secondary).padding(10) }
+  }
+  @Builder trashOpenButtonRow() {
+    Button({ type: ButtonType.Normal }) {
+      Row({ space: Tokens.spaceS }) {
+        SymbolGlyph($r('sys.symbol.trash')).fontSize('16vp').fontColor([Colors.secondary]).accessibilityLevel('no')
+        Text(tr('kb_trash_title'))
+          .fontSize(Tokens.typeSize('secondary', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor(Colors.secondary)
+          .layoutWeight(1)
+          .textAlign(TextAlign.Start)
+        SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.tertiary]).accessibilityLevel('no')
+      }
+      .width('100%')
+      .constraintSize({ minHeight: Tokens.touch })
+      .padding({ left: Tokens.page, right: Tokens.page })
+      .alignItems(VerticalAlign.Center)
+    }
+    .width('100%')
+    .padding(0)
+    .backgroundColor(Colors.surface)
+    .borderRadius(PhoneStyle.cardRadius)
+    .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
+    .shadow(PhoneStyle.cardElevation(this.environment.dark))
+    .clip(true)
+    .accessibilityText(tr('kb_trash_title'))
+    .onClick(() => { Haptics.tap(); this.trashSheetOpen = true; })
+    .id('knowledge.trash.open')
   }
   @Builder kindGlyph(kind: string, metrics: KindSymbolMetrics) {
     Stack({alignContent:Alignment.Center}) {
       SymbolGlyph(this.kindIcon(kind)).fontSize(String(this.kindSymbolPointSize() * metrics.size)+'vp')
         .width(this.kindSymbolPointSize() * metrics.size).height(this.kindSymbolPointSize() * metrics.size)
-        .fontColor([kind===this.workspace.kind ? Colors.onAction : Colors.ink])
+        .fontColor([kind===this.workspace.kind ? Colors.selectedFilterInk : Colors.ink])
     }.width(this.kindSymbolPointSize() * metrics.advance).height(Tokens.interfaceFontVp(18, nativeEnvironment.fontScale)).clip(true)
   }
   @Builder kindChip(kind:string) {
@@ -907,13 +3073,12 @@ export struct KnowledgeWorkspacePage {
         if (this.kindsLayout===0 || this.kindsLayout===3) this.kindGlyph(kind, KIND_SYMBOLS.get(kind)!)
         Text(this.kindLabel(kind)).fontSize(Tokens.typeSize('secondary', this.listCompact()))
           .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
-          .lineHeight(String(18 * Math.min(nativeEnvironment.fontScale, Tokens.interfaceScaleFor(15)))+'vp')
-          .width(this.kindLabelWidths.get(kind)).maxLines(1)
+          .maxLines(1).flexShrink(0)
           .fontWeight(kind===this.workspace.kind ? 600 : FontWeight.Medium)
-          .fontColor(kind===this.workspace.kind ? Colors.onAction : Colors.ink)
+          .fontColor(kind===this.workspace.kind ? Colors.selectedFilterInk : Colors.ink)
       }
-    }.constraintSize({minHeight:34}).padding({left:this.kindsLayout===2 ? 8 : 12,right:this.kindsLayout===2 ? 8 : 12,top:8,bottom:8})
-      .backgroundColor(kind===this.workspace.kind ? Colors.action : Colors.control)
+    }.constraintSize({minHeight:34}).flexShrink(0).padding({left:12,right:12,top:6,bottom:6})
+      .backgroundColor(kind===this.workspace.kind ? Colors.selectedFilterFill : Colors.control)
       .animation(Motion.state(this.environment.reduceMotion))
       .accessibilitySelected(kind===this.workspace.kind).onClick(() => {
         Haptics.selection();
@@ -925,31 +3090,13 @@ export struct KnowledgeWorkspacePage {
   }
   @Builder kindBar() {
     if (this.compactKinds) {
-      Stack({ alignContent: Alignment.End }) {
-        Scroll() {
+      Column() {
+        EdgeFadeScroller({ fadeColor: Colors.grouped, fadeEdgeVp: 32, identity: 'knowledge.kinds' }) {
           Row({ space: Tokens.spaceS }) {
             ForEach(this.visibleKinds(), (kind: string) => { this.kindChip(kind); }, (kind: string) => kind)
           }
-          .padding({ right: 20 })
+          .padding({ right: 24 })
         }
-        .scrollable(ScrollDirection.Horizontal)
-        .scrollBar(BarState.Off)
-        .align(Alignment.Start)
-        .width('100%')
-        .id('knowledge.kinds')
-
-        Row()
-          .width(24)
-          .height(PhoneStyle.formSize(38, 50, this.environment.fontScale))
-          .linearGradient({
-            direction: GradientDirection.Right,
-            colors: [
-              [Colors.groupedTransparent, 0],
-              [Colors.grouped, 1]
-            ]
-          })
-          .hitTestBehavior(HitTestMode.None)
-          .accessibilityLevel('no')
       }
       .width('100%')
       .onAreaChange((_previous: Area, area: Area) => { const width = Number(area.width); if (width !== this.kindsWidth) this.kindsWidth = width; })
@@ -992,22 +3139,12 @@ export struct KnowledgeWorkspacePage {
     Column({space:6}) {
       Row({space:4}) {
         Column() { this.searchField(false) }.layoutWeight(1)
-        if (!this.landingMenu && !this.separateTagLine() && !this.workspace.query.trim() && (this.workspace.tags.length || this.workspace.tag))
+        if (!this.landingMenu && !shouldSeparateTagLine(this.filterWidth, nativeEnvironment.fontScale, Tokens.interfaceScaleFor(14)) && !this.workspace.query.trim() && (this.workspace.tags.length || this.workspace.tag))
           Button({type:ButtonType.Circle}) { SymbolGlyph(Symbols.filter).fontSize('16vp').fontColor([Colors.link]) }
             .width(38).height(38).padding(0).backgroundColor(Colors.surface).accessibilityText(tr('knowledge_filter_tag')+' · '+(this.workspace.tag || tr('knowledge_all_tags')))
             .responseRegion(ButtonStyles.touchRegion(38))
-            .bindMenu(this.knowledgeFilters).id('knowledge.filters')
+            .bindMenu(this.knowledgeFilters).id('knowledge.filters.compact')
         if (this.initialKind !== 'recordings') {
-          if (this.workspace.kind === 'projects') {
-            Button({ type: ButtonType.Circle }) {
-              SymbolGlyph($r('sys.symbol.trash')).fontSize('16vp').fontColor([Colors.link])
-            }
-            .width(38).height(38).padding(0).backgroundColor(Colors.surface)
-            .responseRegion(ButtonStyles.touchRegion(38))
-            .accessibilityText(tr('kb_trash_title'))
-            .onClick(() => { Haptics.tap(); this.trashSheetOpen = true; })
-            .id('knowledge.trash.open')
-          }
           Button({type:ButtonType.Capsule}) {
             Row({space:4}) {
               SymbolGlyph($r('sys.symbol.book')).fontSize('14vp').fontColor([Colors.link]).accessibilityLevel('no')
@@ -1035,32 +3172,57 @@ export struct KnowledgeWorkspacePage {
           top: this.compactKinds ? Tokens.spaceS : (this.environment.fontScale > 1.3 ? 28 : 36),
           bottom: this.compactKinds ? Tokens.spaceXs : 0
         })
-        if (!this.landingMenu && this.separateTagLine() && (this.workspace.tags.length || this.workspace.tag)) this.tagFilter()
+        if (!this.landingMenu && shouldSeparateTagLine(this.filterWidth, nativeEnvironment.fontScale, Tokens.interfaceScaleFor(14)) && (this.workspace.tags.length || this.workspace.tag)) this.tagFilter()
       }
       Refresh({ refreshing: $$this.refreshing }) { List() {
         this.listStatus()
-        if (!this.workspace.query.trim() && !this.isProjectList() && this.entryRowBindings.length) ListItem() {
-          this.libraryHeading(this.workspace.tag ? '#' + this.workspace.tag : tr('all'),this.workspace.entries.length,'all')
+        if (!this.workspace.query.trim() && !isProjectListMode(this.workspace.kind, this.workspace.query) && this.entryRowBindings.length) {
+          ListItemGroup({ header: () => this.libraryHeading(this.workspace.tag ? '#' + this.workspace.tag : tr('all'), this.workspace.entries.length, 'all') }) {}
         }
-        if (this.isProjectList()) {
+        if (isProjectListMode(this.workspace.kind, this.workspace.query)) {
           ForEach(this.visibleProjectSections, (section: string) => {
-            ListItem() {
-              this.libraryHeading(this.sectionLabel(section),this.projectRows(section).length,section)
-            }.margin({top:section===this.visibleProjectSections[0] ? 0 : 17.33})
+            ListItemGroup({
+              header: () => this.libraryHeading(
+                tr(knowledgeSectionLabelKey(section, this.projectRows('focus').length > 0)),
+                this.projectRows(section).length,
+                section
+              )
+            }) {}
+              .margin({ top: section === this.visibleProjectSections[0] ? 0 : 17.33 })
             if (section !== 'ignored' || this.showIgnored) {
               if (this.knowledgeColumns() > 1) {
-                ListItem() {
-                  GridRow({columns:this.knowledgeColumns(),gutter:{x:workspaceGridGutter(this.knowledgeColumns()),y:workspaceGridGutter(this.knowledgeColumns())}}) {
-                    ForEach(this.projectRows(section), (binding: BoundRow<ResourceRow>) => {
-                      GridCol({span:1}) { this.libraryRow(binding.value, true) }
-                    }, (binding: BoundRow<ResourceRow>) => binding.key)
-                  }.width('100%')
+                ListItemGroup({ space: workspaceGridGutter(this.knowledgeColumns()) }) {
+                  Repeat(this.projectRows(section))
+                    .each((entry: RepeatItem<BoundRow<ResourceRow>>) => {
+                      ListItem() { this.libraryRowItem(entry) }
+                    })
+                    .template('project_card', (entry: RepeatItem<BoundRow<ResourceRow>>) => {
+                      ListItem() { this.libraryRowItem(entry) }
+                    }, { cachedCount: 8 })
+                    .templateId((): string => 'project_card')
+                    .key((binding: BoundRow<ResourceRow>): string => binding.key)
+                    .virtualScroll({
+                      totalCount: this.projectRows(section).length,
+                      reusable: true,
+                      memoryOptimizationStrategy: RepeatMemOptStrategy.ENABLE_AUTO_CACHE_OPTIMIZATION
+                    })
                 }
               } else {
                 ListItemGroup() {
-                  ForEach(this.projectRows(section), (binding: BoundRow<ResourceRow>) => {
-                    ListItem() { this.libraryRow(binding.value) }
-                  }, (binding: BoundRow<ResourceRow>) => binding.key)
+                  Repeat(this.projectRows(section))
+                    .each((entry: RepeatItem<BoundRow<ResourceRow>>) => {
+                      ListItem() { this.libraryRowItem(entry) }
+                    })
+                    .template('project_row', (entry: RepeatItem<BoundRow<ResourceRow>>) => {
+                      ListItem() { this.libraryRowItem(entry) }
+                    }, { cachedCount: 8 })
+                    .templateId((): string => 'project_row')
+                    .key((binding: BoundRow<ResourceRow>): string => binding.key)
+                    .virtualScroll({
+                      totalCount: this.projectRows(section).length,
+                      reusable: true,
+                      memoryOptimizationStrategy: RepeatMemOptStrategy.ENABLE_AUTO_CACHE_OPTIMIZATION
+                    })
                 }.divider({strokeWidth:0.5,color:Colors.divider,startMargin:68,endMargin:20}).backgroundColor(Colors.surface).borderRadius(PhoneStyle.cardRadius)
                   .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.cardBorder(this.environment.dark),radius:PhoneStyle.cardRadius})
                   .shadow(PhoneStyle.cardElevation(this.environment.dark)).clip(true)
@@ -1069,18 +3231,8 @@ export struct KnowledgeWorkspacePage {
           }, (section: string) => section)
         } else if (this.entryRowBindings.length || this.resultRowBindings.length) {
           if (this.knowledgeColumns() > 1) {
-            ListItem() {
-              GridRow({columns:this.knowledgeColumns(),gutter:{x:workspaceGridGutter(this.knowledgeColumns()),y:workspaceGridGutter(this.knowledgeColumns())}}) {
-                if (this.workspace.query.trim()) {
-                  ForEach(this.resultRowBindings, (binding:BoundRow<KnowledgeSearchHit>) => {
-                    GridCol({span:1}) { this.searchHit(binding.value) }
-                  }, (binding:BoundRow<KnowledgeSearchHit>) => binding.key)
-                } else {
-                  ForEach(this.entryRowBindings, (binding:BoundRow<ResourceRow>) => {
-                    GridCol({span:1}) { this.libraryRow(binding.value, true) }
-                  }, (binding:BoundRow<ResourceRow>) => binding.key)
-                }
-              }.width('100%')
+            ListItemGroup({ space: workspaceGridGutter(this.knowledgeColumns()) }) {
+              this.sectionEntries()
             }
           } else {
             ListItemGroup() {
@@ -1092,7 +3244,15 @@ export struct KnowledgeWorkspacePage {
           }
         }
 
-      }.cachedCount(5).width('100%').height('100%') }.onRefreshing(() => {
+        if (this.initialKind !== 'recordings' && this.workspace.kind === 'projects' && !this.workspace.query.trim()) {
+          ListItemGroup({ header: () => this.trashOpenButtonRow() }) {}
+            .margin({ top: Tokens.spaceM })
+        }
+
+      }.cachedCount(5).lanes(this.knowledgeColumns(), workspaceGridGutter(this.knowledgeColumns())).scrollBar(BarState.Off).contentEndOffset(36).width('100%').height('100%')
+        .onScrollStart(() => { this.knowledgeScrollPerf.onScrollStart(); })
+        .onScrollIndex(() => { this.knowledgeScrollPerf.onScrollActivity(); })
+        .onScrollStop(() => { this.knowledgeScrollPerf.onScrollStop(); }) }.onRefreshing(() => {
         this.workspace.refresh().finally(() => { this.refreshing=false; });
       }).layoutWeight(1).width('100%').id('knowledge.entries')
       Column() {}
@@ -1109,13 +3269,13 @@ export struct KnowledgeWorkspacePage {
     Row({space:8}) {
       if (this.pickedHub()) SymbolGlyph($r('sys.symbol.ellipsis_bubble')).fontSize(Tokens.interfaceFontVp(17,nativeEnvironment.fontScale)).fontColor([Colors.secondary])
       else Image($r('sys.media.ohos_ic_public_device_phone')).width(this.recordingMetric(15,21.3)).height(this.recordingMetric(17,23))
-        .fillColor(this.hubUnavailable() && !this.hasMeetingSpeechSetupOffer() ? Colors.working : Colors.secondary).accessibilityLevel('no')
+        .fillColor(this.hubUnavailable() ? Colors.working : Colors.secondary).accessibilityLevel('no')
       Text(tr('meeting_transcription_label'))
         .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
         .fontColor(this.readyForHub() ? Colors.link : Colors.secondary).opacity(this.readyForHub() ? 0.5 : 1)
-      Text(this.hubUnavailable() && !this.hasMeetingSpeechSetupOffer() ? tr('meeting_hub_unavailable') : this.sourceName(this.pickedHub()))
+      Text(this.hubUnavailable() ? tr('meeting_hub_unavailable') : this.sourceName(this.pickedHub()))
         .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontWeight(FontWeight.Medium)
-        .fontColor(this.hubUnavailable() && !this.hasMeetingSpeechSetupOffer() ? Colors.working : Colors.ink).layoutWeight(1).textAlign(TextAlign.Start)
+        .fontColor(this.hubUnavailable() ? Colors.working : Colors.ink).layoutWeight(1).textAlign(TextAlign.Start)
       if (this.readyForHub()) Row() {
         PhoneOutlineIcon({name:'choices',iconScale:this.recordingMetric(1,1.33),color:Colors.link})
       }.opacity(0.25)
@@ -1171,7 +3331,7 @@ export struct KnowledgeWorkspacePage {
           }
         }.padding(0).backgroundColor(Color.Transparent).accessibilitySelected(true)
           .accessibilityText(tr('persona')+' · '+tr(meetingRoleLabel(this.roomRole())))
-          .bindMenu(this.meetingInviteMenu).id('recordings.invite')
+          .bindMenu(this.meetingInviteMenu).id('recordings.invite.active')
       }
     }.width('100%').alignItems(VerticalAlign.Top).padding({left:20,right:20,top:18.5,bottom:18.5})
   }
@@ -1250,42 +3410,9 @@ export struct KnowledgeWorkspacePage {
                   .width('100%').padding(0).backgroundColor(Color.Transparent)
                   .accessibilityText(tr('meeting_transcription_label')+' · '+this.sourceName(this.pickedHub()))
                   .bindMenu(this.transcriptionMenu).id('recordings.transcription')
-              } else if (this.hasMeetingSpeechSetupOffer()) {
-                Row({ space: Tokens.spaceXs }) {
-                  Column() { this.transcriptionLine() }.layoutWeight(1)
-                    .accessibilityGroup(true)
-                    .accessibilityText(tr('meeting_transcription_label')+' · '+this.sourceName(false))
-                    .id('recordings.transcription')
-                  Button({ type: ButtonType.Normal }) {
-                    Row({ space: 3 }) {
-                      Text(tr('speech_setup_use_service').replace('{service}', this.meetingSpeech.setupOffer?.name || ''))
-                        .fontSize(Tokens.typeSize('secondary', this.listCompact()))
-                        .minFontScale(Tokens.typeMinScale('secondary'))
-                        .maxFontScale(Tokens.typeMaxScale('secondary'))
-                        .fontWeight(FontWeight.Medium)
-                        .fontColor(Colors.link)
-                        .maxLines(1)
-                        .textOverflow({ overflow: TextOverflow.Ellipsis })
-                      SymbolGlyph($r('sys.symbol.chevron_right'))
-                        .fontSize('12vp')
-                        .fontColor([Colors.link])
-                    }
-                  }
-                  .buttonStyle(ButtonStyleMode.TEXTUAL)
-                  .backgroundColor(Color.Transparent)
-                  .constraintSize({ minWidth: 44, minHeight: Math.max(44, PhoneStyle.groupedRowHeight(nativeEnvironment.fontScale)) })
-                  .responseRegion(ButtonStyles.barTouchRegion(Math.max(44, PhoneStyle.groupedRowHeight(nativeEnvironment.fontScale))))
-                  .padding({ left: 4, right: 20 })
-                  .accessibilityText(tr('speech_setup_use_service').replace('{service}', this.meetingSpeech.setupOffer?.name || ''))
-                  .onClick(() => {
-                    Haptics.tap();
-                    this.speechSetupOpen = true;
-                  })
-                  .id('recordings.speech_setup.open')
-                }.width('100%').alignItems(VerticalAlign.Center)
               } else Column() { this.transcriptionLine() }.width('100%').accessibilityGroup(true)
                 .accessibilityText(tr('meeting_transcription_label')+' · '+(this.hubUnavailable() ? tr('meeting_hub_unavailable') : this.sourceName(false)))
-                .id('recordings.transcription')
+                .id('recordings.transcription.static')
           }.width('100%').alignItems(HorizontalAlign.Start).borderRadius(Tokens.radiusPanel).backgroundColor(Colors.surface)
             .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.cardBorder(this.environment.dark),radius:Tokens.radiusPanel})
             .shadow(PhoneStyle.cardElevation(this.environment.dark))
@@ -1295,85 +3422,55 @@ export struct KnowledgeWorkspacePage {
             .fontSize(Tokens.typeSize('caption', this.listCompact())).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
             .lineHeight(String(this.recordingMetric(15.7,22.5))+'vp').fontColor(Colors.secondary).padding({left:20,right:20,top:7,bottom:7})
         }
-        ForEach(this.otherActiveRecordings(), (activeItem: ActiveHubRecording) => {
-          ListItem() {
-            Row({ space: 10 }) {
-              NeedsYouPulseDot({ dotSize: 8, tint: Colors.danger, surface: Colors.surface, bordered: false })
-              Column({ space: 2 }) {
-                Text(tr('supervision_meeting_now_on').replace('{device}', tr(recordingDeviceLabelKey(activeItem.device))))
-                  .fontSize(Tokens.typeSize('bodyUi', this.listCompact()))
-                  .minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
-                  .fontWeight(600).fontColor(Colors.ink).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-                Text([activeItem.name || tr('knowledge_kind_meetings'), formatElapsedRecordingClock(activeItem.startedAtMs, this.recordingClockNow)].filter((s: string) => !!s).join(' · '))
-                  .fontSize(Tokens.typeSize('caption', this.listCompact()))
-                  .minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
-                  .fontFeature(Tokens.tabularNumerals)
-                  .fontColor(Colors.secondary).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-              }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-              if (this.activeRecordings.isStopping(activeItem.id)) {
-                Text(tr('supervision_meeting_stopping'))
-                  .fontSize(Tokens.typeSize('caption', this.listCompact()))
-                  .minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
-                  .fontColor(Colors.secondary)
-                  .id('recordings.active.stopping.' + activeItem.id)
-              } else {
-                Button(tr('supervision_meeting_stop'), { type: ButtonType.Capsule })
-                  .constraintSize({ minHeight: Tokens.controlCompact })
-                  .padding({ left: 12, right: 12 })
-                  .responseRegion(ButtonStyles.barTouchRegion(Tokens.controlCompact))
-                  .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
-                  .minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
-                  .fontColor(Colors.danger)
-                  .backgroundColor(Colors.dangerWash)
-                  .onClick(() => {
-                    Haptics.attention();
-                    this.confirmStopActiveRecording(activeItem);
-                  })
-                  .id('recordings.active.stop.' + activeItem.id)
-              }
-            }
-            .width('100%')
-            .padding(14)
-            .borderRadius(PhoneStyle.cardRadius)
-            .backgroundColor(Colors.surface)
-            .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
-            .shadow(PhoneStyle.cardElevation(this.environment.dark))
-            .id('recordings.active.' + activeItem.id)
-          }.margin({ top: 10 })
-        }, (activeItem: ActiveHubRecording) => activeItem.id + ':' + activeItem.name + ':' + (this.activeRecordings.isStopping(activeItem.id) ? '1' : '0'))
-        if (isMeetingsJoinSupported(this.model.features) && this.meetingsBooking.isAvailable(this.model)) ListItem() {
-          MeetingsBookingSection({
-            model: this.model,
-            bookingsModel: this.meetingsBooking,
-            compact: this.listCompact()
+        Repeat(this.activeOtherRecordings)
+          .each((entry: RepeatItem<ActiveHubRecording>) => {
+            this.activeRecordingListItem(entry)
           })
+          .template('active_recording', (entry: RepeatItem<ActiveHubRecording>) => {
+            this.activeRecordingListItem(entry)
+          }, { cachedCount: 4 })
+          .templateId((): string => 'active_recording')
+          .key((activeItem: ActiveHubRecording): string => activeRecordingRepeatKey(activeItem, this.activeRecordings.isStopping(activeItem.id)))
+          .virtualScroll({
+            totalCount: this.activeOtherRecordings.length,
+            reusable: true,
+            memoryOptimizationStrategy: RepeatMemOptStrategy.ENABLE_AUTO_CACHE_OPTIMIZATION
+          })
+        if (this.meetingsBooking.isAvailable(this.model)) ListItem() {
+          this.meetingsBookingInteractivePanel()
         }.margin({ top: 18 })
-        if (this.visibleLocal().length) ListItem() { PhoneSectionTitle({text:tr('phone_record_local'),trailing:String(this.visibleLocal().length)}) }.margin({top:18})
-        ForEach(this.visibleLocal(), (entry:KnowledgeRecordingEntry) => {
-          ListItem() {
-            Row({space:10}) {
-              SymbolGlyph($r('sys.symbol.mic')).fontSize('19vp').fontColor([Colors.danger])
-              Column({space:3}) {
-                Text(entry.title || this.localDate(entry.startedAt))
-                  .fontSize(Tokens.typeSize('bodyUi', this.listCompact())).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
-                  .fontWeight(FontWeight.Medium).fontColor(Colors.ink).maxLines(2)
-                Text(this.clock(entry.duration) + ' · ' + this.localDate(entry.startedAt))
-                  .fontSize(Tokens.typeSize('caption', this.listCompact())).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
-                  .fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
-              }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-              SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.secondary])
-            }.width('100%').padding(14).borderRadius(PhoneStyle.cardRadius).backgroundColor(Colors.surface)
-              .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.cardBorder(this.environment.dark),radius:PhoneStyle.cardRadius})
-              .shadow(PhoneStyle.cardElevation(this.environment.dark))
-              .onClick(() => { Haptics.tap(); this.openRecording(entry.id); }).id('recordings.local.' + entry.id)
-          }.margin({top:10})
-        }, (entry:KnowledgeRecordingEntry) => entry.id + ':' + entry.title + ':' + String(entry.duration) + ':' + entry.uploadState + ':' + entry.transcriptionState)
-        if (this.demoRecordingEntries().length > 0) ListItem() {
-          PhoneSectionTitle({ text: tr('knowledge_kind_recordings'), trailing: String(this.demoRecordingEntries().length) })
+        if (this.visibleLocalEntries.length) ListItem() { PhoneSectionTitle({text:tr('phone_record_local'),trailing:String(this.visibleLocalEntries.length)}) }.margin({top:18})
+        Repeat(this.visibleLocalEntries)
+          .each((entry: RepeatItem<KnowledgeRecordingEntry>) => {
+            this.localRecordingListItem(entry)
+          })
+          .template('local_recording', (entry: RepeatItem<KnowledgeRecordingEntry>) => {
+            this.localRecordingListItem(entry)
+          }, { cachedCount: 6 })
+          .templateId((): string => 'local_recording')
+          .key((entry: KnowledgeRecordingEntry): string => localRecordingRepeatKey(entry.id, entry.title, entry.duration, entry.startedAt, entry.endedAt, entry.captureState, entry.transcriptionState, entry.uploadState, entry.serverStatus, entry.revision))
+          .virtualScroll({
+            totalCount: this.visibleLocalEntries.length,
+            reusable: true,
+            memoryOptimizationStrategy: RepeatMemOptStrategy.ENABLE_AUTO_CACHE_OPTIMIZATION
+          })
+        if (this.demoRecordings.length > 0) ListItem() {
+          PhoneSectionTitle({ text: tr('knowledge_kind_recordings'), trailing: String(this.demoRecordings.length) })
         }.margin({ top: 18 })
-        ForEach(this.demoRecordingEntries(), (entry: ResourceRow) => {
-          ListItem() { this.libraryRow(entry, true) }.margin({ top: 10 })
-        }, (entry: ResourceRow) => entry.key())
+        Repeat(this.demoRecordings)
+          .each((entry: RepeatItem<ResourceRow>) => {
+            ListItem() { this.demoRecordingRowItem(entry) }.margin({ top: 10 })
+          })
+          .template('demo_recording', (entry: RepeatItem<ResourceRow>) => {
+            ListItem() { this.demoRecordingRowItem(entry) }.margin({ top: 10 })
+          }, { cachedCount: 6 })
+          .templateId((): string => 'demo_recording')
+          .key((entry: ResourceRow): string => entry.key())
+          .virtualScroll({
+            totalCount: this.demoRecordings.length,
+            reusable: true,
+            memoryOptimizationStrategy: RepeatMemOptStrategy.ENABLE_AUTO_CACHE_OPTIMIZATION
+          })
         if (!this.workspace.query.trim()) ListItem() {
           Row({space:12}) {
             PhoneOutlineIcon({name:'books',iconScale:this.recordingMetric(1,1.33),color:Colors.link})
@@ -1384,7 +3481,10 @@ export struct KnowledgeWorkspacePage {
             .shadow(PhoneStyle.cardElevation(this.environment.dark))
             .onClick(() => { Haptics.tap(); this.onAllMeetings(); }).id('recordings.all')
         }.margin({top:18})
-      }.cachedCount(5).width('100%').height('100%').contentStartOffset(35).id('recordings.list')
+      }.cachedCount(5).width('100%').height('100%').contentStartOffset(35)
+        .onScrollStart(() => { this.recordingsScrollPerf.onScrollStart(); })
+        .onScrollIndex(() => { this.recordingsScrollPerf.onScrollActivity(); })
+        .onScrollStop(() => { this.recordingsScrollPerf.onScrollStop(); }).id('recordings.list')
       }.layoutWeight(1).width('100%').onRefreshing(() => {
         this.refreshing = true;
         this.workspace.refresh().finally(() => { this.refreshing = false; });
@@ -1414,15 +3514,30 @@ export struct KnowledgeWorkspacePage {
             }).id('recordings.capture')
         }.width('100%').padding({top:4,bottom:4}).id('knowledge.recording.open')
       } else {
-        Text(tr('xiaoyi_recording_module_off'))
-          .fontSize(Tokens.typeSize('secondary', this.listCompact()))
-          .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
-          .fontColor(Colors.secondary)
-          .width('100%')
-          .padding({left:16,right:16,top:12,bottom:12})
-          .backgroundColor(Colors.surface)
-          .borderRadius(Tokens.radiusCard)
-          .id('recordings.module.off')
+        Column({ space: Tokens.spaceS }) {
+          Text(tr('xiaoyi_recording_module_off'))
+            .fontSize(Tokens.typeSize('secondary', this.listCompact()))
+            .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontColor(Colors.secondary)
+            .width('100%')
+          if (hasExtensionManagerFeature(this.model.features)) {
+            Button(tr('install_from_extension_market'))
+              .fontSize(Tokens.typeSize('secondary', this.listCompact()))
+              .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+              .constraintSize({ minHeight: 44 })
+              .width('100%')
+              .fontColor(Colors.ink)
+              .backgroundColor(Colors.grouped)
+              .onClick(() => this.onOpenExtensionMarket())
+              .id('recordings.module.off.install')
+          }
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+        .padding({left:16,right:16,top:12,bottom:12})
+        .backgroundColor(Colors.surface)
+        .borderRadius(Tokens.radiusCard)
+        .id('recordings.module.off')
       }
     }.width('100%').height('100%').padding({left:this.knowledgeSidePadding(),right:this.knowledgeSidePadding(),top:4,bottom:14}).backgroundColor(Colors.grouped).id('recordings.home')
       .onAreaChange((_: Area, next: Area) => {
@@ -1431,36 +3546,13 @@ export struct KnowledgeWorkspacePage {
       })
       .bindSheet($$this.recordingOpen,this.recordingSheet(),{title:{title:tr('knowledge_recording_open')},height:SheetSize.LARGE,showClose:true,
         onDisappear:() => { this.recording.stopForBackground().catch(() => undefined); }})
-      Column().width(0).height(0).bindSheet($$this.speechSetupOpen, this.speechSetupSheetBuilder(), {
-        height: SheetSize.LARGE,
-        showClose: false,
-        backgroundColor: Colors.sheetBackground,
-        onDisappear: () => { this.speechSetupOpen = false; }
-      })
-  }
-  @Builder speechSetupSheetBuilder() {
-    if (this.meetingSpeech.setupOffer) {
-      SpeechSetupSheet({
-        offer: this.meetingSpeech.setupOffer,
-        onSubmit: async (key: string): Promise<void> => {
-          await this.meetingSpeech.setupMeetings(key);
-          this.resetMeetingMode();
-        },
-        onDone: () => {
-          this.speechSetupOpen = false;
-        },
-        onClose: () => {
-          this.speechSetupOpen = false;
-        }
-      })
-    }
   }
   @Builder listContent() {
     if (this.initialKind === 'recordings' && !this.localMeetings) this.recordingHome()
     else this.rootList()
   }
 
-  private openSafeLink(url: string): void { if (/^https?:\/\//i.test(url.trim())) this.onLink(url.trim()); }
+  private openSafeLink(url: string): void { const safe = sanitizeSafeHttpUrl(url); if (safe) this.onLink(safe); }
 
   private askPersona(): void {
     this.workspace.askPersona().then((row: ResourceRow | undefined) => { if (row) this.onChat(row); }).catch(() => undefined);
@@ -1529,10 +3621,6 @@ export struct KnowledgeWorkspacePage {
       } } });
   }
 
-  private toggleAction(id: string): void {
-    this.selectedActions = this.selectedActions.includes(id) ? this.selectedActions.filter((value: string) => value !== id) : this.selectedActions.concat([id]);
-  }
-
   private confirmAddTodos(): void {
     if (!this.selectedActions.length) return;
     const generation = this.model.connectionGeneration(), scope = this.model.scope(), target = this.workspace.selected.key();
@@ -1544,10 +3632,7 @@ export struct KnowledgeWorkspacePage {
       } } });
   }
 
-  private editSaveKey(): string {
-    if (this.workspace.writeState === 'unknown') return 'result_unknown';
-    return ['sending', 'pending'].includes(this.workspace.writeState) ? this.workspace.writeState : 'save';
-  }
+  private editSaveKey(): string { return resolveEditSaveKey(this.workspace.writeState); }
 
   @Builder metadataForm() {
     Scroll() {
@@ -1630,8 +3715,8 @@ export struct KnowledgeWorkspacePage {
     }
   }
 
-  private factsChanged():boolean { return this.facts.text.trim()!==this.facts.baseline.trim(); }
-  private factsOwner():string { return JSON.stringify([this.model.scope(),this.model.connectionGeneration(),this.workspace.selected.key()]); }
+  private factsChanged():boolean { return isFactsTextChanged(this.facts.text, this.facts.baseline); }
+  private factsOwner():string { return buildFactsOwnerKey(this.model.scope(), this.model.connectionGeneration(), this.workspace.selected.key()); }
   private focusEmptyFacts():void {
     if (this.facts.baseline || !this.facts.open) return;
     const owner=this.factsOwner();
@@ -1730,40 +3815,150 @@ export struct KnowledgeWorkspacePage {
     return PhoneStyle.formSize(regular,largest,nativeEnvironment.fontScale);
   }
   private demoRecordingEntries(): ResourceRow[] {
-    if (!this.model.canPreviewDemoRecordings()) return [];
-    const q = this.workspace.query.trim().toLowerCase();
-    return this.workspace.entries.filter((row: ResourceRow) =>
-      row.path === 'recordings' && (!q || [row.title, row.detail].join(' ').toLowerCase().includes(q))
-    );
+    return this.model.canPreviewDemoRecordings() ? filterDemoRecordingEntries(this.workspace.entries, this.workspace.query) : [];
+  }
+
+  @Builder activeRecordingListItem(entry: RepeatItem<ActiveHubRecording>) {
+    ListItem() {
+      Row({ space: 10 }) {
+        NeedsYouPulseDot({ dotSize: 8, tint: Colors.danger, surface: Colors.surface, bordered: false })
+        Column({ space: 2 }) {
+          Text(tr('supervision_meeting_now_on').replace('{device}', tr(recordingDeviceLabelKey(entry.item.device))))
+            .fontSize(Tokens.typeSize('bodyUi', this.listCompact()))
+            .minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+            .fontWeight(600).fontColor(Colors.ink).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          Text([entry.item.name || tr('knowledge_kind_meetings'), formatElapsedRecordingClock(entry.item.startedAtMs, this.recordingClockNow)].filter((s: string) => !!s).join(' · '))
+            .fontSize(Tokens.typeSize('caption', this.listCompact()))
+            .minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontFeature(Tokens.tabularNumerals)
+            .fontColor(Colors.secondary).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+        if (this.activeRecordings.isStopping(entry.item.id)) {
+          Text(tr('supervision_meeting_stopping'))
+            .fontSize(Tokens.typeSize('caption', this.listCompact()))
+            .minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor(Colors.secondary)
+            .id('recordings.active.stopping.' + entry.item.id)
+        } else {
+          Button(tr('supervision_meeting_stop'), { type: ButtonType.Capsule })
+            .constraintSize({ minHeight: Tokens.controlCompact })
+            .padding({ left: 12, right: 12 })
+            .responseRegion(ButtonStyles.barTouchRegion(Tokens.controlCompact))
+            .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact()))
+            .minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+            .fontColor(Colors.danger)
+            .backgroundColor(Colors.dangerWash)
+            .onClick(() => {
+              Haptics.attention();
+              this.confirmStopActiveRecording(entry.item);
+            })
+            .id('recordings.active.stop.' + entry.item.id)
+        }
+      }
+      .width('100%')
+      .padding(14)
+      .borderRadius(PhoneStyle.cardRadius)
+      .backgroundColor(Colors.surface)
+      .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
+      .shadow(PhoneStyle.cardElevation(this.environment.dark))
+      .id('recordings.active.' + entry.item.id)
+    }.margin({ top: 10 })
+  }
+
+  @Builder localRecordingListItem(entry: RepeatItem<KnowledgeRecordingEntry>) {
+    ListItem() {
+      Row({space:10}) {
+        SymbolGlyph($r('sys.symbol.mic')).fontSize('19vp').fontColor([Colors.danger])
+        Column({space:3}) {
+          Text(entry.item.title || this.localDate(entry.item.startedAt))
+            .fontSize(Tokens.typeSize('bodyUi', this.listCompact())).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+            .fontWeight(FontWeight.Medium).fontColor(Colors.ink).maxLines(2)
+          Text(this.clock(entry.item.duration) + ' · ' + this.localDate(entry.item.startedAt))
+            .fontSize(Tokens.typeSize('caption', this.listCompact())).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
+        }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+        SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.secondary])
+      }.width('100%').padding(14).borderRadius(PhoneStyle.cardRadius).backgroundColor(Colors.surface)
+        .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.cardBorder(this.environment.dark),radius:PhoneStyle.cardRadius})
+        .shadow(PhoneStyle.cardElevation(this.environment.dark))
+        .onClick(() => { Haptics.tap(); this.openRecording(entry.item.id); }).id('recordings.local.' + entry.item.id)
+    }.margin({top:10})
   }
 
   private transcriptView(detail: Record<string, Object>): TranscriptViewData {
-    return buildTranscriptView(detail);
+    return this.detailRenderCache.getTranscriptView(detail, (d: Record<string, Object>): TranscriptViewData => buildTranscriptView(d));
   }
 
-  private transcriptRowsShown(view: TranscriptViewData): TranscriptRow[] {
-    if (this.transcriptReviewOpen && this.transcriptBookmarksOnly) {
-      return filterTranscriptBookmarks(view.rows);
-    }
-    return view.rows;
+  private transcriptRowsShown(detail: Record<string, Object>): TranscriptRow[] {
+    const bookmarksOnly = this.transcriptReviewOpen && this.transcriptBookmarksOnly;
+    return this.detailRenderCache.getTranscriptShownRows(
+      detail,
+      bookmarksOnly,
+      (d: Record<string, Object>): TranscriptViewData => buildTranscriptView(d),
+      (view: TranscriptViewData): TranscriptRow[] => view.rows,
+      (rows: readonly TranscriptRow[]): TranscriptRow[] => filterTranscriptBookmarks(rows)
+    );
   }
 
   private transcriptMatches(detail: Record<string, Object>): TranscriptRow[] {
     if (!this.transcriptReviewOpen) return [];
-    const view = this.transcriptView(detail);
-    return findTranscriptMatches(
-      view.rows,
+    const bookmarkLabel = tr('recording_bookmark');
+    return this.detailRenderCache.getTranscriptMatches(
+      detail,
       this.transcriptSearchQuery,
-      tr('recording_bookmark'),
-      this.transcriptBookmarksOnly
-    );
+      this.transcriptBookmarksOnly,
+      bookmarkLabel,
+      (d: Record<string, Object>): TranscriptViewData => buildTranscriptView(d),
+      (view: TranscriptViewData): TranscriptRow[] =>
+        findTranscriptMatches(view.rows, this.transcriptSearchQuery, bookmarkLabel, this.transcriptBookmarksOnly),
+      (row: TranscriptRow): string => row.id
+    ).matches;
   }
 
-  private jumpTranscriptMatch(matches: readonly TranscriptRow[], direction: 1 | -1): void {
+  private transcriptMatchIdSet(detail: Record<string, Object>): ReadonlySet<string> {
+    if (!this.transcriptReviewOpen || !this.transcriptSearchQuery.trim()) return EMPTY_TRANSCRIPT_MATCH_IDS;
+    const bookmarkLabel = tr('recording_bookmark');
+    return this.detailRenderCache.getTranscriptMatches(
+      detail,
+      this.transcriptSearchQuery,
+      this.transcriptBookmarksOnly,
+      bookmarkLabel,
+      (d: Record<string, Object>): TranscriptViewData => buildTranscriptView(d),
+      (view: TranscriptViewData): TranscriptRow[] =>
+        findTranscriptMatches(view.rows, this.transcriptSearchQuery, bookmarkLabel, this.transcriptBookmarksOnly),
+      (row: TranscriptRow): string => row.id
+    ).matchIds;
+  }
+
+  @Computed get activeTranscriptShownRows(): TranscriptRow[] {
+    return this.transcriptRowsShown(this.workspace.detail);
+  }
+
+  @Computed get activeTranscriptMatches(): TranscriptRow[] {
+    if (!this.transcriptReviewOpen) return [];
+    return this.transcriptMatches(this.workspace.detail);
+  }
+
+  @Computed get activeTranscriptMatchIds(): ReadonlySet<string> {
+    if (!this.transcriptReviewOpen || !this.transcriptSearchQuery.trim()) return EMPTY_TRANSCRIPT_MATCH_IDS;
+    return this.transcriptMatchIdSet(this.workspace.detail);
+  }
+
+  private jumpTranscriptMatch(matches: readonly TranscriptRow[], direction: 1 | -1, shownRows?: readonly TranscriptRow[]): void {
     const nextId = stepTranscriptMatch(matches, this.transcriptSelectedId || null, direction);
     if (!nextId) return;
     Haptics.tap();
     this.transcriptSelectedId = nextId;
+    if (shownRows) {
+      const idx = shownRows.findIndex((row: TranscriptRow) => row.id === nextId);
+      if (idx >= 0) {
+        try {
+          this.transcriptScroller.scrollToIndex(idx, false, ScrollAlign.CENTER);
+        } catch (_err) {
+          return;
+        }
+      }
+    }
   }
 
   private copyRetainedTranscript(rows: readonly TranscriptRow[]): void {
@@ -1813,15 +4008,15 @@ export struct KnowledgeWorkspacePage {
       .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact())).minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
       .constraintSize({minHeight:Tokens.controlBar}).onClick(() => {
       const item=this.importedMeeting(); if (item) this.onOpenResource(item);
-    }).id('knowledge.recording.imported')
+    }).id('knowledge.recording.imported.tools')
     if (!this.phoneRecordingDetail) Button(tr('knowledge_edit_metadata'),{buttonStyle:ButtonStyleMode.TEXTUAL})
       .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact())).minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
-      .constraintSize({minHeight:Tokens.controlBar}).onClick(() => this.workspace.beginEdit()).id('knowledge.edit.open')
+      .constraintSize({minHeight:Tokens.controlBar}).onClick(() => this.workspace.beginEdit()).id('knowledge.edit.open.tools')
     if (!this.phoneRecordingDetail && this.workspace.editOpen && !this.metadataSheet) this.editForm()
     Button(tr('knowledge_forget_recording'),{buttonStyle:ButtonStyleMode.TEXTUAL})
       .fontSize(Tokens.typeSize('buttonSecondary', this.listCompact())).minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
       .constraintSize({minHeight:Tokens.controlBar}).fontColor(Colors.danger)
-      .enabled(this.workspace.canDeleteRecording()).onClick(() => this.confirmDeleteRecording()).id('knowledge.recording.delete')
+      .enabled(this.workspace.canDeleteRecording()).onClick(() => this.confirmDeleteRecording()).id('knowledge.recording.delete.tools')
   }
 
   @Builder recordingDetail() {
@@ -1956,52 +4151,26 @@ export struct KnowledgeWorkspacePage {
         onDisappear:() => { if (this.phoneRecordingDetail) this.recordingTools=false; this.workspace.editOpen=false; }})
   }
 
-  private kbSourceItemId(): string {
-    const filePath = Wire.text(this.workspace.detail, 'path').trim();
-    if (filePath) return filePath;
-    const kind = this.workspace.selected.path || '';
-    const id = this.workspace.selected.id || '';
-    return id ? kind + ':' + id : '';
-  }
-
   private matchedKbReview(): ReviewSnapshotSummary | undefined {
-    return matchReviewSnapshotForFile(this.reviewStore.reviews, this.kbSourceItemId());
+    return matchReviewSnapshotForFile(this.reviewStore.reviews, resolveKbSourceItemId(Wire.text(this.workspace.detail, 'path'), this.workspace.selected.path || '', this.workspace.selected.id || ''));
   }
 
   private kbDetailShareMarkdown(): string {
-    const path = this.workspace.selected.path;
-    if (path === 'recordings') {
-      const minutesMd = Wire.text(Wire.object(this.workspace.detail, 'minutes'), 'markdown').trim();
-      if (minutesMd) return minutesMd;
-      const summary = Wire.text(this.workspace.detail, 'summary').trim();
-      if (summary) return summary;
-      return (this.workspace.selected.detail || '').trim();
-    }
-    const md = Wire.text(this.workspace.detail, 'markdown').trim();
-    if (md) return md;
-    const summary = Wire.text(this.workspace.detail, 'summary').trim();
-    if (summary) return summary;
-    const detailText = (this.workspace.selected.detail || '').trim();
-    if (detailText) return detailText;
-    const points = Wire.rows(this.workspace.detail, 'points');
-    if (points.length > 0) {
-      return points.map((pt: Record<string, Object>) => '- ' + Wire.text(pt, 'text')).filter((s: string) => s.length > 2).join('\n');
-    }
-    return '';
+    return buildKbDetailShareMarkdown({
+      selectedPath: this.workspace.selected.path,
+      minutesMarkdown: Wire.text(Wire.object(this.workspace.detail, 'minutes'), 'markdown'),
+      detailMarkdown: Wire.text(this.workspace.detail, 'markdown'),
+      summary: Wire.text(this.workspace.detail, 'summary'),
+      selectedDetail: this.workspace.selected.detail || '',
+      pointTexts: Wire.rows(this.workspace.detail, 'points').map((pt: Record<string, Object>) => Wire.text(pt, 'text'))
+    });
   }
 
   private openKbShareSheet(): void {
     const md = this.kbDetailShareMarkdown().trim();
     if (!md) return;
-    const metaName = Wire.text(Wire.object(this.workspace.detail, 'meta'), 'name').trim();
-    const title = (this.workspace.selected.title || metaName || tr('knowledge_minutes')).trim();
-    const matched = this.matchedKbReview();
-    this.reviewDraft = {
-      title,
-      markdown: md,
-      source_item_id: this.kbSourceItemId() || undefined,
-      supersedes_snapshot_id: matched?.id || undefined
-    };
+    this.reviewDraft = buildKbShareReviewDraft(this.workspace.selected.title, Wire.text(Wire.object(this.workspace.detail, 'meta'), 'name'),
+      tr('knowledge_minutes'), md, resolveKbSourceItemId(Wire.text(this.workspace.detail, 'path'), this.workspace.selected.path || '', this.workspace.selected.id || ''), this.matchedKbReview()?.id);
     this.reviewShareOpen = true;
   }
 
@@ -2047,7 +4216,7 @@ export struct KnowledgeWorkspacePage {
             MarkdownText({ text: Wire.text(this.workspace.detail, 'summary'), chatReply: true, onLink: (url: string) => this.openSafeLink(url) })
           }.width('100%').alignItems(HorizontalAlign.Start).padding(16).backgroundColor(Colors.surface).borderRadius(PhoneStyle.cardRadius)
             .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.cardBorder(this.environment.dark),radius:PhoneStyle.cardRadius})
-            .shadow(PhoneStyle.cardElevation(this.environment.dark)).id('knowledge.summary')
+            .shadow(PhoneStyle.cardElevation(this.environment.dark)).id('knowledge.summary.detail')
         }
 
           if (this.workspace.selected.path === 'topics' && Wire.rows(this.workspace.detail,'points').length) {
@@ -2089,11 +4258,11 @@ export struct KnowledgeWorkspacePage {
             }).id('knowledge.recording.imported')
           }
           Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center }) {
-            Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('knowledge_ask_persona')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('knowledge_ask_persona', true)]) }.attributeModifier(ButtonStyles.iconPrimary).accessibilityText(tr('knowledge_ask_persona')).bindTips(tr('knowledge_ask_persona')).margin({ right: Tokens.gap, bottom: Tokens.spaceXs }).onClick(() => this.askPersona()).id('knowledge.ask')
+            Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('knowledge_ask_persona')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('knowledge_ask_persona', true)]) }.attributeModifier(ButtonStyles.iconPrimary).accessibilityText(tr('knowledge_ask_persona')).bindTips(tr('knowledge_ask_persona')).margin({ right: Tokens.gap, bottom: Tokens.spaceXs }).onClick(() => this.askPersona()).id('knowledge.ask.icon')
             Button({ type: ButtonType.Circle }) { SymbolGlyph(Symbols.edit).fontSize(Tokens.symbolFont).fontColor([Colors.link]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('knowledge_edit_metadata'))
               .margin({ right: Tokens.gap, bottom: Tokens.spaceXs })
               .onClick(() => this.workspace.beginEdit()).id('knowledge.edit.open')
-            if (this.kbDetailShareMarkdown().length > 0 && !this.model.demo) {
+            if (this.kbDetailShareMarkdown().length > 0 && this.model.isExternalReviewModuleAllowed()) {
               Button({ type: ButtonType.Capsule }) {
                 Row({ space: Tokens.spaceXs }) {
                   SymbolGlyph($r('sys.symbol.share')).fontSize('15vp').fontColor([Colors.link]).accessibilityLevel('no')
@@ -2114,7 +4283,7 @@ export struct KnowledgeWorkspacePage {
               .onClick(() => this.openKbShareSheet())
               .id('knowledge.share_review')
             }
-            if (this.matchedKbReview()) {
+            if (this.model.isExternalReviewModuleAllowed() && this.matchedKbReview()) {
               Button({ type: ButtonType.Capsule }) {
                 Row({ space: Tokens.spaceXs }) {
                   SymbolGlyph($r('sys.symbol.text_bubble_left_2')).fontSize('15vp').fontColor([Colors.link]).accessibilityLevel('no')
@@ -2240,7 +4409,7 @@ export struct KnowledgeWorkspacePage {
         }
         if (this.workspace.selected.path === 'recordings') Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('knowledge_forget_recording')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('knowledge_forget_recording', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('knowledge_forget_recording')).bindTips(tr('knowledge_forget_recording')).enabled(this.workspace.canDeleteRecording()).onClick(() => this.confirmDeleteRecording()).id('knowledge.recording.delete')
       }.padding(Tokens.page).width('100%').alignItems(HorizontalAlign.Start)
-    }.align(Alignment.TopStart).scrollable(ScrollDirection.Vertical).scrollBar(BarState.Auto).width('100%').height('100%').id('knowledge.detail.scroll')
+    }.align(Alignment.TopStart).scrollable(ScrollDirection.Vertical).scrollBar(BarState.Off).width('100%').height('100%').id('knowledge.detail.scroll')
   }
 
   @Builder navigationLabel(label: string) {
@@ -2276,19 +4445,6 @@ export struct KnowledgeWorkspacePage {
     this.onOpenResource(target);
   }
 
-  private kbInboxTierTone(tier: string, done: boolean): PersonaStatusTone {
-    if (tier === 'action' && !done) return 'needs';
-    if (tier === 'working' && !done) return 'working';
-    return 'neutral';
-  }
-
-  private kbInboxTierLabel(tier: string): string {
-    if (tier === 'action') return tr('needs_you');
-    if (tier === 'working') return tr('flow_inbox_progress');
-    if (tier === 'fyi') return tr('flow_inbox_fyi');
-    return tr('flow_inbox_collapsed');
-  }
-
   @Builder chatInboxRow(item: KBInboxItem) {
     Button({ type: ButtonType.Normal }) {
       Row({ space: Tokens.spaceM }) {
@@ -2307,8 +4463,8 @@ export struct KnowledgeWorkspacePage {
           Row({ space: Tokens.spaceS }) {
             if (kbInboxTier(item)) {
               PersonaStatusPill({
-                tone: this.kbInboxTierTone(kbInboxTier(item)!, !!item.doneAt),
-                label: this.kbInboxTierLabel(kbInboxTier(item)!)
+                tone: kbInboxTierTone(kbInboxTier(item)!, !!item.doneAt),
+                label: tr(kbInboxTierLabelKey(kbInboxTier(item)!))
               })
             }
             if (kbInboxLine(item)) {
@@ -2407,8 +4563,10 @@ export struct KnowledgeWorkspacePage {
   }
 
   private minutesDebates(detail: Record<string, Object>): MinutesDebateItem[] {
-    const minutes = Wire.object(detail, 'minutes');
-    return parseMinutesDebates(minutes['debates'], Wire.rows(minutes, 'decisions').length);
+    return this.detailRenderCache.getMinutesDebates(detail, (d: Record<string, Object>): MinutesDebateItem[] => {
+      const minutes = Wire.object(d, 'minutes');
+      return parseMinutesDebates(minutes['debates'], Wire.rows(minutes, 'decisions').length);
+    });
   }
 
   @Builder minutesDebatesSection(detail: Record<string, Object>) {
@@ -2558,13 +4716,11 @@ export struct KnowledgeWorkspacePage {
 
   private hasAnyMinutesContent(detail: Record<string, Object>): boolean {
     const minutes = Wire.object(detail, 'minutes');
-    const parsed = this.minutesParsed(detail);
-    return !!(Wire.text(minutes, 'markdown') || this.hasStructuredMinutesCards(parsed) || this.minutesDebates(detail).length > 0 || Wire.rows(minutes, 'actions').length > 0);
+    return hasAnyMinutesContentFlag(Wire.text(minutes, 'markdown'), hasStructuredMinutesCards(this.minutesParsed(detail)), this.minutesDebates(detail).length, Wire.rows(minutes, 'actions').length);
   }
-
   private isRecordingTrimmed(detail: Record<string, Object>): boolean {
     const meta = Wire.object(detail, 'meta');
-    return !!(Wire.text(meta, 'trimmed_at') || Wire.text(meta, 'trimmedAt') || Wire.text(detail, 'trimmed_at'));
+    return isRecordingTrimmedMeta(Wire.text(meta, 'trimmed_at'), Wire.text(meta, 'trimmedAt'), Wire.text(detail, 'trimmed_at'));
   }
 
   private isMinutesFailed(detail: Record<string, Object>): boolean {
@@ -2611,15 +4767,7 @@ export struct KnowledgeWorkspacePage {
     this.releaseAllArtifactImages();
   }
 
-  private activeRecordingId(): string {
-    if (this.workspace.selected.path === 'recordings' && this.workspace.selected.id) {
-      return this.workspace.selected.id;
-    }
-    if (this.row?.path === 'recordings' && this.row.id) {
-      return this.row.id;
-    }
-    return '';
-  }
+  private activeRecordingId(): string { return resolveActiveRecordingId(this.workspace.selected.path, this.workspace.selected.id, this.row?.path || '', this.row?.id || ''); }
 
   private syncRecordingArtifactObserver(): void {
     this.stopRecordingArtifactEvents?.();
@@ -2640,18 +4788,12 @@ export struct KnowledgeWorkspacePage {
   private async refreshLiveRecordingArtifacts(recordingId: string, rev?: number): Promise<void> {
     const ok = await this.workspace.refreshRecordingArtifacts(recordingId, rev);
     if (!ok || !this.pageAvailable) return;
-    if (typeof rev === 'number' && Number.isFinite(rev) && rev >= 0) {
-      this.knownArtifactsRev = this.knownArtifactsRev === undefined ? rev : Math.max(this.knownArtifactsRev, rev);
-    }
+    this.knownArtifactsRev = computeNextArtifactsRev(this.knownArtifactsRev, rev);
   }
 
   private activeRecordingMeta(): KBRecordingMeta | undefined {
     const meta = parseKBRecordingMeta(this.workspace.detail);
-    if (!meta) return undefined;
-    if (!meta.deviceLabelKey && !meta.startedAt && !(meta.duration !== undefined && meta.duration > 0)) {
-      return undefined;
-    }
-    return meta;
+    return hasVisibleKBRecordingMeta(meta) ? meta : undefined;
   }
 
   private activeRecordingArtifacts(): RecordingArtifact[] {
@@ -2664,51 +4806,16 @@ export struct KnowledgeWorkspacePage {
   }
 
   private minutesParsed(detail: Record<string, Object>): ParsedMinutesCitations {
-    return parseRecordingMinutesCitations(Wire.object(detail, 'minutes'));
+    return this.detailRenderCache.getMinutesParsed(detail, (d: Record<string, Object>): ParsedMinutesCitations =>
+      parseRecordingMinutesCitations(Wire.object(d, 'minutes'))
+    );
   }
-
-  private hasStructuredMinutesCards(parsed: ParsedMinutesCitations): boolean {
-    return !!parsed.overview || parsed.points.length > 0 || parsed.decisions.length > 0 || parsed.open.length > 0;
-  }
-
-  private minutesFactsLine(parsed: ParsedMinutesCitations): string {
-    const parts: string[] = [];
-    if (parsed.when) parts.push(parsed.when);
-    if (parsed.where) parts.push(parsed.where);
-    if (parsed.attendees.length > 0) parts.push(parsed.attendees.join(' · '));
-    return parts.join(' · ');
-  }
-
-  private minutesRefByNumber(parsed: ParsedMinutesCitations, n: number): MinutesReference | undefined {
-    return parsed.references.find((ref: MinutesReference) => ref.n === n);
-  }
-
-  private listedArtifactByNumber(n: number): RecordingArtifact | undefined {
-    return this.activeRecordingArtifacts().find((a: RecordingArtifact) => a.n === n);
-  }
-
+  private listedArtifactByNumber(n: number): RecordingArtifact | undefined { return findRecordingArtifactByNumber(this.activeRecordingArtifacts(), n); }
   private citationBadgeTitle(n: number, ref?: MinutesReference): string {
-    const listed = this.listedArtifactByNumber(n);
-    if (listed) {
-      return recordingArtifactDisplayTitle(listed.n, listed.title, listed.url, tr('recording_artifact_label'));
-    }
-    if (ref) {
-      return recordingArtifactDisplayTitle(ref.n, ref.title, ref.url, tr('recording_artifact_label'));
-    }
-    return tr('recording_artifact_label').replace('{n}', String(n));
+    const src = resolveCitationBadgeTitleSource(n, this.listedArtifactByNumber(n), ref);
+    return src.found ? recordingArtifactDisplayTitle(src.n, src.title, src.url, tr('recording_artifact_label')) : tr('recording_artifact_label').replace('{n}', String(src.n));
   }
-
-  private citationBadgeKind(n: number, ref?: MinutesReference): string {
-    const listed = this.listedArtifactByNumber(n);
-    if (listed) return listed.kind;
-    return ref ? ref.kind : 'doc';
-  }
-
-  private citationBadgeUrl(n: number, ref?: MinutesReference): string | undefined {
-    const listed = this.listedArtifactByNumber(n);
-    if (listed) return safeArtifactHttpUrl(listed.url);
-    return ref ? safeArtifactHttpUrl(ref.url) : undefined;
-  }
+  private citationBadgeUrl(n: number, ref?: MinutesReference): string | undefined { return safeArtifactHttpUrl(resolveCitationBadgeRawUrl(this.listedArtifactByNumber(n), ref)); }
 
   private artifactKindGlyph(kind: string): Resource {
     const token = recordingArtifactIconSymbol(kind);
@@ -2729,39 +4836,9 @@ export struct KnowledgeWorkspacePage {
   private previewArtifactTitle(): string {
     return this.previewArtifact ? this.artifactTitle(this.previewArtifact) : '';
   }
-
-  private artifactRowKey(artifact: RecordingArtifact): string {
-    const body = artifact.content || '';
-    const head = body.slice(0, 24);
-    const tail = body.length > 24 ? body.slice(-24) : '';
-    return [
-      String(artifact.n),
-      artifact.id,
-      artifact.kind,
-      artifact.source,
-      String(Math.round(artifact.at * 10)),
-      artifact.sharer || '',
-      artifact.title || '',
-      artifact.url || '',
-      artifact.caption || '',
-      artifact.note || '',
-      artifact.unreadableReason || '',
-      artifact.cited ? '1' : '0',
-      artifact.hasImage ? '1' : '0',
-      String(body.length) + ':' + head + ':' + tail
-    ].join('|');
-  }
-
-  private topicRowKey(gIdx: number, tIdx: number, topic: MinutesTopic): string {
-    const bulletSig = topic.bullets
-      .map((b: MinutesCitationLine) => String(b.artifact || 0) + ':' + String(b.strong.length) + ':' + b.text.slice(0, 24))
-      .join('|');
-    return 't:' + String(gIdx) + ':' + String(tIdx) + ':' + topic.title + ':' + String(topic.bullets.length) + ':' + bulletSig;
-  }
-
-  private artifactCacheKey(recordingId: string, n: number): string {
-    return recordingId.trim().toLowerCase() + ':' + String(n);
-  }
+  private artifactRowKey(artifact: RecordingArtifact): string { return buildArtifactRowKey(artifact); }
+  private topicRowKey(gIdx: number, tIdx: number, topic: MinutesTopic): string { return buildTopicRowKey(gIdx, tIdx, topic); }
+  private artifactCacheKey(recordingId: string, n: number): string { return buildArtifactCacheKey(recordingId, n); }
 
   private resolvedArtifactThumb(recordingId: string, artifact: RecordingArtifact): image.PixelMap | undefined {
     if (this.artifactImageRevision < 0 || !artifact.hasImage || !recordingId) return undefined;
@@ -2774,47 +4851,31 @@ export struct KnowledgeWorkspacePage {
   }
 
   private storeArtifactBytes(key: string, bytes: ArrayBuffer): void {
-    const maxItems = 24;
-    const maxTotal = 24 * 1024 * 1024;
-    const existing = this.artifactBytesMap.get(key);
-    if (existing) {
-      this.artifactBytesTotal = Math.max(0, this.artifactBytesTotal - existing.byteLength);
-      this.artifactBytesMap.delete(key);
-      this.artifactBytesOrder = this.artifactBytesOrder.filter((k: string) => k !== key);
-    }
-    while (this.artifactBytesOrder.length >= maxItems || (this.artifactBytesOrder.length > 0 && this.artifactBytesTotal + bytes.byteLength > maxTotal)) {
-      const oldest = this.artifactBytesOrder.shift();
-      if (oldest) {
-        const oldBuf = this.artifactBytesMap.get(oldest);
-        if (oldBuf) this.artifactBytesTotal = Math.max(0, this.artifactBytesTotal - oldBuf.byteLength);
-        this.artifactBytesMap.delete(oldest);
-      }
-    }
+    const sizes = new Map<string, number>();
+    this.artifactBytesMap.forEach((buf: ArrayBuffer, k: string) => { sizes.set(k, buf.byteLength); });
+    const plan = planArtifactBytesInsert(this.artifactBytesOrder, sizes, this.artifactBytesTotal, key, bytes.byteLength);
+    for (const oldest of plan.evicted) this.artifactBytesMap.delete(oldest);
     this.artifactBytesMap.set(key, bytes);
-    this.artifactBytesOrder.push(key);
-    this.artifactBytesTotal += bytes.byteLength;
+    this.artifactBytesOrder = plan.nextOrder;
+    this.artifactBytesTotal = plan.nextTotal;
   }
 
   private storeArtifactThumb(key: string, pm: image.PixelMap): void {
-    const maxThumbs = 24;
     const prev = this.artifactThumbMap.get(key);
     if (prev) {
       try { prev.release(); } catch (_) {}
       this.artifactThumbMap.delete(key);
-      this.artifactThumbOrder = this.artifactThumbOrder.filter((k: string) => k !== key);
     }
-    while (this.artifactThumbOrder.length >= maxThumbs) {
-      const oldest = this.artifactThumbOrder.shift();
-      if (oldest) {
-        const oldPm = this.artifactThumbMap.get(oldest);
-        if (oldPm) {
-          try { oldPm.release(); } catch (_) {}
-        }
-        this.artifactThumbMap.delete(oldest);
+    const plan = planArtifactThumbInsert(this.artifactThumbOrder, key, prev !== undefined);
+    for (const oldest of plan.evicted) {
+      const oldPm = this.artifactThumbMap.get(oldest);
+      if (oldPm) {
+        try { oldPm.release(); } catch (_) {}
       }
+      this.artifactThumbMap.delete(oldest);
     }
     this.artifactThumbMap.set(key, pm);
-    this.artifactThumbOrder.push(key);
+    this.artifactThumbOrder = plan.nextOrder;
   }
 
   private forgetArtifactImage(recordingId: string, n: number): void {
@@ -2824,13 +4885,13 @@ export struct KnowledgeWorkspacePage {
       try { pm.release(); } catch (_) {}
       this.artifactThumbMap.delete(key);
     }
-    this.artifactThumbOrder = this.artifactThumbOrder.filter((k: string) => k !== key);
+    this.artifactThumbOrder = removeCacheOrderKey(this.artifactThumbOrder, key);
     const buf = this.artifactBytesMap.get(key);
     if (buf) {
       this.artifactBytesTotal = Math.max(0, this.artifactBytesTotal - buf.byteLength);
       this.artifactBytesMap.delete(key);
     }
-    this.artifactBytesOrder = this.artifactBytesOrder.filter((k: string) => k !== key);
+    this.artifactBytesOrder = removeCacheOrderKey(this.artifactBytesOrder, key);
     this.artifactThumbFailed.delete(key);
     this.artifactImageRevision++;
   }
@@ -2859,16 +4920,9 @@ export struct KnowledgeWorkspacePage {
     try {
       source = image.createImageSource(bytes);
       const info = await source.getImageInfo();
-      if (info.size.width <= 0 || info.size.height <= 0 || info.size.width * info.size.height > 40000000) {
-        return undefined;
-      }
-      const scale = Math.min(1, maxSide / Math.max(info.size.width, info.size.height));
-      return await source.createPixelMap({
-        desiredSize: {
-          width: Math.max(1, Math.round(info.size.width * scale)),
-          height: Math.max(1, Math.round(info.size.height * scale))
-        }
-      });
+      const desired = computeArtifactDecodeTargetSize(info.size.width, info.size.height, maxSide);
+      if (!desired) return undefined;
+      return await source.createPixelMap({ desiredSize: desired });
     } catch (_) {
       return undefined;
     } finally {
@@ -2966,11 +5020,7 @@ export struct KnowledgeWorkspacePage {
   private toggleArtifactExcerpt(n: number): void {
     Haptics.tap();
     Motion.run(this.getUIContext(), Motion.state(this.environment.reduceMotion), () => {
-      if (this.expandedArtifactExcerpts.includes(n)) {
-        this.expandedArtifactExcerpts = this.expandedArtifactExcerpts.filter((x: number) => x !== n);
-      } else {
-        this.expandedArtifactExcerpts = this.expandedArtifactExcerpts.concat([n]);
-      }
+      this.expandedArtifactExcerpts = toggleExpandedArtifactExcerptList(this.expandedArtifactExcerpts, n);
     });
   }
 
@@ -2986,17 +5036,13 @@ export struct KnowledgeWorkspacePage {
     try {
       const ctx = this.getUIContext();
       const utils = ctx.getComponentUtils();
-      const targetId = 'knowledge.recording.artifact.' + String(n);
       const scrollId = this.workspace.selected.path === 'recordings' ? 'knowledge.recording.detail' : 'knowledge.detail.scroll';
       const scroller = this.workspace.selected.path === 'recordings' ? this.recordingScroller : this.detailScroller;
-      const rowRect = utils.getRectangleById(targetId);
+      const rowRect = utils.getRectangleById('knowledge.recording.artifact.' + String(n));
       const scrollRect = utils.getRectangleById(scrollId);
-      if (rowRect.size.height > 0 && scrollRect.size.height > 0) {
-        const currentOffset = scroller.currentOffset()?.yOffset || 0;
-        const deltaVp = ctx.px2vp(rowRect.windowOffset.y - scrollRect.windowOffset.y);
-        const targetY = Math.max(0, currentOffset + deltaVp - 80);
-        scroller.scrollTo({ xOffset: 0, yOffset: targetY, animation: !this.environment.reduceMotion });
-      }
+      const targetY = computeArtifactJumpTargetY(scroller.currentOffset()?.yOffset || 0, rowRect.windowOffset.y,
+        scrollRect.windowOffset.y, rowRect.size.height, scrollRect.size.height, (px: number) => ctx.px2vp(px));
+      if (targetY !== undefined) scroller.scrollTo({ xOffset: 0, yOffset: targetY, animation: !this.environment.reduceMotion });
     } catch (_) {}
   }
 
@@ -3189,7 +5235,7 @@ export struct KnowledgeWorkspacePage {
     if (this.listedArtifactByNumber(n)) {
       Button({ type: ButtonType.Capsule }) {
         Row({ space: Tokens.spaceXs }) {
-          SymbolGlyph(this.artifactKindGlyph(this.citationBadgeKind(n, ref)))
+          SymbolGlyph(this.artifactKindGlyph(resolveCitationBadgeKind(this.listedArtifactByNumber(n), ref)))
             .fontSize('12vp')
             .fontColor([Colors.link])
             .accessibilityLevel('no')
@@ -3213,7 +5259,7 @@ export struct KnowledgeWorkspacePage {
     } else if (this.citationBadgeUrl(n, ref)) {
       Button({ type: ButtonType.Capsule }) {
         Row({ space: Tokens.spaceXs }) {
-          SymbolGlyph(this.artifactKindGlyph(this.citationBadgeKind(n, ref)))
+          SymbolGlyph(this.artifactKindGlyph(resolveCitationBadgeKind(this.listedArtifactByNumber(n), ref)))
             .fontSize('12vp')
             .fontColor([Colors.link])
             .accessibilityLevel('no')
@@ -3246,7 +5292,7 @@ export struct KnowledgeWorkspacePage {
       .id('knowledge.minutes.artifact.' + String(n))
     } else {
       Row({ space: Tokens.spaceXs }) {
-        SymbolGlyph(this.artifactKindGlyph(this.citationBadgeKind(n, ref)))
+        SymbolGlyph(this.artifactKindGlyph(resolveCitationBadgeKind(this.listedArtifactByNumber(n), ref)))
           .fontSize('12vp')
           .fontColor([Colors.secondary])
           .accessibilityLevel('no')
@@ -3324,7 +5370,7 @@ export struct KnowledgeWorkspacePage {
                       .fontColor(Colors.secondary)
                   }
                   if (item.artifact) {
-                    this.minutesArtifactBadge(item.artifact, this.minutesRefByNumber(parsed, item.artifact))
+                    this.minutesArtifactBadge(item.artifact, findMinutesRefByNumber(parsed, item.artifact))
                   }
                 }
                 .width('100%')
@@ -3363,8 +5409,8 @@ export struct KnowledgeWorkspacePage {
               .fontColor(Colors.ink)
               .width('100%')
           }
-          if (this.minutesFactsLine(parsed)) {
-            Text(this.minutesFactsLine(parsed))
+          if (formatMinutesFactsLine(parsed)) {
+            Text(formatMinutesFactsLine(parsed))
               .fontSize(Tokens.typeSize('caption', this.listCompact()))
               .minFontScale(Tokens.typeMinScale('caption'))
               .maxFontScale(Tokens.typeMaxScale('caption'))
@@ -3408,7 +5454,7 @@ export struct KnowledgeWorkspacePage {
                           .fontColor(Colors.secondary)
                       }
                       if (line.artifact) {
-                        this.minutesArtifactBadge(line.artifact, this.minutesRefByNumber(parsed, line.artifact))
+                        this.minutesArtifactBadge(line.artifact, findMinutesRefByNumber(parsed, line.artifact))
                       }
                     }
                     .width('100%')
@@ -3475,7 +5521,7 @@ export struct KnowledgeWorkspacePage {
                             .fontColor(Colors.secondary)
                         }
                         if (bullet.artifact) {
-                          this.minutesArtifactBadge(bullet.artifact, this.minutesRefByNumber(parsed, bullet.artifact))
+                          this.minutesArtifactBadge(bullet.artifact, findMinutesRefByNumber(parsed, bullet.artifact))
                         }
                       }
                       .width('100%')
@@ -3970,9 +6016,9 @@ export struct KnowledgeWorkspacePage {
         }
         .width('100%')
         .alignItems(VerticalAlign.Center)
-        if ((this.kbDetailShareMarkdown().length > 0 && !this.model.demo) || !!this.matchedKbReview()) {
+        if (this.model.isExternalReviewModuleAllowed() && (this.kbDetailShareMarkdown().length > 0 || !!this.matchedKbReview())) {
           Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center }) {
-            if (this.kbDetailShareMarkdown().length > 0 && !this.model.demo) {
+            if (this.kbDetailShareMarkdown().length > 0 && this.model.isExternalReviewModuleAllowed()) {
               Button({ type: ButtonType.Capsule }) {
                 Row({ space: Tokens.spaceXs }) {
                   SymbolGlyph($r('sys.symbol.share')).fontSize('14vp').fontColor([Colors.link]).accessibilityLevel('no')
@@ -3994,7 +6040,7 @@ export struct KnowledgeWorkspacePage {
               .onClick(() => this.openKbShareSheet())
               .id('knowledge.recording.share_review')
             }
-            if (this.matchedKbReview()) {
+            if (this.model.isExternalReviewModuleAllowed() && this.matchedKbReview()) {
               Button({ type: ButtonType.Capsule }) {
                 Row({ space: Tokens.spaceXs }) {
                   SymbolGlyph($r('sys.symbol.text_bubble_left_2')).fontSize('14vp').fontColor([Colors.link]).accessibilityLevel('no')
@@ -4027,7 +6073,7 @@ export struct KnowledgeWorkspacePage {
           this.minutesDebatesSection(detail.value)
         } else {
           this.minutesMaterialsTrimmedNote(this.minutesParsed(detail.value).materialsTruncated)
-          if (this.hasStructuredMinutesCards(this.minutesParsed(detail.value))) {
+          if (hasStructuredMinutesCards(this.minutesParsed(detail.value))) {
             this.minutesStructuredItemList(tr('recording_minutes_points'), this.minutesParsed(detail.value).points, this.minutesParsed(detail.value), 'points')
             this.minutesStructuredItemList(tr('recording_minutes_decisions'), this.minutesParsed(detail.value).decisions, this.minutesParsed(detail.value), 'decisions')
             this.minutesDebatesSection(detail.value)
@@ -4057,14 +6103,14 @@ export struct KnowledgeWorkspacePage {
               ForEach(Wire.rows(Wire.object(detail.value, 'minutes'), 'actions'), (action: Record<string, Object>) => {
                 Column({ space: Tokens.spaceXs }) {
                   Row({ space: Tokens.gap }) {
-                    Toggle({ type: ToggleType.Checkbox, isOn: this.selectedActions.includes(Wire.text(action, 'id')) }).onChange(() => this.toggleAction(Wire.text(action, 'id')))
+                    Toggle({ type: ToggleType.Checkbox, isOn: this.selectedActions.includes(Wire.text(action, 'id')) }).onChange(() => { this.selectedActions = toggleStringSelection(this.selectedActions, Wire.text(action, 'id')); })
                     Text(Wire.text(action, 'what') || Wire.text(action, 'text')).fontSize(Tokens.typeSize('secondary', this.listCompact()))
                       .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
                       .lineHeight(Tokens.typeLineHeightVp('secondary', this.environment.fontScale, this.listCompact()))
                       .layoutWeight(1)
                   }.width('100%')
                   if (parsePositiveArtifactRef(action)) {
-                    this.minutesArtifactBadge(parsePositiveArtifactRef(action)!, this.minutesRefByNumber(this.minutesParsed(detail.value), parsePositiveArtifactRef(action)!))
+                    this.minutesArtifactBadge(parsePositiveArtifactRef(action)!, findMinutesRefByNumber(this.minutesParsed(detail.value), parsePositiveArtifactRef(action)!))
                   }
                 }
                 .width('100%')
@@ -4212,31 +6258,31 @@ export struct KnowledgeWorkspacePage {
                 Button({ type: ButtonType.Normal }) {
                   SymbolGlyph($r('sys.symbol.chevron_left'))
                     .fontSize('16vp')
-                    .fontColor([this.transcriptMatches(detail.value).length > 0 ? Colors.ink : Colors.tertiary])
+                    .fontColor([this.activeTranscriptMatches.length > 0 ? Colors.ink : Colors.tertiary])
                 }
                 .buttonStyle(ButtonStyleMode.TEXTUAL)
                 .width(Tokens.controlBar)
                 .height(Tokens.controlBar)
                 .backgroundColor(Colors.control)
                 .borderRadius(Tokens.radiusControl)
-                .enabled(this.transcriptMatches(detail.value).length > 0)
+                .enabled(this.activeTranscriptMatches.length > 0)
                 .accessibilityText(tr('recording_transcript_previous'))
-                .onClick(() => this.jumpTranscriptMatch(this.transcriptMatches(detail.value), -1))
+                .onClick(() => this.jumpTranscriptMatch(this.activeTranscriptMatches, -1, this.activeTranscriptShownRows))
                 .id('knowledge.recording.prev')
 
                 Button({ type: ButtonType.Normal }) {
                   SymbolGlyph($r('sys.symbol.chevron_right'))
                     .fontSize('16vp')
-                    .fontColor([this.transcriptMatches(detail.value).length > 0 ? Colors.ink : Colors.tertiary])
+                    .fontColor([this.activeTranscriptMatches.length > 0 ? Colors.ink : Colors.tertiary])
                 }
                 .buttonStyle(ButtonStyleMode.TEXTUAL)
                 .width(Tokens.controlBar)
                 .height(Tokens.controlBar)
                 .backgroundColor(Colors.control)
                 .borderRadius(Tokens.radiusControl)
-                .enabled(this.transcriptMatches(detail.value).length > 0)
+                .enabled(this.activeTranscriptMatches.length > 0)
                 .accessibilityText(tr('recording_transcript_next'))
-                .onClick(() => this.jumpTranscriptMatch(this.transcriptMatches(detail.value), 1))
+                .onClick(() => this.jumpTranscriptMatch(this.activeTranscriptMatches, 1, this.activeTranscriptShownRows))
                 .id('knowledge.recording.next')
               }
               .width('100%')
@@ -4276,12 +6322,12 @@ export struct KnowledgeWorkspacePage {
 
                 if (this.transcriptSearchQuery.trim()) {
                   Text(
-                    this.transcriptMatches(detail.value).length === 0
+                    this.activeTranscriptMatches.length === 0
                       ? tr('recording_transcript_no_matches')
                       : this.transcriptSelectedId
-                        ? String(Math.max(1, this.transcriptMatches(detail.value).findIndex((m: TranscriptRow) => m.id === this.transcriptSelectedId) + 1)) +
-                          ' / ' + String(this.transcriptMatches(detail.value).length)
-                        : String(this.transcriptMatches(detail.value).length) + ' ' + tr('recording_transcript_matches')
+                        ? String(Math.max(1, this.activeTranscriptMatches.findIndex((m: TranscriptRow) => m.id === this.transcriptSelectedId) + 1)) +
+                          ' / ' + String(this.activeTranscriptMatches.length)
+                        : String(this.activeTranscriptMatches.length) + ' ' + tr('recording_transcript_matches')
                   )
                     .fontSize(Tokens.typeSize('label', this.listCompact()))
                     .minFontScale(Tokens.typeMinScale('label'))
@@ -4312,56 +6358,33 @@ export struct KnowledgeWorkspacePage {
               .id('knowledge.recording.transcript_notice')
           }
 
-          ForEach(this.transcriptRowsShown(this.transcriptView(detail.value)), (line: TranscriptRow, index: number) => {
-            Row({ space: Tokens.spaceS }) {
-              Text(line.clock)
-                .fontSize(Tokens.typeSize('label', this.listCompact()))
-                .minFontScale(Tokens.typeMinScale('label'))
-                .maxFontScale(Tokens.typeMaxScale('label'))
-                .fontColor(line.bookmark ? Colors.link : Colors.secondary)
-                .fontWeight(line.bookmark ? FontWeight.Medium : FontWeight.Normal)
-                .fontFeature(Tokens.tabularNumerals)
-                .constraintSize({ minWidth: 56 })
-              Text() {
-                if (this.transcriptReviewOpen && this.transcriptSearchQuery.trim()) {
-                  ForEach(
-                    splitTranscriptMatchParts(transcriptRowDisplayText(line, tr('recording_bookmark')), this.transcriptSearchQuery),
-                    (part: TranscriptMatchPart, _partIdx: number) => {
-                      if (part.hit) {
-                        Span(part.text)
-                          .fontWeight(FontWeight.Bold)
-                          .fontColor(Colors.link)
-                      } else {
-                        Span(part.text)
-                      }
-                    },
-                    (part: TranscriptMatchPart, partIdx: number) => String(partIdx) + ':' + (part.hit ? '1' : '0') + ':' + part.text
-                  )
-                } else {
-                  Span(transcriptRowDisplayText(line, tr('recording_bookmark')))
-                }
-              }
-                .fontSize(Tokens.typeSize('secondary', this.listCompact()))
-                .minFontScale(Tokens.typeMinScale('secondary'))
-                .maxFontScale(Tokens.typeMaxScale('secondary'))
-                .lineHeight(Tokens.typeLineHeightVp('secondary', this.environment.fontScale, this.listCompact()))
-                .fontColor(line.bookmark ? Colors.link : Colors.ink)
-                .layoutWeight(1)
+          if (this.activeTranscriptShownRows.length > 0) {
+            List({ space: Tokens.spaceXxs, scroller: this.transcriptScroller }) {
+              Repeat(this.activeTranscriptShownRows)
+                .each((entry: RepeatItem<TranscriptRow>) => {
+                  this.transcriptRowItem(entry)
+                })
+                .template('transcript_row', (entry: RepeatItem<TranscriptRow>) => {
+                  this.transcriptRowItem(entry)
+                }, { cachedCount: 10 })
+                .templateId((): string => 'transcript_row')
+                .key((line: TranscriptRow): string => transcriptRowRepeatKey(line))
+                .virtualScroll({
+                  totalCount: this.activeTranscriptShownRows.length,
+                  reusable: true,
+                  memoryOptimizationStrategy: RepeatMemOptStrategy.ENABLE_AUTO_CACHE_OPTIMIZATION
+                })
             }
+            .cachedCount(8)
             .width('100%')
-            .padding({ left: Tokens.spaceS, right: Tokens.spaceS, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
-            .borderRadius(Tokens.radiusControl)
-            .backgroundColor(
-              this.transcriptReviewOpen && this.transcriptSelectedId === line.id
-                ? Colors.accentWell
-                : this.transcriptReviewOpen && this.transcriptSearchQuery.trim() &&
-                    this.transcriptMatches(detail.value).some((m: TranscriptRow) => m.id === line.id)
-                  ? Colors.aiWash
-                  : Color.Transparent
-            )
-            .alignItems(VerticalAlign.Top)
-            .id('knowledge.transcript.' + String(index))
-          }, (line: TranscriptRow, index: number) => String(index) + ':' + line.id + ':' + line.clock + ':' + line.speaker + ':' + String(line.bookmark) + ':' + line.text)
+            .constraintSize({ maxHeight: 520 })
+            .scrollBar(BarState.Auto)
+            .nestedScroll({ scrollForward: NestedScrollMode.PARENT_FIRST, scrollBackward: NestedScrollMode.SELF_FIRST })
+            .onScrollStart(() => { this.transcriptScrollPerf.onScrollStart(); })
+            .onScrollIndex(() => { this.transcriptScrollPerf.onScrollActivity(); })
+            .onScrollStop(() => { this.transcriptScrollPerf.onScrollStop(); })
+            .id('knowledge.recording.transcript.list')
+          }
         }
         .width('100%')
         .alignItems(HorizontalAlign.Start)
@@ -4371,9 +6394,62 @@ export struct KnowledgeWorkspacePage {
     }.width('100%').alignItems(HorizontalAlign.Start).id('knowledge.recording.transcript')
   }
 
+  @Builder transcriptRowItem(entry: RepeatItem<TranscriptRow>) {
+    ListItem() {
+      Row({ space: Tokens.spaceS }) {
+        Text(entry.item.clock)
+          .fontSize(Tokens.typeSize('label', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('label'))
+          .maxFontScale(Tokens.typeMaxScale('label'))
+          .fontColor(entry.item.bookmark ? Colors.link : Colors.secondary)
+          .fontWeight(entry.item.bookmark ? FontWeight.Medium : FontWeight.Normal)
+          .fontFeature(Tokens.tabularNumerals)
+          .constraintSize({ minWidth: 56 })
+        Text() {
+          if (this.transcriptReviewOpen && this.transcriptSearchQuery.trim()) {
+            ForEach(
+              splitTranscriptMatchParts(transcriptRowDisplayText(entry.item, tr('recording_bookmark')), this.transcriptSearchQuery),
+              (part: TranscriptMatchPart, _partIdx: number) => {
+                if (part.hit) {
+                  Span(part.text)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(Colors.link)
+                } else {
+                  Span(part.text)
+                }
+              },
+              (part: TranscriptMatchPart, partIdx: number) => String(partIdx) + ':' + (part.hit ? '1' : '0') + ':' + part.text
+            )
+          } else {
+            Span(transcriptRowDisplayText(entry.item, tr('recording_bookmark')))
+          }
+        }
+          .fontSize(Tokens.typeSize('secondary', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .lineHeight(Tokens.typeLineHeightVp('secondary', this.environment.fontScale, this.listCompact()))
+          .fontColor(entry.item.bookmark ? Colors.link : Colors.ink)
+          .layoutWeight(1)
+      }
+      .width('100%')
+      .padding({ left: Tokens.spaceS, right: Tokens.spaceS, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+      .borderRadius(Tokens.radiusControl)
+      .backgroundColor(
+        this.transcriptReviewOpen && this.transcriptSelectedId === entry.item.id
+          ? Colors.accentWell
+          : this.transcriptReviewOpen && this.transcriptSearchQuery.trim() &&
+              this.activeTranscriptMatchIds.has(entry.item.id)
+            ? Colors.aiWash
+            : Color.Transparent
+      )
+      .alignItems(VerticalAlign.Top)
+      .id('knowledge.transcript.' + String(entry.index))
+    }
+  }
+
   private importedMeeting(): ResourceRow | undefined {
     const selected = this.workspace.selected;
-    const merged = Wire.object(selected.data(),'imported_meeting');
+    const merged = Wire.object(selected.readData(),'imported_meeting');
     const data = Wire.text(merged,'id') ? merged : Wire.object(Wire.object(this.workspace.detail,'meta'),'imported_meeting');
     if (!Wire.text(data,'id')) return undefined;
     const row = ResourceRow.from(data,'knowledge');

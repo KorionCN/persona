@@ -4,11 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -19,6 +23,58 @@ type browserCallSeen struct {
 	Params map[string]any
 }
 
+// browserMethodCalls filters the fake node's recorded calls to the browser.* family; the machine connection also
+// carries unrelated background calls (agent.skills.apply).
+func browserMethodCalls(seen []browserCallSeen) []string {
+	var out []string
+	for _, c := range seen {
+		if strings.HasPrefix(c.Method, "browser.") {
+			out = append(out, c.Method)
+		}
+	}
+	return out
+}
+
+func attachFakeNode(t *testing.T, h *Manager, id string, info proto.NodeInfo, onReq func(context.Context, string, json.RawMessage) (any, error)) *Machine {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	h2nR, h2nW := io.Pipe()
+	n2hR, n2hW := io.Pipe()
+	hubSide, nodeSide := rpc.New("h", h2nW), rpc.New("n", n2hW)
+	nodeSide.OnRequest = onReq
+	go func() { _ = hubSide.Serve(ctx, n2hR) }()
+	go func() { _ = nodeSide.Serve(ctx, h2nR) }()
+	t.Cleanup(func() { cancel(); _ = h2nW.Close(); _ = n2hW.Close() })
+	m := newMachine(h, MachineConfig{ID: id, Name: id})
+	m.peer, m.online, m.info = hubSide, true, info
+	h.fleetMu.Lock()
+	h.machines, h.byID[id] = append(h.machines, m), m
+	h.fleetMu.Unlock()
+	return m
+}
+
+func fakeBrowserNode(t *testing.T, h *Manager, id, goos string, onReq func(string, json.RawMessage, map[string]any) (any, error)) (*Machine, func() []browserCallSeen) {
+	t.Helper()
+	builtin := fakeNodesBuiltin
+	var mu sync.Mutex
+	var seen []browserCallSeen
+	info := proto.NodeInfo{OS: goos, Protocol: nodeproto.Version, Capabilities: nodeproto.Announced, BuiltinPrograms: fakeBuiltinPrograms(builtin)}
+	m := attachFakeNode(t, h, id, info, func(_ context.Context, method string, params json.RawMessage) (any, error) {
+		method, params = fakeBuiltinRoute(t, builtin, method, params) // either way the hub asks, the same answers (#1830 step 5)
+		var p map[string]any
+		_ = json.Unmarshal(params, &p)
+		mu.Lock()
+		seen = append(seen, browserCallSeen{method, p})
+		mu.Unlock()
+		return onReq(method, params, p)
+	})
+	return m, func() []browserCallSeen {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]browserCallSeen(nil), seen...)
+	}
+}
+
 // egoMac is a Mac whose node answers browser.* as a node with ego lite set up does, and says which it was asked.
 func egoMac(t *testing.T, h *Manager, id string) (*Machine, func() []browserCallSeen) {
 	t.Helper()
@@ -27,21 +83,11 @@ func egoMac(t *testing.T, h *Manager, id string) (*Machine, func() []browserCall
 
 func egoMacWithCalls(t *testing.T, h *Manager, id string, extra func(string, json.RawMessage) (any, error)) (*Machine, func() []browserCallSeen) {
 	t.Helper()
-	builtin := fakeNodesBuiltin
-	ctx, cancel := context.WithCancel(context.Background())
-	h2nR, h2nW := io.Pipe()
-	n2hR, n2hW := io.Pipe()
-	hubSide, nodeSide := rpc.New("h", h2nW), rpc.New("n", n2hW)
 	var mu sync.Mutex
-	var seen []browserCallSeen
 	var job *proto.ComputerJob
-	nodeSide.OnRequest = func(_ context.Context, method string, params json.RawMessage) (any, error) {
-		method, params = fakeBuiltinRoute(t, builtin, method, params) // either way the hub asks, the same answers (#1830 step 5)
+	return fakeBrowserNode(t, h, id, "darwin", func(method string, params json.RawMessage, p map[string]any) (any, error) {
 		mu.Lock()
 		defer mu.Unlock()
-		var p map[string]any
-		_ = json.Unmarshal(params, &p)
-		seen = append(seen, browserCallSeen{method, p})
 		status := proto.Browser{Installed: true, Version: "0.6.2", SetUp: true, Analytics: "off", Ready: true, Checked: time.Now()}
 		switch method {
 		case "browser.status":
@@ -58,8 +104,7 @@ func egoMacWithCalls(t *testing.T, h *Manager, id string, extra func(string, jso
 				}
 			}
 			if p["look"] == true {
-				return proto.ComputerResult{Output: json.RawMessage(`{"snapshot":"[ref=3] link \"More information\"","url":"https://example.com/"}`),
-					Image: &proto.Image{Mime: "image/jpeg", Data: "AAAA"}}, nil
+				return proto.ComputerResult{Output: json.RawMessage(`{"snapshot":"[ref=3] link \"More information\"","url":"https://example.com/"}`), Image: &proto.Image{Mime: "image/jpeg", Data: "AAAA"}}, nil
 			}
 			return proto.ComputerResult{Output: json.RawMessage(`{"value":"Example Domain"}`)}, nil
 		case "browser.cookies.list", "browser.cookies.import", "browser.cookies.clear":
@@ -76,21 +121,7 @@ func egoMacWithCalls(t *testing.T, h *Manager, id string, extra func(string, jso
 			return extra(method, params)
 		}
 		return nil, &rpc.Error{Message: "unknown method " + method}
-	}
-	go func() { _ = hubSide.Serve(ctx, n2hR) }()
-	go func() { _ = nodeSide.Serve(ctx, h2nR) }()
-	t.Cleanup(func() { cancel(); _ = h2nW.Close(); _ = n2hW.Close() })
-	m := newMachine(h, MachineConfig{ID: id, Name: id})
-	m.peer, m.online, m.info = hubSide, true, proto.NodeInfo{OS: "darwin", Protocol: nodeproto.Version,
-		Capabilities: nodeproto.Announced, BuiltinPrograms: fakeBuiltinPrograms(builtin)}
-	h.fleetMu.Lock()
-	h.machines, h.byID[id] = append(h.machines, m), m
-	h.fleetMu.Unlock()
-	return m, func() []browserCallSeen {
-		mu.Lock()
-		defer mu.Unlock()
-		return append([]browserCallSeen(nil), seen...)
-	}
+	})
 }
 
 func TestBrowserResultErrorIsAToolFailure(t *testing.T) {
@@ -201,5 +232,159 @@ func TestEgoExtension(t *testing.T) {
 	}
 	if shownBrowser(t, h, mac) != nil || h.browserTools() != nil || h.portAllowed(mac, screenPort) {
 		t.Fatal("off again: nothing of it")
+	}
+}
+
+// TestEgoBrowserFollowsComputerUseSwitch pins the W8-2a registration: even with the ego extension on and a Mac
+// opted in, the browser entry, tools and node calls disappear while the computer-use module is switched off (or
+// trimmed from the build), because the node then has no BrowserBridge and answers errBrowserUnavailable. Both switch
+// states are covered deterministically and the reads are hammered concurrently so `go test -race` exercises the
+// atomic switch and machine locks.
+func TestEgoBrowserFollowsComputerUseSwitch(t *testing.T) {
+	setup := func(t *testing.T, mods moduleswitch.Set) (*Manager, *Machine, func() []browserCallSeen) {
+		t.Helper()
+		h := newTestManagerWithModules(t, mods)
+		h.store = newExtensionStore()
+		startTestExtensions(t, h)
+		ctx := context.Background()
+		mac, seen := egoMac(t, h, "mac")
+		if err := h.extensions.reg.SetEnabled(ctx, egoExtensionID, true, "test"); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.extensions.reg.SetConfig(ctx, egoExtensionID, json.RawMessage(`{"machines":["mac"]}`), "test"); err != nil {
+			t.Fatal(err)
+		}
+		return h, mac, seen
+	}
+
+	// Module on (the zero Set has every module on): the entry and tools are present and the node is asked.
+	h, mac, seen := setup(t, moduleswitch.Set{})
+	if h.browserOf(mac) == nil {
+		t.Fatal("computer-use on: browser entry missing")
+	}
+	if tools := h.browserTools(); len(tools) != 3 {
+		t.Fatalf("computer-use on: want the three browser tools, got %v", tools)
+	}
+	h.refreshBrowser(context.Background(), mac)
+	if calls := browserMethodCalls(seen()); len(calls) == 0 {
+		t.Fatal("computer-use on: the node should be asked for status")
+	}
+
+	// Concurrent readers must be race-free against the switch and machine locks.
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 50 {
+				_ = h.browserOf(mac)
+				_ = h.browserTools()
+			}
+		}()
+	}
+	wg.Wait()
+
+	// Module off from construction: no entry, no tools, no node call, and the node's ego program is filtered from info.
+	off, offMac, offSeen := setup(t, moduleswitch.Off(testComputerUseModule))
+	if b := off.browserOf(offMac); b != nil {
+		t.Fatalf("computer-use off: browser entry must be nil, got %+v", b)
+	}
+	if tools := off.browserTools(); tools != nil {
+		t.Fatalf("computer-use off: browser tools must be hidden, got %v", tools)
+	}
+	off.refreshBrowser(context.Background(), offMac)
+	if calls := browserMethodCalls(offSeen()); len(calls) != 0 {
+		t.Fatalf("computer-use off: the node must not be asked about the browser, saw %v", calls)
+	}
+	info := off.switchedInfo(proto.NodeInfo{BuiltinPrograms: []string{"cua", egoExtensionID, "iphone"}})
+	if slices.Contains(info.BuiltinPrograms, egoExtensionID) {
+		t.Fatalf("computer-use off: ego must be filtered from node info: %v", info.BuiltinPrograms)
+	}
+	if slices.Contains(info.BuiltinPrograms, "cua") {
+		t.Fatalf("computer-use off: cua must be filtered from node info too (it moved with the module): %v", info.BuiltinPrograms)
+	}
+	if !slices.Contains(info.BuiltinPrograms, "iphone") {
+		t.Fatalf("the phone-extra program must survive: %v", info.BuiltinPrograms)
+	}
+
+	// The live switch flips the surfaces without rebuilding the manager.
+	off.SyncModules(moduleswitch.Set{})
+	if off.browserOf(offMac) == nil || len(off.browserTools()) != 3 {
+		t.Fatal("re-enabling computer-use must restore the entry and tools")
+	}
+	off.SyncModules(moduleswitch.Off(testComputerUseModule))
+	if off.browserOf(offMac) != nil || off.browserTools() != nil {
+		t.Fatal("switching computer-use off again must hide the entry and tools")
+	}
+}
+
+func TestBrowserRunRefusesMacAtLoginWindow(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	ctx := context.Background()
+	var desktop atomic.Value
+	desktop.Store("away")
+	mac, seen := fakeBrowserNode(t, h, "mac", "darwin", func(method string, _ json.RawMessage, _ map[string]any) (any, error) {
+		switch method {
+		case "browser.status":
+			d := desktop.Load().(string)
+			return proto.Browser{Installed: true, SetUp: true, Desktop: d, Ready: d != "away", Checked: time.Now()}, nil
+		case "computer.status":
+			return proto.Computer{Installed: true, Daemon: true, Desktop: "away", Checked: time.Now()}, nil
+		case "browser.call":
+			return proto.ComputerResult{Output: json.RawMessage(`{"value":"ok"}`)}, nil
+		}
+		return nil, &rpc.Error{Message: "unknown method " + method}
+	})
+	linux, _ := linuxCDPBox(t, h, "linux-cdp", proto.Browser{Backend: CDPBrowserBackend, Installed: true, SetUp: true, Ready: true, Desktop: "away"}, nil)
+	if err := h.extensions.reg.SetEnabled(ctx, egoExtensionID, true, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.extensions.reg.SetConfig(ctx, egoExtensionID, json.RawMessage(`{"machines":["mac","linux-cdp"]}`), "test"); err != nil {
+		t.Fatal(err)
+	}
+	h.refreshBrowser(ctx, mac)
+	h.refreshBrowser(ctx, linux)
+	if b := h.browserOf(linux); b == nil || b.Desktop != "" {
+		t.Fatalf("linux CDP browser must ignore desktop: %+v", b)
+	}
+	for _, call := range []struct{ name, args string }{
+		{"browser_run", `{"machine":"mac","script":"return 1"}`},
+		{"browser_look", `{"machine":"mac"}`},
+	} {
+		res := h.callBrowserTool(ctx, "mac", "conv-away", call.name, json.RawMessage(call.args))
+		if !res.IsError || !strings.Contains(res.Content[0].Text, "no one is logged in to this Mac's desktop (login window)") ||
+			!strings.Contains(res.Content[0].Text, "Screen Sharing") || strings.Contains(strings.ToLower(res.Content[0].Text), "automatic login") {
+			t.Fatalf("%s(away) = %+v", call.name, res)
+		}
+	}
+	if _, err := (&egoBrowserBackend{h: h}).Run(ctx, "ext-a", wire.BrowserRunParams{MachineID: "mac", Slot: "s1", Script: "return 1"}, BrowserSitePolicy{Legacy: true}); err == nil ||
+		!strings.Contains(err.Error(), "no one is logged in to this Mac's desktop (login window)") {
+		t.Fatalf("extension browser.run(away) = %v", err)
+	}
+	if slices.Contains(browserMethodCalls(seen()), "browser.call") {
+		t.Fatalf("browser.call must not be invoked while desktop is away: %v", browserMethodCalls(seen()))
+	}
+	if res := h.callBrowserTool(ctx, "linux-cdp", "conv-cdp", "browser_run", json.RawMessage(`{"machine":"linux-cdp","script":"return 1"}`)); res.IsError {
+		t.Fatalf("linux CDP browser_run must stay allowed: %+v", res)
+	}
+	for _, state := range []string{"locked", "active"} {
+		desktop.Store(state)
+		if res := h.callBrowserTool(ctx, "mac", "conv-"+state, "browser_run", json.RawMessage(`{"machine":"mac","script":"return 1"}`)); res.IsError {
+			t.Fatalf("browser_run(%s) = %+v, want success", state, res)
+		}
+	}
+	// Legacy node without Browser.Desktop still refuses via Computer.Desktop when computer-use is enabled.
+	desktop.Store("")
+	h.refreshBrowser(ctx, mac)
+	if err := h.extensions.reg.SetEnabled(ctx, cuaExtensionID, true, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.extensions.reg.SetConfig(ctx, cuaExtensionID, json.RawMessage(`{"machines":["mac"]}`), "test"); err != nil {
+		t.Fatal(err)
+	}
+	h.refreshComputer(ctx, mac)
+	if res := h.callBrowserTool(ctx, "mac", "conv-legacy", "browser_run", json.RawMessage(`{"machine":"mac","script":"return 1"}`)); !res.IsError ||
+		!strings.Contains(res.Content[0].Text, "no one is logged in to this Mac's desktop (login window)") {
+		t.Fatalf("legacy fallback refusal = %+v", res)
 	}
 }

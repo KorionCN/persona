@@ -17,15 +17,15 @@ registerHooks({
     }
     if (context.parentURL?.endsWith('/ClientModel.ets')) {
       if ([
-        './Wire', './ClientBootstrap', './AssistantView', './DemoRepository', './NavigationContext', './ChatDraftStore',
-        './HubRepository', './MutationStore', './Compatibility', './InteractionDecision',
+        './Wire', './ClientBootstrap', './ClientConnectionObserver', './AssistantView', './DemoRepository', './NavigationContext', './ChatDraftStore',
+        './HubRepository', './MutationStore', './TaskRouteCompat', './Compatibility', './InteractionDecision',
         '../core/RequestSource', '../core/ClientLocale', '../core/Domain', '../core/AgentEvents', '../core/ConversationPlan',
         '../core/ScopePolicy', '../core/StorageOwnership', '../core/MessageContent',
-        '../core/MessageImageGallery', '../core/TranscriptCache', '../core/BackgroundActivity',
-        '../core/ChatSendFeedback', '../core/DictationLanguage', './AgentAttention',
+        '../core/MessageImageGallery', '../core/TranscriptCache', '../core/FeedCacheSync', '../core/BackgroundActivity',
+        '../core/ChatSendFeedback', '../core/DictationLanguage', '../core/HubDictationWire', '../core/UnreadQuietRules', './AgentAttention',
         './SessionArchive', './SessionRelations', '../core/WorkPresentation', '../core/HubModules',
         '../core/XiaoYiActions', '../core/NextSuggestions', '../core/RewindEdit',
-        '../core/CardReplyPlace', '../core/SideRequest', '../core/WithdrawnMessages',
+        '../core/CardReplyPlace', '../core/SideRequest', '../core/WithdrawnMessages', '../core/InterjectionPlacement',
         '../core/PhoneInterfaceStyle', '../core/ChatForwardWire', '../core/Markdown',
         '../core/SessionSnapshot', '../core/HubCompat', '../core/CountsView', '../core/NotificationSettings',
         '../core/TokenUsage', '../core/QuestionReads', '../core/AssistantSearch', '../core/SidebarNavigation',
@@ -33,7 +33,7 @@ registerHooks({
         '../core/MeshPairing', '../core/HubRoutePreferences', '../core/AssistantWatches', '../core/SupervisionFleet',
         '../core/OfflineArchiveSearch', '../core/OfflineOutboxQueue',
         '../core/TurnChanges', '../core/BotmuxSettings', '../core/ConversationOrder', '../core/ConversationPins',
-        '../core/FollowUpDelivery', '../core/PendingWriteSummary'
+        '../core/FollowUpDelivery', '../core/PendingWriteSummary', '../core/RuntimeMemoryBudget'
       ].includes(specifier)) {
         const base = new URL(specifier, context.parentURL);
         return { url: base.href + (existsSync(new URL(base.href + '.ts')) ? '.ts' : '.ets'), shortCircuit: true };
@@ -44,6 +44,7 @@ registerHooks({
       context.parentURL?.includes('/entry/src/main/ets/') &&
       specifier.startsWith('.')
     ) {
+      if (specifier === './TaskRouteCompat') return { url: new URL('./TaskRouteCompat.ets', context.parentURL).href, shortCircuit: true };
       if (specifier === './MutationStore') return { url: 'anc-stub:mutation-store', shortCircuit: true };
       if (specifier === '../platform/LocalStore') return { url: 'anc-stub:../platform/LocalStore', shortCircuit: true };
       if (specifier === '../platform/NativeNotifications') return { url: 'anc-stub:../platform/NativeNotifications', shortCircuit: true };
@@ -137,6 +138,7 @@ registerHooks({
         shortCircuit: true,
         source: `
           export const hilog = { info() {}, error() {} };
+          export function getCachedVersionCode() { return 1000000; }
           export class HttpFailure extends Error {
             constructor(status = 0, code = 'request_failed', resultUnknown = false, resultPending = false, userMessage = '') {
               super(code || 'request_failed');
@@ -179,7 +181,7 @@ registerHooks({
           export class IndexedArchiveStore { allowHub(){} hubEpoch(){return 0;} scopeFor(h,m,e=0){return JSON.stringify([h,m,e]);} isOpen(){return false;} isScopeCurrent(){return true;} async open(){} async close(){} async purgeHub(){} async clearOnDemo(){} async search(){return [];} async indexConversations(){} async indexMessages(){} async indexKnowledge(){} }
           export class LocalAiBridge { allowHub(){} async initialize(){} async release(){} async purgeHub(){} async indexImage(){return false;} async searchImages(){return [];} async answerFromArchive(){return {query:'',answer:'',engine:'extractive_fallback',citations:[],promptBytes:0,redactionCount:0,rejectedCrossScopeCount:0,truncated:false};} getDiagnostics(){return {localChatModelSupported:false,ragSupported:false,retrievalSupported:false,visionSearchSupported:false,activeRagEngine:'extractive_fallback',indexedImageCount:0,lastError:''};} }
           export class ConfidentialVault { probeCapability(){return {capability:'SystemCapability.Security.ConfidentialSpace',capabilitySupported:false,enclaveAppConfigured:false,assetStoreReady:false,mode:'asset_store_fallback',lastProbeError:''};} async remove(){} async redactForLocalInference(_h,t){return {redactedText:t,redactionCount:0,categories:[],mode:'asset_store_fallback',enclaveUsed:false,fallbackReason:''};} }
-          export const nativePushKit = { diagnosticsSnapshot(){return {status:'idle',registered:false,hasToken:false,maskedToken:'',tokenLength:0,tokenFingerprint:'',lastCheckedAtMs:0,messageCount:0};}, async inspectToken(){return {status:'unavailable',registered:false,hasToken:false,maskedToken:'',tokenLength:0,tokenFingerprint:'',lastCheckedAtMs:0,messageCount:0};}, getTokenForCopy(){return '';} };
+          export const nativePushKit = { forgetHub() {}, diagnosticsSnapshot(){return {status:'idle',registered:false,hasToken:false,maskedToken:'',tokenLength:0,tokenFingerprint:'',lastCheckedAtMs:0,messageCount:0};}, async inspectToken(){return {status:'unavailable',registered:false,hasToken:false,maskedToken:'',tokenLength:0,tokenFingerprint:'',lastCheckedAtMs:0,messageCount:0};}, getTokenForCopy(){return '';} };
           export function clearImagePreviews() {}
           export const tr = k => k;
           export const trError = k => k;
@@ -480,7 +482,7 @@ test('AssistantNotificationsStore: handles ack optimistic update, failure rollba
             }
             return { notifications: structuredClone(notifState.notifications) };
           }
-          if (path === '/api/v1/push/ln-mode') {
+          if (path === '/api/v1/push/grading') {
             return { enabled: notifState.ln };
           }
           if (path === '/api/v1/push/intercepts') {
@@ -530,7 +532,7 @@ test('AssistantNotificationsStore: handles ack optimistic update, failure rollba
   await new Promise((r) => setTimeout(r, 15));
   assert.equal(store.unhandledEntries.length, 1);
 
-  // Notifications endpoint returns 501 while /ln-mode still enabled -> stays ready with intercepts only
+  // Notifications endpoint returns 501 while /grading still enabled -> stays ready with intercepts only
   mode = 501;
   notifState.ln = true;
   await store.load(fakeModel);
@@ -550,7 +552,7 @@ test('AssistantNotificationsStore: handles ack optimistic update, failure rollba
   store.dispose();
 });
 
-test('AssistantNotificationsStore: preserves concurrent/recent ack across stale GET, refreshes destinations without ln-mode, and loads on hello', async () => {
+test('AssistantNotificationsStore: preserves concurrent/recent ack across stale GET, refreshes destinations without push grading, and loads on hello', async () => {
   toastErrors.length = 0;
   const deferred = () => {
     let resolve, reject;
@@ -594,7 +596,7 @@ test('AssistantNotificationsStore: preserves concurrent/recent ack across stale 
               ]
             };
           }
-          if (path === '/api/v1/push/ln-mode') {
+          if (path === '/api/v1/push/grading') {
             return { enabled: false };
           }
           if (path.endsWith('/ack') && method === 'POST') {
@@ -706,7 +708,7 @@ test('AssistantNotificationsStore: preserves concurrent/recent ack across stale 
               ]
             };
           }
-          if (path === '/api/v1/push/ln-mode') return { enabled: false };
+          if (path === '/api/v1/push/grading') return { enabled: false };
           return {};
         }
       };
@@ -821,7 +823,7 @@ test('ClientModel + HubTransport: advertises counts_view, ingests WS counts/push
     throw new Error('stop_after_capture');
   };
   await assert.rejects(transport.connect(() => {}), /stop_after_capture/);
-  assert.equal(connectedPath, '/api/v1/ws?features=sessions_list,counts_view');
+  assert.equal(connectedPath, '/api/v1/ws?features=sessions_list,counts_view,features_changed');
 
   const model = new ClientModel();
   stopClientTimers(model);
@@ -1211,7 +1213,7 @@ test('Localization, QuickCommandPalette, Settings search, UI wiring, and wire-sc
   assert.doesNotMatch(indexSrc, /shell\.rail\.notifications/);
   assert.match(indexSrc, /openInboxHistory/);
   assert.match(indexSrc, /shell\.menu\.notifications/);
-  assert.match(indexSrc, /action:open_notifications/);
+  assert.match(readEts('models/ShellNavigationCommands.ets'), /'action:open_notifications': host\.openInboxHistory\(\)/);
 
   const inboxSrc = readEts('components/InboxWorkspacePage.ets');
   assert.match(inboxSrc, /AssistantNotificationsPage/);

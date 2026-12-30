@@ -12,6 +12,9 @@ final class MeetingNetwork {
     /// Unknown, so not Wi-Fi, until the monitor's first answer: with **Hub transcription on Wi-Fi only** nothing goes
     /// before the phone knows it is on Wi-Fi.
     private(set) var kind: MeetingNetworkKind = .unknown
+    /// Whether the current path is marked constrained (Low Data Mode), observed separately by background all-day audio
+    /// uploads without altering meeting transcription's `kind`.
+    private(set) var isConstrained = false
     /// The monitor's answers as they come, on its own queue: what the Wi-Fi rule decides on, since `kind` reaches the main
     /// actor a hop later (a socket retried in between never goes on the path that just left).
     nonisolated let latest = MeetingNetworkState()
@@ -24,16 +27,18 @@ final class MeetingNetwork {
         let state = latest
         monitor.pathUpdateHandler = { @Sendable path in
             let kind = MeetingNetwork.kind(path)
-            state.set(kind)
+            let constrained = path.isConstrained
+            state.set(kind, constrained: constrained)
             Task { @MainActor in
                 if MeetingNetwork.shared.kind != kind { MeetingNetwork.shared.kind = kind }
+                if MeetingNetwork.shared.isConstrained != constrained { MeetingNetwork.shared.isConstrained = constrained }
             }
         }
         monitor.start(queue: DispatchQueue(label: "persona.meeting-network"))
     }
 
-    /// A path's kind: none without a usable path; metered on cellular or a network the system marks expensive (a phone's
-    /// hotspot); else unmetered (Wi-Fi, wired).
+    /// A path's kind: none without a usable path; metered on cellular or expensive (hotspot) networks; else unmetered
+    /// (Wi-Fi, wired).
     nonisolated static func kind(_ path: NWPath) -> MeetingNetworkKind {
         guard path.status == .satisfied else { return .none }
         if path.usesInterfaceType(.cellular) || path.isExpensive { return .metered }
@@ -48,18 +53,21 @@ final class MeetingNetwork {
 nonisolated final class MeetingNetworkState: @unchecked Sendable {
     private let lock = NSLock()
     private var current: MeetingNetworkKind = .unknown
+    private var constrained = false
     private var leftMetered: Date?
 
     var kind: MeetingNetworkKind { lock.withLock { current } }
+    var isConstrained: Bool { lock.withLock { constrained } }
 
     /// The last moment the path was on cellular or an expensive network: now while it is, nil when it wasn't since launch.
     var meteredUntil: Date? { lock.withLock { current == .metered ? Date() : leftMetered } }
 
     /// The monitor answered `kind` at `now`.
-    func set(_ kind: MeetingNetworkKind, at now: Date = Date()) {
+    func set(_ kind: MeetingNetworkKind, constrained: Bool = false, at now: Date = Date()) {
         lock.withLock {
             if current == .metered, kind != .metered { leftMetered = now }
             current = kind
+            self.constrained = constrained
         }
     }
 }
@@ -79,7 +87,7 @@ final class MeetingTranscriptionSettings {
         var saved: (APIClient) async -> Void = { _ in }
         /// The Wi-Fi rule changed: the uplink follows it at once.
         var wifiOnlyChanged: (Bool) -> Void = { _ in }
-        /// The hub's extensions (`GET /api/v1/plugins`), for the contributions that can transcribe (`choices`).
+        /// The hub's extensions (`GET /api/v1/extensions`), for the contributions that can transcribe (`choices`).
         var plugins: (APIClient) async throws -> [HubExtension] = { _ in [] }
         /// The speech service's name as read (`service`): the meeting page's privacy line names it too.
         var serviceRead: (String?) -> Void = { _ in }
@@ -155,7 +163,7 @@ final class MeetingTranscriptionSettings {
         }
         // The extension choice shows only with more than the built-in one; a list that can't be read hides it.
         guard offered, let list = try? await deps.plugins(api) else { return }
-        let next = Self.choices(list)
+        let next = Self.choices(list, selected: values?.extensionRef ?? "")
         if choices != next { choices = next }
         deps.serviceRead(service)
     }
@@ -259,11 +267,12 @@ final class MeetingTranscriptionSettings {
 
     /// The transcription contributions of the hub's extensions, the built-in one first (`""`), then the others in the
     /// order listed. The choice is shown only when there is more than the built-in one (`showsChoice`).
-    static func choices(_ extensions: [HubExtension]) -> [Choice] {
+    static func choices(_ extensions: [HubExtension], selected: String) -> [Choice] {
         var out = [Choice(ref: "", extensionName: extensions.first { $0.id == builtInExtension }?.name ?? "", contribution: "")]
-        for ext in extensions where ext.id != builtInExtension {
+        for ext in extensions {
             for cid in ext.contributes?["transcription"] ?? [] where !cid.isEmpty {
                 let ref = "\(ext.id)/\(cid)"
+                guard ext.id != builtInExtension || ext.source == "installed" || (ext.source == "builtin" && ref == selected) else { continue }
                 if !out.contains(where: { $0.ref == ref }) { out.append(Choice(ref: ref, extensionName: ext.name, contribution: cid)) }
             }
         }

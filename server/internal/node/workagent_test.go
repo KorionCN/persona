@@ -62,18 +62,12 @@ func TestWorkAgentStartTypesTheModel(t *testing.T) {
 }
 
 // pi trusts the directory the start chose for that run only, on the first start and when herdr resumes it, whatever
-// launcher runs it; cursor-agent and agy get no pi flag (#9462).
+// launcher runs it; cursor-agent and agy get no pi flag (#9462). The full command table is pinned in agentexec
+// (TestWorkAgentCommand); here one golden locks the node delegate and the resume splice.
 func TestWorkAgentCommandApprovesPiProjectFiles(t *testing.T) {
-	for _, tc := range []struct{ launcher, program, model, want string }{
-		{"pi", "pi", "", "pi --approve"},
-		{"pi", "pi", "ag-chat/cursor/grok-4.7", "pi --model ag-chat/cursor/grok-4.7 --approve"},
-		{"my-pi", "pi", "", "my-pi --approve"},
-		{"cursor", "cursor-agent", "cursor/grok-4.7", "cursor-agent --model cursor/grok-4.7 --trust"},
-		{"agy", "agy", "", "agy"},
-	} {
-		if got := workAgentCommand(tc.launcher, tc.program, tc.model, "", ""); got != tc.want {
-			t.Errorf("workAgentCommand(%q, %q, %q) = %q, want %q", tc.launcher, tc.program, tc.model, got, tc.want)
-		}
+	if got, want := workAgentCommand("pi", "pi", "ag-chat/cursor/grok-4.7", "", ""),
+		"pi --model ag-chat/cursor/grok-4.7 --approve"; got != want {
+		t.Errorf("workAgentCommand = %q, want %q", got, want)
 	}
 	if got, want := workAgentResume(piAgent, workAgentCommand("pi", "pi", "", "", ""), "/s/a.jsonl"), `pi --approve --session /s/a.jsonl`; got != want {
 		t.Errorf("resume = %q, want %q", got, want)
@@ -153,7 +147,7 @@ func TestReportedWorkAgentRejectsDuplicateRawRows(t *testing.T) {
 	first := host.Agent{Agent: cursorAgent, PaneID: "w1:p2", AgentStatus: proto.StatusIdle}
 	second := host.Agent{Agent: cursorAgent, PaneID: "w1:p2", AgentStatus: proto.StatusIdle}
 	n.mu.Lock()
-	n.hostAgents = map[string][]host.Agent{host.Herdr: {first, second}}
+	seedHostAnswer(n, host.Herdr, 1, []host.Agent{first, second}, nil)
 	n.mu.Unlock()
 	if id, ambiguous := n.reportedWorkAgent("w1:p2", cursorAgent); !ambiguous || id != "" {
 		t.Fatalf("duplicate raw rows were treated as one agent: id %q ambiguous %v", id, ambiguous)
@@ -433,6 +427,31 @@ func TestWorkAgentStartPromptsThroughHerdr(t *testing.T) {
 	}
 }
 
+// Cursor takes its effort in the concrete model id, so a start that names one neither types nor records it separately.
+func TestCursorStartRecordsNoSeparateEffort(t *testing.T) {
+	n, f, home := herdrNode(t)
+	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
+	f.reply("tab.create", map[string]any{"tab": map[string]any{"tab_id": "w1:t2"}, "root_pane": map[string]any{"pane_id": "w1:p2"}})
+	f.after(func(c herdrCall) {
+		if c.Method == "pane.send_input" && strings.Contains(c.String(), "HERDR_AGENT=cursor") {
+			f.reply("session.snapshot", snapshot(nil, nil, []any{agentOf("cursor", "", proto.StatusIdle, "w1:p2", "w1:t2", "w1", home, "cursor")}, nil))
+		}
+	})
+	s, err := n.startWorkAgent(context.Background(), n.hosts.Get(host.Herdr).(*herdrHost), home, "cursor", cursorAgent, "", "high", "", "", "w1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, ok := n.state.get(s.SessionID)
+	if !ok || st.ModelEffort != "" {
+		t.Fatalf("recorded %v, effort %q, want none", ok, st.ModelEffort)
+	}
+	for _, c := range f.trace("pane.send_input") {
+		if strings.Contains(c, "effort") {
+			t.Errorf("the start typed an effort: %s", c)
+		}
+	}
+}
+
 // A pi whose extension never lists the session is quit and keeps its tab; the first message is not typed into the pane.
 func TestPiStartWithoutExtensionQuitsAgentAndKeepsTheTab(t *testing.T) {
 	t.Run("hi in the temporary path", func(t *testing.T) {
@@ -513,9 +532,6 @@ func TestStartModeAgentTypesMatchTheNode(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			startLine := "HERDR_AGENT="
-			if kind == traexAgent {
-				startLine = "model_reasoning_effort=high"
-			}
 			f.after(func(c herdrCall) {
 				if c.Method == "pane.send_input" && strings.Contains(c.String(), startLine) {
 					cancel() // the start went through to the agent's command: that is all this asks
@@ -530,9 +546,9 @@ func TestStartModeAgentTypesMatchTheNode(t *testing.T) {
 			switch {
 			case work == none:
 				t.Fatalf("%s: in proto.WorkAgentTypes %v, in proto.NoModeAgentTypes %v: want exactly one", kind, work, none)
-			case kind == ompAgent && !refused:
+			case (kind == ompAgent || kind == traexAgent) && !refused:
 				t.Fatalf("%s with an effort: the node did not refuse it (%v)", kind, err)
-			case (work || kind == traexAgent) && (refused || !ran):
+			case work && (refused || !ran):
 				t.Fatalf("%s with an effort: the node did not start it (%v)", kind, err)
 			}
 		})

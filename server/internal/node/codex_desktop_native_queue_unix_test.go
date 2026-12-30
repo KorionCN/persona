@@ -1,4 +1,4 @@
-//go:build !windows
+//go:build !windows && (!node_shard || node_codex)
 
 package node
 
@@ -17,6 +17,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
+	"github.com/nwverse/persona/server/internal/node/codexapptest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -76,34 +79,7 @@ done
 }
 
 func fakeCodexQueueFallbackCLI(t *testing.T, home, list, add, help string, exit int, diagnostic string) string {
-	t.Helper()
-	cli := filepath.Join(t.TempDir(), "codex")
-	script := `#!/bin/sh
-if [ "$1" = queue ]; then
-  if [ "$2" = --help ]; then
-    printf 'probe\n' >> "$CODEX_HOME/help-probes"
-    printf '%s' "$CODEX_HOME" > "$CODEX_HOME/help-home"
-    printf '%s\n' ` + shellQuote(help) + `
-    exit 0
-  fi
-  printf '%s' "$CODEX_HOME" > "$CODEX_HOME/cli-home"
-  printf '%s\n' "$@" > "$CODEX_HOME/cli-args"
-  printf '%s\n' ` + shellQuote(diagnostic) + `
-  exit ` + strconv.Itoa(exit) + `
-fi
-while IFS= read -r line; do
-  printf '%s\n' "$line" >> "$CODEX_HOME/requests"
-  case "$line" in
-    *'"method":"initialize"'*) printf '%s\n' '{"id":1,"result":{}}';;
-    *'"method":"thread/queue/list"'*) printf '%s\n' ` + shellQuote(list) + `;;
-    *'"method":"thread/queue/add"'*) ` + add + `;;
-  esac
-done
-`
-	if err := os.WriteFile(cli, []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	return cli
+	return codexapptest.FallbackCLI(t, home, list, add, help, exit, diagnostic)
 }
 
 func withBundledCodexQueues(t *testing.T, paths ...string) {
@@ -273,10 +249,10 @@ func TestCodexNativeQueueDiscoveryUsesPATHAndCachesEachHome(t *testing.T) {
 		return previous(home)
 	}
 	t.Cleanup(func() { codexDesktopQueueCLI = previous })
-	pass := newCodexListPass()
+	pass := newListRound()
 	for range 2 {
 		for _, home := range homes {
-			if got := pass.desktopQueueCLI(home); got != cli || calls[home] != 1 {
+			if got := pass.codexFacts().desktopQueueCLI(home); got != cli || calls[home] != 1 {
 				t.Fatalf("PATH queue CLI=%q want=%q, discovery calls=%d", got, cli, calls[home])
 			}
 		}
@@ -437,13 +413,12 @@ func TestCodexDesktopHeldDeliveryFailureReplacesQueuedSuccess(t *testing.T) {
 			var write func(...string)
 			if timeout {
 				src.path, write = appRollout(t, turnStarted)
-				max := codexDesktopHoldMax
-				codexDesktopHoldMax = 0
-				t.Cleanup(func() { codexDesktopHoldMax = max })
+				max := codexdesktop.HoldMax
+				codexdesktop.HoldMax = 0
+				t.Cleanup(func() { codexdesktop.HoldMax = max })
 			}
 			thread := codexDesktopQueue.thread(src)
-			thread.held = []codexDesktopMessage{{text: "held", clientID: clientID}, {text: "also held", clientID: secondID}}
-			thread.waiting = true
+			thread.SeedHeld([]codexdesktop.Message{codexdesktop.NewMessage("", "held", nil, clientID, ""), codexdesktop.NewMessage("", "also held", nil, secondID, "")}, true)
 			if err := n.execution().Deliveries().Once(clientID, func() error { return nil }); err != nil {
 				t.Fatal(err)
 			}
@@ -596,7 +571,7 @@ func TestCodexDesktopNativeQueueCapabilitiesAndControls(t *testing.T) {
 	appendLines(t, path, event("task_started"))
 	id := n.registerCodex(home, appChat, path)
 	src, _ := n.codexSource(id)
-	withCodexAppModels(t, src.home, map[string]codexModelEfforts{"gpt-x": {levels: []string{"low", "high"}, def: "low"}})
+	withCodexAppModels(t, src.home, map[string]agentexec.CodexModelEfforts{"gpt-x": {Levels: []string{"low", "high"}, Def: "low"}})
 
 	if row := appChatRow(t, n); row.Capabilities.Send {
 		t.Fatal("PATH queue advertised Send for an unloaded thread")

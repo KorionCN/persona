@@ -79,24 +79,13 @@ func TestHandoffDecisionIsTheBotsOwn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b := &s.accept
-	b.mu.Lock()
-	var ask *acceptAsk
-	var caller string
-	for _, a := range b.asks {
-		if a.OutsideID == id {
-			ask = a
-		}
+	rec, err := s.accept.OutsideFor(ctx, "bot:feishu", id)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if rec := b.outside[id]; rec != nil {
-		caller = rec.Caller
-	}
-	b.mu.Unlock()
+	ask := askOf(s, rec.AskTodoID)
 	if ask == nil || ask.WhyOwner != "visible_to_others" || ask.DefaultAllowed || ask.Reversible {
 		t.Fatalf("decision: %+v", ask)
-	}
-	if caller != "bot:feishu" {
-		t.Fatalf("caller: %s", caller)
 	}
 	// Another caller's answer is not a handoff's: the module is not asked.
 	s.handoffDecided(ctx, "extension:someone", "handoff:bh_one", "Post the reply")
@@ -104,17 +93,7 @@ func TestHandoffDecisionIsTheBotsOwn(t *testing.T) {
 
 func sessionToolNames(t *testing.T, s *Service, machine, session string) []string {
 	t.Helper()
-	raw, _ := json.Marshal(map[string]any{"assistant": true, "session_id": session})
-	out, handled, err := s.NodeRequest(context.Background(), machine, "mcp.tools", raw)
-	if err != nil || !handled {
-		t.Fatal(err, handled)
-	}
-	tools, _ := out.(map[string]any)["tools"].([]proto.Tool)
-	var got []string
-	for _, tool := range tools {
-		got = append(got, tool.Name)
-	}
-	return got
+	return privacyTools(t, s, machine, session, true)
 }
 
 func botHandoffCall(session, name string) []byte {
@@ -136,12 +115,9 @@ func TestHandoffGuestDroppedWhenTheStartFails(t *testing.T) {
 		t.Fatalf("a failed start left a guest: %v %v", ok, err)
 	}
 	// No guest of the handoff kind remains.
-	b := &s.guests
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	for id, g := range b.m {
-		if g.Kind == guestKindBotHandoff {
-			t.Errorf("guest %s left behind: %+v", id, g)
+	for id, kind := range storedGuestKinds(t, s, context.Background()) {
+		if kind == guestKindBotHandoff {
+			t.Errorf("guest %s left behind", id)
 		}
 	}
 }
@@ -155,14 +131,11 @@ func TestHandoffGuestAbsentWithoutLarkModule(t *testing.T) {
 		if _, _, err := s.StartHandoffGuest(ctx, "bh_off", "answer this", ""); !errors.Is(err, larkhost.ErrNoChannel) {
 			t.Fatalf("StartHandoffGuest error = %v, want %v", err, larkhost.ErrNoChannel)
 		}
-		b := &s.guests
-		b.mu.Lock()
-		for id, g := range b.m {
-			if g.Kind == guestKindBotHandoff {
-				t.Errorf("unexpected handoff guest %s created: %+v", id, g)
+		for id, kind := range storedGuestKinds(t, s, ctx) {
+			if kind == guestKindBotHandoff {
+				t.Errorf("unexpected handoff guest %s created", id)
 			}
 		}
-		b.mu.Unlock()
 		f.mu.Lock()
 		sends := len(f.sends)
 		f.mu.Unlock()

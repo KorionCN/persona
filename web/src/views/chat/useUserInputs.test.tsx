@@ -143,6 +143,26 @@ describe("independent user-input metadata", () => {
     expect(reload).toHaveBeenCalledTimes(1);
   });
 
+  it("reloads the transcript once for a disagreement that lasts, and again for a new one", async () => {
+    // A long Antigravity turn (#36237) refreshed the index on every new input and highlight while it named another
+    // history than the chat's: each refresh reloaded the chat, which showed only its newest turn and paged back every
+    // couple of seconds.
+    const reload = vi.fn();
+    const { render, read } = mountIndex({ reload });
+    await act(async () => pending[0].resolve(answer("other")));
+    expect(reload).toHaveBeenCalledOnce();
+    for (const [i, newestInput] of ["u2", "u3", "u4"].entries()) {
+      render({ newestInput, reload });
+      await act(async () => pending[i + 1].resolve(answer("other")));
+    }
+    expect(pending).toHaveLength(4);
+    expect(reload).toHaveBeenCalledOnce();
+    expect(read().index).toBeNull();
+    render({ newestInput: "u5", reload });
+    await act(async () => pending[4].resolve(answer("another")));
+    expect(reload).toHaveBeenCalledTimes(2);
+  });
+
   it("reloads the transcript and follows up when a read discovers rewritten history", async () => {
     const originalReload = vi.fn();
     const reload = vi.fn();
@@ -309,6 +329,7 @@ describe("input previews", () => {
     return {
       render, historyChanged,
       pick: (at: number) => act(() => { void got.loadPreview(at); }),
+      pickRows: (ats: number[]) => act(() => { void got.loadPreviews(ats); }),
       preview: (at: number) => got.previewAt(at),
     };
   };
@@ -327,8 +348,8 @@ describe("input previews", () => {
     expect(preview(80)?.loading).toBe(true);
     const excerpt = { ...index.inputs[80], preview: "Earlier question", answer: "An answer" };
     await act(async () => pending[0].resolve({ history: index.history, inputs: [excerpt] }));
-    expect(preview(80)).toEqual({ loading: false, excerpt });
-    expect(preview(81)).toEqual({ loading: false, excerpt: undefined });
+    expect(preview(80)).toEqual({ loading: false, failed: false, settled: true, excerpt });
+    expect(preview(81)).toEqual({ loading: false, failed: false, settled: true, excerpt: undefined });
     pick(80);
     pick(81);
     expect(pending).toHaveLength(1);
@@ -336,12 +357,35 @@ describe("input previews", () => {
     expect(new URL(pending[1].path, "https://example.com").searchParams.getAll("preview")).toHaveLength(5);
   });
 
+  it("reads exactly a merged stretch's rows in one request, keeps them, and asks a failed one again", async () => {
+    const { pick, pickRows, preview } = setup();
+    pickRows([40, 79, 118]);
+    expect(pending).toHaveLength(1);
+    expect(new URL(pending[0].path, "https://example.com").searchParams.getAll("preview"))
+      .toEqual([40, 79, 118].map((at) => `${index.inputs[at].seq}:${index.inputs[at].id}`));
+    pickRows([40, 79, 118]);
+    expect(pending).toHaveLength(1);
+    await act(async () => pending[0].resolve(Promise.reject(new Error("offline"))));
+    expect(preview(40)).toEqual({ loading: false, failed: true, settled: false, excerpt: undefined });
+    pickRows([40, 79, 118]);
+    expect(pending).toHaveLength(2);
+    expect(preview(79)?.loading).toBe(true);
+    expect(preview(79)?.failed).toBe(false);
+    const excerpt = { ...index.inputs[79], preview: "Middle question" };
+    await act(async () => pending[1].resolve({ history: index.history, inputs: [excerpt] }));
+    expect(preview(79)).toEqual({ loading: false, failed: false, settled: true, excerpt });
+    expect(preview(40)?.settled).toBe(true);
+    pickRows([40, 79, 118]);
+    pick(79);
+    expect(pending).toHaveLength(2);
+  });
+
   it.each(["node_outdated", "unsupported", "ordinary page"])("keeps compact positions when previews return %s", async (outcome) => {
     const { pick, preview, historyChanged } = setup();
     pick(4);
     await act(async () => pending[0].resolve(outcome === "ordinary page" ? { items: [], has_more: true } :
       Promise.reject(new ApiError(409, outcome, { code: outcome }))));
-    expect(preview(4)).toEqual({ loading: false, excerpt: undefined });
+    expect(preview(4)).toEqual({ loading: false, failed: false, settled: false, excerpt: undefined });
     pick(100);
     expect(pending).toHaveLength(1);
     expect(ticks[100].ordinal).toBe(101);

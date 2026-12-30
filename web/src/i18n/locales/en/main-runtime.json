@@ -1,6 +1,5 @@
 {
   "main": "Main chat",
-  "not_started": "Main chat hasn't started yet",
   "starting": "Main chat · Starting…",
   "running": "Running",
   "proxy": "Via {name}",
@@ -10,5 +9,8 @@
   "last_location": "Last ran on {location}",
   "interactive": "{harness} (interactive)",
   "print": "{harness} (print mode)",
-  "print_note": "Interactive Claude Code did not start: {reason}"
+  "print_note": "Interactive Claude Code did not start: {reason}",
+  "direction_starting": "Direction · Starting…",
+  "direction_state": "Direction · {state}",
+  "ready": "Ready"
 }

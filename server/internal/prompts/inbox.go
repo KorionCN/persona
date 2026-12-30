@@ -25,6 +25,16 @@ type InboxItem struct {
 	AtMe, AtAll bool
 	// MomentNotice is a Moments item's notice kind: comment | reply | atInPost | atInComment; "" when not known.
 	MomentNotice string
+	// ContentCoverage classifies how much of the newest message's visible content was extracted
+	// ("full", "partial", "opaque"; empty means unspecified).
+	ContentCoverage string
+	// ContentCoverageReason gives a short machine code when ContentCoverage is partial or opaque.
+	ContentCoverageReason string
+	// AlertSeverity, AlertTicketRef, and AlertAssigned carry source-verified structured alert
+	// metadata when present on the current item.
+	AlertSeverity  string
+	AlertTicketRef string
+	AlertAssigned  bool
 }
 
 func RenderInboxItem(it InboxItem) string { return render("inbox/item", it) }
@@ -45,13 +55,17 @@ func RenderOwnerPromise(language string) string {
 
 // InboxTriage is the system prompt that sorts an item into "Needs You" / "FYI" / "Noise" (inbox/triage).
 type InboxTriage struct {
-	Owner string // "" is the Chinese "you"
-	Rules string // the user's own rules, trimmed: the item's source's (InboxThing.Rules), else inbox.rules
+	Owner   string   // manager.json's assistant.owner; "" gives no form of address
+	Aliases []string // the user's other names as saved (assistant.owner_aliases); see Names
+	Rules   string   // the user's own rules, trimmed: the item's source's (InboxThing.Rules), else inbox.rules
 	// Language is the summary's language by its own name ("English", "Japanese" written in Japanese); "" is Chinese, as before i18n.
 	Language string
 	// Context is what extensions wrote for the Inbox (contributes.prompts inbox_context; inbox/extension_context).
 	Context []ExtensionContext
 }
+
+// Names are the only names inbox/tiers takes as the user's.
+func (t InboxTriage) Names() []string { return ownerNames(t.Owner, t.Aliases) }
 
 func RenderInboxTriage(t InboxTriage) string { return render("inbox/triage", t) }
 
@@ -63,7 +77,8 @@ func RenderInboxReplyPolicyReview() string {
 
 // InboxGroup is the system prompt that relates a conversation's new messages to its events (inbox/group, #1680).
 type InboxGroup struct {
-	Owner string // "" is the Chinese "you"
+	Owner   string   // as InboxTriage's
+	Aliases []string // as InboxTriage's
 	// MetaDescription is what the connector says its events' meta is (its manifest's meta_description), trimmed.
 	MetaDescription string
 	Rules           string // the user's own rules, trimmed: the batch's source's (InboxThing.Rules), else inbox.rules
@@ -76,6 +91,9 @@ type InboxGroup struct {
 	// unsaid and the summary in Chinese, as before i18n.
 	Language string
 }
+
+// Names are the only names inbox/tiers takes as the user's.
+func (g InboxGroup) Names() []string { return ownerNames(g.Owner, g.Aliases) }
 
 func RenderInboxGroup(g InboxGroup) string { return render("inbox/group", g) }
 
@@ -185,6 +203,7 @@ type InboxDraftContext struct {
 	Projects     []InboxDraftProject // Relevant KB projects with summary and recent timeline lines
 	Tasks        []InboxDraftTask    // Relevant active or recently completed tasks (internal IDs stripped)
 	ExtraHistory string              // Earlier same-chat messages from KB beyond the connector window
+	Coordination string              // Read-only recent send/approval/binding metadata for this chat (no other-session bodies)
 	OwnerStyle   []string            // Owner's own recent messages in this chat as tone/style samples
 }
 
@@ -388,6 +407,7 @@ type InboxAgentRichContext struct {
 	Projects     []InboxAgentRichProject // relevant project updates / recent logs
 	Tasks        []InboxAgentRichTask    // active & recently completed relevant tasks (internal IDs stripped)
 	ExtraHistory string                  // bounded earlier messages from the same conversation only
+	Coordination string                  // read-only recent send/approval/binding metadata for this chat (no other-session bodies)
 }
 
 // InboxAgentRichProject is one relevant project update for the automatic Inbox AI twin.
@@ -693,10 +713,12 @@ func RenderExternalInboxTriage(language string) string {
 
 // ExternalInboxUpdate is one source update routed to its existing owner.
 type ExternalInboxUpdate struct {
-	Language string
-	Event    string
-	Summary  string
-	URL      string
+	Item           string
+	ProcessingTurn string
+	Language       string
+	Event          string
+	Summary        string
+	URL            string
 }
 
 func RenderExternalInboxUpdate(in ExternalInboxUpdate) string {

@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -22,10 +23,7 @@ func assertSentSource(t *testing.T, f *fakeHub, want *proto.MessageSource) {
 		t.Fatalf("sent source = %+v, want %+v; params %v", got, want, p)
 	}
 	if want != nil {
-		b, err := json.Marshal(p["message_source"])
-		if err != nil {
-			t.Fatal(err)
-		}
+		b := mustMarshal(p["message_source"])
 		var wire proto.MessageSource
 		if err := json.Unmarshal(b, &wire); err != nil || !reflect.DeepEqual(&wire, want) {
 			t.Fatalf("send source field = %s, want %+v: %v", b, want, err)
@@ -67,23 +65,26 @@ func TestMessageSourcesRelayQueueRestart(t *testing.T) {
 func TestMessageSourcesInternalRelayNotices(t *testing.T) {
 	f := newFakeHub().withMachine()
 	f.known["receiver"] = true
-	s := newTestService(t, f)
 	want := &proto.MessageSource{Kind: proto.SourceNotice, Title: "Persona"}
-	for _, tool := range []string{prFollowupTool, taskEndTool, relayRefusedTool, keptwatch.Tool, spawnNoticeTool, chatReplyTool, pushDeliveryFailedTool, noticeTool, askAnswerTool} {
+	for _, tool := range []string{"compact_audit", "promise_check", prFollowupTool, taskEndTool, relayRefusedTool, keptwatch.Tool, spawnNoticeTool, chatReplyTool, pushDeliveryFailedTool, noticeTool, askAnswerTool} {
 		t.Run(tool, func(t *testing.T) {
+			s := newTestService(t, f)
 			msg := relayMsg{From: "origin", FromTitle: " Example ", Tool: tool, Text: "An update from Persona", At: time.Now().UTC()}
 			if tool == noticeTool {
 				msg.FromTitle = " "
 			}
-			if got := msg.source(); !reflect.DeepEqual(got, want) {
-				t.Fatalf("source = %+v, want %+v", got, want)
-			}
-			if err := s.deliverRelay(t.Context(), "server", "receiver", msg); err != nil {
-				t.Fatal(err)
-			}
+			requireSupervisionOK(t, s.deliverRelay(t.Context(), "server", "receiver", msg))
 			assertSentSource(t, f, want)
-			if text, _ := f.lastSend(t)["text"].(string); relayWords(text) != msg.Text {
-				t.Fatalf("marked relay changed its text: %q", text)
+			text, _ := f.lastSend(t)["text"].(string)
+			failSupervisionIf(t, relayWords(text) != msg.Text || relayDeliveryText(msg, quoteWords{}) != msg.Text, "notice text changed: %q", text)
+			if tool == "compact_audit" || tool == "promise_check" {
+				s.queueRelay(tool, msg)
+				labels, ok := s.queuedRelays()
+				failSupervisionIf(t, !ok || !reflect.DeepEqual(labels[tool], []string{msg.FromTitle + "的通知"}), "labels: %v", labels)
+				failSupervisionIf(t, s.handedOver("receiver"), "notice held the receiver")
+				s.relays.mu.Lock()
+				defer s.relays.mu.Unlock()
+				failSupervisionIf(t, len(s.relays.st.Hops) != 0, "notice changed relay hops")
 			}
 		})
 	}
@@ -155,8 +156,7 @@ func TestMessageSourcesUserEntryAndFilters(t *testing.T) {
 	if _, exists := params["message_source"]; exists {
 		t.Fatal("user API preserved a forged internal source param")
 	}
-	protected := params["text"].(string)
-	if _, ok := extensionMessage(proto.Item{Role: "user", Kind: proto.KindText, Text: protected}); !ok {
+	if _, ok := conversationhistory.Message(proto.Item{Role: "user", Kind: proto.KindText, Text: params["text"].(string)}); !ok {
 		t.Fatal("a user-pasted metadata block was hidden from user-message navigation")
 	}
 	for _, it := range []proto.Item{
@@ -164,11 +164,11 @@ func TestMessageSourcesUserEntryAndFilters(t *testing.T) {
 		{Role: "user", Kind: proto.KindText, Text: "Read the result.", Source: source},
 		{Role: "user", Kind: proto.KindText, Text: "Read the result.", Source: &proto.MessageSource{Kind: "future"}},
 	} {
-		if _, ok := extensionMessage(it); ok {
+		if _, ok := conversationhistory.Message(it); ok {
 			t.Fatal("an automated source appeared as user-message navigation")
 		}
 	}
-	if _, err := s.startConversation(ctx, startParams{Text: "Read the result.", Source: source, Origin: OriginSpawned}); err != nil {
+	if _, err := s.startConversation(ctx, startParams{Text: "Read the result.", Source: source, Origin: conversationhistory.OriginSpawned}); err != nil {
 		t.Fatal(err)
 	}
 	assertSentSource(t, f, source)

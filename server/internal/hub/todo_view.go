@@ -1,7 +1,6 @@
 package hub
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -12,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/hub/todoids"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -65,50 +65,30 @@ func (h *Hub) todoViewFeatures() []string {
 	return nil
 }
 
+func (h *Hub) allManagersFeature(capabilities ...string) []string {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	managers := h.listManagers(ctx)
+	var out []string
+	for _, capability := range capabilities {
+		if !slices.ContainsFunc(managers, func(id string) bool { return h.archiveManagerHas(id, capability) != http.StatusOK }) {
+			out = append(out, capability)
+		}
+	}
+	return out
+}
+
 // todoRevisionFeatures promises the cheap merged read only when every manager has it. Otherwise the web sends no extra
 // probe at all and keeps the original full-list refresh throughout a rolling upgrade.
-func (h *Hub) todoRevisionFeatures() []string {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	for _, id := range h.listManagers(ctx) {
-		if h.archiveManagerHas(id, assistantwire.CapabilityTodoRevision) != http.StatusOK {
-			return nil
-		}
-	}
-	return []string{featureTodoRevision}
-}
-
+func (h *Hub) todoRevisionFeatures() []string { return h.allManagersFeature(featureTodoRevision) }
 func (h *Hub) todoListNotesFeatures() []string {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	for _, id := range h.listManagers(ctx) {
-		if h.archiveManagerHas(id, assistantwire.CapabilityTodoListNotes) != http.StatusOK {
-			return nil
-		}
-	}
-	return []string{assistantwire.CapabilityTodoListNotes}
+	return h.allManagersFeature(assistantwire.CapabilityTodoListNotes)
 }
-
 func (h *Hub) todoRelatedConversationFeatures() []string {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	for _, id := range h.listManagers(ctx) {
-		if h.archiveManagerHas(id, assistantwire.CapabilityTodoRelatedConversation) != http.StatusOK {
-			return nil
-		}
-	}
-	return []string{assistantwire.CapabilityTodoRelatedConversation}
+	return h.allManagersFeature(assistantwire.CapabilityTodoRelatedConversation)
 }
-
 func (h *Hub) todoDecisionLaterFeatures() []string {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	for _, id := range h.listManagers(ctx) {
-		if h.archiveManagerHas(id, assistantwire.CapabilityTodoDecisionLater) != http.StatusOK {
-			return nil
-		}
-	}
-	return []string{assistantwire.CapabilityTodoDecisionLater}
+	return h.allManagersFeature(assistantwire.CapabilityTodoDecisionLater)
 }
 
 // A manager can downgrade after hello. Pass its rejection through so the client retries the complete fleet.
@@ -133,44 +113,17 @@ func writeUnsupportedTodoNotes(w http.ResponseWriter, answers []listAnswer) bool
 // todoAsksFeatures is todo_asks while every manager whose to-dos the list merges is connected and names it, as
 // todoViewFeatures lists the view's: an answer goes to the manager that holds the to-do, and a client that answers
 // through the route before every manager has it would get 404 for the others' asks.
-func (h *Hub) todoAsksFeatures() []string {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	for _, id := range h.listManagers(ctx) {
-		if h.archiveManagerHas(id, assistantwire.CapabilityTodoAsks) != http.StatusOK {
-			return nil
-		}
-	}
-	return []string{featureTodoAsks}
-}
+func (h *Hub) todoAsksFeatures() []string { return h.allManagersFeature(featureTodoAsks) }
 
 // todoTimelineFeatures is todo_timeline while every manager whose to-dos the list merges is connected and names it, as
 // todoViewFeatures has todo_view: a hub-wide feature cannot promise a to-do's history for part of the list, so an older
 // or offline manager hides it until it is ready, and clients draw no conversation, results or recap until then.
-func (h *Hub) todoTimelineFeatures() []string {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	for _, id := range h.listManagers(ctx) {
-		if h.archiveManagerHas(id, assistantwire.CapabilityTodoTimeline) != http.StatusOK {
-			return nil
-		}
-	}
-	return []string{featureTodoTimeline}
-}
+func (h *Hub) todoTimelineFeatures() []string { return h.allManagersFeature(featureTodoTimeline) }
 
 // todoImageFeatures is todo_images only while every manager whose to-dos the list merges is connected and names it.
 // An older manager would ignore the additive images field and create an image-less to-do, so the Web offers no picker
 // in that case. It does not gate reading metadata or bytes that a capable manager already stored.
-func (h *Hub) todoImageFeatures() []string {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	for _, id := range h.listManagers(ctx) {
-		if h.archiveManagerHas(id, assistantwire.CapabilityTodoImages) != http.StatusOK {
-			return nil
-		}
-	}
-	return []string{featureTodoImages}
-}
+func (h *Hub) todoImageFeatures() []string { return h.allManagersFeature(featureTodoImages) }
 
 // todoListSums are the members of a merged to-dos list the hub adds up over its answers (mergeList, before the list's
 // validator is taken): counts, closed cursors and the optional todos_v2 boards and shared blockers.
@@ -195,7 +148,7 @@ func todoListSums(answers []listAnswer) map[string]json.RawMessage {
 		}
 	}
 	out := make(map[string]json.RawMessage)
-	if sum, ok := sumTodoCounts(counts); ok {
+	if sum, ok := todoids.Sum(counts); ok {
 		out["counts"] = sum
 	}
 	if merged, ok := mergeSharedBlockers(blockers); ok {
@@ -414,148 +367,7 @@ func todoClosedCursors(answers []listAnswer) map[string]assistantwire.TodoClosed
 }
 
 func mergeSharedBlockers(all []json.RawMessage) (json.RawMessage, bool) {
-	if len(all) == 0 {
-		return nil, false
-	}
-	var valid [][]assistantwire.TodoSharedBlocker
-	var first json.RawMessage
-	for _, raw := range all {
-		var list []assistantwire.TodoSharedBlocker
-		if json.Unmarshal(raw, &list) != nil || len(list) == 0 {
-			continue
-		}
-		if first == nil {
-			first = raw
-		}
-		valid = append(valid, list)
-	}
-	switch len(valid) {
-	case 0:
-		return nil, false
-	case 1:
-		return first, true
-	}
-	type group struct {
-		entry assistantwire.TodoSharedBlocker
-		todos map[wireids.TodoID]bool
-	}
-	groups := map[string]*group{}
-	for _, list := range valid {
-		for _, item := range list {
-			if item.Key == "" {
-				continue
-			}
-			g := groups[item.Key]
-			if g == nil {
-				g = &group{entry: item, todos: map[wireids.TodoID]bool{}}
-				groups[item.Key] = g
-			} else if item.TargetTodoID != "" && g.entry.TargetTodoID == "" {
-				g.entry = item
-			} else if (item.TargetTodoID != "") == (g.entry.TargetTodoID != "") &&
-				item.Label != "" && (g.entry.Label == "" || item.Label < g.entry.Label) {
-				g.entry.Label, g.entry.TargetStatus = item.Label, item.TargetStatus
-			}
-			for _, id := range item.TodoIds {
-				if id != "" {
-					g.todos[id] = true
-				}
-			}
-		}
-	}
-	var merged []assistantwire.TodoSharedBlocker
-	for _, g := range groups {
-		if len(g.todos) < 2 {
-			continue
-		}
-		ids := make([]wireids.TodoID, 0, len(g.todos))
-		for id := range g.todos {
-			ids = append(ids, id)
-		}
-		slices.Sort(ids)
-		g.entry.TodoIds = ids
-		g.entry.Count = len(ids)
-		merged = append(merged, g.entry)
-	}
-	if len(merged) == 0 {
-		return nil, false
-	}
-	slices.SortFunc(merged, func(a, b assistantwire.TodoSharedBlocker) int {
-		return cmp.Or(cmp.Compare(b.Count, a.Count), cmp.Compare(a.Key, b.Key))
-	})
-	b, err := json.Marshal(merged)
-	return b, err == nil
-}
-
-// sumTodoCounts adds up the counts objects of all (each answer's; anything not an object, null included, is none):
-// one as it was sent, else member by member over the raw JSON (sumMembers), so a member a newer manager adds, which this
-// hub does not know, is passed on or added up too rather than dropped. False when none is an object.
-func sumTodoCounts(all []json.RawMessage) (json.RawMessage, bool) {
-	var objs []map[string]json.RawMessage
-	var first json.RawMessage
-	for _, raw := range all {
-		var m map[string]json.RawMessage
-		if json.Unmarshal(raw, &m) != nil || m == nil {
-			continue
-		}
-		if first == nil {
-			first = raw
-		}
-		objs = append(objs, m)
-	}
-	switch len(objs) {
-	case 0:
-		return nil, false
-	case 1:
-		return first, true
-	}
-	out, err := json.Marshal(sumMembers(objs))
-	return out, err == nil
-}
-
-// sumMembers is objs added up member by member: a member that is an integer in the first object that has it is the sum
-// of the integers the objects hold there; one that is an object, those objects added up so (sections, by key); any
-// other, the first's as it is. The same objects in the same order give the same members.
-func sumMembers(objs []map[string]json.RawMessage) map[string]json.RawMessage {
-	out := map[string]json.RawMessage{}
-	for _, o := range objs {
-		for k, v := range o {
-			if _, done := out[k]; done {
-				continue
-			}
-			v = bytes.TrimSpace(v)
-			switch {
-			case len(v) > 0 && v[0] == '{':
-				var subs []map[string]json.RawMessage
-				for _, o := range objs {
-					var m map[string]json.RawMessage
-					if json.Unmarshal(o[k], &m) == nil && m != nil {
-						subs = append(subs, m)
-					}
-				}
-				if b, err := json.Marshal(sumMembers(subs)); err == nil {
-					v = b
-				}
-			default:
-				if _, isInt := jsonInteger(v); isInt {
-					var n int64
-					for _, o := range objs {
-						if i, ok := jsonInteger(o[k]); ok {
-							n += i
-						}
-					}
-					v = strconv.AppendInt(nil, n, 10)
-				}
-			}
-			out[k] = v
-		}
-	}
-	return out
-}
-
-// jsonInteger is raw as an integer, when it is one.
-func jsonInteger(raw json.RawMessage) (int64, bool) {
-	n, err := strconv.ParseInt(string(bytes.TrimSpace(raw)), 10, 64)
-	return n, err == nil
+	return todoids.MergeSharedBlockers(all)
 }
 
 // mergedMember is the top-level member name of a, one answer of a list merged under key, as the merge reads it; false
@@ -641,7 +453,7 @@ func (h *Hub) mergeTodoPlaces(w http.ResponseWriter, r *http.Request) {
 				own = append(own, stampManager(raw, id))
 				continue
 			}
-			n, _ := jsonInteger(pl["needs_you"])
+			n, _ := todoids.Integer(pl["needs_you"])
 			if i := slices.IndexFunc(fixed, func(f joined) bool { return f.id == head.ID }); i >= 0 {
 				fixed[i].needsYou += n
 				continue
@@ -662,7 +474,7 @@ func (h *Hub) mergeTodoPlaces(w http.ResponseWriter, r *http.Request) {
 		}
 		top["places"], _ = json.Marshal(append(out, own...))
 		delete(top, "counts")
-		if c, ok := sumTodoCounts(counts); ok {
+		if c, ok := todoids.Sum(counts); ok {
 			top["counts"] = c
 		}
 		writeJSON(w, top)

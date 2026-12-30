@@ -105,7 +105,7 @@ describe("selectionMenuEntries", () => {
 });
 
 describe("SelectionMenu.tsx is a renderer only", () => {
-  const source = readFileSync(join(__dirname, "SelectionMenu.tsx"), "utf8").replace(/^\s*\/\/.*$/gm, "");
+  const source = readFileSync(join(__dirname, "../shell/chat/SelectionMenu.tsx"), "utf8").replace(/^\s*\/\/.*$/gm, "");
 
   it("names no action, label or handler and adds no row", () => {
     expect(source).not.toMatch(/\bt\(/); // no copy of its own
@@ -162,7 +162,7 @@ describe("the menu CommentBar opens over the words", () => {
   it("draws exactly the rows of the bundled projection", () => {
     act(() => root.render(<CommentBar {...props} menuAt={{ x: 40, y: 40 }} />));
     expect(rows()).toEqual(expected(resolveSelectionToolbarPlacements(undefined, "regular").visible));
-    expect(rows()).toHaveLength(SELECTION_TOOLBAR_ENTRY_IDS.length + 1);
+    expect(rows()).toHaveLength(SELECTION_TOOLBAR_ENTRY_IDS.length); // all but Add images, which starts hidden, and Comment
     expect(document.querySelector("[data-comment-bar]")?.getAttribute("data-menu-open")).toBe("true");
   });
 

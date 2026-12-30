@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import Persona
+import PersonaClientInfo
 import PersonaWire
 
 /// Answers requests to access.invalid as a hub behind Cloudflare Access would (docs/operations/network.md "Behind
@@ -73,9 +74,13 @@ struct CloudflareAccessTests {
         #expect(forward.url?.scheme == "wss")
         #expect(forward.value(forHTTPHeaderField: CloudflareAccess.idHeader) == "example-id.access")
         #expect(forward.value(forHTTPHeaderField: CloudflareAccess.secretHeader) == "example-secret-value")
+        #expect(forward.value(forHTTPHeaderField: RequestClientMetadata.clientProtocolHeader) == String(RequestClientMetadata.clientProtocol))
+        #expect(forward.value(forHTTPHeaderField: RequestClientMetadata.minHubProtocolHeader) == String(RequestClientMetadata.minHubProtocol))
         let voice = VoiceEndpoint.request(APIClient(config: config), extensionID: "voice")
         #expect(voice.url?.scheme == "wss")
         #expect(voice.value(forHTTPHeaderField: CloudflareAccess.secretHeader) == "example-secret-value")
+        #expect(voice.value(forHTTPHeaderField: RequestClientMetadata.clientProtocolHeader) == String(RequestClientMetadata.clientProtocol))
+        #expect(voice.value(forHTTPHeaderField: RequestClientMetadata.minHubProtocolHeader) == String(RequestClientMetadata.minHubProtocol))
     }
 
     @Test func otherOriginsNeverGetTheToken() {

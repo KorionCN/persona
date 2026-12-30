@@ -112,7 +112,7 @@ const (
 	InboxCollect = "inbox.collect"
 	// InboxKick: {} → {}: a round soon (the triage got through a round with more to sort).
 	InboxKick = "inbox.kick"
-	// InboxConfigMethod: {} → InboxConfig.
+	// InboxConfigMethod: InboxConfigParams → InboxConfig. Both flags are optional.
 	InboxConfigMethod = "inbox.config"
 	// InboxMessagePolicy: {} → {sender_identity: true}. Preflight before using a
 	// sender override, so an older extension manager cannot silently ignore it.
@@ -126,9 +126,6 @@ const (
 	// InboxThreadPage: InboxThreadPageParams → connectorwire.ThreadPage: the newest messages of an enabled
 	// connector's thread, read-only and without media, for a follow-up that waits for a reply in a chat.
 	InboxThreadPage = "inbox.thread_page"
-	// InboxOutboundPrepare: InboxOutboundPrepareParams → InboxOutboundPrepareResult:
-	// concurrent read-only preflight across enabled connectors declaring CapOutboundSend.
-	InboxOutboundPrepare = "inbox.outbound_prepare"
 	// InboxOutboundSend: InboxOutboundSendParams → InboxOutboundSendResult:
 	// dispatch an approved outbound send to a single explicitly chosen connector and option.
 	InboxOutboundSend = "inbox.outbound_send"
@@ -260,6 +257,9 @@ type InboxThreadPageParams struct {
 // sender options across enabled CapOutboundSend connectors before showing an
 // outbound approval card or sender picker.
 type InboxOutboundPrepareParams struct {
+	// IncludeGroupBot opts message_send into the paired bot when the CLI connector is absent.
+	// Inbox replies and other callers keep their own sender sets.
+	IncludeGroupBot bool                            `json:"include_group_bot,omitempty"`
 	Connector       string                          `json:"connector,omitempty"`
 	Channel         string                          `json:"channel"`
 	Target          string                          `json:"target"`
@@ -272,10 +272,16 @@ type InboxOutboundPrepareParams struct {
 }
 
 // InboxOutboundOption is one connector-qualified, sanitized sender option
-// returned by InboxOutboundPrepare. DispatchTarget is server-internal metadata
+// returned by the local sender preparation. DispatchTarget is server-internal metadata
 // binding the option to the exact target that prepared it (either the original
 // target or a phase-2 canonical_target) and must never be trusted from clients.
 type InboxOutboundOption struct {
+	// These local preparation results never enter the client or plugin protocol.
+	// The source checked this message against the peer conversation before the approval card was built.
+	VerifiedPlainReplyTo string `json:"-"`
+
+	InlineTags        bool                            `json:"-"`
+	PlainMentions     []connectorwire.OutboundMention `json:"-"`
 	Key               proto.SenderKey                 `json:"key"`
 	Connector         string                          `json:"connector"`
 	OptionKey         string                          `json:"option_key"`
@@ -326,6 +332,8 @@ type InboxOutboundSendParams struct {
 	Mentions       []connectorwire.OutboundMention `json:"mentions,omitempty"`
 	ReplyTo        string                          `json:"reply_to,omitempty"`
 	ReplyInThread  bool                            `json:"reply_in_thread,omitempty"`
+	AccountScope   string                          `json:"account_scope,omitempty"`
+	ChatScope      connectorwire.OutboundChatScope `json:"chat_scope,omitempty"`
 }
 
 // InboxOutboundSendResult carries the single-channel delivery outcome and
@@ -430,6 +438,9 @@ type InboxSource struct {
 	// Extension: a plugin provides it (installed, or hub.json's; not a built-in one's): its new items are triaged
 	// before they enter, and without a model and a fallback they wait.
 	Extension bool `json:"extension,omitempty"`
+	// Trusted: the connector is an in-process built-in that declared the privileged inbox fields
+	// (connectorwire.TrustedInboxSource). Set by the manager only; internal bus state, never client data.
+	Trusted bool `json:"trusted,omitempty"`
 	// Migrated: it took one of the hub's own connectors over (connectorwire.MigratableConnectors): its things with extra
 	// keep the items' own blocks.
 	Migrated bool `json:"migrated,omitempty"`
@@ -585,6 +596,12 @@ type InboxMailMessage struct {
 	Text    string        `json:"text"`
 }
 
+// InboxConfigParams controls whether the read can use cached settings and whether it includes mail translation targets.
+type InboxConfigParams struct {
+	Cached    bool `json:"cached"`
+	Translate bool `json:"translate,omitempty"`
+}
+
 // InboxConfig is what the inbox goes by of the extension manager's (manager.json's inbox section, its settings, the
 // devices' mail languages it gets from the hub): asked for when it is needed, kept a few seconds.
 type InboxConfig struct {
@@ -600,6 +617,7 @@ type InboxConfig struct {
 	// Feishu extension's default (GET accounts of its messaging source), else hub.json's lark.account (#5098).
 	LarkAccount int `json:"lark_account,omitempty"`
 	// Translate are the languages some device wants mail translated into (Settings › Translation).
+	// The extension manager supplies them on request (translate: true) when Mail is available. Older peers may always supply them.
 	Translate []string `json:"translate,omitempty"`
 	// Extensions are the connectors a plugin provides (installed, or hub.json's), whether or not a round read them:
 	// their items have no fallback tier (a model sorts them, or they wait), from the manager's start on.
@@ -859,11 +877,29 @@ type InboxMute struct {
 	CreatedAt  time.Time `json:"created_at"`
 }
 
+// InboxSinceHead carries the manager's delta metadata alongside the Inbox rows.
+// A partial response identifies the exact subset supplied for catch-up.
+type InboxSinceHead struct {
+	Cursor  string            `json:"cursor"`
+	Delta   bool              `json:"delta"`
+	Partial bool              `json:"partial"`
+	Removed []json.RawMessage `json:"removed"`
+}
+
 // InboxNeedsYou is EventInboxNeedsYou's params: how many open items are in "Needs you" (status action; the ones not
 // triaged yet count), the connectors' among them, read or not: this manager's inbox part of the switchers' badges. The
 // apps' Inbox badge is not this number: it counts only the unread ones.
 type InboxNeedsYou struct {
-	Count int `json:"count"`
+	Count           int   `json:"count"`
+	Unread          *int  `json:"unread,omitempty"` // absent from older managers
+	HasOpenHandoffs *bool `json:"has_open_handoffs,omitempty"`
+}
+
+// InboxChainMessage is one message of a received batch.
+type InboxChainMessage struct {
+	Sender string     `json:"sender,omitempty"`
+	Text   string     `json:"text"`
+	At     *time.Time `json:"at,omitempty"`
 }
 
 // InboxChanged is EventInboxChanged's params: the items that changed and were stored (the extension manager tells the

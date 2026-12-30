@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -37,12 +38,6 @@ func attentionTestItems(visibleAt, silentAt time.Time) []proto.Item {
 	}
 }
 
-func attentionTestReads(f *fakeHub) int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.itemReads
-}
-
 func attentionTestRenumber(items []proto.Item) []proto.Item {
 	out := append([]proto.Item(nil), items...)
 	for i := range out {
@@ -70,11 +65,11 @@ func TestMainConversationAttentionPrecomputedOnSessionList(t *testing.T) {
 	if row.State != proto.StateIdle {
 		t.Fatalf("the cached silent classification was not applied: %s", row.State)
 	}
-	if reads := attentionTestReads(f); reads != 1 {
+	if reads := itemReads(f); reads != 1 {
 		t.Fatalf("setSessions read the transcript %d times, want once", reads)
 	}
 	s.setSessions("server", []proto.Session{row})
-	if reads := attentionTestReads(f); reads != 1 {
+	if reads := itemReads(f); reads != 1 {
 		t.Fatalf("the same revision was scanned again: %d reads", reads)
 	}
 }
@@ -95,9 +90,8 @@ func TestMainConversationWaitingCountAndExactItems(t *testing.T) {
 		{ID: "agent-permission-elsewhere", MachineID: "box", SessionID: "s1", Kind: proto.IxPermission, ToolName: "Bash"},
 	}
 	s.fleet.mu.Lock()
-	s.fleet.interactions = map[string]*pending{}
 	for _, ix := range cards {
-		s.fleet.interactions[ix.ID] = &pending{ix: ix}
+		pendCard(s, cardbooktest.Card{Ix: ix})
 	}
 	s.fleet.mu.Unlock()
 
