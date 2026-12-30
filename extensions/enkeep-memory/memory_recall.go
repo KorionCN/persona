@@ -660,7 +660,7 @@ func (a *app) scheduleRecallIndexBuild() {
 // recall index builder and returns a done channel closed when that worker exits
 // (nil if closed, if no snapshot/fallback state is available, or if the current
 // snapshot version is already stored with sidecars).
-func (a *app) triggerRecallIndexBuild(fallbackState *store.State, _ ...bool) <-chan struct{} {
+func (a *app) triggerRecallIndexBuild(fallbackState *store.State) <-chan struct{} {
 	if a == nil {
 		return nil
 	}

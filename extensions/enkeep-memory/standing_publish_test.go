@@ -1161,7 +1161,7 @@ func TestRecallBuilderExitsWhileWarmIsBlockedAndNextBuildRuns(t *testing.T) {
 	}
 
 	publishServedState(a, c, servedPublishState(6, "recall-next-build"))
-	done := a.triggerRecallIndexBuild(c.Live.Snapshot().State, true)
+	done := a.triggerRecallIndexBuild(c.Live.Snapshot().State)
 	if done == nil {
 		t.Fatal("second recall build was not scheduled")
 	}
@@ -1277,5 +1277,64 @@ func TestServedPublishNewInvalidationEntryDefaultsToImmediate(t *testing.T) {
 	}
 	if !strings.Contains(a.memCache.lastReason, "future") {
 		t.Fatalf("invalidation reason was not retained: %q", a.memCache.lastReason)
+	}
+}
+
+func TestRecallBuildsOnlyForItsOwnInputChanges(t *testing.T) {
+	a, c, _ := newServedPublishApp(t, 5)
+	seed := servedPublishState(5, "recall-capable")
+	seed.Entries["synth-garden-00"].TaskType = "garden_sow"
+	seed.Entries["synth-garden-00"].WorkflowKind = "action_flow"
+	seed.Entries["synth-garden-00"].Steps = []string{"inspect the label", "record the season"}
+	publishServedState(a, c, seed)
+	a.DrainPublish()
+	a.waitRecallIndexBuild()
+	var builds atomic.Int32
+	a.onRecallIndexBuildStart = func() { builds.Add(1) }
+	waitForRecall := func(require bool) {
+		t.Helper()
+		done := a.triggerRecallIndexBuild(nil)
+		if done == nil {
+			if require {
+				t.Fatal("recall build was not scheduled after an input change")
+			}
+			return
+		}
+		select {
+		case <-done:
+		case <-time.After(15 * time.Second):
+			t.Fatal("recall build did not finish")
+		}
+		a.waitRecallIndexBuild()
+	}
+	waitForRecall(false)
+	waitForRecall(false)
+	if done := a.triggerRecallIndexBuild(nil); done != nil {
+		_, _, gen1, _ := a.currentRecallBuildVersion()
+		_, _, gen2, _ := a.currentRecallBuildVersion()
+		a.memCacheMu.RLock()
+		storedGen, storedSnap, storedDelta := a.recallIndexBuildGen, a.recallIndexSnapSeq, a.recallIndexDeltaGen
+		a.memCacheMu.RUnlock()
+		snap, delta, _, _ := a.currentRecallBuildVersion()
+		t.Fatalf("unchanged recall inputs scheduled another build: snap=%d/%d delta=%d/%d input=%d,%d stored=%d",
+			snap, storedSnap, delta, storedDelta, gen1, gen2, storedGen)
+	}
+	builds.Store(0)
+	for i := 0; i < 3; i++ {
+		publishServedState(a, c, servedPublishState(6+i, fmt.Sprintf("recall-input-%d", i)))
+		waitForRecall(true)
+	}
+	if got := builds.Load(); got != 3 {
+		t.Fatalf("recall builds after three input changes = %d, want 3", got)
+	}
+	a.servedChanged(false, "wire_places")
+	a.scheduleRecallIndexBuild()
+	for i := 0; i < 5; i++ {
+		a.scheduleRecallIndexBuild()
+	}
+	a.waitRecallIndexBuild()
+	time.Sleep(50 * time.Millisecond)
+	if got := builds.Load(); got != 3 {
+		t.Fatalf("unrelated refresh or repeated scheduling rebuilt the recall index: %d", got)
 	}
 }

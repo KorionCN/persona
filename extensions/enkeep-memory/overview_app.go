@@ -357,8 +357,7 @@ func (a *app) runPublishRefreshWithMode(st *store.State, startupInitial bool, st
 	if a.isClosed() {
 		return
 	}
-	// Warm the pool after the recall index and carrier snapshots are ready, before the first real read.
-	a.triggerRecallIndexBuild(st, true)
+	a.triggerRecallIndexBuild(st)
 }
 
 func (a *app) reloadOverviewChanged() bool {
