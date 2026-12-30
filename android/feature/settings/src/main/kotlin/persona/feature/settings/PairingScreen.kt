@@ -432,18 +432,9 @@ fun PairingScreen(
                 val request = requireNotNull(confirmedRequest)
                 pairingInstructions(R.string.settings_pairing_confirm_body)
                 pairingDetails(request, resources)
-                if (request.relayInvite == null) item {
-                    JTextButton(stringResource(R.string.settings_access_title), { accessOpen = !accessOpen }, Modifier.padding(top = Tokens.Space.s))
+                if (request.relayInvite == null) pairingAccessOptions(paired, accessOpen, { accessOpen = !accessOpen }) {
+                    HubAccessFields(accessId, { accessId = it }, accessSecret, { accessSecret = it })
                 }
-                if (accessOpen) item {
-                    JCard {
-                        Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.m)) {
-                            HubAccessFields(accessId, { accessId = it }, accessSecret, { accessSecret = it })
-                            SettingsCaption(stringResource(R.string.settings_access_pairing_caption))
-                        }
-                    }
-                }
-                if (paired && request.relayInvite == null) item { JNotice(stringResource(R.string.settings_pairing_replace_body), title = stringResource(R.string.settings_pairing_replace_title), status = Status.NeedsYou) }
                 item {
                     PairingActions {
                         JButton(stringResource(R.string.settings_pairing_confirm), {
@@ -605,6 +596,29 @@ private fun LazyListScope.pairingInstructions(@StringRes description: Int) {
     item("instructions") {
         Text(stringResource(description), modifier = Modifier.padding(vertical = Tokens.Space.l),
             style = PersonaTheme.type.body, color = PersonaTheme.palette.ink2)
+    }
+}
+
+private fun LazyListScope.pairingAccessOptions(
+    paired: Boolean,
+    expanded: Boolean,
+    toggle: () -> Unit,
+    fields: @Composable () -> Unit,
+) {
+    item {
+        JTextButton(stringResource(R.string.settings_access_title), toggle, Modifier.padding(top = Tokens.Space.s))
+    }
+    if (expanded) item {
+        JCard {
+            Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.m)) {
+                fields()
+                SettingsCaption(stringResource(R.string.settings_access_pairing_caption))
+            }
+        }
+    }
+    if (paired) item {
+        JNotice(stringResource(R.string.settings_pairing_replace_body),
+            title = stringResource(R.string.settings_pairing_replace_title), status = Status.NeedsYou)
     }
 }
 
