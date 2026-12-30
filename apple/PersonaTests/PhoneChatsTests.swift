@@ -1992,6 +1992,149 @@ import Testing
         #expect(model.registry == original)
     }
 
+    @Test(arguments: ["", "team"], [false, true])
+    func flushDuringPendingEmptyAccountRestorePersistsFirstDraftWithoutLosingPriorOrPeer(group: String, hadExistingTarget: Bool) async throws {
+        let suite = "phone-pending-flush-" + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let folder = FileManager.default.temporaryDirectory.appending(path: suite, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        let peerGroup = group.isEmpty ? "team" : ""
+        let row = try agentSession("ordinary", group: group)
+        let peer = try agentSession("ordinary", group: peerGroup)
+        let quoteA = ContextRef(kind: "quote", title: "A", url: "", text: "body-a", msg: "msg-a")
+        let noteA = MessageComment(quoted: "line-a", note: "note-a")
+        let quoteB = ContextRef(kind: "quote", title: "B", url: "", text: "body-b", msg: "msg-b")
+        let noteB = MessageComment(quoted: "line-b", note: "note-b")
+
+        let model = try twoGroupPhone(folder: folder, defaults: defaults, primaryGroup: group)
+        model.setDraft("account-a-draft", for: row.key)
+        model.setComposerContexts([quoteA], for: row.key)
+        model.setComposerComments([noteA], for: row.key)
+        model.setDraft("peer-untouched", for: peer.key)
+        model.flushDraftCaches()
+        await CacheWrites.drain()
+
+        if hadExistingTarget {
+            // Control: B already had a prior stash before A -> B.
+            replacePrimaryPairing(model, group: group, token: "sample-b-fresh")
+            await model.phoneChats.replacement?.value
+            await CacheWrites.drain()
+            model.setDraft("older-b-draft", for: row.key)
+            model.flushDraftCaches()
+            await CacheWrites.drain()
+            replacePrimaryPairing(model, group: group, token: "sample-a")
+            await model.phoneChats.replacement?.value
+            await CacheWrites.drain()
+        }
+
+        // Hold CacheWrites via a bounded gate while switching A -> B so B's restore lookup is genuinely pending.
+        let gate = DispatchSemaphore(value: 0)
+        var savedRegistry: HubRegistry?
+        model.saveRegistryForTests = { saved in
+            savedRegistry = saved
+            CacheWrites.enqueue { _ = gate.wait(timeout: .now() + 4) }
+        }
+        defer { gate.signal() }
+
+        var next = model.registry
+        if let idx = next.hubs.firstIndex(where: { $0.group == group }) {
+            next.hubs[idx].config.token = "sample-b-fresh"
+            next.hubs[idx].tradedPairing = nil
+        }
+        try await model.preparePhonePairingHandoff(from: model.registry, to: next)
+        model.registry = next
+        model.saveRegistry(next)
+        model.buildLinks()
+
+        #expect(model.phoneChats.hasPendingReplacement(in: group))
+        // Edit B's first draft/quote/comment and simulate backgrounding BEFORE B's restore finishes.
+        model.setDraft("b-first-draft", for: row.key)
+        model.setComposerContexts([quoteB], for: row.key)
+        model.setComposerComments([noteB], for: row.key)
+        model.flushDraftCaches()
+
+        // Now allow B's restore lookup and persistence to finish cleanly (zero faults, no early exit).
+        gate.signal()
+        await model.phoneChats.replacement?.value
+        await CacheWrites.drain()
+
+        // Cold relaunch on the saved registry and same folder must retain B's first draft/quote/comment and peer.
+        let reopenDefaults = try #require(UserDefaults(suiteName: suite + "-reopen"))
+        defer { reopenDefaults.removePersistentDomain(forName: suite + "-reopen") }
+        reopenDefaults.set(true, forKey: PhoneChatResume.setting)
+        reopenDefaults.set(group, forKey: AppModel.hubGroupKey)
+
+        let persisted = try #require(savedRegistry)
+        let cold = AppModel(stateFolder: folder, readHubRegistry: { .registry(persisted) },
+                            hubSelectionDefaults: reopenDefaults, homeDefaults: reopenDefaults,
+                            deferBootDraftsLoad: true)
+        cold.saveRegistryForTests = { _ in }
+        cold.loadComposerDraftsAsync()
+        await CacheWrites.drain()
+        for _ in 0..<200 where !cold.bootDraftsLoaded { try await Task.sleep(for: .milliseconds(5)) }
+
+        #expect(cold.draftState(row.key).text == "b-first-draft")
+        #expect(cold.composerContexts[row.key]?.first?.msg == "msg-b")
+        #expect(cold.composerComments[row.key]?.first?.note == "note-b")
+        #expect(cold.draftState(peer.key).text == "peer-untouched")
+
+        // Switching back to A still recovers A's original inputs intact.
+        replacePrimaryPairing(cold, group: group, token: "sample-a")
+        await cold.phoneChats.replacement?.value
+        await CacheWrites.drain()
+        #expect(cold.draftState(row.key).text == "account-a-draft")
+        #expect(cold.composerContexts[row.key]?.first?.msg == "msg-a")
+        #expect(cold.composerComments[row.key]?.first?.note == "note-a")
+        #expect(cold.draftState(peer.key).text == "peer-untouched")
+    }
+
+    @Test func asyncColdSnapshotArrivalCompletesPendingAgentResumeAndPreservesExplicitOpen() async throws {
+        let suite = "phone-async-snap-" + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let folder = FileManager.default.temporaryDirectory.appending(path: suite, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        let first = try agentSession("first-agent", group: "")
+        let second = try agentSession("second-agent", group: "")
+
+        // Seed first-agent as the saved last Agent, then cold-start before disk snapshot lands.
+        let seeder = try twoGroupPhone(folder: folder, defaults: defaults, primaryGroup: "")
+        seeder.applySessions([first.machineRef: [first, second]])
+        seeder.open(first.key)
+        let seedReq = try #require(seeder.phoneAgentRequest)
+        #expect(seeder.phoneChats.agents.take(seedReq, in: seeder) != nil)
+        #expect(seeder.phoneChats.agents.selected == first.key)
+
+        // Case 1: Enter Agents BEFORE async snapshot arrives -> pending -> snapshot arrives -> resumes first-agent.
+        let cold = try twoGroupPhone(folder: folder, defaults: defaults, primaryGroup: "")
+        cold.selectHomeTab(.chats)
+        #expect(cold.phoneChats.agents.selected == nil && cold.phoneChats.agents.pending != nil)
+        var restored = SnapshotStore.Restored()
+        restored.sessions = [first, second]
+        restored.restoredAny = true
+        cold.applyRestoredSnapshot(restored)
+        #expect(cold.phoneChats.agents.selected == first.key)
+        #expect(cold.phoneChats.agents.pending == nil)
+
+        // Case 2: Explicitly open second-agent BEFORE async snapshot arrives -> snapshot lands -> persists second-agent.
+        let coldExplicit = try twoGroupPhone(folder: folder, defaults: defaults, primaryGroup: "")
+        coldExplicit.open(second.key)
+        let req2 = try #require(coldExplicit.phoneAgentRequest)
+        #expect(coldExplicit.phoneChats.agents.take(req2, in: coldExplicit) != nil)
+        #expect(coldExplicit.phoneChats.agents.selected == second.key)
+        coldExplicit.applyRestoredSnapshot(restored)
+        #expect(coldExplicit.phoneChats.agents.selected == second.key)
+
+        // Re-entering Agents on a fresh launch resumes second-agent (not stale first-agent).
+        let verify = try twoGroupPhone(folder: folder, defaults: defaults, primaryGroup: "")
+        verify.applySessions([first.machineRef: [first, second]])
+        verify.selectHomeTab(.chats)
+        #expect(verify.phoneChats.agents.selected == second.key)
+    }
+
     @Test func untouchedDeviceDoesNotInterceptPairingDrafts() async throws {
         let suite = "phone-untouched-" + UUID().uuidString
         let defaults = try #require(UserDefaults(suiteName: suite))

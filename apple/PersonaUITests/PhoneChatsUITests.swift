@@ -8,8 +8,9 @@ import XCTest
     private let main = "server/b2e4d6f8-0000-4000-8000-000000000001"
     private let agent = "macbook/a1f3c2d4-0000-4000-8000-000000000001"
 
-    // Only cases that measure the resting field or check the full Assistant title and menu request this appearance.
+    // Explicit appearance overrides for tests verifying floating-capsule vs full-bar chrome regardless of default.
     private let fullBars = ["-chat.compactFloatingChrome", "NO"]
+    private let floatingBars = ["-chat.compactFloatingChrome", "YES"]
 
     private func launch(_ extra: [String] = [], phoneChats: Bool = true) throws {
         continueAfterFailure = false
@@ -208,11 +209,13 @@ import XCTest
     }
 
     func testCompactAgentBarsFollowAppearanceExceptForTheTrialHeader() throws {
+        // Cover default (unset, currently false), explicit YES, and explicit NO for both regular and trial roots.
+        let modes: [(args: [String], floating: Bool)] = [([], false), (floatingBars, true), (fullBars, false)]
         for trial in [false, true] {
-            for floating in [true, false] {
-                let appearance = floating ? [] : fullBars
+            for mode in modes {
+                let floating = mode.floating
                 let regular = trial ? [] : ["-tab", "dev", "-holdChromeOpen", "YES"]
-                try launch(["-openSession", agent] + regular + appearance, phoneChats: trial)
+                try launch(["-openSession", agent] + regular + mode.args, phoneChats: trial)
                 let exact = app.staticTexts.matching(identifier: "chat.scrollState")
                     .matching(NSPredicate(format: "label CONTAINS %@", "key=" + agent)).firstMatch
                 XCTAssertTrue(exact.waitForExistence(timeout: 20))
@@ -233,7 +236,7 @@ import XCTest
 
     /// Use MOCK_LONG_HISTORY=1 so the Agent can scroll away from the newest reply, even on a tall phone.
     func testAgentHistoryStaysPutWhenTheEmptyComposerFolds() throws {
-        try launch(["-openSession", agent, "-probes", "YES"])
+        try launch(["-openSession", agent, "-probes", "YES"] + floatingBars)
         let history = item("phone-agent-history"), title = item("chat.title")
         XCTAssertTrue(history.waitForExistence(timeout: 20) && app.waitAgentsDrawn(true), app.shellTrace)
         let state = item("chat.scrollState")

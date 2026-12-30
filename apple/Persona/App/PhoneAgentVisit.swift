@@ -261,7 +261,9 @@ import PersonaWire
             restore(saved, in: model)
             return
         }
-        guard let key = selected, let scope, let row = model.latest(key), scope == model.phoneChats.scope else { return }
+        guard let key = selected, let scope, let row = model.latest(key),
+              scope == model.phoneChatScope,
+              model.phoneChats.scope == nil || scope == model.phoneChats.scope else { return }
         let place = Place(row)
         guard accepts(row, in: model), !restoring || place == saved else {
             if restoring { forget(key) }

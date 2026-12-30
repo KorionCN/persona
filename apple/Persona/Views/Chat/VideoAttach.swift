@@ -440,8 +440,17 @@ final class VideoAttachments {
                 Task { @MainActor in self.update(id) { $0.sent = max($0.sent, sent) } }
             }
             try Task.checkCancellation()
-            guard alive() else { items.removeAll { $0.id == id }; return }
-            AttachedVideos.keep(fitted, machine, out.path) // plays at once from the sent message
+            guard alive(), items.contains(where: { $0.id == id }) else { items.removeAll { $0.id == id }; return }
+            let kept = await Task.detached(priority: .userInitiated) {
+                AttachedVideos.keep(fitted, machine, out.path) // plays at once from the sent message
+            }.value
+            if Task.isCancelled || !alive() || !items.contains(where: { $0.id == id }) {
+                items.removeAll { $0.id == id }
+                if let keptDir = kept?.deletingLastPathComponent() {
+                    Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: keptDir) }
+                }
+                return
+            }
             Haptics.tap()
             update(id) {
                 $0.step = .ready

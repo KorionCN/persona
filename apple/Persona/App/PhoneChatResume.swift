@@ -115,6 +115,8 @@ import UIKit
         var drafts: Set<SessionKey> = []
         var contexts: Set<SessionKey> = []
         var comments: Set<SessionKey> = []
+
+        var isEmpty: Bool { drafts.isEmpty && contexts.isEmpty && comments.isEmpty }
     }
 
     private struct PendingReplacement {
@@ -286,7 +288,10 @@ import UIKit
 
     /// Writes a versioned single-file snapshot for each active non-pending `(group, account)` first,
     /// then updates the three generic files with matching revisions, and deletes the staging snapshot
-    /// only after all three generic files succeed. Called on `CacheWrites` only.
+    /// only after all three generic files succeed.
+    /// Groups whose single-file staging write fails are added to `preserveGroups` so their previous
+    /// complete generic records on disk stay intact instead of exposing a half-written new revision.
+    /// Called on `CacheWrites` only.
     @discardableResult
     nonisolated static func commitActiveComposerSnapshotsNow(
         drafts: [SessionKey: String],
@@ -307,6 +312,8 @@ import UIKit
 
         var revisions: [String: UInt64] = [:]
         var staged: [(group: String, account: String, file: String)] = []
+        var preserve = pendingGroups
+        var allStaged = true
 
         for (group, account) in owners where !pendingGroups.contains(group) {
             let groupDrafts = drafts.filter { $0.key.group == group && !$0.value.isEmpty }
@@ -328,7 +335,7 @@ import UIKit
                 && !diskContexts.contains { $0.key.group == group && $0.owner == nil }
                 && !diskComments.contains { $0.key.group == group && $0.owner == nil }
             if unchanged {
-                revisions[group] = resolved.maxRevision
+                preserve.insert(group)
                 continue
             }
 
@@ -337,28 +344,37 @@ import UIKit
                 existingStash: existingStash,
                 diskDrafts: diskDrafts, diskContexts: diskContexts, diskComments: diskComments
             )
-            revisions[group] = rev
             let file = inputsName(group: group, account: account)
             let snapshot = SavedInputs(drafts: groupDrafts, contexts: groupContexts, comments: groupComments, revision: rev)
             if StateCache.saveNow(file, snapshot, in: folder) {
                 stripGroupFromLegacy(group, account: account, in: folder)
+                revisions[group] = rev
                 staged.append((group: group, account: account, file: file))
+            } else {
+                // Staging failed: keep this group's previous complete generic records untouched on disk
+                // rather than exposing a partial new revision across the three generic files.
+                allStaged = false
+                preserve.insert(group)
             }
+        }
+
+        if staged.isEmpty {
+            return allStaged
         }
 
         let wrote = AppModel.saveDraftsNow(
                 drafts, owners: owners, revisions: revisions,
-                preserveForeignOwners: true, preserveGroups: pendingGroups,
+                preserveForeignOwners: true, preserveGroups: preserve,
                 existingRecords: diskDrafts, in: folder
             )
             && AppModel.saveContextsNow(
                 contexts, owners: owners, revisions: revisions,
-                preserveForeignOwners: true, preserveGroups: pendingGroups,
+                preserveForeignOwners: true, preserveGroups: preserve,
                 existingRecords: diskContexts, in: folder
             )
             && AppModel.saveCommentsNow(
                 comments, owners: owners, revisions: revisions,
-                preserveForeignOwners: true, preserveGroups: pendingGroups,
+                preserveForeignOwners: true, preserveGroups: preserve,
                 existingRecords: diskComments, in: folder
             )
         if wrote {
@@ -367,7 +383,7 @@ import UIKit
                 stripGroupFromLegacy(item.group, account: item.account, in: folder)
             }
         }
-        return wrote
+        return allStaged && wrote
     }
 
     /// Single ordered on-disk reconciliation rule for persisted generic composer files (`drafts`,
@@ -654,16 +670,8 @@ import UIKit
         let prepared = preparedList
 
         // Phase 2: enqueue outgoing stashes/removals on the serial `CacheWrites` queue, then flush generic files once.
-        let remainingDrafts = model.draftStorage
-        let remainingContexts = model.composerContexts
-        let remainingComments = model.composerComments
         let currentOwners = model.persistedComposerOwners
         let legacyOwners = model.pendingLegacyInputOwners
-        let bootLoaded = model.bootDraftsLoaded
-        let bootCleared = model.bootClearedGroups
-        let bootTouchedDrafts = model.bootDraftsTouched
-        let bootTouchedContexts = model.bootContextsTouched
-        let bootTouchedComments = model.bootCommentsTouched
         let changedGroups = Set(prepared.map(\.group))
         let otherPendingGroups = Set(replacements.keys).subtracting(changedGroups)
 
@@ -774,58 +782,22 @@ import UIKit
             }
 
             // Write generic files once after all changed groups are separated.
-            var outDrafts = remainingDrafts
-            var outContexts = remainingContexts
-            var outComments = remainingComments
-            var outRevisions: [String: UInt64] = [:]
-            for (group, account) in currentOwners where !changedGroups.contains(group) && !otherPendingGroups.contains(group) {
-                let st = Self.loadSavedInputs(group: group, account: account, in: folder)
-                let res = Self.resolveOwnerSnapshot(
-                    group: group, account: account,
-                    genericDrafts: diskDrafts, genericContexts: diskContexts, genericComments: diskComments,
-                    stash: st
-                )
-                outRevisions[group] = max(res.maxRevision, 1)
-            }
-            if !bootLoaded {
-                let untouchedDisk = Self.reconcileDiskInputs(
-                    drafts: diskDrafts, contexts: diskContexts, comments: diskComments,
-                    currentAccounts: currentOwners,
-                    legacyOwners: legacyOwners,
-                    skipQuarantineGroups: changedGroups,
-                    skipRestoreGroups: changedGroups,
-                    rewriteGenericFiles: false,
-                    in: folder
-                )
-                for (g, r) in untouchedDisk.revisions where !changedGroups.contains(g) && !otherPendingGroups.contains(g) {
-                    outRevisions[g] = max(outRevisions[g] ?? 0, r)
-                }
-                for (k, v) in untouchedDisk.drafts
-                where !bootCleared.contains(k.group) && !changedGroups.contains(k.group) && !bootTouchedDrafts.contains(k) && outDrafts[k] == nil && !v.isEmpty {
-                    outDrafts[k] = v
-                }
-                for (k, v) in untouchedDisk.contexts
-                where !bootCleared.contains(k.group) && !changedGroups.contains(k.group) && !bootTouchedContexts.contains(k) && outContexts[k] == nil && !v.isEmpty {
-                    outContexts[k] = v
-                }
-                for (k, v) in untouchedDisk.comments
-                where !bootCleared.contains(k.group) && !changedGroups.contains(k.group) && !bootTouchedComments.contains(k) && outComments[k] == nil && !v.isEmpty {
-                    outComments[k] = v
-                }
-            }
+            // Preserve every unchanged group's existing disk records as-is so another group's still-debounced
+            // in-memory edits are never piggybacked onto the generic files under an old revision without a full snapshot.
+            let unchangedGroups = Set(currentOwners.keys).subtracting(changedGroups).union(otherPendingGroups)
             let wrote = AppModel.saveDraftsNow(
-                    outDrafts, owners: currentOwners, revisions: outRevisions,
-                    preserving: failedDrafts, preserveGroups: otherPendingGroups,
+                    [:], owners: currentOwners, revisions: [:],
+                    preserving: failedDrafts, preserveGroups: unchangedGroups,
                     existingRecords: diskDrafts, in: folder
                 )
                 && AppModel.saveContextsNow(
-                    outContexts, owners: currentOwners, revisions: outRevisions,
-                    preserving: failedContexts, preserveGroups: otherPendingGroups,
+                    [:], owners: currentOwners, revisions: [:],
+                    preserving: failedContexts, preserveGroups: unchangedGroups,
                     existingRecords: diskContexts, in: folder
                 )
                 && AppModel.saveCommentsNow(
-                    outComments, owners: currentOwners, revisions: outRevisions,
-                    preserving: failedComments, preserveGroups: otherPendingGroups,
+                    [:], owners: currentOwners, revisions: [:],
+                    preserving: failedComments, preserveGroups: unchangedGroups,
                     existingRecords: diskComments, in: folder
                 )
             if wrote {
@@ -867,75 +839,65 @@ import UIKit
                 }
                 guard let self, !Task.isCancelled, self.replacements[group]?.id == id else { return }
                 let edited = self.replacements.removeValue(forKey: group)?.edited ?? EditedInputs()
-                guard let model, let inputs, model.phoneAccount(in: group) == nextAccount else { return }
-                if !inputs.isEmpty {
+                guard let model, model.phoneAccount(in: group) == nextAccount else { return }
+                // Even when the incoming account had no prior saved inputs on disk (`inputs == nil`),
+                // edits or explicit clears made during the pending restore window must still be committed
+                // because any debounced save/flush fired while pending skipped this group.
+                guard inputs != nil || !edited.isEmpty else { return }
+                if let inputs, !inputs.isEmpty {
                     model.restorePhoneInputs(inputs, group: group, excluding: edited)
                 }
-                let persistedDrafts = model.draftStorage
-                let persistedContexts = model.composerContexts
-                let persistedComments = model.composerComments
+                let persistedDrafts = model.draftStorage.filter { $0.key.group == group && !$0.value.isEmpty }
+                let persistedContexts = model.composerContexts.filter { $0.key.group == group && !$0.value.isEmpty }
+                let persistedComments = model.composerComments.filter { $0.key.group == group && !$0.value.isEmpty }
                 let owners = model.persistedComposerOwners
                 let bootLoadedNow = model.bootDraftsLoaded
-                let otherPending = self.pendingReplacementGroups
+                let preserveOtherGroups = Set(owners.keys).subtracting([group])
                 CacheWrites.enqueue {
                     // Atomically publish the post-restore state for `(group, nextAccount)` under a strictly
                     // higher revision: write the complete merged snapshot to `target` FIRST (including explicit
                     // empty maps when the user cleared all fields during the pending window), then rewrite the
-                    // three generic files with that revision, and remove `target` only after all three succeed.
-                    // Any crash at cut 0/1/2/3 sees a single coherent versioned snapshot — never spliced fields
-                    // and never resurrected explicit deletes.
+                    // three generic files with that revision (preserving all other groups' existing disk records),
+                    // and remove `target` only after all three succeed.
                     let diskD = AppModel.savedDraftRecords(in: folder)
                     let diskC = AppModel.savedContextRecords(in: folder)
                     let diskM = AppModel.savedCommentRecords(in: folder)
                     let existingStash = Self.loadSavedInputs(group: group, account: nextAccount, in: folder)
-                    let groupDrafts = persistedDrafts.filter { $0.key.group == group && !$0.value.isEmpty }
-                    let groupContexts = persistedContexts.filter { $0.key.group == group && !$0.value.isEmpty }
-                    let groupComments = persistedComments.filter { $0.key.group == group && !$0.value.isEmpty }
                     let nextRev = Self.nextRevision(
                         group: group, account: nextAccount,
                         existingStash: existingStash,
                         diskDrafts: diskD, diskContexts: diskC, diskComments: diskM
                     )
                     let mergedSnapshot = SavedInputs(
-                        drafts: groupDrafts, contexts: groupContexts, comments: groupComments, revision: nextRev
+                        drafts: persistedDrafts, contexts: persistedContexts, comments: persistedComments, revision: nextRev
                     )
                     let stagedOK = StateCache.saveNow(target, mergedSnapshot, in: folder)
-                    if stagedOK {
-                        Self.stripGroupFromLegacy(group, account: nextAccount, in: folder)
+                    guard stagedOK else {
+                        // Do not write partial new-revision generic records if the single-file staging snapshot failed.
+                        return
                     }
+                    Self.stripGroupFromLegacy(group, account: nextAccount, in: folder)
 
                     guard bootLoadedNow else {
                         // While boot drafts are still loading for other groups, keep the authoritative merged
-                        // snapshot in `target` (never rewrite generic files with partial other-group state and
-                        // never delete the sole durable copy).
+                        // snapshot in `target` (never delete the sole durable copy).
                         return
-                    }
-
-                    var revisions: [String: UInt64] = [group: nextRev]
-                    for (g, acc) in owners where g != group && !otherPending.contains(g) {
-                        let st = Self.loadSavedInputs(group: g, account: acc, in: folder)
-                        let res = Self.resolveOwnerSnapshot(
-                            group: g, account: acc,
-                            genericDrafts: diskD, genericContexts: diskC, genericComments: diskM,
-                            stash: st
-                        )
-                        revisions[g] = max(res.maxRevision, 1)
                     }
 
                     let preserveForeign = !owners.isEmpty
                     let wrote = AppModel.saveDraftsNow(
-                            persistedDrafts, owners: owners, revisions: revisions,
-                            preserveForeignOwners: preserveForeign, preserveGroups: otherPending,
+                            persistedDrafts, owners: owners, revisions: [group: nextRev],
+                            preserveForeignOwners: preserveForeign, preserveGroups: preserveOtherGroups,
                             existingRecords: diskD, in: folder
                         )
                         && AppModel.saveContextsNow(
-                            persistedContexts, owners: owners, revisions: revisions,
-                            preserveForeignOwners: preserveForeign, preserveGroups: otherPending,
+                            persistedContexts, owners: owners, revisions: [group: nextRev],
+                            preserveForeignOwners: preserveForeign, preserveGroups: preserveOtherGroups,
                             existingRecords: diskC, in: folder
                         )
                         && AppModel.saveCommentsNow(
-                            persistedComments, owners: owners, revisions: revisions,
-                            preserveForeignOwners: preserveForeign, preserveGroups: otherPending,
+                            persistedComments, owners: owners, revisions: [group: nextRev],
+                            preserveForeignOwners: preserveForeign, preserveGroups: preserveOtherGroups,
                             existingRecords: diskM, in: folder
                         )
                     guard wrote else { return }
