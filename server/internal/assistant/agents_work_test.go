@@ -55,6 +55,7 @@ func TestTriageRules(t *testing.T) {
 // the error, which the node reported with Codex's kind.
 func codexFailedTurn(id, errText, kind string) proto.Session {
 	c := stopped(id, "我先跑一下测试")
+	c.StartedByPersona = true
 	c.Agent, c.TurnError, c.TurnErrorKind = "codex", errText, kind
 	return c
 }
@@ -1177,9 +1178,7 @@ func TestModelRouteCustomAnswerHandsOffToSupervisor(t *testing.T) {
 	if !ok || !stored.Work.Deferred {
 		t.Fatalf("expected deferred work entry after handoff, got ok=%v work=%+v", ok, stored.Work)
 	}
-	s.supervise.mu.Lock()
-	g, pending := s.supervise.pending[todo.ID+"|"+sigIdle]
-	s.supervise.mu.Unlock()
+	g, pending := pendingSuperviseSignal(s, todo.ID, sigIdle)
 	if !pending || !g.Handoff || !strings.Contains(g.Detail, "Switch to Gemini 4") {
 		t.Fatalf("supervisor signal missing replacement instruction: pending=%v signal=%+v", pending, g)
 	}
@@ -1216,9 +1215,7 @@ func TestModelRouteReanswerHandsOffToSupervisor(t *testing.T) {
 	if !strings.Contains(f.eventTypes(), "interaction_reanswered") {
 		t.Fatalf("missing interaction_reanswered event: %s", f.eventTypes())
 	}
-	s.supervise.mu.Lock()
-	g, pending := s.supervise.pending[todo.ID+"|"+sigIdle]
-	s.supervise.mu.Unlock()
+	g, pending := pendingSuperviseSignal(s, todo.ID, sigIdle)
 	if !pending || !g.Handoff || !strings.Contains(g.Detail, "Switch to Gemini 4") {
 		t.Fatalf("supervisor signal missing reanswer handoff: pending=%v signal=%+v", pending, g)
 	}

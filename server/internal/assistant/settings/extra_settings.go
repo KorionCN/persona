@@ -43,6 +43,7 @@ const (
 	RuleSuggestionsEnabledKey         = "assistant.rule_suggestions_enabled"
 	SupervisionDigestEnabledKey       = "assistant.supervision_digest_enabled"
 	SupervisionDirectionDenoiseKey    = "assistant.supervision_direction_denoise"
+	DirectionDecisionsWaitKey         = "assistant.direction_decisions_wait"
 	SpendingCapSettingToolKey         = "assistant.spending_cap"
 	WorkflowBudgetSettingToolKey      = "assistant.workflow_budget"
 )
@@ -55,6 +56,7 @@ func BindAllLabsAndExtra[P, C, T any](
 	features func(*P) *featurechoice.Settings,
 	zone func(*P) *timezone.Settings,
 	density OwnedField[P, string],
+	approval OwnedField[P, *bool],
 	bools func(string, *P) **bool,
 	ownerAliases func(*P) *[]string,
 	ints func(string, *P) **int,
@@ -79,7 +81,7 @@ func BindAllLabsAndExtra[P, C, T any](
 		c.trial("readable_work_rows", features),
 		c.trial("covered_by_task", features),
 		c.trial("health_strength_atlas", features),
-		c.Approval(b("auto_approve_reversible_settings")),
+		c.Approval(approval),
 		c.featureChannelEntry(features),
 		c.timezoneEntry(zone),
 		c.ownerAliasesEntry(ownerAliases),
@@ -100,6 +102,7 @@ func BindAllLabsAndExtra[P, C, T any](
 		c.profileBoolEntry(RuleSuggestionsEnabledKey, "rule_suggestions_enabled", b("rule_suggestions_enabled"), true),
 		c.profileBoolEntry(SupervisionDigestEnabledKey, "supervision_digest_enabled", b("supervision_digest_enabled"), false),
 		c.profileBoolEntry(SupervisionDirectionDenoiseKey, "supervision_direction_denoise", b("supervision_direction_denoise"), false),
+		c.profileBoolEntry(DirectionDecisionsWaitKey, "direction_decisions_wait", b("direction_decisions_wait"), false),
 	)
 	out := make([]T, 0, len(entries)+3)
 	for _, entry := range entries {

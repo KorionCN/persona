@@ -27,10 +27,13 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
+	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/task/planproposal"
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
+	"github.com/nwverse/persona/server/internal/assistant/task/reports"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/traytell"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -428,7 +431,7 @@ func (t *PlanTask) normalizeReadonlyPermission(mode string) {
 		t.Capability = "readonly"
 	}
 	if t.Readonly && !t.preservePermission {
-		t.Permission = taskapp.ReadonlyPermission(t.startReadonlyMode(mode) == readonlyPrompt, t.CallerPermission)
+		t.Permission = taskapp.ReadonlyPermission(t.startReadonlyMode(mode) == permissions.ReadonlyPrompt, t.CallerPermission)
 	}
 }
 
@@ -502,6 +505,8 @@ func (s *Service) settleDelay(ctx context.Context) time.Duration {
 }
 
 type tasksState struct {
+	stageBook     atomic.Pointer[stages.Book]   // how far the tasks' work went (reports.go stages)
+	reportQueue   atomic.Pointer[reports.Queue] // their changes waiting for the bot's next card (reports.go reports)
 	deliveryGates deliveryverify.GateCache
 	timings       struct {
 		ReportDelay, ReportRetry, AcceptTick, DeployTick, CloseEvery, CloseIdle, QuietMarkKeep time.Duration
@@ -591,7 +596,7 @@ type tasksState struct {
 	overlapCache   map[string]planOverlapCache
 	overlapRefresh map[string]uint64
 	// admissionClaimsRecovered records that startup recovery has swept persisted stale admission-queue claims once.
-	admissionClaimsRecovered atomic.Bool
+	admissionClaimsRecovered taskapp.AdmissionRecovery
 }
 
 func newTasksState() tasksState {

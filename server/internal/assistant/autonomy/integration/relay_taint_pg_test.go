@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
-	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -38,7 +38,7 @@ type relayAnswers struct {
 func relayService(t *testing.T, a relayAnswers) (*assistant.Service, *autonomyTestHub, *relayHub, *db.DB) {
 	t.Helper()
 	var r *relayHub
-	svc, hub, database := seedPGServiceWith(t, settings.OrchestrationAutonomous, nil, func(o *assistant.Options) { o.RelayNow = a.clock }, func(h *autonomyTestHub) assistant.Hub {
+	svc, hub, database := seedPGServiceWith(t, permissions.OrchestrationAutonomous, nil, func(o *assistant.Options) { o.RelayNow = a.clock }, func(h *autonomyTestHub) assistant.Hub {
 		r = &relayHub{autonomyTestHub: h, sent: make(chan string, 16), queued: a.queued, queuedLine: a.queuedLine, fail: a.fail, duplicates: a.duplicates}
 		if a.holdRepeats {
 			r.repeatHold = make(chan struct{})
@@ -140,7 +140,10 @@ func waitRelayRows(t *testing.T, ctx context.Context, database *db.DB, what stri
 func queuedOnNode(rows []relayRow) bool { return len(rows) == 1 && rows[0].DeliveryQueued }
 
 // waitRelayStep waits for the drain a list update triggered to finish one real step: either a new send starts
-// (returns its record and true), or the durable head's look schedule moves past before (returns false). It never
+// (returns its record and true), or the durable head's look schedule moves past before (returns false). A saved
+// attempt placeholder is not that step: tryQueuedRelayText persists the new TriedAt before it calls the device, so
+// the row can change while the send record is not written yet. Only a row whose TriedAt is unchanged is a look
+// schedule advance; a TriedAt change means the send is in flight and the wait continues for its record. It never
 // waits on a wall-clock timeout to make progress; ctx bounds the test failure.
 func waitRelayStep(t *testing.T, ctx context.Context, database *db.DB, hub *relayHub, before relayRow, after int) (relaySendRecord, bool) {
 	t.Helper()
@@ -158,7 +161,7 @@ func waitRelayStep(t *testing.T, ctx context.Context, database *db.DB, hub *rela
 			if len(rows) == 0 {
 				return relaySendRecord{}, false // the head was retired; the next iteration reads the new state
 			}
-			if len(rows) == 1 && rows[0] != before {
+			if len(rows) == 1 && rows[0] != before && rows[0].TriedAt.Equal(before.TriedAt) {
 				return relaySendRecord{}, false
 			}
 		}

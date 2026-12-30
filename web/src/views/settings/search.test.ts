@@ -195,6 +195,7 @@ describe("the settings search's index", () => {
     finds(t("settings-assistantsettings.default_permissions"), "persona", "default-permissions");
     finds(t("settings-assistantsettings.approval_mirror_main"), "persona", "approval-mirror-main");
     finds(t("settings-triagesettings.auto_continue"), "persona", "triage-auto-continue");
+    finds(t("settings-triagesettings.transient_retry"), "persona", "triage-transient-retry");
     finds(t("settings-notifications.quiet"), "notifications", "notify-quiet");
     finds(t("settings-notifications.system_always"), "notifications", "notify-system-always");
     finds(t("settings-notifications.input"), "notifications", "notify-input");
@@ -331,6 +332,16 @@ describe("the settings search's index", () => {
     expect(searchSettings(t("settings-extensions.title"), true).groups).toContainEqual(expect.objectContaining({
       tab: "integrations", anchor: "integrations", group: t("settings-integrations.group_extensions"),
     }));
+  });
+
+  it("hides the priority and acceptance decision switch on a hub without the setting", () => {
+    const { t, searchSettings } = english;
+    const label = t("settings-assistantsettings.direction_decisions_wait");
+    const found = (supported?: boolean) => searchSettings(label, false, false, null, supported).groups.some((g) => g.anchor === "direction-decisions-wait");
+    expect([found(false), found(true), found()]).toEqual([false, true, true]);
+    // Only that entry goes.
+    expect(searchSettings(t("settings-assistantsettings.stale_todo_enabled"), false, false, null, false).groups)
+      .toContainEqual(expect.objectContaining({ anchor: "stale-todo-enabled" }));
   });
 
   it("hides the Web Shell search entry until at least one web_shells extension is installed", () => {

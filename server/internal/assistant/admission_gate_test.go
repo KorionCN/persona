@@ -11,6 +11,8 @@ import (
 	"time"
 
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -188,7 +190,7 @@ func TestAdmissionDoesNotBlockAssistantConversation(t *testing.T) {
 	// Yet the assistant conversation starts through assistant.send (the assistant machine is not a fleet node here,
 	// so the hub fake records the send).
 	before := len(f.sends)
-	if _, err := s.startConversation(ctx, startParams{Text: "hello", Origin: OriginSpawned}); err != nil {
+	if _, err := s.startConversation(ctx, startParams{Text: "hello", Origin: conversationhistory.OriginSpawned}); err != nil {
 		t.Fatalf("assistant conversation blocked by the admission gate: %v", err)
 	}
 	if len(f.sends) != before+1 {
@@ -488,7 +490,7 @@ func TestAdmissionDirectionCountExcludesIdleAgents(t *testing.T) {
 	}))
 	// A finished task held short of live (merged, not deployed).
 	put(admissionDirTask("held", "dir-1", "busy", "sh", func(t *Todo) {
-		t.Delivery = &TodoDelivery{State: deliveryMerged}
+		t.Delivery = &stages.TodoDelivery{State: stages.DeliveryMerged}
 	}))
 	now := time.Now()
 	put(admissionDirTask("released", "dir-1", "busy", "sr", func(t *Todo) {
@@ -545,9 +547,9 @@ func TestAdmissionDirectionCapDefaultAllowsMoreThanEight(t *testing.T) {
 	d.samples["busy"] = admissionSample(0.8, 64*1024*1024*1024, 2*1024*1024*1024, 0)
 	ctx := context.Background()
 	cfg := s.admissionSettings(ctx)
-	lim := s.limitsFor(ctx, "busy", "dir-default", "", cfg)
-	if lim.DirectionCap != 0 {
-		t.Fatalf("the default direction line must be unlimited, got %d", lim.DirectionCap)
+	lim := s.limitsForAt(ctx, s.placementNow(), "busy", "dir-default", "", cfg)
+	if lim.DirectionCap() != 0 {
+		t.Fatalf("the default direction line must be unlimited, got %d", lim.DirectionCap())
 	}
 	var releases []func()
 	t.Cleanup(func() {
