@@ -17,6 +17,9 @@ import javax.net.ssl.SSLContext
 import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.ConnectionPool
@@ -197,6 +200,18 @@ fun isCloudflareAccessBlock(response: Response): Boolean {
     return body.contains("cloudflareaccess.com", ignoreCase = true) || body.contains("Cloudflare Access", ignoreCase = true)
 }
 
+/**
+ * An authenticating relay's explicit access refusal. The 401 error code is relay-specific; a generic 403 also needs
+ * the relay marker so the hub's own authorization and device-token failures are never reclassified as proxy access.
+ */
+fun isRelayAccessBlock(response: Response): Boolean {
+    if (response.code == 403) return response.header("X-Persona-Relay") == "access-denied"
+    if (response.code != 401 || response.header("Content-Type")?.contains("json", ignoreCase = true) != true) return false
+    val body = runCatching { response.peekBody(16 * 1024).string() }.getOrNull() ?: return false
+    val error = runCatching { JsonCodec.parseToJsonElement(body).jsonObject["error"]?.jsonPrimitive?.contentOrNull }.getOrNull()
+    return error == "relay_access_required"
+}
+
 /** Same scheme, host and port: the origin a Cloudflare Access token belongs to. */
 internal fun HttpUrl.sameOrigin(other: HttpUrl) = scheme == other.scheme && host == other.host && port == other.port
 
@@ -284,9 +299,9 @@ class HubHttpClient(
     }
 
     /**
-     * The Cloudflare Access service token a request to [HttpUrl] carries (docs/operations/network.md "Behind Cloudflare
-     * Access"): the owner's answer for one of its paired hub's own HTTPS origins, null for anything else. Asked per
-     * request, so a token saved in settings, or an origin the hub lists later, takes effect at once.
+     * The proxy access credentials a request to [HttpUrl] carries (for example docs/operations/network.md "Behind
+     * Cloudflare Access"): the owner's answer for one of its paired hub's own HTTPS origins, null for anything else.
+     * Asked per request, so credentials saved in settings, or an origin the hub lists later, take effect at once.
      */
     @Volatile var access: (HttpUrl) -> persona.core.contracts.api.HubAccess? = { null }
 
@@ -376,7 +391,7 @@ class HubHttpClient(
                         .header(persona.core.contracts.api.HubAccess.ClientSecretHeader, it.clientSecret)
                 }
                 val response = chain.proceed(builder.build())
-                if (isCloudflareAccessBlock(response)) {
+                if (isCloudflareAccessBlock(response) || isRelayAccessBlock(response)) {
                     val status = response.code
                     response.close()
                     throw HubFailure(if (token != null) HubError.AccessRejected else HubError.AccessRequired, status = status)

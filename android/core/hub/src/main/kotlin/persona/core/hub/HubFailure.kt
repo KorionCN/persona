@@ -17,9 +17,9 @@ enum class HubError {
     AddressNotFound, ConnectionRefused, Unreachable, Timeout, CertificateMismatch,
     PairingExpired, Incompatible, TlsRequired, HubMismatch, LocalNetworkPermission,
     NoNetwork, RateLimited, Server, Protocol, Transport,
-    /** Cloudflare Access in front of the hub stopped the request: no service token set ([HubHttpClient.access]). */
+    /** An authenticating proxy or relay in front of the hub stopped the request: no access credentials set. */
     AccessRequired,
-    /** Cloudflare Access refused the service token that was sent. */
+    /** The authenticating proxy or relay refused the access credentials that were sent. */
     AccessRejected,
 }
 

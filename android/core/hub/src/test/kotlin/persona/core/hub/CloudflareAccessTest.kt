@@ -115,6 +115,29 @@ class CloudflareAccessTest {
         }
     }
 
+    @Test fun relayAccessRefusalsAreExplicitAndDistinctFromTheHub() = runBlocking {
+        server().use { hub ->
+            hub.enqueue(MockResponse().setResponseCode(401).setHeader("Content-Type", "application/json")
+                .setBody("""{"error":"relay_access_required"}"""))
+            hub.enqueue(MockResponse().setResponseCode(403).setHeader("Content-Type", "application/json")
+                .setHeader("X-Persona-Relay", "access-denied").setBody("""{"error":"forbidden"}"""))
+            // The hub's own JSON refusals retain their normal Hub error mapping.
+            hub.enqueue(MockResponse().setResponseCode(401).setHeader("Content-Type", "application/json")
+                .setBody("""{"error":"unauthorized"}"""))
+            hub.enqueue(MockResponse().setResponseCode(403).setHeader("Content-Type", "application/json")
+                .setBody("""{"error":"forbidden"}"""))
+            HubHttpClient("test-hub", pin, "test").use { client ->
+                val endpoint = Endpoint(hub.address(), "lan")
+                suspend fun kind() = runCatching { client.health(endpoint) }.exceptionOrNull()?.let { HubFailure.from(it).kind }
+                assertEquals(HubError.AccessRequired, kind())
+                client.access = { token }
+                assertEquals(HubError.AccessRejected, kind())
+                assertEquals(HubError.PairingExpired, kind())
+                assertEquals(HubError.PairingExpired, kind())
+            }
+        }
+    }
+
     @Test fun theSecretIsNeverPrinted() {
         val texts = listOf(token.toString(), PairingRequest("https://hub.example.com", "code", access = token).toString(),
             HubTunnelInfo("hub", "Hub", "https://hub.example.com", access = token).toString(),

@@ -1,0 +1,82 @@
+{
+  "manifest_version": 1,
+  "id": "kimi-relay",
+  "name": "Kimi Relay",
+  "version": "0.1.0",
+  "description": "Connects a loopback-only Persona hub to a configured Kimi relay over an authenticated outbound WebSocket. Requires independent relay access credentials in addition to Persona device authentication.",
+  "publisher": "nwverse",
+  "homepage": "https://github.com/nwverse/persona-extensions/blob/main/extensions/kimi-relay/README.md",
+  "icon": "assets/icon.png",
+  "tags": ["Kimi", "relay", "remote access", "self-hosted"],
+  "engines": {
+    "extension_protocol": 1
+  },
+  "runtime": {
+    "command": {
+      "linux-amd64": "bin/kimi-relay-linux-amd64",
+      "linux-arm64": "bin/kimi-relay-linux-arm64",
+      "darwin-arm64": "bin/kimi-relay-darwin-arm64",
+      "darwin-amd64": "bin/kimi-relay-darwin-amd64"
+    }
+  },
+  "activation_events": ["on_startup"],
+  "permissions": {
+    "network": ["config:backend_url", "config:target_url", "127.0.0.1"]
+  },
+  "configuration": {
+    "type": "object",
+    "properties": {
+      "backend_url": {
+        "type": "string",
+        "title": "Kimi relay URL",
+        "description": "The HTTPS origin of the deployed Kimi relay, without a path or fragment. Only the platform's temporary _kpt and _v preview parameters are accepted in the query.",
+        "format": "uri"
+      },
+      "target_url": {
+        "type": "string",
+        "title": "Local Persona hub URL",
+        "description": "The loopback HTTP origin of the Persona hub on this computer. No path, query, or fragment is allowed.",
+        "format": "uri",
+        "default": "http://127.0.0.1:18660"
+      }
+    },
+    "required": ["backend_url", "target_url"]
+  },
+  "secrets": [
+    {
+      "name": "channel",
+      "title": "Relay channel",
+      "description": "The 64-character lowercase hexadecimal relay channel identifier.",
+      "required": true,
+      "hint": "last4"
+    },
+    {
+      "name": "agent_token",
+      "title": "Agent capability",
+      "description": "The private 64-character lowercase hexadecimal agent capability.",
+      "required": true,
+      "hint": "last4"
+    },
+    {
+      "name": "client_token",
+      "title": "Client capability",
+      "description": "The private 64-character lowercase hexadecimal client capability.",
+      "required": true,
+      "hint": "last4"
+    },
+    {
+      "name": "access_id",
+      "title": "Relay access client ID",
+      "description": "The independent relay access client ID sent on the agent handshake.",
+      "required": true,
+      "hint": "last4"
+    },
+    {
+      "name": "access_secret",
+      "title": "Relay access client secret",
+      "description": "The independent relay access client secret sent on the agent handshake.",
+      "required": true,
+      "hint": "last4"
+    }
+  ]
+}
