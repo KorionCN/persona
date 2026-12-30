@@ -14,7 +14,7 @@ func TestCorrectionListSuggestionUsesOnlyDailyMapJudgment(t *testing.T) {
 	const day = "2026-12-29"
 	mk := func(id string, sug *entry.LedgerMapSuggestion) *entry.Entry {
 		e := dispEntry(id, day)
-		e.LedgerMapSuggestion = sug
+		e.MapSuggestion = sug
 		return e
 	}
 	entries := map[string]*entry.Entry{}

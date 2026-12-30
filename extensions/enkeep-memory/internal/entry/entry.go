@@ -541,8 +541,8 @@ type Entry struct {
 	LedgerRef       string    `json:"ledger_ref,omitempty"`
 	// LedgerMapSuggestion is the latest daily ledger-map destination judgment
 	// for this entry. It is advisory only and never a supervisor disposition.
-	LedgerMapSuggestion *LedgerMapSuggestion `json:"ledger_map_suggestion,omitempty"`
-	TrustLevel          string               `json:"trust_level,omitempty"`
+	MapSuggestion *LedgerMapSuggestion `json:"ledger_map_suggestion,omitempty"`
+	TrustLevel    string               `json:"trust_level,omitempty"`
 
 	// v0.6 forward-compatible classification and persisted provenance sets (all omitempty; never mutates 0.5.4 MemoryClass).
 	MemoryClassV06     MemoryClass `json:"memory_class_v06,omitempty"`

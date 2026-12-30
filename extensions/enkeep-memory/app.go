@@ -4077,10 +4077,10 @@ func (a *app) runLedgerMap(ctx context.Context, asOfDay string, skipModel bool, 
 			if live == nil {
 				continue
 			}
-			if old := live.LedgerMapSuggestion; old == nil || *old != sug {
+			if old := live.MapSuggestion; old == nil || *old != sug {
 				live = a.c.St.MutateEntry(id)
 				cp := sug
-				live.LedgerMapSuggestion = &cp
+				live.MapSuggestion = &cp
 				changed = true
 			}
 		}

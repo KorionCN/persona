@@ -104,7 +104,7 @@ func correctionDailySuggestion(e *entry.Entry, ls *ledger.State) (map[string]any
 	if e == nil {
 		return nil, "daily mapping has not processed this correction yet"
 	}
-	sug := e.LedgerMapSuggestion
+	sug := e.MapSuggestion
 	pendingDay := entry.FastHotDay(e)
 	if sug == nil || sug.Day == "" || sug.Day < pendingDay {
 		return nil, "daily mapping has not processed this correction occurrence yet"

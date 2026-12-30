@@ -2107,6 +2107,7 @@ func TestEntryReflection_HealthPhraseNeverLeaks(t *testing.T) {
 		"Flags":             true, // internal flags ("secret", etc.), not returned or matched
 		"Clock":             true, // internal clock kind, not projected or matched
 		"TrustLevel":        true, // internal trust tag, not projected or matched
+		"MapSuggestion":     true, // advisory daily-map destination IDs/scope, not projected or matched
 		"ObservedUserWeeks": true, // internal week buckets, not projected or matched
 		"IngestedAt":        true, // offline evaluation timestamp, not projected or matched
 	}

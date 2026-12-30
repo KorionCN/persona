@@ -260,7 +260,7 @@ func Map(ctx context.Context, st *store.State, s *State, opt MapOptions) (*MapRe
 		res.Suggestions[e.ID] = sug
 		if !opt.ReadOnlyEntries {
 			cp := sug
-			e.LedgerMapSuggestion = &cp
+			e.MapSuggestion = &cp
 		}
 	}
 
