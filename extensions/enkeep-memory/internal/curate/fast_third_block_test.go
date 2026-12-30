@@ -170,7 +170,7 @@ func TestFastCalmVerifiedRequirementEntersPendingWithoutCorrectionSignal(t *test
 }
 
 func TestFastUnverifiedSpeakerNeverEntersPending(t *testing.T) {
-	c, st, m, _, _ := newFastOwnerCurator(t, entry.UnverifiedSpeaker, "The report should end after the result.")
+	c, st, m, _, _ := newFastOwnerCurator(t, norm.UnverifiedSpeaker, "The report should end after the result.")
 	n, err := c.RunFast(context.Background())
 	if err != nil || n != 0 || m.calls != 0 {
 		t.Fatalf("unverified speaker admitted: n=%d calls=%d err=%v", n, m.calls, err)
