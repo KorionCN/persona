@@ -430,7 +430,7 @@ func TestVerifyZeroLossGateNegativeCasesMustFail(t *testing.T) {
 	}
 
 	repOver3800 := memsrc.VerifyZeroLossPool([]string{"e-big"}, []memsrc.Entry{
-		{ID: "e-big", Text: strings.Repeat("a", memsrc.Nucleus4KContentBudgetBytes+10), Status: "active", Standing: true, Domain: memsrc.WireDomainGeneral},
+		{ID: "e-big", Text: strings.Repeat("a", memsrc.Nucleus4KTotalBudgetBytes+10), Status: "active", Standing: true, Domain: memsrc.WireDomainGeneral},
 	}, nil)
 	if !repOver3800.Pass {
 		t.Fatalf("standing bytes above the old 3800 B selection cap must not fail coverage by themselves, got %+v", repOver3800)

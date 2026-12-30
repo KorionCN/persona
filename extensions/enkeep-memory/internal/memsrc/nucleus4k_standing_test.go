@@ -185,7 +185,7 @@ func TestNucleus4KSegmentBudgetsAndGenericAdmission(t *testing.T) {
 		Last:                 "2026-12-10",
 	})
 
-	chosen, traces := ResidentWithinWithOptions(cands, Nucleus4KContentBudgetBytes, 100, ResidentOptions{
+	chosen, traces := ResidentWithinWithOptions(cands, Nucleus4KTotalBudgetBytes, 100, ResidentOptions{
 		StandingProfile: StandingProfileNucleus4K,
 		AsOfDay:         "2026-12-10",
 	})
@@ -292,7 +292,7 @@ func TestNucleus4KZeroLossFromApplicability32KBaselineAndDemotedRankFloor(t *tes
 		Limit:           200,
 		AsOfDay:         "2026-12-10",
 		StandingProfile: StandingProfileNucleus4K,
-		ResidentBytes:   Nucleus4KContentBudgetBytes,
+		ResidentBytes:   Nucleus4KTotalBudgetBytes,
 		UnifiedLine:     true,
 	})
 	if err != nil {
@@ -486,7 +486,7 @@ func TestNucleus4KNonHardDoesNotFillAndDisqualifiedHotDoesNotEnter(t *testing.T)
 			Facet: string(entry.Workflow), Domain: WireDomainGeneral, Score: 1000, Last: "2026-12-11",
 		},
 	}
-	chosen, traces := ResidentWithinWithOptions(cands, Nucleus4KContentBudgetBytes, 100, ResidentOptions{
+	chosen, traces := ResidentWithinWithOptions(cands, Nucleus4KTotalBudgetBytes, 100, ResidentOptions{
 		StandingProfile: StandingProfileNucleus4K,
 		AsOfDay:         "2026-12-10",
 	})
@@ -546,7 +546,7 @@ func TestNucleus4KAllHardRulesSurvive6KAnd24K(t *testing.T) {
 					Score:        1000 - i,
 				})
 			}
-			chosen, traces := ResidentWithinWithOptions(cands, Nucleus4KContentBudgetBytes, 100, ResidentOptions{
+			chosen, traces := ResidentWithinWithOptions(cands, Nucleus4KTotalBudgetBytes, 100, ResidentOptions{
 				StandingProfile: StandingProfileNucleus4K,
 				AsOfDay:         "2026-12-10",
 			})
@@ -582,7 +582,7 @@ func TestNucleus4KHardEntryKeepsItsFullCarrier(t *testing.T) {
 		Facet:        string(entry.Workflow), Domain: WireDomainGeneral,
 		FallbackShort: &Candidate{ID: "short-hard", Text: shortText, Bucket: BucketContract},
 	}}
-	chosen, _ := ResidentWithinWithOptions(cands, Nucleus4KContentBudgetBytes, 10, ResidentOptions{
+	chosen, _ := ResidentWithinWithOptions(cands, Nucleus4KTotalBudgetBytes, 10, ResidentOptions{
 		StandingProfile: StandingProfileNucleus4K,
 		AsOfDay:         "2026-12-10",
 	})

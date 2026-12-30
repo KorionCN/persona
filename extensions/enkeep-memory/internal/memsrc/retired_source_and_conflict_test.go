@@ -188,7 +188,7 @@ func TestArbitrateConflictingStandingKeepsHigherAuthorityAndNewer(t *testing.T) 
 			Last:         "2026-12-10",
 		},
 	)
-	chosen, traces := ResidentWithinWithOptions(candsWithRetired, Nucleus4KContentBudgetBytes, 50, ResidentOptions{
+	chosen, traces := ResidentWithinWithOptions(candsWithRetired, Nucleus4KTotalBudgetBytes, 50, ResidentOptions{
 		StandingProfile: StandingProfileNucleus4K,
 		AsOfDay:         "2026-12-10",
 		ActiveSources: map[string]bool{

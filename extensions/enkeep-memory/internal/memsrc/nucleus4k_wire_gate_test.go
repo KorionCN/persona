@@ -62,7 +62,7 @@ func TestNucleus4KWireGateCoversFoldAndUnavailableFallback(t *testing.T) {
 		WireFoldOptions:         &WireFoldOptions{Now: asOf},
 		wirePreExcludeAudit:     audit,
 	}
-	chosen, traces := ResidentWithinWithOptions(cands, Nucleus4KContentBudgetBytes, 100, opts)
+	chosen, traces := ResidentWithinWithOptions(cands, Nucleus4KTotalBudgetBytes, 100, opts)
 	got := map[string]bool{}
 	for _, c := range chosen {
 		got[c.ID] = true

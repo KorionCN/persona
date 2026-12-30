@@ -5,9 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
-	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
 
 func TestNormalizeRecallKind(t *testing.T) {
@@ -400,49 +398,6 @@ func TestOtherKindsHaveHardCapsAndGates(t *testing.T) {
 		}
 		if it.Domain == "health" {
 			t.Fatal("health other-kind item leaked")
-		}
-	}
-}
-
-func TestCatalogRenderBoundsAndNoLeak(t *testing.T) {
-	data := RecallCatalogData{
-		WorkflowBuckets: []CatalogBucket{{Name: "incident-debug", Count: 4}, {Name: "solution-design", Count: 5}},
-		ToolBuckets:     []CatalogBucket{{Name: "cli", Count: 3}, {Name: "host", Count: 4}},
-		TopProjects:     []string{"alpha", "beta"}, ProjectCount: 12,
-		KeyPeopleCount: 3, VerifiedStance: 2, PortraitDims: 10,
-	}
-	full := RenderRecallCatalog(data, Nucleus4KSeg4CatalogBytes)
-	if len(full) > Nucleus4KSeg4CatalogBytes {
-		t.Fatalf("catalog %d > 450", len(full))
-	}
-	if problems := catalogLeakScan(full); len(problems) != 0 {
-		t.Fatalf("catalog leak: %v\n%s", problems, full)
-	}
-	if got := RenderRecallCatalog(data, 0); got != "" {
-		t.Fatal("zero budget must omit catalog")
-	}
-	for _, budget := range []int{450, 300, 180, 120, 60} {
-		out := RenderRecallCatalog(data, budget)
-		if len(out) > budget {
-			t.Fatalf("budget %d: output %d exceeds", budget, len(out))
-		}
-	}
-
-}
-
-func TestRecallCatalogNotAddedToStanding(t *testing.T) {
-	st := &store.State{Entries: map[string]*entry.Entry{}}
-	entries, err := StandingEntriesWith(st, nil, nil, Params{
-		StandingProfile: StandingProfileNucleus4K,
-		ResidentBytes:   Nucleus4KContentBudgetBytes,
-		RecallCatalog:   &RecallCatalogData{WorkflowBuckets: []CatalogBucket{{Name: "incident-debug", Count: 3}}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, e := range entries {
-		if e.ID == RecallCatalogID || e.Standing {
-			t.Fatalf("recall catalog or other non-eligible item entered standing: %+v", e)
 		}
 	}
 }

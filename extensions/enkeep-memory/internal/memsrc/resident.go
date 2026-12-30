@@ -201,18 +201,16 @@ const (
 	// ENKEEP_OVERVIEW_STANDING / ENKEEP_STANDING_AUTO_PROMOTE env-override convention.
 	StandingProfileEnv = "ENKEEP_STANDING_PROFILE"
 
-	// Nucleus4KTotalBudgetBytes is the standing-channel tier declared to the
-	// Hub. Nucleus4KContentBudgetBytes remains the default resident_bytes input
-	// for older callers; nucleus4k membership and rendering no longer drop at
-	// either value. The two watermarks are warning lines only.
-	Nucleus4KTotalBudgetBytes   = 4096
-	Nucleus4KContentBudgetBytes = 3800
-	Nucleus4KMainWarnBytes      = 5632
-	Nucleus4KOtherWarnBytes     = 4608
-	Nucleus4KDemotedRankMin     = 760
-	Nucleus4KDemotedRankMax     = 880
-	Nucleus4KRankBase           = 990
-	Nucleus4KSlot               = "nucleus4k"
+	// Nucleus4KTotalBudgetBytes is the standing-channel tier declared to the Hub.
+	// Nucleus4k membership and rendering are independent of size; the two
+	// watermarks are warning lines only.
+	Nucleus4KTotalBudgetBytes = 4096
+	Nucleus4KMainWarnBytes    = 5632
+	Nucleus4KOtherWarnBytes   = 4608
+	Nucleus4KDemotedRankMin   = 760
+	Nucleus4KDemotedRankMax   = 880
+	Nucleus4KRankBase         = 990
+	Nucleus4KSlot             = "nucleus4k"
 
 	// ApplicabilityMaxResidentBytes is the standing byte ceiling for the
 	// applicability standing profile (matching the hub's 32768-byte tier).
@@ -273,9 +271,8 @@ func ClampResidentBytes(n int) int {
 }
 
 // ClampResidentBytesForProfile bounds a resident_bytes setting for profile:
-// applicability allows up to ApplicabilityMaxResidentBytes (32768), nucleus4k
-// defaults to and caps at Nucleus4KContentBudgetBytes (3800, reserving 296 B
-// within 4096 B), while legacy and core15 keep [MinResidentBytes, MaxResidentBytes].
+// applicability allows up to ApplicabilityMaxResidentBytes (32768), while
+// legacy, nucleus4k and core15 keep [MinResidentBytes, MaxResidentBytes].
 func ClampResidentBytesForProfile(n int, profile string) int {
 	switch NormalizeStandingProfile(profile) {
 	case StandingProfileApplicability:
@@ -283,11 +280,6 @@ func ClampResidentBytesForProfile(n int, profile string) int {
 			return ResidentBytes
 		}
 		return max(MinResidentBytes, min(ApplicabilityMaxResidentBytes, n))
-	case StandingProfileNucleus4K:
-		if n <= 0 {
-			return Nucleus4KContentBudgetBytes
-		}
-		return max(MinResidentBytes, min(Nucleus4KContentBudgetBytes, n))
 	default:
 		if n <= 0 {
 			return ResidentBytes
@@ -2957,19 +2949,6 @@ func coldCore(s string) string {
 	return s
 }
 
-func hardReasonRank(reason string) int {
-	switch strings.ToLower(strings.TrimSpace(reason)) {
-	case "user_confirmed":
-		return 3
-	case "seed_hard":
-		return 2
-	case "violation_promoted":
-		return 1
-	default:
-		return 0
-	}
-}
-
 func sortHot(cs []Candidate) {
 	sort.SliceStable(cs, func(i, j int) bool {
 		a, b := cs[i], cs[j]
@@ -3024,6 +3003,19 @@ func sortGuardrails(cs []Candidate) {
 		}
 		return a.ID < b.ID
 	})
+}
+
+func hardReasonRank(reason string) int {
+	switch strings.ToLower(strings.TrimSpace(reason)) {
+	case "user_confirmed":
+		return 3
+	case "seed_hard":
+		return 2
+	case "violation_promoted":
+		return 1
+	default:
+		return 0
+	}
 }
 
 func sortContracts(cs []Candidate) {

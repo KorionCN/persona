@@ -342,7 +342,7 @@ func verifyZeroLossFromBaselineWithPolicy(baselinePath, statePath, claimsReadFla
 			After:             after,
 			AsOfDay:           today,
 			StandingProfile:   memsrc.StandingProfileNucleus4K,
-			ResidentBytes:     memsrc.Nucleus4KContentBudgetBytes,
+			ResidentBytes:     memsrc.Nucleus4KTotalBudgetBytes,
 			UnifiedLine:       true,
 			ClaimsSource:      claimsIn.Source,
 			ActiveSources:     activeSources,
@@ -802,7 +802,7 @@ func generateReviewBundleWithProfileOptions(stateDir, outDir, lang string, resid
 	isApp := standingProfile == memsrc.StandingProfileApplicability || standingProfile == memsrc.StandingProfileNucleus4K
 	if residentBytes <= 0 {
 		if standingProfile == memsrc.StandingProfileNucleus4K {
-			residentBytes = memsrc.Nucleus4KContentBudgetBytes
+			residentBytes = memsrc.Nucleus4KTotalBudgetBytes
 		} else if isApp {
 			residentBytes = memsrc.ApplicabilityMaxResidentBytes
 		} else {

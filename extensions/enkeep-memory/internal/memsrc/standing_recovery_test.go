@@ -142,7 +142,7 @@ func TestLifeHealthAndPrivateEmotionExcludedFromNucleus4KStanding(t *testing.T) 
 			Score: 99, Days: 10, Last: "2026-12-10",
 		},
 	}
-	chosen, _ := ResidentWithinWithOptions(cands, Nucleus4KContentBudgetBytes, 20, ResidentOptions{
+	chosen, _ := ResidentWithinWithOptions(cands, Nucleus4KTotalBudgetBytes, 20, ResidentOptions{
 		StandingProfile: StandingProfileNucleus4K,
 		AsOfDay:         "2026-12-10",
 	})
@@ -766,7 +766,7 @@ func TestNucleus4KExitTraceMatchesServedStandingSet(t *testing.T) {
 	if gate := newStandingWireGate(opts, asOf); !gate.enabled {
 		t.Fatalf("test wire gate disabled: active=%v fold=%+v srcActive=%v loaded=%v", opts.WireApplicabilityActive, opts.WireFoldOptions, claimsSource.Active(), claimsSource.CorrectionsLoaded)
 	}
-	chosen, traces := CompileResidentWithOptions(st, extras, Nucleus4KContentBudgetBytes, opts)
+	chosen, traces := CompileResidentWithOptions(st, extras, Nucleus4KTotalBudgetBytes, opts)
 	chosenIDs := make(map[string]bool, len(chosen))
 	for _, c := range chosen {
 		chosenIDs[c.ID] = true
