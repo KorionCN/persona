@@ -112,7 +112,9 @@ func (svc *Service) saveAgentArchivesLocked(ctx context.Context, records map[str
 
 // archiveSnapshot contains identity and display metadata, not stale runtime
 // controls. The source transcript remains on its computer and is read by ID.
-func archiveSnapshot(s proto.Session) proto.Session { return archiveread.Snapshot(s) }
+func archiveSnapshot(s proto.Session) archiveread.StoredSession {
+	return archiveread.KeepSession(archiveread.Snapshot(s))
+}
 
 // archivedSessions includes archived and restored rows beyond the node's inventory window.
 func (svc *Service) archivedSessions(ctx context.Context, machine string, list []proto.Session, mark uint64) ([]proto.Session, bool, error) {
@@ -472,7 +474,7 @@ func (svc *Service) noteAgentArchiveAt(ctx context.Context, s proto.Session, arc
 		b.unlock()
 		return time.Time{}, err
 	}
-	snapshot := archiveSnapshot(s)
+	snapshot := archiveread.Snapshot(s)
 	snapshot.SessionID = archiveread.SessionIDOf(s) // a pane's row: its conversation's own id
 	key := runtimeListID(s.MachineID, snapshot.SessionID)
 	prev := b.records[key]
