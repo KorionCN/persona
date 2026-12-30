@@ -26,7 +26,7 @@ import (
 // and the day is not marked read: the night's pass reads the whole day as always, draining LiveDelta in strict
 // order (Drain -> Write Primary -> Publish -> Truncate) with zero double-counting.
 
-// fastCue is what a user's correction of the assistant reads like (base cue tier: always enabled).
+// fastCue is the legacy correction wording used by the daily observation authority; it is not a fast admission gate.
 var fastCue = regexp.MustCompile(`不是说|说过|说了.{0,6}(遍|次)|又(来|犯|是|这样)|别再|不要再|为什么还|怎么还|怎么又|第[二三四五六]遍|以后(都|一律|别|不要)|一律|直接(做|干|往下)|别(问|来问)我|不用问|搞错|错了|你他妈|脱裤子|(?i)\b(stop|don't|do not) (ask(ing)?|do that)\b|i (already )?told you|again\?`)
 
 // fastDecisionCue detects explicit direct user decisions and durable directives in SessionDirectHuman turns
@@ -39,13 +39,8 @@ var fastDecisionCue = regexp.MustCompile(`就按(这个|这样|此)定|就这么
 var fastExpandedCue = regexp.MustCompile(`不要这样|下次直接|请改成|注意不要|(?i)\b(please )?(always|never) [a-z]+( [a-z]+){0,5} instead\b|\bplease don't\b|\bnext time,? (always|never|directly)\b`)
 
 // fastFactCue detects fact-class corrections and direct core-slot updates.
-// It is consulted ONLY when settle_v2 is shadow/on, so in the
-// default off mode non-correction traffic pays no regex cost. The patterns are
-// high-precision change/contrast/current-state phrases bound to the locked core
-// slot vocabulary (career, identity, location, family, contact…); a hit only
-// admits the unit to the existing bounded fast digestion (fastMost/FastSeen
-// caps unchanged), and FastFactCorrectionEvents decides whether a durable
-// corrections.jsonl event is actually written from the digested entries.
+// It is used by settle_v2 correction derivation; RunFast itself admits every
+// new verified-owner statement and does not use it as a keyword gate.
 var fastFactCue = regexp.MustCompile(`(?i)` +
 	// explicit contrast correction: "不是 A，现在是 B" / "并非 A，而是 B"
 	`(不是|并非|再也不是|已经不是)[^。！？!?\n]{0,24}(而是|现在|目前|如今|其实是|是)` +
@@ -68,8 +63,9 @@ func matchesFastCue(body string, includeDecisions bool) bool {
 	return matched
 }
 
-// MatchesFastCue reports whether body triggers Fast-Path and whether the match relied solely on fastExpandedCue.
-// When expandedEnabled is false (e.g., 7-day rolling precision < 30%), fastExpandedCue is skipped while base cues remain active.
+// MatchesFastCue reports whether body triggers the legacy correction wording.
+// It is retained only for the daily observation authority tests and callers;
+// RunFast no longer uses wording as an admission gate.
 func MatchesFastCue(body string, includeDecisions, expandedEnabled bool) (matched bool, expandedOnly bool) {
 	if fastCue.MatchString(body) {
 		return true, false
@@ -83,11 +79,50 @@ func MatchesFastCue(body string, includeDecisions, expandedEnabled bool) (matche
 	return false, false
 }
 
+// ArmFastNextRun makes the next fast run advance every current unit's cursor
+// without calling the model. It is used at process start and 0 -> enabled.
+func (c *Curator) ArmFastNextRun() {
+	if c != nil {
+		c.fastArmRequired.Store(true)
+	}
+}
+
+// FastPendingUnits reports how many owner-speaking units remain for later runs.
+func (c *Curator) FastPendingUnits() int {
+	if c == nil {
+		return 0
+	}
+	return int(c.fastPending.Load())
+}
+
+// fastEntryIsVerifiedRequirement reports whether the model extracted a rule-like
+// entry from a verified owner line in this unit/day. It deliberately does not
+// require correction wording, durable=true, or the Band 0 secondary signal.
+func fastEntryIsVerifiedRequirement(st *store.State, ref, day string, e *entry.Entry) bool {
+	if st == nil || e == nil || entry.KindOf(e) != entry.KindRules {
+		return false
+	}
+	for _, ev := range e.Evidence {
+		if ev.Day != day {
+			continue
+		}
+		if ev.Ref != "" && ref != "" && ev.Ref != ref {
+			continue
+		}
+		q := st.QuoteOf(ev)
+		if q == "" {
+			continue
+		}
+		if entry.IsVerifiedOwnerEvidenceResolved(ev, st.QuoteHint(ev.Ref), q, true) {
+			return true
+		}
+	}
+	return false
+}
+
 const (
 	// FastEvery is how often the fast path looks, when nothing else runs.
 	FastEvery = 10 * time.Minute
-	// fastMost is how many conversations it reads in a day at most (its cost: one daily call each).
-	fastMost = 24
 )
 
 // snapshotForFast returns an immutable base State overlaid with LiveDelta without acquiring c.runMu
@@ -215,17 +250,15 @@ func fastLineVisible(body, speaker string, cfg Config) bool {
 }
 
 type fastUnitScan struct {
-	top         int
-	hitBase     bool
-	hitExpanded bool
-	hitFact     bool
-	factCueHits int
+	top      int
+	hasOwner bool
 }
 
-// scanFastUnitCues advances the unit cursor and evaluates cues only on lines
-// admitted by fastLineVisible. Keeping the counters here makes the privacy
-// gate unconditional for every cue family.
-func scanFastUnitCues(u *Unit, last int, chatBlocked, includeDecisions, expandedEnabled, factCueEnabled bool, cfg Config) fastUnitScan {
+// scanFastUnitCues advances the unit cursor and reports whether any new visible
+// line is attributed to the owner. Wording is deliberately not a gate: the model
+// decides whether the statement is a requirement, and the entry-level source
+// check decides whether it may enter pending disposition.
+func scanFastUnitCues(u *Unit, last int, chatBlocked bool, cfg Config) fastUnitScan {
 	scan := fastUnitScan{top: last}
 	for _, l := range u.Lines {
 		if l.N <= last {
@@ -233,7 +266,7 @@ func scanFastUnitCues(u *Unit, last int, chatBlocked, includeDecisions, expanded
 		}
 		scan.top = max(scan.top, l.N)
 		// Blocked conversations, private lines and blocked senders may advance
-		// the cursor, but they must neither trigger a cue nor become visible
+		// the cursor, but they must neither trigger digestion nor become visible
 		// to the extraction model.
 		if chatBlocked || !fastLineVisible(l.Body, l.Speaker, cfg) {
 			continue
@@ -241,18 +274,7 @@ func scanFastUnitCues(u *Unit, last int, chatBlocked, includeDecisions, expanded
 		if u.Who[l.N] != entry.WhoSelf || strings.HasPrefix(l.Body, relay.RelayedMark) {
 			continue
 		}
-		if matched, expOnly := MatchesFastCue(l.Body, includeDecisions, expandedEnabled); matched {
-			if expOnly {
-				scan.hitExpanded = true
-			} else {
-				scan.hitBase = true
-			}
-		}
-		// Match fact-class correction or direct core-slot statement cues.
-		if factCueEnabled && MatchesFastFactCue(l.Body) {
-			scan.hitFact = true
-			scan.factCueHits++
-		}
+		scan.hasOwner = true
 	}
 	return scan
 }
@@ -281,7 +303,7 @@ func (c *Curator) RunFast(ctx context.Context) (int, error) {
 	if effectiveSeen == nil {
 		effectiveSeen = map[string]int{}
 	}
-	fsSeen, fsResets, fsCue := c.St.FastSeenSnapshot(base.FastSeenSaveSeq())
+	fsSeen, fsResets, _ := c.St.FastSeenSnapshot(base.FastSeenSaveSeq())
 	for k, v := range fsSeen {
 		if v > effectiveSeen[k] || fsResets[k] {
 			effectiveSeen[k] = v
@@ -294,23 +316,6 @@ func (c *Curator) RunFast(ctx context.Context) (int, error) {
 			staleFastSeen = true
 		}
 	}
-	reads := effectiveSeen["@reads@"+day]
-	if reads >= fastMost {
-		if staleFastSeen {
-			if err := c.St.RecordFastSeen(day, nil, nil); err != nil {
-				c.fastMu.Unlock()
-				return 0, err
-			}
-		}
-		c.fastMu.Unlock()
-		return 0, nil
-	}
-
-	// Evaluate the 7-day rolling precision gate (< 30% auto-disables expanded cues).
-	telemetry := mergeFastCueTelemetry(base.FastCueTelemetry, fsCue)
-	precReport := store.EvaluateFastCuePrecision(telemetry, day)
-	expandedEnabled := !precReport.ExpandedDisabled
-
 	// Build an isolated staging store + curator so RunFast NEVER contends on c.St.S or RunDaily's sources.Source.
 	stageSt := buildFastStagingStore(base, now)
 	stageSrc := c.Src
@@ -355,52 +360,36 @@ func (c *Curator) RunFast(ctx context.Context) (int, error) {
 		Started: nowRFC,
 		Counts:  map[string]int{},
 	}
-	if !expandedEnabled {
-		run.Counts["fast_cue_expanded_disabled"] = 1
-	}
-
 	var (
-		n               int
-		cueHits         int
-		obsKeptTotal    int
-		expCueHits      int
-		expObsKeptTotal int
-		seenUpdates     = map[string]int{}
-		seenResets      = map[string]bool{}
-		handledUnits    = map[string]bool{}
-		deltaBatch      []store.LiveDeltaEvent
+		n            int
+		seenUpdates  = map[string]int{}
+		seenResets   = map[string]bool{}
+		handledUnits = map[string]bool{}
+		deltaBatch   []store.LiveDeltaEvent
 	)
 
-	// The fact-class cue expansion and corrections.jsonl writing are
-	// active only under settle_v2 shadow/on. In off mode the per-line fact
-	// matcher is never consulted (short-circuit) and no correction events are
-	// derived, so regular non-correction traffic has zero added cost.
+	// Fact-class correction derivation and corrections.jsonl writing are active
+	// only under settle_v2 shadow/on. This is independent of fast-unit admission.
 	cfg := c.Config()
 	factCueEnabled := cfg.SettleV2Active()
-	factCueHits := 0
 	digestIncomplete := false
+	arming := c.fastArmRequired.Load()
 
-	for i := range units {
-		if ctx.Err() != nil {
-			break
-		}
-		u := &units[i]
+	prepareUnit := func(u *Unit) (last int, rewritten bool, scan fastUnitScan, ok bool) {
 		code := unitCode(u)
 		if code != entry.SrcAssistant && code != entry.SrcAgent {
-			continue
+			return 0, false, scan, false
 		}
 		sessionCls := UnitSessionClass(u, stageSt.S)
 		if sessionCls == entry.SessionScheduled {
-			continue
+			return 0, false, scan, false
 		}
 		if code == entry.SrcAgent && sessionCls == entry.SessionDispatchedTask {
-			continue
+			return 0, false, scan, false
 		}
 		setSessionClassTag(u, sessionCls)
-		includeDecisions := sessionCls == entry.SessionDirectHuman
-		key := u.Ref + "@" + day
-		last := effectiveSeen[key]
-		rewritten := fastSrc != nil && fastSrc.UnitRewritten(u.Ref)
+		last = effectiveSeen[u.Ref+"@"+day]
+		rewritten = fastSrc != nil && fastSrc.UnitRewritten(u.Ref)
 		if !rewritten && code == entry.SrcAgent && last > 0 && fastSrc != nil && !fastSrc.UnitTruncated(u.Ref) {
 			maxN := 0
 			for _, l := range u.Lines {
@@ -410,18 +399,40 @@ func (c *Curator) RunFast(ctx context.Context) (int, error) {
 				rewritten = true
 			}
 		}
-		handledUnits[u.Ref] = true
 		scanLast := last
 		if rewritten {
 			scanLast = 0
 		}
 		chatBlocked := triage.BlockedChat(cfg.BlockChats, u.Meta.ID, u.Meta.Name)
-		scan := scanFastUnitCues(u, scanLast, chatBlocked, includeDecisions, expandedEnabled, factCueEnabled, cfg)
+		return last, rewritten, scanFastUnitCues(u, scanLast, chatBlocked, cfg), true
+	}
+
+	candidateTotal := 0
+	if !arming {
+		for i := range units {
+			if _, _, scan, ok := prepareUnit(&units[i]); ok && scan.hasOwner {
+				candidateTotal++
+			}
+		}
+	}
+	pendingUnits := candidateTotal
+	c.fastPending.Store(int64(pendingUnits))
+	loopCompleted := true
+
+	for i := range units {
+		if ctx.Err() != nil {
+			loopCompleted = false
+			break
+		}
+		u := &units[i]
+		last, rewritten, scan, ok := prepareUnit(u)
+		if !ok {
+			continue
+		}
+		key := u.Ref + "@" + day
+		handledUnits[u.Ref] = true
 		top := scan.top
-		factCueHits += scan.factCueHits
-		hit := scan.hitBase || scan.hitExpanded || scan.hitFact
-		expandedOnly := scan.hitExpanded && !scan.hitBase
-		if !hit || reads+n >= fastMost {
+		if arming || !scan.hasOwner {
 			if ctx.Err() == nil && (rewritten || top != last) {
 				effectiveSeen[key] = top
 				seenUpdates[key] = top
@@ -450,7 +461,6 @@ func (c *Curator) RunFast(ctx context.Context) (int, error) {
 			prevUpdated[id] = e.Updated
 		}
 		stageC.fastObsSink = map[string][]entry.ClaimObs{}
-		obsBefore := run.Counts["obs_kept"]
 		for _, p := range dailyParts(u, d) {
 			if ctx.Err() != nil {
 				break
@@ -464,7 +474,8 @@ func (c *Curator) RunFast(ctx context.Context) (int, error) {
 			}
 		}
 		if digestIncomplete || ctx.Err() != nil {
-			// The digest did not finish: do not advance this unit's cursor or count it as a completed cue.
+			// The digest did not finish: do not advance this unit's cursor or count it as completed.
+			loopCompleted = false
 			break
 		}
 		if rewritten || top != last {
@@ -474,17 +485,10 @@ func (c *Curator) RunFast(ctx context.Context) (int, error) {
 				seenResets[key] = true
 			}
 		}
-		obsDelta := run.Counts["obs_kept"] - obsBefore
-		cueHits++
-		obsKeptTotal += obsDelta
-		if expandedOnly {
-			expCueHits++
-			expObsKeptTotal += obsDelta
-		}
-
-		// Apply the Band 0 secondary gate: ONLY direct self-correction or durable=true
-		// excluding one_off, ephemeral, adhoc_shell, and grant_or_relax may receive fast_hot:<day>.
-		// Entries failing the gate still enter LiveDelta for recall visibility without taking a Band 0 slot.
+		// Pending disposition and Band 0 admission are separate decisions. A verified owner
+		// statement judged to be a requirement gets fast_hot so the supervisor can route it,
+		// even when it lacks correction wording or the old Band 0 secondary signal. Band 0
+		// itself still applies entry.PassesBand0SecondaryGate when selecting hot slots.
 		touchedIDs := make([]string, 0, len(stageSt.S.Entries))
 		for id, e := range stageSt.S.Entries {
 			if e == nil || prevUpdated[id] == e.Updated || !e.Live() {
@@ -495,15 +499,10 @@ func (c *Curator) RunFast(ctx context.Context) (int, error) {
 		slices.Sort(touchedIDs)
 		for _, id := range touchedIDs {
 			e := stageSt.S.Entries[id].Clone()
-			isFastHot := false
-			if entry.KindOf(e) == entry.KindRules {
-				if entry.PassesBand0SecondaryGate(e) {
-					entry.SetFastHot(e, day)
-					isFastHot = true
-					run.Counts["fast_hot_marked"]++
-				} else {
-					run.Counts["fast_hot_gated_out"]++
-				}
+			isPending := fastEntryIsVerifiedRequirement(stageSt.S, u.Ref, day, e)
+			if isPending {
+				entry.SetFastHot(e, day)
+				run.Counts["fast_pending_marked"]++
 			}
 			deltaBatch = append(deltaBatch, store.LiveDeltaEvent{
 				Kind:            store.LiveDeltaFastObserve,
@@ -511,13 +510,18 @@ func (c *Curator) RunFast(ctx context.Context) (int, error) {
 				Day:             day,
 				RunID:           run.ID,
 				Entry:           e,
-				FastHot:         isFastHot,
+				FastHot:         isPending,
 				BaseForgetEpoch: baseForgetEpoch,
 				ClaimObs:        stageC.fastObsSink[id],
 			})
 		}
 		n++
+		pendingUnits--
 	}
+	if arming {
+		pendingUnits = 0
+	}
+	c.fastPending.Store(int64(pendingUnits))
 
 	// Fact-class correction derivation and mode gate (see
 	// recordFastFactCorrections): only "on" persists to corrections.jsonl;
@@ -534,35 +538,28 @@ func (c *Curator) RunFast(ctx context.Context) (int, error) {
 			}
 		}
 		c.recordFastFactCorrections(base, staged, run, nowRFC)
-		if factCueHits > 0 {
-			run.Counts["fast_fact_cue_hits"] = factCueHits
-		}
 	}
 
 	if refusedSkipped > 0 {
 		run.Counts["read_refused_skipped"] = refusedSkipped
 	}
 	if n > 0 {
-		seenUpdates["@reads@"+day] = reads + n
 		run.Counts["fast_units"] = n
-		run.Counts["fast_cue_hits"] = cueHits
-		run.Counts["fast_cue_obs_kept"] = obsKeptTotal
-		if expCueHits > 0 {
-			run.Counts["fast_cue_expanded_hits"] = expCueHits
-			run.Counts["fast_cue_expanded_kept"] = expObsKeptTotal
+		if pendingUnits > 0 {
+			run.Counts["fast_pending_units"] = pendingUnits
 		}
 		run.Counts["model_calls"] = metered.CallsCount()
 		run.Finished = c.now().UTC().Format(time.RFC3339)
 		if refusedSkipped > 0 {
-			c.logf("fast path %s: read %d conversation(s) with a correction, %d call(s), skipped %d refused", day, n, metered.CallsCount(), refusedSkipped)
+			c.logf("fast path %s: read %d new conversation unit(s), %d call(s), %d pending, skipped %d refused", day, n, metered.CallsCount(), pendingUnits, refusedSkipped)
 		} else {
-			c.logf("fast path %s: read %d conversation(s) with a correction, %d call(s)", day, n, metered.CallsCount())
+			c.logf("fast path %s: read %d new conversation unit(s), %d call(s), %d pending", day, n, metered.CallsCount(), pendingUnits)
 		}
 	} else if refusedSkipped > 0 {
-		c.logf("fast path %s: 0 correction(s), skipped %d refused conversation(s)", day, refusedSkipped)
+		c.logf("fast path %s: 0 new conversation units, skipped %d refused conversation(s)", day, refusedSkipped)
 	}
-	if digestIncomplete {
-		c.logf("fast path %s: attempts=%d completed=%d pending_units=1", day, metered.AttemptsCount(), n)
+	if digestIncomplete || pendingUnits > 0 {
+		c.logf("fast path %s: attempts=%d completed=%d pending_units=%d", day, metered.AttemptsCount(), n, pendingUnits)
 	}
 	if !digestIncomplete && ctx.Err() == nil && fastSrc != nil {
 		for _, ref := range fastSrc.RewrittenAgentRefs() {
@@ -606,20 +603,6 @@ func (c *Curator) RunFast(ctx context.Context) (int, error) {
 			FastSeenReset: resetKeys,
 		})
 	}
-	if cueHits > 0 {
-		deltaBatch = append(deltaBatch, store.LiveDeltaEvent{
-			Kind:            store.LiveDeltaFastCueStat,
-			At:              nowRFC,
-			Day:             day,
-			RunID:           run.ID,
-			CueDay:          day,
-			CueHits:         cueHits,
-			ObsKept:         obsKeptTotal,
-			ExpandedCueHits: expCueHits,
-			ExpandedObsKept: expObsKeptTotal,
-		})
-	}
-
 	hasObserve := false
 	for _, ev := range deltaBatch {
 		if ev.Kind == store.LiveDeltaFastObserve {
@@ -628,7 +611,7 @@ func (c *Curator) RunFast(ctx context.Context) (int, error) {
 		}
 	}
 
-	// Pure cursor / cue-stat updates (0 substantive LiveDeltaFastObserve entries) NEVER touch
+	// Pure cursor updates (0 substantive LiveDeltaFastObserve entries) NEVER touch
 	// live-delta.jsonl, liveDeltaChangeHook() (invalidateMemoryCaches), state.json, Publish, or Reclaim,
 	// EXCEPT when a downward cursor reset occurs while live-delta.jsonl already has pending events:
 	// appending only the reset event after older pending LiveDeltaFastSeen records ensures a subsequent
@@ -683,21 +666,14 @@ func (c *Curator) RunFast(ctx context.Context) (int, error) {
 				}
 			}
 		}
-		if len(seenUpdates) > 0 || len(resetKeys) > 0 || cueHits > 0 || staleFastSeen {
-			var cueDelta *store.FastCueDelta
-			if cueHits > 0 {
-				cueDelta = &store.FastCueDelta{
-					Day:             day,
-					CueHits:         cueHits,
-					ObsKept:         obsKeptTotal,
-					ExpandedCueHits: expCueHits,
-					ExpandedObsKept: expObsKeptTotal,
-				}
-			}
-			if err := c.St.RecordFastSeenWithReset(day, resetKeys, seenUpdates, cueDelta); err != nil {
+		if len(seenUpdates) > 0 || len(resetKeys) > 0 || staleFastSeen {
+			if err := c.St.RecordFastSeenWithReset(day, resetKeys, seenUpdates, nil); err != nil {
 				c.fastMu.Unlock()
 				return n, err
 			}
+		}
+		if arming && loopCompleted && !stopped && !digestIncomplete {
+			c.fastArmRequired.Store(false)
 		}
 		commitFastRewrites()
 		c.fastMu.Unlock()
@@ -788,15 +764,4 @@ func (c *Curator) tryDrainFastRun(day string, run *store.Run, usage *bufferedUsa
 	}
 	_, err = c.commitTwoPhaseLocked(stage1, drainSeq)
 	return err
-}
-
-// fastReads is how many conversations the fast path read today.
-func (c *Curator) fastReads(day string) int {
-	n := c.St.S.FastSeen["@reads@"+day]
-	if fsSeen, _ := c.St.FastSeenOverlay(); fsSeen != nil {
-		if v := fsSeen["@reads@"+day]; v > n {
-			n = v
-		}
-	}
-	return n
 }

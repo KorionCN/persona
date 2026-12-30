@@ -894,7 +894,9 @@ func (c *Curator) applyLiveDeltaFastObserveLocked(ev store.LiveDeltaEvent, activ
 	if merged == nil || merged.Deleted || !merged.Live() {
 		return false
 	}
-	// Propagate durable flag and Band 0 fast_hot marker (strictly re-checking Band 0 secondary gate).
+	// Propagate durable flag and the pending-disposition marker. ev.FastHot is set
+	// only after the fast path verifies owner evidence and a model-extracted rule.
+	// Band 0 hot-slot admission is evaluated separately at read time.
 	needMut := false
 	if entry.IsDurableEntry(cand) && !entry.IsDurableEntry(merged) {
 		needMut = true
@@ -905,7 +907,7 @@ func (c *Curator) applyLiveDeltaFastObserveLocked(ev store.LiveDeltaEvent, activ
 		if entry.IsDurableEntry(cand) && !entry.IsDurableEntry(merged) {
 			merged.Flags = append(merged.Flags, flagDurable)
 		}
-		if wantHot && c.St.S.EntryPassesBand0SecondaryGate(merged) {
+		if wantHot {
 			entry.SetFastHot(merged, ev.Day)
 		}
 	}

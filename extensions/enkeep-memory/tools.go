@@ -766,6 +766,9 @@ func (a *app) callToolWithMeta(ctx context.Context, name string, raw json.RawMes
 		if a.backgroundPaused() {
 			b.WriteString("\nBackground schedule: paused (pause_background=true; online reads, UI, and explicit tools remain available).")
 		}
+		if pending := a.c.FastPendingUnits(); pending > 0 {
+			fmt.Fprintf(&b, "\nFast correction backlog: %d conversation unit(s) waiting for the next run.", pending)
+		}
 		nowFn := a.c.Now
 		if nowFn == nil {
 			nowFn = time.Now

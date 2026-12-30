@@ -59,8 +59,8 @@ func TestRunFastInvalidOutputKeepsCursorPending(t *testing.T) {
 	}
 }
 
-// The fast path reads today's assistant conversation once the user corrects the assistant in it, and only lines it
-// has not looked at; other conversations and other sources are not read. Synthetic fixture.
+// The fast path reads today's assistant conversation once a new verified-owner statement appears,
+// regardless of correction wording; other conversations and other sources are not read. Synthetic fixture.
 func TestRunFast(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.CopyFS(dir, os.DirFS("../../testdata/sample")); err != nil {
@@ -77,7 +77,7 @@ func TestRunFast(t *testing.T) {
 	}
 	write(filepath.Join(conv, "meta.json"), `{"source":"persona","kind":"assistant","name":"助手","id":"persona-1"}`)
 	day := filepath.Join(conv, "messages", "2026-11-09.md")
-	write(day, "# 2026-11-09\n\n- 09:00 我: 把磁盘清理一下\n- 09:01 助手: 要开始吗？\n")
+	write(day, "# 2026-11-09\n\n- 09:01 助手: 要开始吗？\n")
 	fx, err := kbsrc.LoadFixture(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -91,9 +91,9 @@ func TestRunFast(t *testing.T) {
 	c := &Curator{Src: fx, Model: m, St: st, Cfg: Defaults(), Loc: time.UTC, Now: func() time.Time { return now }}
 	ctx := context.Background()
 	if n, err := c.RunFast(ctx); err != nil || n != 0 || m.Calls["daily"] != 0 {
-		t.Fatalf("no correction yet: %d %v %v", n, err, m.Calls)
+		t.Fatalf("no owner statement yet: %d %v %v", n, err, m.Calls)
 	}
-	write(day, "# 2026-11-09\n\n- 09:00 我: 把磁盘清理一下\n- 09:01 助手: 要开始吗？\n- 09:02 我: 我说过了，花盆别再摆窗台\n")
+	write(day, "# 2026-11-09\n\n- 09:01 助手: 要开始吗？\n- 09:02 我: 把磁盘清理一下\n")
 	if fx, err = kbsrc.LoadFixture(dir); err != nil {
 		t.Fatal(err)
 	}
