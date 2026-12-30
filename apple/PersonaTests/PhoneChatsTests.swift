@@ -574,6 +574,7 @@ import Testing
         )
         #expect(feed.historyComputeCount == 1)
         #expect(first.groups.map(\.group) == initialGroups)
+        try #require(first.groups.count == 2)
         #expect(first.groups[0].sessions.map(\.sessionID) == ["c1"])
         #expect(first.groups[1].sessions.map(\.sessionID) == ["c2"])
         #expect(first.recent.isEmpty)
@@ -592,7 +593,9 @@ import Testing
             order: [], tasks: .none, includeTasks: false, groups: initialGroups
         )
         #expect(feed.historyComputeCount == 2)
+        try #require(sessionTagByteChanged.groups.count == 2)
         #expect(sessionTagByteChanged.groups[0].sessions.isEmpty)
+        #expect(sessionTagByteChanged.groups[1].sessions.map(\.sessionID) == ["c2"])
         #expect(sessionTagByteChanged.recent.map(\.sessionID) == ["c1"])
 
         // Byte-level tag change on a group definition (NFC vs NFD) must also invalidate cache.
@@ -605,7 +608,9 @@ import Testing
             order: [], tasks: .none, includeTasks: false, groups: nfdGroups
         )
         #expect(feed.historyComputeCount == 3)
+        try #require(groupTagByteChanged.groups.count == 2)
         #expect(groupTagByteChanged.groups[0].sessions.map(\.sessionID) == ["c1"])
+        #expect(groupTagByteChanged.groups[1].sessions.map(\.sessionID) == ["c2"])
         #expect(groupTagByteChanged.recent.isEmpty)
 
         // Group order change must invalidate cache and reorder sections.
@@ -619,6 +624,9 @@ import Testing
         )
         #expect(feed.historyComputeCount == 4)
         #expect(reordered.groups.map(\.group.tag) == ["work", decomposed])
+        try #require(reordered.groups.count == 2)
+        #expect(reordered.groups[0].sessions.map(\.sessionID) == ["c2"])
+        #expect(reordered.groups[1].sessions.map(\.sessionID) == ["c1"])
 
         // Group color change must invalidate cache and update section color.
         let recoloredGroups = [
@@ -630,7 +638,9 @@ import Testing
             order: [], tasks: .none, includeTasks: false, groups: recoloredGroups
         )
         #expect(feed.historyComputeCount == 5)
+        try #require(recolored.groups.count == 2)
         #expect(recolored.groups[0].group.color == "green")
+        #expect(recolored.groups.map(\.group) == recoloredGroups)
 
         // Identical recolored call hits cache again.
         let recoloredCached = feed.history(

@@ -292,8 +292,20 @@ import XCTest
     /// Runs against scripts/mock/mock_hub.py with MOCK_CONVERSATION_GROUPS=1 (PERSONA_GROUPS_HUB).
     /// Covers Pinned -> collapsible colored custom groups -> Chats, creating a group from the top-bar
     /// More menu and history long-press, moving between groups, Pin <-> Group round-trips, collapse/search,
-    /// single-slot uniqueness, and persistence across a relaunch.
+    /// single-slot uniqueness, and persistence across a relaunch under the standard phone top bar
+    /// (`-chat.compactFloatingChrome NO`).
     func testConversationGroupsCreateMovePinCollapseSearchAndReload() async throws {
+        try await runConversationGroupsFlow(compactFloatingChrome: false)
+    }
+
+    /// Runs the same strict conversation groups regression flow with Compact Floating Capsules explicitly enabled
+    /// (`-chat.compactFloatingChrome YES`) so the floating top-left capsule's `.phone` More menu, alerts, and
+    /// accessibility container are verified independently of the default preference.
+    func testConversationGroupsCreateMovePinCollapseSearchAndReloadWithCompactFloatingChrome() async throws {
+        try await runConversationGroupsFlow(compactFloatingChrome: true)
+    }
+
+    private func runConversationGroupsFlow(compactFloatingChrome: Bool) async throws {
         guard let hub = ProcessInfo.processInfo.environment["PERSONA_GROUPS_HUB"] else {
             throw XCTSkip("needs scripts/mock/mock_hub.py with MOCK_CONVERSATION_GROUPS=1 (PERSONA_GROUPS_HUB)")
         }
@@ -304,9 +316,38 @@ import XCTest
         let pair = "persona://pair?url=" + hub.addingPercentEncoding(withAllowedCharacters: .alphanumerics)! + "&token=mock"
         let trip = "server/groups-trip"
         let garden = "server/groups-garden"
+        let floatingArg = compactFloatingChrome ? "YES" : "NO"
         let launchArgs: ([String]) -> [String] = { extra in
             ["-pairURL", pair, "-AppleLanguages", "(zh-Hans)", "-labs.phoneChats", "YES",
+             "-chat.compactFloatingChrome", floatingArg,
              "-app.navigation", "sidebar", "-showScrollState", "YES", "-dev.openChat", ""] + extra
+        }
+
+        func assertTopBarChromeMode(
+            file: StaticString = #filePath,
+            line: UInt = #line
+        ) {
+            let capsule = item("compact-floating-top-capsule")
+            let title = item("persona-avatar")
+            let sidebar = item("assistant-sidebar-button")
+            let more = item("assistant-chat-more")
+            XCTAssertTrue(sidebar.waitForExistence(timeout: 12), "Missing assistant-sidebar-button", file: file, line: line)
+            XCTAssertTrue(more.waitForExistence(timeout: 12), "Missing assistant-chat-more", file: file, line: line)
+            if compactFloatingChrome {
+                XCTAssertTrue(capsule.waitForExistence(timeout: 12),
+                              "Expected compact-floating-top-capsule when -chat.compactFloatingChrome YES",
+                              file: file, line: line)
+                XCTAssertFalse(title.exists,
+                               "Standard phone header persona-avatar should not appear when compact floating chrome is enabled",
+                               file: file, line: line)
+            } else {
+                XCTAssertTrue(title.waitForExistence(timeout: 12),
+                              "Expected standard phone header persona-avatar when -chat.compactFloatingChrome NO",
+                              file: file, line: line)
+                XCTAssertFalse(capsule.exists,
+                               "compact-floating-top-capsule should not appear when -chat.compactFloatingChrome NO",
+                               file: file, line: line)
+            }
         }
 
         func resetGroupsMockHub() async throws {
@@ -409,6 +450,7 @@ import XCTest
 
         app.launchArguments = launchArgs(["-openAssistant", garden])
         app.launchPinned(navigation: false)
+        assertTopBarChromeMode()
 
         // 1. Open history and check Pinned -> custom groups -> Chats order, collapse & search.
         tap("assistant-sidebar-button")
@@ -528,6 +570,7 @@ import XCTest
         XCTAssertTrue(app.wait(for: .notRunning, timeout: 8))
         app.launchArguments = launchArgs(["-openAssistant", trip])
         app.launchPinned(navigation: false)
+        assertTopBarChromeMode()
         tap("assistant-sidebar-button")
         XCTAssertTrue(ensureVisible(decorHeader))
         try await assertRowBetween("阳台种什么好养", after: decorHeader, before: bookHeader, scroll: true)

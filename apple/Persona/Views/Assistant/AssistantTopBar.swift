@@ -328,8 +328,9 @@ struct AssistantTopBar: View {
     }
 
     /// Minimalist top-left floating Liquid Glass capsule for compact single-screen Persona conversations:
-    /// 1) Sidebar drawer button with waiting badge (+ long-press session actions),
-    /// 2) Context progress ring (taps open Session Info / Context details; offline shows status icon),
+    /// 1) Sidebar drawer button (two-stroke `HistoryMark` when `usesPhoneChatHeader` is active, else sidebar menu)
+    ///    with waiting badge (+ long-press session actions),
+    /// 2) Offline-only connection status icon button (when `link != .online`, taps open Connection Details),
     /// 3) `•••` More menu mounting full `AssistantTopBarMenuView`.
     /// No `BarFog` and no full-width container so trailing empty space passes touches straight to the transcript.
     @inline(never) private func compactFloatingTopBar() -> AnyView {
@@ -340,10 +341,14 @@ struct AssistantTopBar: View {
                 Haptics.tap()
                 openSidebar()
             } label: {
-                CompactFloatingTopIconLabel(
-                    symbol: Theme.Icon.sidebarMenu,
-                    font: Theme.Font.secondaryStrong
-                )
+                if phone {
+                    CompactFloatingHistoryMarkLabel()
+                } else {
+                    CompactFloatingTopIconLabel(
+                        symbol: Theme.Icon.sidebarMenu,
+                        font: Theme.Font.secondaryStrong
+                    )
+                }
             }
             .buttonStyle(.plain)
             .contextMenu {
@@ -354,16 +359,11 @@ struct AssistantTopBar: View {
             .accessibilityHint(key == nil ? "" : String(localized: "Touch and hold for conversation actions."))
             .accessibilityIdentifier("assistant-sidebar-button")
 
-            CompactFloatingSessionContextRing(
-                key: key,
+            CompactFloatingOfflineStatus(
                 connection: link,
-                id: "assistant-top-context"
+                id: "assistant-top-connection"
             ) {
-                if link != .online {
-                    showLink = true
-                } else {
-                    showInfo = true
-                }
+                showLink = true
             }
 
             Menu {
