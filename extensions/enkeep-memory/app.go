@@ -4072,6 +4072,18 @@ func (a *app) runLedgerMap(ctx context.Context, asOfDay string, skipModel bool, 
 				changed = true
 			}
 		}
+		for id, sug := range res.Suggestions {
+			live := a.c.St.S.Entries[id]
+			if live == nil {
+				continue
+			}
+			if old := live.LedgerMapSuggestion; old == nil || *old != sug {
+				live = a.c.St.MutateEntry(id)
+				cp := sug
+				live.LedgerMapSuggestion = &cp
+				changed = true
+			}
+		}
 		if len(res.Proposals) > 0 && a.c.ProposeLedgerActions(res.Proposals) > 0 {
 			changed = true
 		}

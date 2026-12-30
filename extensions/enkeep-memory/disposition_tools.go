@@ -100,6 +100,40 @@ func dispositionJSON(v any) (string, error) {
 	return string(b), err
 }
 
+func correctionDailySuggestion(e *entry.Entry, ls *ledger.State) (map[string]any, string) {
+	if e == nil {
+		return nil, "daily mapping has not processed this correction yet"
+	}
+	sug := e.LedgerMapSuggestion
+	pendingDay := entry.FastHotDay(e)
+	if sug == nil || sug.Day == "" || sug.Day < pendingDay {
+		return nil, "daily mapping has not processed this correction occurrence yet"
+	}
+	switch sug.Action {
+	case "skip":
+		// map.md uses skip for one-off shells, env runbooks and non-constraining
+		// observations alike; it is not proof that the line is not a requirement.
+		return nil, "daily mapping skipped this entry; skip is not a judgment that it is not a requirement"
+	case "attach":
+		if ls == nil {
+			return nil, "daily mapping referenced a rule that is no longer available"
+		}
+		r := ls.Resolve(sug.RuleID)
+		if r == nil || r.Status == ledger.StatusRetired {
+			return nil, "daily mapping referenced a rule that is no longer available"
+		}
+		return map[string]any{"action": "merge", "rule_id": r.ID, "day": sug.Day}, ""
+	case "new":
+		out := map[string]any{"action": "new", "day": sug.Day}
+		if scope := strings.TrimSpace(sug.Scope); scope != "" && scope != "global" {
+			out["scope"] = scope
+		}
+		return out, ""
+	default:
+		return nil, "daily mapping produced no usable destination suggestion"
+	}
+}
+
 func (a *app) correctionListTool(raw json.RawMessage) (string, error) {
 	var in correctionListArgs
 	if err := strictDecode(raw, &in); err != nil {
@@ -192,6 +226,11 @@ func (a *app) correctionListTool(raw json.RawMessage) (string, error) {
 			item["day"] = d.PendingDay
 			item["decided_at"], item["op_id"], item["action"] = d.At, d.OpID, d.Action
 			item["destination"], item["target"], item["reason"], item["landed"] = d.Destination, d.Target, d.Reason, d.Landed
+		} else if suggestion, reason := correctionDailySuggestion(e, ls); suggestion != nil {
+			item["suggestion"] = suggestion
+		} else {
+			item["suggestion"] = nil
+			item["suggestion_reason"] = reason
 		}
 		out = append(out, item)
 	}

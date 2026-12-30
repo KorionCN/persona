@@ -96,8 +96,10 @@ func TestFastRequirementReachesCorrectionListFromRealTool(t *testing.T) {
 	var out struct {
 		Total int `json:"total"`
 		Items []struct {
-			CorrectionID string `json:"correction_id"`
-			Day          string `json:"day"`
+			CorrectionID     string         `json:"correction_id"`
+			Day              string         `json:"day"`
+			Suggestion       map[string]any `json:"suggestion"`
+			SuggestionReason string         `json:"suggestion_reason"`
 		} `json:"items"`
 	}
 	if err := json.Unmarshal([]byte(text), &out); err != nil {
@@ -105,5 +107,31 @@ func TestFastRequirementReachesCorrectionListFromRealTool(t *testing.T) {
 	}
 	if out.Total == 0 || len(out.Items) == 0 || out.Items[0].CorrectionID == "" || out.Items[0].Day != "2026-11-09" {
 		t.Fatalf("pending list did not include fast requirement: %s", text)
+	}
+	if out.Items[0].Suggestion != nil || out.Items[0].SuggestionReason == "" {
+		t.Fatalf("suggestion before daily map must be empty with a reason: %s", text)
+	}
+
+	if _, err := a.runLedgerMap(context.Background(), "2026-11-09", true, true); err != nil {
+		t.Fatalf("daily ledger map: %v", err)
+	}
+	text, err = a.callTool(context.Background(), "enkeep_correction_list", raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mapped struct {
+		Items []struct {
+			CorrectionID string         `json:"correction_id"`
+			Suggestion   map[string]any `json:"suggestion"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal([]byte(text), &mapped); err != nil {
+		t.Fatalf("decode mapped list: %v\n%s", err, text)
+	}
+	if len(mapped.Items) == 0 || mapped.Items[0].Suggestion == nil {
+		t.Fatalf("daily map did not produce a destination suggestion: %s", text)
+	}
+	if action, _ := mapped.Items[0].Suggestion["action"].(string); action != "new" && action != "merge" {
+		t.Fatalf("unexpected suggestion action: %s", text)
 	}
 }
