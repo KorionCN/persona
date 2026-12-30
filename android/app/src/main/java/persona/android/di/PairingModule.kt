@@ -204,7 +204,11 @@ class WiredPairingService @Inject constructor(application: Application, private 
 
     // The runtime replaces the pairing and carries over the same hub's saved routes.
     override suspend fun pair(request: PairingRequest, progress: (PairingProgress) -> Unit) =
-        pair(request, progress) { credentials, access, hubName, mesh -> runtime.pair(credentials, access, hubName, mesh) }
+        pair(request, progress) { credentials, access, hubName, mesh ->
+            // An invitation adds or refreshes just its hub. Never clear unrelated pairings after a scan.
+            if (request.relayInvite != null) runtime.addHub(credentials, access, hubName, mesh)
+            else runtime.pair(credentials, access, hubName, mesh)
+        }
 
     /** Pairs one more hub next to the existing ones (settings › hub › "Add hub"); the same checks as [pair]. */
     suspend fun addHub(request: PairingRequest, progress: (PairingProgress) -> Unit) =
@@ -218,9 +222,11 @@ class WiredPairingService @Inject constructor(application: Application, private 
         var networking: HubPairingClient? = null
         try {
             progress(PairingProgress(PairingStage.Parse))
-            // The Access token is typed on the pairing screen, never part of a link: kept whichever way the link parses.
-            val parsed = request.parsedPairingLink()?.copy(access = request.access)
+            val input = request.parsedPairingLink()?.copy(access = request.access)
                 ?: request.copy(url = request.url.trim(), token = request.token.trim())
+            val parsed = if (input.relayInvite == null) input else withContext(Dispatchers.IO) {
+                redeemRelayInvite(input, app.clientVersion())
+            }
             val addresses = HubPairingClient.addresses(parsed)
             val viaCandidates = HubPairingClient.viaCandidates(parsed)
             // A link's `url` behind a proxy with a public CA's certificate (#2622): that origin alone is checked like any site.

@@ -16,6 +16,8 @@ data class PairingRequest(
     /** A Cloudflare Access service token entered before pairing: the pairing's own requests already carry it. */
     val access: HubAccess? = null,
     val deviceId: String? = null,
+    /** Short-lived relay enrollment URL. Never persisted as a connection candidate. */
+    val relayInvite: String? = null,
 ) {
     override fun toString() = "PairingRequest(credentials=redacted)"
 }

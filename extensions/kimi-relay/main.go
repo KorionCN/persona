@@ -74,6 +74,7 @@ func main() {
 
 func runStandalone(args []string) {
 	flags := flag.NewFlagSet("kimi-relay", flag.ExitOnError)
+	pair := flags.Bool("pair", false, "serve a one-time pairing exchange from private stdin")
 	path := flags.String("config", "", "private JSON configuration file (mode 0600)")
 	_ = flags.Parse(args)
 	if *path == "" {
@@ -92,6 +93,13 @@ func runStandalone(args []string) {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if *pair {
+		if err := agent.pair(ctx, os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, "kimi-relay: pairing exchange unavailable")
+			os.Exit(1)
+		}
+		return
+	}
 	agent.Run(ctx)
 }
 

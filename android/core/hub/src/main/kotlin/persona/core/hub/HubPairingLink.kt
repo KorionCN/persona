@@ -1,6 +1,7 @@
 package persona.core.hub
 
 import java.net.URI
+import java.net.URLDecoder
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import persona.core.contracts.ProtocolCompatibility
@@ -23,8 +24,11 @@ object HubPairingLink {
         if (keys.filter { it != "alt" && it != "via" && it != "via_fp" }.groupingBy { it }.eachCount().any { it.value > 1 }) invalid()
         val parsed = Pairing.parse(link) ?: invalid()
         if ("tls" in keys && parsed.tls == null) invalid()
+        val invite = uri.rawQuery.orEmpty().split('&').singleOrNull { it.substringBefore('=') == "relay" }
+            ?.let { URLDecoder.decode(it.substringAfter('=', ""), "UTF-8") }
         return validate(
-            PairingRequest(parsed.url, parsed.token, parsed.hub, parsed.fp, parsed.tls, parsed.alt, parsed.via, parsed.viaFp),
+            PairingRequest(parsed.url, parsed.token, parsed.hub, parsed.fp, parsed.tls, parsed.alt, parsed.via, parsed.viaFp,
+                relayInvite = invite),
             allowLoopbackHttpVia = allowLoopbackHttpVia,
         )
     }
@@ -37,6 +41,14 @@ object HubPairingLink {
         if (request.fp != null && runCatching { SpkiTrustManager(request.fp) }.isFailure) invalid()
         if (request.viaFp.isNotEmpty() && request.viaFp.size != request.via.size) invalid()
         val primary = baseUrl(request.url) ?: invalid()
+        request.relayInvite?.let { invite ->
+            val url = baseUrl(invite) ?: invalid()
+            if (!primary.isHttps || request.hub == null || request.fp == null || request.tls == null ||
+                request.deviceId != null || request.access != null || request.via.isNotEmpty() ||
+                !request.token.matches(Regex("jp_[0-9a-f]{64}")) ||
+                persona.core.contracts.Endpoint(invite).relayBase() == null ||
+                url.port == request.tls || literalAddress(url.host) != null || isLocalHost(url.host)) invalid()
+        }
         if (!primary.isHttps && !isLocalHost(primary.host) && (request.fp == null || request.tls == null)) {
             throw PairingException(PairingFailure.TlsRequired)
         }

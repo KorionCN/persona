@@ -24,7 +24,7 @@ object PairingInput {
     fun manual(address: String, token: String, metadata: PairingRequest? = null): PairingRequest {
         if (isLink(address)) return parse(address)
         val url = withScheme(address.trim())
-        return HubPairingLink.validate(metadata?.copy(url = url, token = token.trim()) ?: PairingRequest(url, token.trim()))
+        return HubPairingLink.validate(metadata?.copy(url = url, token = token.trim(), relayInvite = null) ?: PairingRequest(url, token.trim()))
     }
 
     // A string check, not URI's scheme: "persona:18660" is a host and port.
@@ -39,7 +39,7 @@ object PairingInput {
      * (the caller parses it), so the raw link and the previous link's token, hub and fingerprint never survive.
      */
     fun editedAddress(metadata: PairingRequest?, value: String): PairingRequest? =
-        if (isLink(value)) null else metadata?.copy(url = value)
+        if (isLink(value)) null else metadata?.copy(url = value, relayInvite = null)
 }
 
 private fun isCertificateRejection(error: Throwable): Boolean =

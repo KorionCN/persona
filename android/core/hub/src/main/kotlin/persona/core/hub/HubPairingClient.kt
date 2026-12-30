@@ -339,6 +339,9 @@ class HubPairingClient private constructor(
         val winner = probeTarget(progress)
         val route = winner.route
         progress(PairingProgress(PairingStage.VerifyIdentity, candidates = candidates))
+        if (route.endpoint.relayBase() != null && fingerprint != null && route.health.fp != fingerprint) {
+            throw HubFailure(HubError.CertificateMismatch, retryable = false)
+        }
         val hubId = if (usesViaPairing) {
             requireNotNull(expectedHubId)
         } else {
@@ -364,7 +367,8 @@ class HubPairingClient private constructor(
         progress(PairingProgress(PairingStage.LoadMachines))
         val machines = json("/api/v1/machines", deviceToken)
         if (machines["machines"] !is JsonArray) throw HubFailure(HubError.Protocol)
-        refreshEndpoints(deviceToken)
+        // Relay directories are refreshed at dial time, never saved as permanent pairing alternatives.
+        if (route.endpoint.relayBase() == null) refreshEndpoints(deviceToken)
 
         val viaMember = usesViaPairing && (
             !winner.target.isCenter ||
@@ -580,6 +584,8 @@ class HubPairingClient private constructor(
         fun addresses(input: PairingRequest): List<String> {
             val request = HubPairingLink.validate(input)
             val primary = endpoint(request.url).url.toHttpUrl()
+            // A channel is served at its HTTPS origin. The TLS port belongs to the Mac, not the proxy.
+            if (endpoint(request.url).relayBase() != null) return listOf(primary.toString())
             val urls = buildList {
                 request.tls?.let { port ->
                     if (request.fp != null) add(primary.newBuilder().scheme("https").port(port).build().toString())

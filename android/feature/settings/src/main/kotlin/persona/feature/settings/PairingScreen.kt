@@ -261,7 +261,15 @@ fun PairingScreen(
         }
     }
     val scanner = rememberLauncherForActivityResult(ScanContract()) { result ->
-        result.contents?.let(::accept)
+        result.contents?.let { link ->
+            accept(link)
+            // Only a deliberate scan (camera or photo) can start enrollment without a confirmation tap.
+            // External intents and clipboard links still require confirmation.
+            confirm?.takeIf { it.relayInvite != null }?.let { request ->
+                confirm = null
+                connect(request)
+            }
+        }
         if (result.originalIntent?.getBooleanExtra(PairingScanActivity.ManualInput, false) == true) {
             credentialsSaved = false; lastRequest = null; welcome = false; scanFromWelcome = false
             confirm = null; failure = null; progress = emptyList(); manual = true
@@ -424,7 +432,7 @@ fun PairingScreen(
                 val request = requireNotNull(confirmedRequest)
                 pairingInstructions(R.string.settings_pairing_confirm_body)
                 pairingDetails(request, resources)
-                item {
+                if (request.relayInvite == null) item {
                     JTextButton(stringResource(R.string.settings_access_title), { accessOpen = !accessOpen }, Modifier.padding(top = Tokens.Space.s))
                 }
                 if (accessOpen) item {
@@ -435,11 +443,13 @@ fun PairingScreen(
                         }
                     }
                 }
-                if (paired) item { JNotice(stringResource(R.string.settings_pairing_replace_body), title = stringResource(R.string.settings_pairing_replace_title), status = Status.NeedsYou) }
+                if (paired && request.relayInvite == null) item { JNotice(stringResource(R.string.settings_pairing_replace_body), title = stringResource(R.string.settings_pairing_replace_title), status = Status.NeedsYou) }
                 item {
                     PairingActions {
                         JButton(stringResource(R.string.settings_pairing_confirm), {
-                            confirm = null; connect(request.copy(access = if (accessOpen) HubAccess.of(accessId, accessSecret) else null))
+                            confirm = null
+                            connect(if (request.relayInvite != null) request
+                                else request.copy(access = if (accessOpen) HubAccess.of(accessId, accessSecret) else null))
                         }, Modifier.fillMaxWidth())
                         JButton(stringResource(R.string.settings_pairing_edit_input), ::edit, Modifier.fillMaxWidth(), kind = JButtonKind.Secondary)
                     }
